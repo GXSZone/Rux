@@ -1,0 +1,504 @@
+//! # DP4 `mir::ctfe_inline` — Inter-Procedural Small-Function Inlining & Compile-Time Const Evaluation
+//!
+//! Performs module-level pure-function discovery, bounded compile-time function evaluation (CTFE)
+//! on constant-argument call sites (including recursive pure functions such as `fib_rec(10)`),
+//! and register-safe leaf-function inlining before re-running intraprocedural fixed-point optimization.
+
+use crate::mir::opt::{MirOptStats, MirOptimizer};
+use crate::mir::vm::MirVm;
+use crate::mir::{MirFunction, MirInst, MirModule};
+use std::collections::{HashMap, HashSet};
+
+const CTFE_STEP_BUDGET: usize = 20_000;
+const CTFE_MAX_DEPTH: usize = 64;
+const INLINE_MAX_INSTS: usize = 36;
+const MAX_SAFE_VREG: usize = 236;
+
+pub(super) fn optimize_mir_module(module: &mut MirModule) {
+    if module.functions.len() <= 1 && !has_self_calls(module) {
+        return;
+    }
+
+    let pure_fns = compute_pure_functions(module);
+
+    // Phase 1: Leaf-function inlining into callers (e.g., `is_digit`, `is_alpha`, `combine4`)
+    let snapshot: Vec<MirFunction> = module.functions.clone();
+    for caller_idx in 0..module.functions.len() {
+        let mut inlined_count = 0usize;
+        let new_insts = try_inline_leaf_calls(
+            caller_idx,
+            &module.functions[caller_idx],
+            &snapshot,
+            module,
+            &mut inlined_count,
+        );
+        if inlined_count > 0 {
+            let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize(&new_insts);
+            new_stats.raw_inst_count = prev_raw;
+            new_stats.inlined_calls += inlined_count;
+            module.functions[caller_idx].insts = opt_insts;
+            module.functions[caller_idx].opt_stats = new_stats;
+        }
+    }
+
+    // Phase 2: Compile-Time Function Evaluation (CTFE) for pure calls with all-constant arguments
+    let snapshot_ctfe: Vec<MirFunction> = module.functions.clone();
+    for caller_idx in 0..module.functions.len() {
+        let mut ctfe_hits = 0usize;
+        let folded_insts = fold_ctfe_calls(
+            &module.functions[caller_idx],
+            &snapshot_ctfe,
+            module,
+            &pure_fns,
+            &mut ctfe_hits,
+        );
+        if ctfe_hits > 0 {
+            let prev_stats: MirOptStats = module.functions[caller_idx].opt_stats.clone();
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize(&folded_insts);
+            new_stats.raw_inst_count = prev_stats.raw_inst_count;
+            new_stats.inlined_calls = prev_stats.inlined_calls;
+            new_stats.const_eval_calls = prev_stats.const_eval_calls + ctfe_hits;
+            module.functions[caller_idx].insts = opt_insts;
+            module.functions[caller_idx].opt_stats = new_stats;
+        }
+    }
+}
+
+fn has_self_calls(module: &MirModule) -> bool {
+    module.functions.iter().any(|mf| {
+        mf.insts
+            .iter()
+            .any(|i| matches!(i, MirInst::Call { .. }))
+    })
+}
+
+fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
+    let mut pure: HashSet<usize> = (0..module.functions.len()).collect();
+
+    loop {
+        let mut removed = false;
+        for (idx, mf) in module.functions.iter().enumerate() {
+            if !pure.contains(&idx) {
+                continue;
+            }
+            let is_clean = mf.insts.iter().all(|inst| match inst {
+                MirInst::PrintInt { .. }
+                | MirInst::PrintStr { .. }
+                | MirInst::SysCall { .. }
+                | MirInst::LoadByteSlice { .. }
+                | MirInst::SliceLoadByte { .. } => false,
+                MirInst::Call { callee_idx, .. } => mf
+                    .callees
+                    .get(*callee_idx as usize)
+                    .and_then(|name| MirVm::resolve_callee_index(module, name))
+                    .map(|target| pure.contains(&target))
+                    .unwrap_or(false),
+                _ => true,
+            });
+            if !is_clean {
+                pure.remove(&idx);
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    pure
+}
+
+fn is_inlinable_leaf(mf: &MirFunction) -> bool {
+    if mf.insts.is_empty() || mf.insts.len() > INLINE_MAX_INSTS || mf.agg_slots > 0 || !mf.strings.is_empty() {
+        return false;
+    }
+    mf.insts.iter().all(|inst| {
+        !matches!(
+            inst,
+            MirInst::Call { .. }
+                | MirInst::SysCall { .. }
+                | MirInst::PrintStr { .. }
+                | MirInst::LoadByteSlice { .. }
+                | MirInst::StackLoad { .. }
+                | MirInst::StackStore { .. }
+        )
+    })
+}
+
+fn max_vreg_and_label(insts: &[MirInst]) -> (u8, u16) {
+    let mut max_r = 0u8;
+    let mut max_l = 0u16;
+    for &inst in insts {
+        match inst {
+            MirInst::LoadImm { dst, .. }
+            | MirInst::LoadParam { dst, .. }
+            | MirInst::LoadByteSlice { dst, .. } => max_r = max_r.max(dst),
+            MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
+                max_r = max_r.max(dst).max(src);
+            }
+            MirInst::SliceLoadByte { dst, slice, index } => {
+                max_r = max_r.max(dst).max(slice).max(index);
+            }
+            MirInst::BinOp { dst, lhs, rhs, .. } => {
+                max_r = max_r.max(dst).max(lhs).max(rhs);
+            }
+            MirInst::StackLoad { dst, index_reg, .. } => {
+                max_r = max_r.max(dst).max(index_reg);
+            }
+            MirInst::StackStore { index_reg, src, .. } => {
+                max_r = max_r.max(index_reg).max(src);
+            }
+            MirInst::Call {
+                dst,
+                args,
+                arg_count,
+                ..
+            } => {
+                max_r = max_r.max(dst);
+                for &a in args.iter().take(arg_count.min(4) as usize) {
+                    max_r = max_r.max(a);
+                }
+            }
+            MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
+            MirInst::PrintInt { src, .. } | MirInst::Ret { src } => max_r = max_r.max(src),
+            MirInst::JumpIfZero {
+                cond_reg,
+                target_label,
+            } => {
+                max_r = max_r.max(cond_reg);
+                max_l = max_l.max(target_label);
+            }
+            MirInst::Label(l) | MirInst::Jump(l) => max_l = max_l.max(l),
+            MirInst::PrintStr { .. } => {}
+        }
+    }
+    (max_r, max_l)
+}
+
+fn try_inline_leaf_calls(
+    caller_idx: usize,
+    caller: &MirFunction,
+    snapshot: &[MirFunction],
+    module: &MirModule,
+    inlined_count: &mut usize,
+) -> Vec<MirInst> {
+    let (mut cur_max_reg, mut cur_max_lbl) = max_vreg_and_label(&caller.insts);
+    let mut out = Vec::with_capacity(caller.insts.len() + 32);
+
+    for &inst in &caller.insts {
+        let MirInst::Call {
+            dst: call_dst,
+            callee_idx,
+            args: call_args,
+            arg_count,
+        } = inst
+        else {
+            out.push(inst);
+            continue;
+        };
+
+        let Some(cname) = caller.callees.get(callee_idx as usize) else {
+            out.push(inst);
+            continue;
+        };
+        let Some(target_idx) = MirVm::resolve_callee_index(module, cname) else {
+            out.push(inst);
+            continue;
+        };
+        if target_idx == caller_idx || !is_inlinable_leaf(&snapshot[target_idx]) {
+            out.push(inst);
+            continue;
+        }
+
+        let callee = &snapshot[target_idx];
+        let (callee_max_reg, callee_max_lbl) = max_vreg_and_label(&callee.insts);
+        let next_reg_ceil = (cur_max_reg as usize) + 1 + (callee_max_reg as usize) + 1;
+        if next_reg_ceil > MAX_SAFE_VREG {
+            out.push(inst);
+            continue;
+        }
+
+        let reg_bias = cur_max_reg.saturating_add(1);
+        let lbl_bias = cur_max_lbl.saturating_add(1);
+        let exit_lbl = lbl_bias.saturating_add(callee_max_lbl).saturating_add(1);
+
+        for &c_inst in &callee.insts {
+            match c_inst {
+                MirInst::LoadImm { dst, imm } => out.push(MirInst::LoadImm {
+                    dst: dst + reg_bias,
+                    imm,
+                }),
+                MirInst::LoadParam { dst, param_idx } => {
+                    if (param_idx as usize) < (arg_count.min(4) as usize) {
+                        out.push(MirInst::MoveReg {
+                            dst: dst + reg_bias,
+                            src: call_args[param_idx as usize],
+                        });
+                    } else {
+                        out.push(MirInst::LoadImm {
+                            dst: dst + reg_bias,
+                            imm: 0,
+                        });
+                    }
+                }
+                MirInst::MoveReg { dst, src } => out.push(MirInst::MoveReg {
+                    dst: dst + reg_bias,
+                    src: src + reg_bias,
+                }),
+                MirInst::SliceLen { dst, src } => out.push(MirInst::SliceLen {
+                    dst: dst + reg_bias,
+                    src: src + reg_bias,
+                }),
+                MirInst::SliceLoadByte { dst, slice, index } => out.push(MirInst::SliceLoadByte {
+                    dst: dst + reg_bias,
+                    slice: slice + reg_bias,
+                    index: index + reg_bias,
+                }),
+                MirInst::BinOp { op, dst, lhs, rhs } => out.push(MirInst::BinOp {
+                    op,
+                    dst: dst + reg_bias,
+                    lhs: lhs + reg_bias,
+                    rhs: rhs + reg_bias,
+                }),
+                MirInst::PrintInt { src, newline } => out.push(MirInst::PrintInt {
+                    src: src + reg_bias,
+                    newline,
+                }),
+                MirInst::Label(l) => out.push(MirInst::Label(l + lbl_bias)),
+                MirInst::Jump(l) => out.push(MirInst::Jump(l + lbl_bias)),
+                MirInst::JumpIfZero {
+                    cond_reg,
+                    target_label,
+                } => out.push(MirInst::JumpIfZero {
+                    cond_reg: cond_reg + reg_bias,
+                    target_label: target_label + lbl_bias,
+                }),
+                MirInst::Ret { src } => {
+                    out.push(MirInst::MoveReg {
+                        dst: call_dst,
+                        src: src + reg_bias,
+                    });
+                    out.push(MirInst::Jump(exit_lbl));
+                }
+                _ => {}
+            }
+        }
+        out.push(MirInst::Label(exit_lbl));
+
+        cur_max_reg = reg_bias.saturating_add(callee_max_reg);
+        cur_max_lbl = exit_lbl;
+        *inlined_count += 1;
+    }
+
+    out
+}
+
+fn fold_ctfe_calls(
+    caller: &MirFunction,
+    snapshot: &[MirFunction],
+    module: &MirModule,
+    pure_fns: &HashSet<usize>,
+    ctfe_hits: &mut usize,
+) -> Vec<MirInst> {
+    let mut consts: HashMap<u8, i32> = HashMap::new();
+    let mut out = Vec::with_capacity(caller.insts.len());
+
+    for &inst in &caller.insts {
+        match inst {
+            MirInst::Label(_) | MirInst::Jump(_) => {
+                consts.clear();
+                out.push(inst);
+            }
+            MirInst::LoadImm { dst, imm } => {
+                consts.insert(dst, imm);
+                out.push(inst);
+            }
+            MirInst::MoveReg { dst, src } => {
+                if let Some(&v) = consts.get(&src) {
+                    consts.insert(dst, v);
+                } else {
+                    consts.remove(&dst);
+                }
+                out.push(inst);
+            }
+            MirInst::BinOp { op, dst, lhs, rhs } => {
+                if let (Some(&lv), Some(&rv)) = (consts.get(&lhs), consts.get(&rhs)) {
+                    let v = MirVm::eval_binop(op, lv, rv);
+                    consts.insert(dst, v);
+                } else {
+                    consts.remove(&dst);
+                }
+                out.push(inst);
+            }
+            MirInst::Call {
+                dst,
+                callee_idx,
+                args,
+                arg_count,
+            } => {
+                let cnt = arg_count.min(4) as usize;
+                let mut const_args = [0i32; 4];
+                let mut all_const = true;
+                for i in 0..cnt {
+                    if let Some(&cv) = consts.get(&args[i]) {
+                        const_args[i] = cv;
+                    } else {
+                        all_const = false;
+                        break;
+                    }
+                }
+
+                if all_const {
+                    if let Some(cname) = caller.callees.get(callee_idx as usize) {
+                        if let Some(target_idx) = MirVm::resolve_callee_index(module, cname) {
+                            if pure_fns.contains(&target_idx) {
+                                let mut steps = CTFE_STEP_BUDGET;
+                                if let Some(val) = eval_pure_fn_ctfe(
+                                    snapshot,
+                                    module,
+                                    pure_fns,
+                                    target_idx,
+                                    &const_args[..cnt],
+                                    &mut steps,
+                                    0,
+                                ) {
+                                    consts.insert(dst, val);
+                                    out.push(MirInst::LoadImm { dst, imm: val });
+                                    *ctfe_hits += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                consts.remove(&dst);
+                out.push(inst);
+            }
+            MirInst::LoadParam { dst, .. }
+            | MirInst::LoadByteSlice { dst, .. }
+            | MirInst::SliceLen { dst, .. }
+            | MirInst::SliceLoadByte { dst, .. }
+            | MirInst::StackLoad { dst, .. }
+            | MirInst::SysCall { dst, .. } => {
+                consts.remove(&dst);
+                out.push(inst);
+            }
+            _ => out.push(inst),
+        }
+    }
+
+    out
+}
+
+fn eval_pure_fn_ctfe(
+    snapshot: &[MirFunction],
+    module: &MirModule,
+    pure_fns: &HashSet<usize>,
+    fn_idx: usize,
+    args: &[i32],
+    rem_steps: &mut usize,
+    depth: usize,
+) -> Option<i32> {
+    if depth > CTFE_MAX_DEPTH || *rem_steps == 0 {
+        return None;
+    }
+    let mf = snapshot.get(fn_idx)?;
+    let mut regs = [0i32; 256];
+    let mut stack = [0i32; 512];
+    let mut labels: HashMap<u16, usize> = HashMap::new();
+    for (i, &inst) in mf.insts.iter().enumerate() {
+        if let MirInst::Label(l) = inst {
+            labels.insert(l, i);
+        }
+    }
+
+    let mut pc = 0usize;
+    while pc < mf.insts.len() {
+        if *rem_steps == 0 {
+            return None;
+        }
+        *rem_steps -= 1;
+        match mf.insts[pc] {
+            MirInst::LoadImm { dst, imm } => regs[dst as usize] = imm,
+            MirInst::LoadParam { dst, param_idx } => {
+                regs[dst as usize] = args.get(param_idx as usize).copied().unwrap_or(0);
+            }
+            MirInst::MoveReg { dst, src } => regs[dst as usize] = regs[src as usize],
+            MirInst::BinOp { op, dst, lhs, rhs } => {
+                regs[dst as usize] =
+                    MirVm::eval_binop(op, regs[lhs as usize], regs[rhs as usize]);
+            }
+            MirInst::StackLoad {
+                dst,
+                base_slot,
+                index_reg,
+                has_index,
+            } => {
+                let off = if has_index {
+                    regs[index_reg as usize].max(0) as usize
+                } else {
+                    0
+                };
+                regs[dst as usize] = stack[(base_slot as usize + off).min(511)];
+            }
+            MirInst::StackStore {
+                base_slot,
+                index_reg,
+                has_index,
+                src,
+            } => {
+                let off = if has_index {
+                    regs[index_reg as usize].max(0) as usize
+                } else {
+                    0
+                };
+                stack[(base_slot as usize + off).min(511)] = regs[src as usize];
+            }
+            MirInst::Call {
+                dst,
+                callee_idx,
+                args: cargs,
+                arg_count,
+            } => {
+                let cnt = arg_count.min(4) as usize;
+                let mut sub = [0i32; 4];
+                for i in 0..cnt {
+                    sub[i] = regs[cargs[i] as usize];
+                }
+                let cname = mf.callees.get(callee_idx as usize)?;
+                let target_idx = MirVm::resolve_callee_index(module, cname)?;
+                if !pure_fns.contains(&target_idx) {
+                    return None;
+                }
+                regs[dst as usize] = eval_pure_fn_ctfe(
+                    snapshot,
+                    module,
+                    pure_fns,
+                    target_idx,
+                    &sub[..cnt],
+                    rem_steps,
+                    depth + 1,
+                )?;
+            }
+            MirInst::Label(_) => {}
+            MirInst::Jump(lbl) => {
+                pc = *labels.get(&lbl)?;
+                continue;
+            }
+            MirInst::JumpIfZero {
+                cond_reg,
+                target_label,
+            } => {
+                if regs[cond_reg as usize] == 0 {
+                    pc = *labels.get(&target_label)?;
+                    continue;
+                }
+            }
+            MirInst::Ret { src } => return Some(regs[src as usize]),
+            _ => return None,
+        }
+        pc += 1;
+    }
+    Some(regs[0])
+}

@@ -1,0 +1,135 @@
+<div align="center">
+
+<h1 align="center">Rux</h1>
+
+<p align="center">
+  <strong>Rux</strong> (<code>rux</code>) is a zero-dependency native compiler for a systems-focused subset of standard Rust (<code>.rs</code>), built from first principles around <strong>MIT Axiomatic Design</strong> and <strong>Deep Modules</strong>—compiling directly to standalone zero-CRT executables for <strong>Windows x86_64 (PE32+)</strong>, <strong>Linux x86_64 / AArch64 (ELF64)</strong>, <strong>macOS Apple Silicon (Mach-O 64)</strong>, and host <strong>W^X in-memory JIT</strong> without LLVM or external linkers.
+</p>
+
+<br />
+
+<p align="center">
+  <img src="assets/rux-banner-dark.png" alt="Rux — Zero-Dependency Native Rust Compiler" width="100%" />
+</p>
+
+<br />
+
+<p align="center">
+  <a href="README.md">English</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="docs/en/index.md">Documentation</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<br />
+
+</div>
+
+---
+
+## Key Characteristics
+
+- **Zero External Dependencies**: `Cargo.toml` depends solely on the Rust standard library (`std`)—no LLVM, no system linker, no third-party crates.
+- **Standard `.rs` Input & Verified `rustc` Parity**: Compiles standard Rust syntax (structs, `impl` blocks, tagged `enum`s, exhaustive `match`, slices, loops, `println!`) and verifies bit-exact output against official `rustc -O` on supported programs.
+- **Inter-Procedural View-Mask Field Borrowing**: Embeds fixed-point `(self_read_mask, self_write_mask)` bitmasks into each 56-byte `FunctionSignature`, allowing callers holding `&mut obj.field_a` to invoke `&self` or `&mut self` methods that only touch disjoint fields—patterns that `rustc` rejects with `E0499`/`E0502`—while still catching real overlapping field mutations.
+- **Enforced Axiomatic Architecture**: Nine physical domains form a strictly lower-triangular dependency matrix with orthogonal diagonal submatrices for ISA backends (`x86_64` | `aarch64`) and binary emitters (`pe` | `elf` | `macho` | `jit`), mechanically verified on every `cargo test` run.
+- **Cache-Dense 16-Byte POD IR & Memory Governance**: `PodExpr` (16 B), `PodStmt` (16 B), `Span` (8 B), and `FunctionSignature` (56 B) use fixed `#[repr(C)]` layouts isomorphic to zero-deserialization read-only OS `mmap` snapshots (`.ruxast`), paired with LRU memory-budget eviction and cross-module `interface_hash` early cutoff.
+- **Four-Way Differential Verification**: Every compiler change can be cross-checked across `MirVm(O0)`, `MirVm(O2)`, `Arm64VerifierVm(O2)`, and `HostJit(O2)`, plus official `rustc -O` golden parity tests.
+
+## Quick Start
+
+### Prerequisites
+
+- Rust toolchain (Edition 2021; verified with `rustc 1.95.0` / `cargo 1.95.0`)
+- Optional: `deslop-please` in `PATH` for structural module-depth linting (automatically invoked when present during `cargo test`)
+
+### Build and Run
+
+```bash
+# Build the release compiler binary
+cargo build --release
+
+# Compile and run a standard Rust sample via host W^X JIT (-O2)
+cargo run --release -- run samples/showcase.rs --opt
+cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/demo.rs --opt
+
+# Demonstrate inter-procedural View-Mask disjoint method borrowing
+cargo run --release -- check samples/view_borrow_killer.rs
+cargo run --release -- run samples/view_borrow_killer.rs --opt
+
+# Emit a standalone zero-CRT executable (accepts a .rs file, Cargo.toml, or crate directory)
+cargo run --release -- build samples/showcase.rs --opt --target x86_64-windows --out target/showcase.exe
+
+# Inspect POD density, MIR optimization, register allocation, and 4-OS binary sizes
+cargo run --release -- inspect samples/showcase.rs
+
+# Run deterministic 4-way differential fuzzing, memory benchmark, or LSP server
+cargo run --release -- fuzz --cases 200
+cargo run --release -- bench --max-memory 48K
+cargo run --release -- lsp
+
+# Run the full test suite (architectural guards + e2e + rustc golden parity)
+cargo test
+```
+
+## Measured Reference Snapshot
+
+Measured on **Windows x86_64** with `rustc 1.95.0` and `rux 0.1.0` (`--release`), compiling [`samples/showcase.rs`](samples/showcase.rs) (see [Verification & Benchmarks](docs/en/verification-and-benchmarks.md) for reproduction commands and caveats):
+
+| Metric | `rustc -O` | `rux --opt` | Notes |
+| :--- | :---: | :---: | :--- |
+| Standalone Win64 `.exe` size | `125,440 B` | `2,560 B` | Zero CRT, no unwinding tables, compile-time `println!` lowering |
+| In-process compile + link + emit | — | `797.4 µs` | Reported by `rux build` |
+| End-to-end process wall time | `193.97 ms` | `10.58 ms` | Includes OS process startup (`Measure-Command`) |
+| Standalone Linux x86_64 ELF64 | — | `1,191 B` | Linked code + data: `877 B` |
+| Standalone Linux AArch64 ELF64 | — | `1,229 B` | Linked code + data: `881 B` |
+| Standalone macOS ARM64 Mach-O | — | `16,640 B` | Page-aligned 16 KB segment + ad-hoc SHA-256 signature |
+| [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | Rejected (`E0502`/`E0499`) | Compiled & executed | 2 inter-procedural View-Mask borrows proven disjoint |
+
+> **Scope note**: Rux (`0.1.0`) is under active early development and targets a well-defined, statically verified subset of Rust (primarily `i32`/`i64`/`bool`/`&str`/`&[u8]`, fixed `[i32; N]` arrays, structs with `impl`, tagged enums, and zero-CRT OS intrinsics) rather than full `rustc` + `std` coverage. See [Language Support & Compatibility](docs/en/language-support.md) for the exact specification and known limitations.
+
+## Architecture Overview
+
+Rux is partitioned into nine physical domains (`src/`), enforced by [`tests/axiom_guard_test.rs`](tests/axiom_guard_test.rs):
+
+| Domain | Path | Responsibility | Allowed Dependencies |
+| :--- | :--- | :--- | :--- |
+| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`, 56 B `FunctionSignature`, `AstTable`, lock-free `ConcurrentPodArena`, OS `mmap`, SHA-256 / FNV-1a | None |
+| `syntax` | `src/syntax/` | 64-bit SWAR lexer, recursive-descent/Pratt `.rs` parser, compile-time `println!` lowering | `core` |
+| `sema` | `src/sema/` | Polonius NLL `BitSet256` borrow checker, View-Mask fixed-point analyzer, match exhaustiveness, causal diagnostics & `CodeFix` | `core` |
+| `mir` | `src/mir/` | Three-address MIR lowering, leaf inlining, bounded CTFE, fixed-point optimizer, linear-scan regalloc, `MirVm` | `core` |
+| `isa` | `src/isa/` | Orthogonal `x86_64` (Win64/SysV64) and `aarch64` (AAPCS64 + `Arm64VerifierVm`) encoders with branch fusion | `core`, `mir` |
+| `link` | `src/link/` | Static relocation linker, exact ICF, read-only slice pool, zero-CRT runtime synthesis for 4 OSes + JIT | `core`, `mir`, `isa` |
+| `emit` | `src/emit/` | Orthogonal `pe`, `elf`, `macho`, and host W^X `jit` backends | `core`, `link` |
+| `service` | `src/service/` | Parallel DAG parsing, `IncrementalDatabase` with `interface_hash` early cutoff & LRU watermark, JSON-RPC 2.0 `LspServer` | `core`..`link` |
+| `verify` | `src/verify/` | Deterministic SplitMix64 4-way differential fuzzer & standalone Rust test synthesizer | `core`..`emit` |
+
+## Documentation
+
+### Technical Documentation
+
+- [Documentation Index (EN)](docs/en/index.md) | [文档总览 (中文)](docs/zh-CN/index.md)
+- [Architecture & MIT Axiomatic Design](docs/en/architecture.md) | [架构设计与 MIT 公理化设计](docs/zh-CN/architecture.md)
+- [Language Support, View-Mask Borrowing & Diagnostics](docs/en/language-support.md) | [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)
+- [Compiler Pipeline Deep Dive](docs/en/compiler-pipeline.md) | [编译管线深度指南](docs/zh-CN/compiler-pipeline.md)
+- [CLI, Incremental Database & LSP Tooling](docs/en/cli-and-tooling.md) | [CLI、增量数据库与 LSP 工具链](docs/zh-CN/cli-and-tooling.md)
+- [Verification & Reproducible Benchmarks](docs/en/verification-and-benchmarks.md) | [验证体系与可复现基准测试](docs/zh-CN/verification-and-benchmarks.md)
+
+### Community & Project Standards
+
+- [Contributing Guide](CONTRIBUTING.md) ([中文版](docs/zh-CN/CONTRIBUTING.md))
+- [Code of Conduct](CODE_OF_CONDUCT.md) ([中文版](docs/zh-CN/CODE_OF_CONDUCT.md))
+- [Security Policy](SECURITY.md) ([中文版](docs/zh-CN/SECURITY.md))
+- [Changelog](CHANGELOG.md) ([中文版](docs/zh-CN/CHANGELOG.md))
+- Licenses: [MIT](LICENSE-MIT) | [Apache-2.0](LICENSE-APACHE) ([中文说明](docs/zh-CN/LICENSE.md))
+
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option. Unless explicitly stated otherwise, any contribution intentionally submitted for inclusion in Rux by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.

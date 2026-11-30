@@ -1,0 +1,125 @@
+# 编译管线深度指南
+
+[English](../en/compiler-pipeline.md) | [简体中文](compiler-pipeline.md)
+
+本文档按编译执行顺序，完整梳理一份标准 `.rs` 源码（或多模块 Cargo 工程）在 Rux 中从 UTF-8 字节流转化为原生机器码与独立可执行文件的全过程。
+
+```mermaid
+flowchart LR
+    Src[".rs / Cargo 目录"] --> Lex["syntax::SwarLexer\n(64-bit SWAR)"]
+    Lex --> Parse["syntax::PodParser\n(16B PodPool + println! 拆解)"]
+    Parse --> Sema["sema\n(View-Mask + Polonius BitSet256)"]
+    Sema --> Mir["mir::MirLowerer\n(三地址 MIR)"]
+    Mir --> Opt["mir::{ctfe_inline, opt}\n(内联 -> CTFE -> 折叠 -> 穿透 -> DCE)"]
+    Opt --> Reg["mir::LinearScanRegAlloc\n(Poletto-Sarkar)"]
+    Reg --> Isa["isa::{x86_64, aarch64}\n(ObjectCode + 分支融合)"]
+    Isa --> Link["link::StaticLinker\n(重定位 + ICF + 零 CRT 运行时)"]
+    Link --> Emit["emit::{pe, elf, macho, jit}\n(独立二进制 / W^X JIT)"]
+```
+
+---
+
+## 阶段 1：前端 — 64-bit SWAR 词法与 16B POD 解析（`src/syntax/`）
+
+- **64-bit SWAR 零拷贝词法扫描器（`src/syntax/lexer.rs`）**：
+  - `SwarLexer::tokenize` 单遍扫描源码字节，每个 `Token` 仅存 `(TokenKind, Span)` 偏移，不按词元堆分配字符串。
+  - 空白跳过优先通过单次 `u64` 字比较（`0x2020_2020_2020_2020u64`）一次跨过 8 个连续空格，再回落到单字节空白与 `//` 行注释跳过。
+  - 优先识别 `b"..."` 字节串字面量与 `b'c'` 单字节整数字面量。
+- **递归下降与 Pratt 解析器（`src/syntax/parser.rs`）**：
+  - 将标准 Rust 顶层项（`mod`、`use`、`const`、`struct`、`enum`、`impl`、`fn`）及运算符优先级直接解析入 `AstTable` 与 `PodPool`。
+  - 短路逻辑 `&&` / `||`、逻辑非 `!`、`for i in a..b` / `a..=b`、`loop` 以及复合赋值（`+=`、`-=`、`*=`）在解析期直接降糖为既有 16 B `PodExpr` / `PodStmt` 节点，零字节扩张。
+- **编译期零虚表 `print!` / `println!` 拆解（`src/syntax/macros.rs`）**：
+  - `split_format_string` 将格式化串拆分为字面量片段与 `{}` / `{:?}` 占位符（正确处理 `{{` / `}}` 转义），展平为连续 `StmtView::Print` 语句序列，仅最后一项置 `newline = true`，彻底消除 `core::fmt::Formatter` 虚表。
+
+---
+
+## 阶段 2：语义分析 — View-Mask 与 Polonius NLL（`src/sema/`）
+
+1. **`populate_ast_view_masks`（`src/sema/view_mask.rs`）**：通过不动点传递闭包计算全部 `impl` 方法的 `(self_read_mask, self_write_mask)`，并回写到 `FunctionDef` 与 56 B `FunctionSignature`。
+2. **`SemaAnalyzer::analyze`（`src/sema/mod.rs`）**：
+   - 预计算每个变量的末次使用语句索引 `last_use_stmt`（并将循环体内的使用延展至外层循环锚点），使 Polonius 非词法生命周期（NLL）在引用持有者末次使用后即刻释放借用。
+   - 使用 256 位 `BitSet256`（`words: [u64; 4]`）分别跟踪可变性、共享借用、可变借用与移动状态——低 128 位（`sym.0 & 127`）表示变量，高 128 位（`128..255`）按需分配给 `(base, field)` 字段对。
+   - 通过硬件尾随零指令 `trailing_zeros`（`first_intersecting_bit`）在 $O(1)$ 内定位冲突借用位，并组装三点因果链（`[1]` 借用起点 → `[2]` 冲突点 → `[3]` NLL 末次使用释放点）。
+   - 同时检查 `match` 穷尽性（`E0004`）、结构体字段存在性（`E0609`）、枚举变体合法性（`E0599`）与标识符作用域（`E0425`），附带 Damerau-Levenshtein 拼写纠错和 `CodeFix` 补丁。
+
+---
+
+## 阶段 3：MIR 降级与五级优化流水线（`src/mir/`）
+
+### 3.1 三地址 MIR（`src/mir/mod.rs`）
+
+`MirLowerer` 将单模块（`lower_module`）或多模块程序（`lower_program`）降级为自包含的 `MirFunction`，每个函数自带符号化的 `callees: Vec<String>` 与 `strings: Vec<String>` 表，彻底解除对单文件 `SymbolInterner` 的耦合。
+
+核心 `MirInst` 指令集共 17 条：
+- 值与寄存器：`LoadImm`、`LoadParam`、`MoveReg`、`BinOp`
+- 紧凑字节切片：`LoadByteSlice`、`SliceLen`、`SliceLoadByte`
+- 聚合栈槽：`StackLoad`、`StackStore`（支持静态字段偏移与动态数组索引）
+- 调用与系统 I/O：`Call`（最多 4 个寄存器实参）、`SysCall(SysIntrinsic)`、`PrintInt`、`PrintStr`
+- 控制流：`Label`、`Jump`、`JumpIfZero`、`Ret`
+
+### 3.2 五级优化流水线（`OptLevel::O2`）
+
+启用 `--opt` / `--release` / `-O2` 时依次执行：
+
+1. **叶函数内联（`src/mir/ctfe_inline.rs`）**：
+   - 将满足条件的非递归叶函数（指令数 `<= 36`、`agg_slots == 0`、无字符串/调用/系统调用/栈槽读写）且合并后虚拟寄存器不超过 `MAX_SAFE_VREG = 236` 的调用点直接内联，并立即重跑过程内优化。
+2. **有界编译期纯函数求值 CTFE（`src/mir/ctfe_inline.rs`）**：
+   - 通过不动点分析发现纯函数（无 `Print*`、`SysCall` 或字节切片读取，且所有被调函数均为纯函数）。
+   - 在确定性上限（`CTFE_STEP_BUDGET = 20_000`、`CTFE_MAX_DEPTH = 64`）内通过 `MirVm` 对全常量实参调用（包括 `fib_rec(10)` 等纯递归函数）直接求值，折叠为单条 `LoadImm`。
+3. **常量/拷贝/代数折叠与强度折减（`src/mir/opt.rs`）**：
+   - 最多 8 轮过程内不动点循环，完成常量传播、拷贝链穿透、`MirVm::eval_binop` 常量折叠、代数化简以及 2 的幂乘法强度折减（`x * 2^k` → `x << k`）。
+4. **跳转穿透与不可达块裁剪（`src/mir/opt.rs`）**：
+   - 穿透短路布尔合流块，移除不可达指令与无引用标签。
+5. **256 寄存器逆向活跃性死代码消除（`src/mir/opt.rs`）**：
+   - 基于 `RegSet256([u64; 4])` 计算精确活跃寄存器集合，移除无副作用的死定义。
+
+*（第 6 项后端窥孔优化——单次使用比较与条件跳转融合——在下方 ISA 编码阶段执行。）*
+
+### 3.3 线性扫描寄存器分配（`src/mir/regalloc.rs`）
+
+`LinearScanRegAlloc::allocate` 实现带循环回边活跃区间延展的 Poletto-Sarkar 线性扫描分配器：
+
+| 目标架构 | 叶函数寄存器池 | 非叶函数（含调用）寄存器池 | 溢出策略 |
+| :--- | :--- | :--- | :--- |
+| `x86_64` | 7 个（`r10d`、`r11d`、`ebx`、`r12d`–`r15d`） | 5 个被调用者保存（`ebx`、`r12d`–`r15d`） | 最晚结束区间溢出至 32 位栈槽 |
+| `AArch64` | 10 个（`w12`–`w15`、`w19`–`w24`） | 6 个被调用者保存（`w19`–`w24`） | 最晚结束区间溢出至 32 位栈槽 |
+
+---
+
+## 阶段 4：对角隔离的双架构 ISA 编码（`src/isa/`）
+
+双架构编码器彼此完全独立，均输出自包含的 `ObjectCode`（机器码字节、`Vec<CodeReloc>`、局部字符串表与 `RegAllocPlan`）：
+
+- **`src/isa/x86_64.rs`**：同时支持 **Win64**（`rcx, rdx, r8, r9` + 32 B shadow space）与 **SysV AMD64**（`rdi, rsi, rdx, rcx`）双 ABI；在 `-O2` 下将单次使用比较 `BinOp` + `JumpIfZero` 窥孔融合为紧凑的 `cmp` + `jcc`。
+- **`src/isa/aarch64/mod.rs`**：按 **AAPCS64**（`w0`–`w3` / `x0`–`x3`）编码 ARMv8-A A64 机器码，同样在 `-O2` 下执行 `cmp` + `b.cond` 条件分支融合。
+- **`src/isa/aarch64/verifier.rs`（`Arm64VerifierVm`）**：可在任意宿主机（包括 Windows/Linux x86_64）上直接解码执行已链接的 AArch64 机器码，内置 64 KiB 隔离栈、可增长匿名内存映射区（64 KiB → 16 MiB）、`svc #0` 标准输出/系统调用仿真以及 5,000,000 步上限保护。
+
+---
+
+## 阶段 5：静态链接、ICF 与零 CRT 运行时合成（`src/link/`）
+
+`StaticLinker`（`src/link/linker.rs`）在二进制容器封装前统一完成全部链接工作：
+
+1. **精确同构代码折叠（ICF）**：对每个函数的机器码、重定位表与字符串表计算 64 位 FNV-1a 指纹，将完全同构的函数折叠复用同一份代码体并登记符号别名（产出 `IcfReport`）。
+2. **只读数据池布局**：将 NUL 结尾字符串与字节切片载荷紧凑拼接在 `LinkedImage::code` 尾部，统一回填 `ByteSliceHandle` 立即数与 `ImageBaseAddr` PC 相对 `lea`/`adr` 指令。
+3. **按需零 CRT 原生运行时合成（`src/link/runtime.rs`）**：
+   - 仅合成程序实际用到的运行时子程序（`print_str`、`print_i32`、`fs_write`、`fs_size`、`fs_read_byte`、`os_alloc_page`），所有临时缓冲区均分配在栈帧（`rsp`/`sp`）上以维持 `.text` 严格只读可执行（`RX`）：
+     - **Windows x86_64**：通过 11 个固定 `KERNEL32.dll` IAT 槽位调用系统 API（`ExitProcess`、`GetCommandLineA`、`GetStdHandle`、`WriteFile`、`CreateFileA`、`GetFileSize`、`SetFilePointer`、`ReadFile`、`CloseHandle`、`VirtualAlloc`、`VirtualFree`）。
+     - **Linux x86_64**：直接发射 SysV `syscall` 指令。
+     - **Linux AArch64**：直接发射 `svc #0` 指令。
+     - **macOS AArch64**：直接发射 Darwin `svc #0x80` 指令。
+     - **宿主机 JIT**：合成跳转至 `HostRuntimeCallbacks` Rust 函数指针的内存跳板。
+4. **重定位统一回填**：单遍修正全部 `UserFn`、运行时桩与数据重定位，产出完整自包含的 `LinkedImage`。
+
+---
+
+## 阶段 6：四大平台二进制封装与宿主机 W^X JIT（`src/emit/`）
+
+四个正交发射器仅消费 `&LinkedImage` 与默认命令行参数 `(arg0, arg1)`：
+
+| 模块 | 目标平台 | 容器格式与启动桩特征 |
+| :--- | :--- | :--- |
+| `src/emit/pe.rs`（`PeEmitter`） | `x86_64-windows` | 基址 `0x140000000` 的极简 PE32+（仅 `.text` + `.idata` `KERNEL32.dll` IAT），内置 `GetCommandLineA` 有符号整数命令行参数解析器并通过 `ExitProcess` 退出。 |
+| `src/emit/elf.rs`（`ElfEmitter`） | `x86_64-linux`、`aarch64-linux` | 基址 `0x00400000` 的紧凑静态 ELF64（单 `PT_LOAD` 段），`_start` 直接从 Linux 初始栈解析 `argc`/`argv` 有符号整数并通过 `exit` 系统调用退出。 |
+| `src/emit/macho.rs`（`MachOEmitter`） | `aarch64-macos` | 16 KiB 页对齐 Apple Silicon Mach-O 64，含 `LC_MAIN` 动态 `argc`/`argv` 解析与内置 `LC_CODE_SIGNATURE` ad-hoc SHA-256 代码签名（复用唯一事实源 `core::hash::sha256`）。 |
+| `src/emit/jit.rs`（`JitExecutor`） | 宿主机 CPU | 申请可写虚拟页、写入 `LinkedImage::code` 后切换为 `RX`（严格 W^X），直接在宿主机物理 CPU 上执行入口函数并通过线程局部缓冲捕获标准输出。 |

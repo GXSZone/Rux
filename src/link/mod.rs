@@ -1,0 +1,110 @@
+//! # DP6 `link` — Static Relocation Linking, Identical Code Folding (ICF), and Zero-Libc Native Runtime Synthesis
+//!
+//! Boundary invariant: depends solely on `crate::core`, `crate::mir`, and `crate::isa`.
+//! Centralizes all inter-procedural relocations, read-only byte-slice pools, and OS syscall/IAT stubs
+//! so that all four `emit` backends consume a fully relocated `LinkedImage`.
+
+pub mod linker;
+mod runtime;
+
+use crate::core::{OptLevel, TargetTriple};
+use std::collections::HashMap;
+
+/// Fixed `KERNEL32.dll` Import Address Table (IAT) slots for standalone Windows x86_64 PE32+ binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum Win64Import {
+    ExitProcess = 0,
+    GetCommandLineA = 1,
+    GetStdHandle = 2,
+    WriteFile = 3,
+    CreateFileA = 4,
+    GetFileSize = 5,
+    SetFilePointer = 6,
+    ReadFile = 7,
+    CloseHandle = 8,
+    VirtualAlloc = 9,
+    VirtualFree = 10,
+}
+
+impl Win64Import {
+    pub const COUNT: usize = 11;
+
+    pub const ALL_NAMES: [&'static str; Self::COUNT] = [
+        "ExitProcess",
+        "GetCommandLineA",
+        "GetStdHandle",
+        "WriteFile",
+        "CreateFileA",
+        "GetFileSize",
+        "SetFilePointer",
+        "ReadFile",
+        "CloseHandle",
+        "VirtualAlloc",
+        "VirtualFree",
+    ];
+
+    #[inline(always)]
+    pub const fn slot_index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IatPatch {
+    /// Byte offset of the 4-byte RIP-relative `disp32` operand inside `LinkedImage::code`.
+    pub disp32_offset_in_code: usize,
+    /// Target `KERNEL32.dll` IAT slot.
+    pub import: Win64Import,
+}
+
+/// Host function pointers injected into in-memory JIT runtime trampolines.
+#[derive(Debug, Clone, Copy)]
+pub struct HostRuntimeCallbacks {
+    pub print_i32_fn: usize,
+    pub print_str_fn: usize,
+    pub fs_write_fn: usize,
+    pub fs_size_fn: usize,
+    pub fs_read_byte_fn: usize,
+    pub os_alloc_page_fn: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IcfReport {
+    pub total_functions: usize,
+    pub unique_functions: usize,
+    pub folded_functions: usize,
+    pub raw_code_bytes: usize,
+    pub folded_code_bytes: usize,
+}
+
+impl IcfReport {
+    pub fn saved_bytes(&self) -> usize {
+        self.raw_code_bytes.saturating_sub(self.folded_code_bytes)
+    }
+
+    pub fn savings_percent(&self) -> f64 {
+        if self.raw_code_bytes == 0 {
+            0.0
+        } else {
+            (self.saved_bytes() as f64 / self.raw_code_bytes as f64) * 100.0
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkedImage {
+    pub target: TargetTriple,
+    pub opt_level: OptLevel,
+    /// Relocated machine-code buffer containing user functions, ICF aliases, OS runtime stubs, and NUL-terminated rodata.
+    pub code: Vec<u8>,
+    /// Byte offset of the entry function within `code`.
+    pub entry_offset: usize,
+    pub has_console_io: bool,
+    pub has_sys_io: bool,
+    pub win64_iat_patches: Vec<IatPatch>,
+    pub symbol_offsets: HashMap<String, usize>,
+    pub icf: IcfReport,
+}
+
+pub use linker::StaticLinker;

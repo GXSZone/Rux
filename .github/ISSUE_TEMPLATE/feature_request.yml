@@ -1,0 +1,29 @@
+name: Feature Request / 功能建议
+description: Propose a compiler capability, optimization, target enhancement, or tooling improvement / 建议新增编译器特性、优化、目标支持或工具链改进
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Use Case / 需求背景与使用场景
+      description: Describe the problem this proposal solves / 说明该建议希望解决的实际问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design / 初步设计方案
+      description: Outline syntax, semantics, CLI flags, or IR changes / 概述语法、语义、CLI 参数或中间表示变更
+    validations:
+      required: true
+  - type: textarea
+    id: axiom_impact
+    attributes:
+      label: Axiomatic & Constraint Impact / 架构公理与约束影响评估
+      description: Does this affect the 9-domain dependency matrix, 16B POD / 56B FunctionSignature sizes, zero-dependency policy, or `rustc` parity? / 是否影响九大域依赖矩阵、16B POD / 56B 签名体积、零依赖原则或 `rustc` 兼容性？
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 备选方案
+      description: Any alternative approaches you evaluated / 已评估过的其他可行方案

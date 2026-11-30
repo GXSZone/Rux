@@ -1,0 +1,135 @@
+<div align="center">
+
+<h1 align="center">Rux</h1>
+
+<p align="center">
+  <strong>Rux</strong>（<code>rux</code>）是一个零第三方依赖、面向系统级标准 Rust（<code>.rs</code>）子集的自研原生编译器，围绕 <strong>MIT 公理化设计</strong>与<strong>深模块</strong>工程准则从第一性原理构建——无需 LLVM、外部链接器与 <code>libc</code>/CRT，直出 <strong>Windows x86_64（PE32+）</strong>、<strong>Linux x86_64 / AArch64（ELF64）</strong>、<strong>macOS Apple Silicon（Mach-O 64）</strong> 独立原生可执行文件与宿主机 <strong>W^X 内存 JIT</strong>。
+</p>
+
+<br />
+
+<p align="center">
+  <img src="assets/rux-banner-dark.png" alt="Rux — 零依赖原生 Rust 编译器" width="100%" />
+</p>
+
+<br />
+
+<p align="center">
+  <a href="README.md">English</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="docs/zh-CN/index.md">技术文档</a> &nbsp;·&nbsp;
+  <a href="docs/zh-CN/CHANGELOG.md">变更日志</a> &nbsp;·&nbsp;
+  <a href="docs/zh-CN/CONTRIBUTING.md">贡献指南</a>
+</p>
+
+<br />
+
+</div>
+
+---
+
+## 核心特性
+
+- **零外部依赖**：`Cargo.toml` 仅依赖 Rust 标准库（`std`），不引入任何第三方 crate、LLVM 或系统链接器。
+- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、带载荷 `enum`、穷尽性 `match`、字节切片、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
+- **跨方法 View-Mask 字段级借用**：在 56 字节常驻 `FunctionSignature` 中嵌入不动点传递闭包推导的 `(self_read_mask, self_write_mask)` 位掩码，允许在持有 `&mut obj.field_a` 期间安全调用仅访问无交集字段的 `&self` / `&mut self` 方法（官方 `rustc` 对此类模式会报 `E0499`/`E0502`），同时对真正重叠的字段写入仍精准拦截。
+- **机器强制的公理化架构**：9 个物理域构成严格下三角依赖矩阵，且指令集后端（`x86_64` | `aarch64`）与二进制容器发射器（`pe` | `elf` | `macho` | `jit`）呈对角正交隔离，每次 `cargo test` 均由架构守卫静态扫描验证。
+- **高密度 16B POD 中间表示与内存治理**：`PodExpr`（16 B）、`PodStmt`（16 B）、`Span`（8 B）与 `FunctionSignature`（56 B）均采用固定 `#[repr(C)]` 布局，与零反序列化只读 OS `mmap` 快照（`.ruxast`）位级同构，配合 LRU 内存水位线淘汰与跨模块 `interface_hash` 提前截断（Early Cutoff）。
+- **四路差分验证 + 第五路黄金对拍**：通过 `MirVm(O0)`、`MirVm(O2)`、`Arm64VerifierVm(O2)` 与宿主机 `HostJit(O2)` 四路确定性差分验证，外加官方 `rustc -O` 独立二进制对拍，持续保障端到端语义正确性。
+
+## 快速开始
+
+### 环境要求
+
+- Rust 工具链（Edition 2021；已在 `rustc 1.95.0` / `cargo 1.95.0` 上验证通过）
+- 可选：在 `PATH` 中安装 `deslop-please`，运行 `cargo test` 时将自动触发深模块结构门禁审计
+
+### 构建与运行
+
+```bash
+# 构建发布版编译器可执行文件
+cargo build --release
+
+# 使用宿主机 W^X JIT（-O2）编译并运行标准 Rust 示例
+cargo run --release -- run samples/showcase.rs --opt
+cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/demo.rs --opt
+
+# 验证跨方法 View-Mask 字段分离借用示例
+cargo run --release -- check samples/view_borrow_killer.rs
+cargo run --release -- run samples/view_borrow_killer.rs --opt
+
+# 直接生成零 CRT 独立原生可执行文件（支持传入 .rs 文件、Cargo.toml 或工程目录）
+cargo run --release -- build samples/showcase.rs --opt --target x86_64-windows --out target/showcase.exe
+
+# 透视 POD 密度、MIR 优化、寄存器分配及四大平台二进制体积
+cargo run --release -- inspect samples/showcase.rs
+
+# 运行确定性四路差分模糊测试、内存水位线基准或启动 LSP 服务器
+cargo run --release -- fuzz --cases 200
+cargo run --release -- bench --max-memory 48K
+cargo run --release -- lsp
+
+# 运行完整测试套件（公理架构守卫 + 端到端测试 + rustc 黄金对拍）
+cargo test
+```
+
+## 实测参考数据
+
+以下数据在 **Windows x86_64** 环境下使用 `rustc 1.95.0` 与 `rux 0.1.0`（`--release`）编译 [`samples/showcase.rs`](samples/showcase.rs) 实测采集（完整复现步骤与边界说明见 [验证体系与可复现基准测试](docs/zh-CN/verification-and-benchmarks.md)）：
+
+| 指标维度 | `rustc -O` | `rux --opt` | 说明 |
+| :--- | :---: | :---: | :--- |
+| 独立 Win64 `.exe` 体积 | `125,440 B` | `2,560 B` | 零 CRT、无栈展开表、编译期 `println!` 拆解 |
+| 进程内编译 + 链接 + 发射耗时 | — | `797.4 µs` | 由 `rux build` 内部计时报告 |
+| 端到端进程壁钟耗时 | `193.97 ms` | `10.58 ms` | 含操作系统进程启动开销（`Measure-Command`） |
+| 独立 Linux x86_64 ELF64 | — | `1,191 B` | 链接后代码与数据段：`877 B` |
+| 独立 Linux AArch64 ELF64 | — | `1,229 B` | 链接后代码与数据段：`881 B` |
+| 独立 macOS ARM64 Mach-O | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
+| [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | 报错拒绝（`E0502`/`E0499`） | 编译并运行通过 | 自动证明 2 处跨方法 View-Mask 字段无交集借用 |
+
+> **支持范围说明**：Rux（`0.1.0`）处于早期开源演进阶段，面向一个边界清晰、可静态验证的标准 Rust 系统级子集（以 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、`struct`/`impl`、带载荷 `enum` 与零 CRT 系统原语为主），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
+
+## 架构概览
+
+Rux 在 `src/` 下划分为 9 个物理域，所有依赖边界均由 [`tests/axiom_guard_test.rs`](tests/axiom_guard_test.rs) 在测试期静态强制执行：
+
+| 物理域 | 路径 | 职责边界 | 允许依赖 |
+| :--- | :--- | :--- | :--- |
+| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`、56 B `FunctionSignature`、`AstTable`、无锁 `ConcurrentPodArena`、OS `mmap`、SHA-256 / FNV-1a | 无 |
+| `syntax` | `src/syntax/` | 64-bit SWAR 词法扫描器、递归下降与 Pratt `.rs` 解析器、编译期 `println!` 拆解 | `core` |
+| `sema` | `src/sema/` | Polonius NLL `BitSet256` 借用检查、View-Mask 不动点推导、`match` 穷尽性、三点因果诊断与 `CodeFix` | `core` |
+| `mir` | `src/mir/` | 三地址 MIR 降级、叶函数内联、有界 CTFE、不动点优化器、线性扫描寄存器分配、`MirVm` | `core` |
+| `isa` | `src/isa/` | 对角隔离的 `x86_64`（Win64/SysV64）与 `aarch64`（AAPCS64 + `Arm64VerifierVm`）编码器与分支窥孔融合 | `core`, `mir` |
+| `link` | `src/link/` | 静态重定位链接、精确 ICF 折叠、只读切片池、四大平台及 JIT 零 CRT 原生运行时合成 | `core`, `mir`, `isa` |
+| `emit` | `src/emit/` | 对角隔离的 `pe`、`elf`、`macho` 容器发射器与宿主机 W^X `jit` 执行器 | `core`, `link` |
+| `service` | `src/service/` | 并发 DAG 解析、基于 `interface_hash` 的增量数据库与 LRU 内存水位线治理、JSON-RPC 2.0 `LspServer` | `core`..`link` |
+| `verify` | `src/verify/` | 基于 SplitMix64 的确定性四路差分模糊测试与独立标准 Rust 用例生成器 | `core`..`emit` |
+
+## 文档导航
+
+### 项目技术文档
+
+- [文档总览 (中文)](docs/zh-CN/index.md) | [Documentation Index (EN)](docs/en/index.md)
+- [架构设计与 MIT 公理化设计](docs/zh-CN/architecture.md) | [Architecture & MIT Axiomatic Design](docs/en/architecture.md)
+- [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md) | [Language Support, View-Mask Borrowing & Diagnostics](docs/en/language-support.md)
+- [编译管线深度指南](docs/zh-CN/compiler-pipeline.md) | [Compiler Pipeline Deep Dive](docs/en/compiler-pipeline.md)
+- [CLI、增量数据库与 LSP 工具链](docs/zh-CN/cli-and-tooling.md) | [CLI, Incremental Database & LSP Tooling](docs/en/cli-and-tooling.md)
+- [验证体系与可复现基准测试](docs/zh-CN/verification-and-benchmarks.md) | [Verification & Reproducible Benchmarks](docs/en/verification-and-benchmarks.md)
+
+### 开源社区与标准文档
+
+- [贡献指南](docs/zh-CN/CONTRIBUTING.md)（[English](CONTRIBUTING.md)）
+- [行为准则](docs/zh-CN/CODE_OF_CONDUCT.md)（[English](CODE_OF_CONDUCT.md)）
+- [安全政策](docs/zh-CN/SECURITY.md)（[English](SECURITY.md)）
+- [变更日志](docs/zh-CN/CHANGELOG.md)（[English](CHANGELOG.md)）
+- 开源许可证：[MIT 原文](LICENSE-MIT) | [Apache-2.0 原文](LICENSE-APACHE)（[中文说明](docs/zh-CN/LICENSE.md)）
+
+## 开源许可
+
+本项目采用双许可协议，您可按需任选其一：
+
+- **MIT License**（[LICENSE-MIT](LICENSE-MIT)）
+- **Apache License, Version 2.0**（[LICENSE-APACHE](LICENSE-APACHE)）
+
+除非另有明确声明，您向 Rux 主动提交的任何贡献（按 Apache-2.0 协议定义）均默认采用上述双许可发布，不附加任何额外条款或条件。

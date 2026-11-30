@@ -1,0 +1,591 @@
+//! # Rux Systems Capabilities & Golden Parity Verification Suite
+//!
+//! Covers all four major compiler evolutions:
+//! 1. **4-Way Deterministic Differential Fuzzing (`verify`)**:
+//!    `MirVm(O0) == MirVm(O2) == Host JIT(O2) == Arm64VerifierVm(AArch64 O2)` across high-spill random programs.
+//! 2. **Algebraic Data Types (`enum` + Exhaustive `match` `E0004`) & Packed `&[u8]` Byte Slices**:
+//!    Compile-time exhaustiveness diagnostics + full execution of `samples/self_lexer.rs`.
+//! 3. **Multi-Module Project DAG Parallel Parsing, `interface_hash` Salsa Early Cutoff & Cross-File LSP**:
+//!    Parallel `std::thread::scope` module parsing, zero-recompile downstream cutoff on body-only edits,
+//!    and cross-document `textDocument/definition` + `textDocument/hover`.
+//! 4. **Zero-Libc Native OS Runtime & Dynamic CLI Argument Parsing**:
+//!    Standalone native `.exe` dynamic `GetCommandLineA` signed integer CLI overrides plus zero-CRT
+//!    `fs_write`, `fs_size`, `fs_read_byte`, and `os_alloc_page` syscalls/IAT calls.
+
+use std::fs;
+use std::io::Cursor;
+
+use rux::core::{OptLevel, TargetTriple};
+use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
+use rux::isa::aarch64::Arm64VerifierVm;
+use rux::link::StaticLinker;
+use rux::mir::{MirInst, MirLowerer, MirVm};
+use rux::sema::{DiagnosticRenderer, SemaAnalyzer};
+use rux::service::{IncrementalDatabase, JsonVal, LspServer};
+use rux::syntax::PodParser;
+use rux::verify::{DifferentialFuzzer, FuzzConfig};
+
+#[test]
+fn test_1_four_way_differential_fuzzing_engine() {
+    let report = DifferentialFuzzer::run_suite(FuzzConfig {
+        cases: 80,
+        seed: 0x2026_1130_5A45_524F,
+    })
+    .expect("4-way differential fuzzing must pass with 100% semantic equivalence");
+
+    assert_eq!(report.cases_run, 80);
+    assert!(report.total_mir_insts_o0 >= report.total_mir_insts_o2);
+    assert!(report.total_x86_bytes > 0);
+    assert!(report.total_arm64_bytes > 0);
+    assert!(report.spill_functions_exercised > 0);
+}
+
+#[test]
+fn test_2_algebraic_enums_exhaustive_match_and_self_hosting_lexer() {
+    // 2a. Non-exhaustive enum match must trigger compile-time error E0004
+    let non_exhaustive_src = r#"
+        enum Shape {
+            Circle(i32),
+            Rect(i32, i32),
+            Empty,
+        }
+        fn area(s: Shape) -> i32 {
+            let res: i32 = match s {
+                Shape::Circle(r) => r * r * 3,
+                Shape::Rect(w, h) => w * h,
+            };
+            return res;
+        }
+    "#;
+    let bad_tbl = PodParser::parse_module(non_exhaustive_src).unwrap();
+    let bad_rep = SemaAnalyzer::analyze(&bad_tbl);
+    assert!(
+        bad_rep.diagnostics.iter().any(|d| d.code == "E0004"),
+        "Expected E0004 non-exhaustive match diagnostic, got {:?}",
+        bad_rep.diagnostics
+    );
+
+    // 2b. Self-hosting lexical scanner (`samples/self_lexer.rs`) 4-way execution equivalence
+    let lexer_src = fs::read_to_string("samples/self_lexer.rs").expect("Read samples/self_lexer.rs");
+    let tbl = PodParser::parse_module(&lexer_src).expect("Parse self_lexer.rs");
+    let sema = SemaAnalyzer::analyze(&tbl);
+    assert!(sema.is_ok(), "Sema errors in self_lexer.rs: {:?}", sema.diagnostics);
+
+    let mir_o2 = MirLowerer::lower_module(&tbl, OptLevel::O2);
+    let (vm_ret, vm_out) = MirVm::execute(&mir_o2, &[0, 0]);
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (jit_ret, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_ret, vm_ret);
+    assert_eq!(jit_out, vm_out);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    let (arm_ret, arm_out) =
+        Arm64VerifierVm::execute_with_stdout(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap();
+    assert_eq!(arm_ret, vm_ret);
+    assert_eq!(arm_out, vm_out);
+    assert!(vm_out.contains("Tokens scanned: 10"));
+}
+
+#[test]
+fn test_3_multi_module_dag_parallel_parse_cross_module_cutoff_and_lsp() {
+    let math_v1 = r#"
+        fn scale_add(x: i32, y: i32) -> i32 {
+            return x * 3 + y;
+        }
+    "#;
+    let util_v1 = r#"
+        fn clamp_pos(v: i32) -> i32 {
+            if v < 0 {
+                return 0;
+            } else {
+                return v + 5;
+            }
+        }
+    "#;
+    let app_main = r#"
+        mod math;
+        use util::clamp_pos;
+
+        fn main(a: i32, b: i32) -> i32 {
+            let raw: i32 = math::scale_add(a, b);
+            return clamp_pos(raw);
+        }
+    "#;
+
+    let mut db = IncrementalDatabase::new();
+    db.set_sources_parallel(&[("math", math_v1), ("util", util_v1), ("main", app_main)]);
+    assert!(db.metrics().parallel_parses >= 3);
+
+    let img_v1 = db
+        .query_project_linked_image("main", TargetTriple::AArch64Linux, OptLevel::O2)
+        .expect("Link multi-module project v1");
+    let ret_v1 = Arm64VerifierVm::execute_at(&img_v1.code, img_v1.entry_offset, 10, 4).unwrap();
+    // scale_add(10, 4) = 34 -> clamp_pos(34) = 39
+    assert_eq!(ret_v1, 39);
+
+    // Body-only edit in `math`: signature `(x: i32, y: i32) -> i32` is unchanged (`interface_hash` invariant!),
+    // so `main` and `util` must hit cross-module Salsa Early Cutoff without recompiling!
+    let math_v2 = r#"
+        fn scale_add(x: i32, y: i32) -> i32 {
+            return x * 10 + y;
+        }
+    "#;
+    db.set_module_source("math", math_v2).unwrap();
+    let img_v2 = db
+        .query_project_linked_image("main", TargetTriple::AArch64Linux, OptLevel::O2)
+        .expect("Incremental re-link after body-only upstream edit");
+    let ret_v2 = Arm64VerifierVm::execute_at(&img_v2.code, img_v2.entry_offset, 10, 4).unwrap();
+    // scale_add(10, 4) = 104 -> clamp_pos(104) = 109
+    assert_eq!(ret_v2, 109);
+    assert!(
+        db.metrics().cross_module_cutoffs >= 1,
+        "Expected downstream module `main` to hit cross-module interface_hash early cutoff, got {:?}",
+        db.metrics()
+    );
+
+    // Cross-document LSP Go-to-Definition & Hover from `file:///ws/src/main.rs` into `file:///ws/src/math/mod.rs`
+    let lsp_math = "pub fn scale_add(x: i32, y: i32) -> i32 {\n    return x * 10 + y;\n}\n";
+    let lsp_main = "mod math;\nfn main(a: i32, b: i32) -> i32 {\n    return math::scale_add(a, b);\n}\n";
+
+    let msgs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ws/src/math/mod.rs","text":{}}}}}}}"#,
+            JsonVal::Str(lsp_math.to_string()).to_json_string()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ws/src/main.rs","text":{}}}}}}}"#,
+            JsonVal::Str(lsp_main.to_string()).to_json_string()
+        ),
+        // Line 2, col 18 is inside `scale_add` of `math::scale_add(a, b)`
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ws/src/main.rs"},"position":{"line":2,"character":18}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ws/src/main.rs"},"position":{"line":2,"character":18}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ];
+
+    let mut wire = String::new();
+    for m in &msgs {
+        wire.push_str(&format!("Content-Length: {}\r\n\r\n{}", m.len(), m));
+    }
+    let mut rdr = Cursor::new(wire.into_bytes());
+    let mut out_buf = Vec::new();
+    let mut lsp = LspServer::new();
+    lsp.run_session(&mut rdr, &mut out_buf).unwrap();
+    let lsp_resp = String::from_utf8(out_buf).unwrap();
+    assert!(
+        lsp_resp.contains("file:///ws/src/math/mod.rs"),
+        "Expected cross-file Go-to-Definition target `file:///ws/src/math/mod.rs`, got:\n{}",
+        lsp_resp
+    );
+    assert!(
+        lsp_resp.contains("scale_add"),
+        "Expected cross-file Hover signature for `scale_add`, got:\n{}",
+        lsp_resp
+    );
+}
+
+#[test]
+fn test_4_zero_libc_native_os_syscalls_and_dynamic_cli_args() {
+    let tmp_file = std::env::temp_dir().join("rux_sys_io_probe.txt");
+    let tmp_path_escaped = tmp_file.to_string_lossy().replace('\\', "/");
+    let _ = fs::remove_file(&tmp_file);
+
+    let sys_src = format!(
+        r#"
+        fn main(a: i32, b: i32) -> i32 {{
+            let written: i32 = fs_write("{}", "RuxIO!");
+            let fsize: i32 = fs_size("{}");
+            let ch_o: i32 = fs_read_byte("{}", 4);
+            let page: i32 = os_alloc_page(1024);
+            let page_kb: i32 = page / 1024;
+            // written=6, fsize=6, ch_o='O'(79), page_kb=4 => base = 6 + 6 + 79 + 4 = 95
+            return written + fsize + ch_o + page_kb + a + b;
+        }}
+        "#,
+        tmp_path_escaped, tmp_path_escaped, tmp_path_escaped
+    );
+
+    let tbl = PodParser::parse_module(&sys_src).expect("Parse sys_src");
+    let sema = SemaAnalyzer::analyze(&tbl);
+    assert!(sema.is_ok(), "Sema errors: {:?}", sema.diagnostics);
+    let mir = MirLowerer::lower_module(&tbl, OptLevel::O2);
+
+    // 1. MirVm & Host JIT check
+    let (vm_ret, _) = MirVm::execute(&mir, &[10, 3]);
+    assert_eq!(vm_ret, 108); // 95 + 10 + 3 = 108
+    let _ = fs::remove_file(&tmp_file);
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (jit_ret, _, _) = JitExecutor::execute(&jit_img, 10, 3).unwrap();
+    assert_eq!(jit_ret, 108);
+    assert_eq!(fs::read_to_string(&tmp_file).unwrap(), "RuxIO!");
+    let _ = fs::remove_file(&tmp_file);
+
+    // 2. Emit all 4 standalone OS binaries (verifying Linux/macOS syscall & Win64 IAT generation)
+    for target in TargetTriple::ALL {
+        let img = StaticLinker::link_standalone(&mir, target, OptLevel::O2).unwrap();
+        let bin = emit_binary(&img, 10, 3).unwrap();
+        assert!(!bin.bytes.is_empty());
+
+        #[cfg(windows)]
+        if target == TargetTriple::X86_64Windows {
+            let exe_path = std::env::temp_dir().join("rux_sys_cli_test.exe");
+            write_binary_to_file(&bin, &exe_path).unwrap();
+
+            // Run 1: No CLI args -> falls back to compile-time defaults (10, 3) => exit code 108
+            let out_default = std::process::Command::new(&exe_path)
+                .output()
+                .expect("Execute standalone PE32+ without CLI args");
+            assert_eq!(out_default.status.code(), Some(108));
+            assert_eq!(fs::read_to_string(&tmp_file).unwrap(), "RuxIO!");
+
+            // Run 2: Dynamic signed CLI args `30 -7` => 95 + 30 - 7 = 118
+            let _ = fs::remove_file(&tmp_file);
+            let out_cli = std::process::Command::new(&exe_path)
+                .arg("30")
+                .arg("-7")
+                .output()
+                .expect("Execute standalone PE32+ with dynamic CLI args");
+            assert_eq!(out_cli.status.code(), Some(118));
+            assert_eq!(fs::read_to_string(&tmp_file).unwrap(), "RuxIO!");
+
+            let _ = fs::remove_file(&exe_path);
+            let _ = fs::remove_file(&tmp_file);
+        }
+    }
+}
+
+#[test]
+fn test_5_causal_diagnostics_lsp_quickfix_and_super_optimizer() {
+    // 5a. Polonius 3-point causal borrow chain ([1] loan origin -> [2] conflict -> [3] NLL release)
+    let causal_src = r#"struct Vec2 { x: i32, y: i32 }
+fn bad_borrow() -> i32 {
+    let mut v: Vec2 = Vec2 { x: 1, y: 2 };
+    let rx: &mut i32 = &mut v.x;
+    v.x = 99;
+    *rx = 10;
+    return v.x;
+}
+"#;
+    let c_tbl = PodParser::parse_module(causal_src).unwrap();
+    let c_rep = SemaAnalyzer::analyze(&c_tbl);
+    let e506 = c_rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E0506")
+        .expect("Expected E0506 causal conflict");
+    assert_eq!(
+        e506.labels.len(),
+        3,
+        "Expected 3 causal spans (origin, conflict, NLL release), got {:?}",
+        e506.labels
+    );
+    let rendered = DiagnosticRenderer::render_sema("src/causal.rs", causal_src, e506);
+    assert!(rendered.contains("--> src/causal.rs:"));
+    assert!(rendered.contains("[1] mutable (`&mut`) borrow originates here"));
+    assert!(rendered.contains("[2] conflicting field mutation occurs here"));
+    assert!(rendered.contains("[3] borrow held by `rx` stays live until its last NLL use here"));
+    assert!(rendered.contains("= help: Polonius NLL automatically releases `rx`"));
+
+    // 5b. Damerau-Levenshtein typo suggestions & CodeFix generation
+    let typo_src = r#"
+        fn scale_add(x: i32, y: i32) -> i32 {
+            let total: i32 = x + y;
+            return totla;
+        }
+        fn caller() -> i32 {
+            return scale_ad(3, 4);
+        }
+    "#;
+    let t_tbl = PodParser::parse_module(typo_src).unwrap();
+    let t_rep = SemaAnalyzer::analyze(&t_tbl);
+    assert!(t_rep
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E0425" && d.help.as_deref() == Some("did you mean local variable `total`?")));
+    assert!(t_rep
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E0425" && d.help.as_deref() == Some("did you mean function `scale_add`?")));
+
+    // 5c. LSP `textDocument/codeAction` QuickFix for non-exhaustive `match` (`E0004`)
+    let match_src = "enum Mode { Fast(i32), Safe }\nfn pick(m: Mode) -> i32 {\n    return match m { Mode::Fast(v) => v };\n}\n";
+    let msgs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ws/src/fix.rs","text":{}}}}}}}"#,
+            JsonVal::Str(match_src.to_string()).to_json_string()
+        ),
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///ws/src/fix.rs"},"range":{"start":{"line":2,"character":11},"end":{"line":2,"character":20}}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ];
+    let mut wire = String::new();
+    for m in &msgs {
+        wire.push_str(&format!("Content-Length: {}\r\n\r\n{}", m.len(), m));
+    }
+    let mut rdr = Cursor::new(wire.into_bytes());
+    let mut out_buf = Vec::new();
+    let mut lsp = LspServer::new();
+    lsp.run_session(&mut rdr, &mut out_buf).unwrap();
+    let resp = String::from_utf8(out_buf).unwrap();
+    assert!(
+        resp.contains("quickfix") && resp.contains("Mode::Safe => 0,"),
+        "Expected LSP QuickFix inserting `Mode::Safe => 0,`, got:\n{}",
+        resp
+    );
+
+    // 5d. Super-Optimizer: Compile-Time Pure Function Evaluation (CTFE) + Leaf Inlining + Branch Fusion
+    let ctfe_src = r#"
+        fn fib_pure(n: i32) -> i32 {
+            if n <= 1 {
+                return n;
+            }
+            return fib_pure(n - 1) + fib_pure(n - 2);
+        }
+
+        fn clamp_bit(x: i32) -> i32 {
+            if x >= 10 && x <= 50 {
+                return (x * 8) ^ 3;
+            }
+            return x & 15;
+        }
+
+        fn main(a: i32, b: i32) -> i32 {
+            let c55: i32 = fib_pure(10);
+            let dynamic: i32 = clamp_bit(a + b);
+            return c55 + dynamic;
+        }
+    "#;
+    let opt_tbl = PodParser::parse_module(ctfe_src).unwrap();
+    assert!(SemaAnalyzer::analyze(&opt_tbl).is_ok());
+    let mir_o2 = MirLowerer::lower_module(&opt_tbl, OptLevel::O2);
+    let main_fn = &mir_o2.functions[mir_o2.entry_index];
+    assert!(
+        main_fn.opt_stats.const_eval_calls >= 1,
+        "Expected `fib_pure(10)` to be evaluated at compile time via CTFE"
+    );
+    assert!(
+        main_fn.opt_stats.inlined_calls >= 1,
+        "Expected `clamp_bit` leaf helper to be automatically inlined into `main`"
+    );
+    assert!(
+        !main_fn.insts.iter().any(|i| matches!(i, MirInst::Call { .. })),
+        "Expected zero runtime `Call` instructions remaining in `main` after CTFE + inlining, got {:?}",
+        main_fn.insts
+    );
+
+    // Verify 4-way semantic equivalence (`55 + ((12 + 8) * 8 ^ 3) = 55 + (160 ^ 3) = 55 + 163 = 218`)
+    let (vm_ret, _) = MirVm::execute(&mir_o2, &[12, 8]);
+    assert_eq!(vm_ret, 218);
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (jit_ret, _, _) = JitExecutor::execute(&jit_img, 12, 8).unwrap();
+    assert_eq!(jit_ret, 218);
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    assert_eq!(
+        Arm64VerifierVm::execute_at(&arm_img.code, arm_img.entry_offset, 12, 8).unwrap(),
+        218
+    );
+}
+
+#[test]
+fn test_6_rustc_drop_in_compatibility_and_view_borrow_superiority() {
+    use rux::sema::populate_ast_view_masks;
+    use std::process::Command;
+
+    let tmp_dir = std::env::temp_dir().join("rux_rustc_parity_suite");
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    // 6a. 5th-Way Official `rustc` Golden Equivalence across `.rs` samples + synthesized fuzz kernels
+    let mut parity_sources: Vec<(String, String)> = vec![
+        ("demo".into(), fs::read_to_string("samples/demo.rs").unwrap()),
+        ("showcase".into(), fs::read_to_string("samples/showcase.rs").unwrap()),
+        ("self_lexer".into(), fs::read_to_string("samples/self_lexer.rs").unwrap()),
+    ];
+    for fuzz_i in 0..4 {
+        parity_sources.push((
+            format!("fuzz_rs_{}", fuzz_i),
+            DifferentialFuzzer::generate_standalone_rust(0x2026_1130_5255_5354, fuzz_i),
+        ));
+    }
+
+    for (tag, rs_src) in &parity_sources {
+        let rs_file = tmp_dir.join(format!("{}.rs", tag));
+        fs::write(&rs_file, rs_src).unwrap();
+
+        let mut z_tbl = PodParser::parse_module(rs_src)
+            .unwrap_or_else(|e| panic!("Rux parse failed on `{}`: {:?}", tag, e));
+        populate_ast_view_masks(&mut z_tbl);
+        let z_sema = SemaAnalyzer::analyze(&z_tbl);
+        assert!(
+            z_sema.is_ok(),
+            "Rux sema failed on `{}`: {:?}",
+            tag,
+            z_sema.diagnostics
+        );
+
+        let z_mir = MirLowerer::lower_module(&z_tbl, OptLevel::O2);
+        let (_, vm_stdout) = MirVm::execute(&z_mir, &[0, 0]);
+
+        #[cfg(windows)]
+        {
+            let z_img =
+                StaticLinker::link_standalone(&z_mir, TargetTriple::X86_64Windows, OptLevel::O2)
+                    .unwrap();
+            let z_bin = emit_binary(&z_img, 0, 0).unwrap();
+            let z_exe = tmp_dir.join(format!("{}_rux.exe", tag));
+            write_binary_to_file(&z_bin, &z_exe).unwrap();
+
+            let r_exe = tmp_dir.join(format!("{}_rustc.exe", tag));
+            let r_comp = Command::new("rustc")
+                .args(["-O", "-A", "warnings"])
+                .arg(&rs_file)
+                .arg("-o")
+                .arg(&r_exe)
+                .output()
+                .expect("Invoke official `rustc`");
+            assert!(
+                r_comp.status.success(),
+                "Official `rustc` failed compiling `{}`:\n{}",
+                tag,
+                String::from_utf8_lossy(&r_comp.stderr)
+            );
+
+            let z_out = Command::new(&z_exe).output().expect("Run Rux .exe");
+            let r_out = Command::new(&r_exe).output().expect("Run rustc .exe");
+            assert_eq!(z_out.status.code(), Some(0), "`{}` Rux exit code != 0", tag);
+            assert_eq!(r_out.status.code(), Some(0), "`{}` rustc exit code != 0", tag);
+
+            let z_stdout = String::from_utf8_lossy(&z_out.stdout).replace("\r\n", "\n");
+            let r_stdout = String::from_utf8_lossy(&r_out.stdout).replace("\r\n", "\n");
+            assert_eq!(
+                z_stdout, r_stdout,
+                "5th-Way `rustc` vs `rux` stdout mismatch on `{}`!",
+                tag
+            );
+            assert_eq!(z_stdout, vm_stdout);
+
+            let rustc_size = fs::metadata(&r_exe).unwrap().len();
+            let rux_size = z_bin.bytes.len() as u64;
+            assert!(
+                rux_size <= 8192 && rustc_size > rux_size * 20,
+                "Expected KB-class zero-CRT binary (`rux`={}B vs `rustc`={}B)",
+                rux_size,
+                rustc_size
+            );
+        }
+    }
+
+    // 6b. View-Mask Proof: `samples/view_borrow_killer.rs` rejected by `rustc` (`E0502`/`E0499`),
+    //     safely proven & compiled into a working native executable by `rux`!
+    let killer_src = fs::read_to_string("samples/view_borrow_killer.rs").unwrap();
+    let mut k_tbl = PodParser::parse_module(&killer_src).unwrap();
+    populate_ast_view_masks(&mut k_tbl);
+    let k_sema = SemaAnalyzer::analyze(&k_tbl);
+    assert!(
+        k_sema.is_ok(),
+        "Expected Rux View-Mask engine to accept disjoint method borrows, got {:?}",
+        k_sema.diagnostics
+    );
+    assert_eq!(k_sema.interproc_view_borrows, 2);
+
+    let r_killer_out = Command::new("rustc")
+        .arg("--crate-type=bin")
+        .arg("samples/view_borrow_killer.rs")
+        .arg("-o")
+        .arg(tmp_dir.join("killer_rustc_should_fail.exe"))
+        .output()
+        .expect("Invoke official `rustc` on view_borrow_killer.rs");
+    let r_killer_stderr = String::from_utf8_lossy(&r_killer_out.stderr);
+    assert!(
+        !r_killer_out.status.success()
+            && (r_killer_stderr.contains("E0502") || r_killer_stderr.contains("E0499")),
+        "Expected official `rustc` to fail with whole-self lock-out E0502/E0499, got:\n{}",
+        r_killer_stderr
+    );
+
+    let k_mir = MirLowerer::lower_module(&k_tbl, OptLevel::O2);
+    let (k_ret, k_stdout) = MirVm::execute(&k_mir, &[0, 0]);
+    assert_eq!(k_ret, 0);
+    assert_eq!(k_stdout, "[View-Mask Borrow OK] cache = 60, hits = 3\n");
+
+    #[cfg(windows)]
+    {
+        let k_img =
+            StaticLinker::link_standalone(&k_mir, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        let k_bin = emit_binary(&k_img, 0, 0).unwrap();
+        let k_exe = tmp_dir.join("view_borrow_killer_rux.exe");
+        write_binary_to_file(&k_bin, &k_exe).unwrap();
+        let k_run = Command::new(&k_exe).output().unwrap();
+        assert_eq!(k_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&k_run.stdout).replace("\r\n", "\n"),
+            "[View-Mask Borrow OK] cache = 60, hits = 3\n"
+        );
+    }
+
+    // 6c. Soundness Proof: Transitive overlapping field mutation through `impl` methods MUST fail with `E0499`!
+    let overlap_src = r#"
+        struct Vault { secret: i32, audit_count: i32 }
+        impl Vault {
+            fn inner_wipe(&mut self) {
+                self.secret = 0;
+            }
+            fn outer_dispatch(&mut self) {
+                self.audit_count += 1;
+                self.inner_wipe();
+            }
+        }
+        fn main() {
+            let mut v = Vault { secret: 42, audit_count: 0 };
+            let r_sec: &mut i32 = &mut v.secret;
+            v.outer_dispatch();
+            *r_sec += 1;
+        }
+    "#;
+    let ov_tbl = PodParser::parse_module(overlap_src).unwrap();
+    let ov_rep = SemaAnalyzer::analyze(&ov_tbl);
+    assert!(
+        ov_rep.diagnostics.iter().any(|d| d.code == "E0499"),
+        "Expected transitive View-Mask overlap on `v.secret` to report E0499, got {:?}",
+        ov_rep.diagnostics
+    );
+
+    // 6d. Standard Cargo project layout (`Cargo.toml` + `src/main.rs` + `src/math/mod.rs`) CLI build & run
+    let crate_dir = tmp_dir.join("sample_cargo_crate");
+    let _ = fs::create_dir_all(crate_dir.join("src").join("math"));
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"sample_cargo_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("src").join("math").join("mod.rs"),
+        "pub fn triple(x: i32) -> i32 { x * 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("src").join("main.rs"),
+        "mod math;\nfn main() {\n    let v: i32 = math::triple(14);\n    println!(\"cargo_crate_val={}\", v);\n}\n",
+    )
+    .unwrap();
+
+    let cli_run = Command::new(env!("CARGO_BIN_EXE_rux"))
+        .args(["run", crate_dir.to_str().unwrap(), "--opt"])
+        .output()
+        .expect("Run `rux run <cargo_crate_dir>`");
+    assert!(
+        cli_run.status.success(),
+        "rux CLI failed on Cargo crate directory:\n{}",
+        String::from_utf8_lossy(&cli_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cli_run.stdout).contains("cargo_crate_val=42"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

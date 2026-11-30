@@ -1,0 +1,63 @@
+name: Bug Report / 缺陷报告
+description: Report a compiler bug, wrong-code miscompilation, diagnostic error, or crash / 报告编译器缺陷、错误代码生成、诊断异常或崩溃
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check `SECURITY.md` before filing: do **not** report security vulnerabilities in public issues.
+        提交前请先阅读 `SECURITY.md`：安全漏洞请勿在公开 Issue 中披露。
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / 问题描述
+      description: Concise description of the bug and observed behavior / 简要描述问题现象
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem / 涉及模块
+      options:
+        - core (POD AST / Arena / mmap / Hash)
+        - syntax (SWAR Lexer / Parser / println! lowering)
+        - sema (Borrow Checker / View-Mask / Match / Diagnostics)
+        - mir (Lowering / Optimizer / CTFE / RegAlloc / MirVm)
+        - isa (x86_64 / aarch64 / Arm64VerifierVm)
+        - link (Linker / ICF / Zero-CRT Runtime)
+        - emit (PE / ELF / Mach-O / Host JIT)
+        - service (Incremental DB / Memory Governance / LSP)
+        - verify (4-Way Fuzzer / CLI)
+        - docs (Documentation)
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal `.rs` Reproducer / 最小复现代码
+      description: Provide a self-contained standard `.rs` snippet or fuzz seed (`--seed`) / 提供可独立复现的标准 `.rs` 代码片段或模糊测试种子
+      render: rust
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command Executed / 执行命令
+      placeholder: "cargo run --release -- run repro.rs --opt"
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior (include `rustc` output if applicable) / 预期结果与实际输出（如涉及兼容问题请附 `rustc` 输出）
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Host OS, target triple, and `rustc --version` / 宿主机系统、目标平台与 Rust 版本
+      placeholder: "Windows x86_64 | target: x86_64-windows | rustc 1.95.0"
+    validations:
+      required: true

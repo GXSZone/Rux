@@ -1,0 +1,26 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect width="128" height="128" fill="#E5E5E5"/>
+<g id="Master Logo Components (128x128)">
+<rect x="-376" y="-32" width="1384" height="192" rx="20" fill="#F1F5F9"/>
+<g id="Logo / 02 Razor Monogram / Light" clip-path="url(#clip0_0_1)">
+<g id="Vector Mark">
+<path id="Vector" d="M22 16H82L104 38V52L82 74H44V112H22V16ZM44 36V54H74L82 46V44L74 36H44Z" fill-rule="evenodd" clip-rule="evenodd" fill="#111318"/>
+<path id="Vector_2" d="M56 78H80L110 112H85L56 78Z" fill="url(#paint0_linear_0_1)"/>
+<path id="Vector_3" d="M90 76L110 56V76L98 88L90 76Z" fill="url(#paint1_linear_0_1)"/>
+</g>
+</g>
+</g>
+<defs>
+<linearGradient id="paint0_linear_0_1" x1="56" y1="56" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FF6B2B"/>
+<stop offset="1" stop-color="#C2410C"/>
+</linearGradient>
+<linearGradient id="paint1_linear_0_1" x1="86" y1="54" x2="114" y2="86" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FB923C"/>
+<stop offset="1" stop-color="#EA580C"/>
+</linearGradient>
+<clipPath id="clip0_0_1">
+<rect width="128" height="128" fill="white"/>
+</clipPath>
+</defs>
+</svg>
