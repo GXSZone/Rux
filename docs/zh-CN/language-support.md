@@ -15,12 +15,14 @@ Rux 编译一个边界明确、可静态验证的标准 Rust（`.rs`）系统级
   - 解析器直接识别并映射的标准库路径别名：`std::fs::write` → `fs_write`、`std::process::exit` → `process_exit`。
 - **属性注解**：解析外部 `#[...]` 与内部 `#![...]` 属性；其中 `#[derive(... Copy ...)]` 会将结构体标记为 `is_copy = true` 供所有权检查使用。
 - **常量声明**：支持顶层 `const NAME: i32 = <const_expr>;`，在解析期使用回绕算术、位运算与移位求值。
-- **结构体与 `impl` 块**：
+- **结构体、静态 `trait` 与 `impl` 块**：
   - 具名字段 `struct` 定义（`StructDef`）、结构体字面量初始化、字段读取（`v.x`）与字段赋值（`v.x = ...`）。
   - `impl Type { ... }` 块支持关联构造函数（`Self::new(...)`）、`Self` 返回类型/字面量、共享接收者（`&self`）与可变接收者（`&mut self`）。
-- **代数枚举与 `match` 模式匹配**：
-  - 支持无载荷单元变体与元组载荷变体（每个 `MatchArm` 支持最多 2 个模式绑定：`bindings: [SymbolId; 2]`）。
-  - 支持枚举与标量 `i32` 的穷尽性 `match` 表达式（标量或未覆盖全部变体的枚举必须提供 `_ => ...` 通配分支）。
+  - 轻量级静态 `trait TraitName { fn method(&self, ...); }` 声明与 `impl TraitName for StructName { ... }` $O(1)$ 静态分发（无虚表指针），自动纳入跨方法 View-Mask 字段借用传播并执行缺失特质方法检查（`E0046`）。
+- **内置代数库（`Option<T>` / `Result<T, E>`）与枚举模式匹配**：
+  - 支持标准 `enum` 定义及无载荷/元组载荷变体（每个 `MatchArm` 支持最多 2 个模式绑定：`bindings: [SymbolId; 2]`）。
+  - 编译期直接内置零依赖 `Option<T>`（`Some(x)` / `None`）与 `Result<T, E>`（`Ok(v)` / `Err(e)`），支持组合子 `.is_some()`、`.is_none()`、`.is_ok()`、`.is_err()`、`.unwrap()`、`.unwrap_or(fallback)`。
+  - 支持零栈展开表 `?` 早退运算符、`if let` / `while let` 模式解构语法糖，以及枚举与标量 `i32` 的穷尽性 `match` 表达式（标量或未覆盖全部变体的枚举必须提供 `_ => ...` 通配分支）。
 - **函数与单态化泛型**：
   - 顶层 `fn` 函数定义，原生调用约定支持最多 4 个参数（`MirInst::Call` 中 `args: [u8; 4]`，`FunctionSignature` 中 `param_types: [u32; 4]`）。
   - 支持单类型参数泛型函数（如 `fn identity<T>(x: T) -> T`），在 MIR 降级期按调用点单态化为 `$mono_<ty>`。
@@ -33,20 +35,22 @@ Rux 编译一个边界明确、可静态验证的标准 Rust（`.rs`）系统级
 | :--- | :--- | :--- |
 | 标量类型 | `i32`、`i64`、`bool`、`()` | 核心算术与 MIR 虚拟寄存器基于 32 位有符号整数（`i32`）；支持 `as usize` / `as i32` 转型用于数组索引与字节计算 |
 | 引用类型 | `&i32`、`&mut i32`、`&self`、`&mut self` | 由 `sema` Polonius NLL 借用检查器静态跟踪，支持解引用读取（`*r`）与写入（`*r = v`） |
-| 字符串与字节切片 | `&str`、`&[u8]` | 字节串字面量（`b"..."`）编码为单 32 位句柄 `(rodata_offset_u16 << 16) \| len_u16`，支持 `.len()` 与带边界检查的 `[idx]` |
-| 聚合类型 | `struct`、`enum`、`[i32; N]` | 降级为函数局部聚合栈槽（`agg_slots`） |
+| 字符串与字节切片 | `&str`、`&[u8]` | 字节串字面量（`b"..."`）编码为单 32 位句柄 `(rodata_offset_u16 << 16) \| len_u16`，支持 `.len()`、带边界检查的 `[idx]` 与零开销子切片 `&bs[a..b]` / `&bs[a..]` / `&bs[..b]` |
+| 动态堆向量 | `Vec<i32>` | 基于操作系统原生匿名页倍增（`VirtualAlloc`/`VirtualFree`、`mmap`/`munmap`）的零 CRT 堆向量，以 `[ptr_lo, ptr_hi, len, cap]` 布局支持 `Vec::new()`、`Vec::with_capacity(n)`、`vec![...]`、`.push(x)`、`.pop() -> Option<i32>`、`.len()`、`.is_empty()`、`.clear()`、`v[i]`、`v[i] = x`、`&v[i]` 与 `for x in &v` |
+| 聚合类型 | `struct`、`enum`、`[i32; N]`、`Option<T>`、`Result<T, E>` | 降级为函数局部聚合栈槽（`agg_slots`） |
 | 泛型占位 | `T` | 按具体实参类型单态化 |
 
 ### 1.3 表达式、语句与内置原语
 
-- **控制流**：`if` / `else if` / `else`（同时支持语句形式与表达式形式）、`while`、`loop`、`for i in a..b`、`for i in a..=b`、`break`、`continue`、`return` 以及块尾隐式返回表达式。
+- **控制流**：`if` / `else if` / `else`（同时支持语句形式与表达式形式）、`if let`、`while let`、`while`、`loop`、`for i in a..b`、`for i in a..=b`、`for x in &vec`、`break`、`continue`、`return` 以及块尾隐式返回表达式。
 - **运算符**：
   - 算术与位运算：`+`、`-`、`*`、`/`、`%`、`&`、`|`、`^`、`<<`、`>>`
   - 比较运算：`==`、`!=`、`<`、`<=`、`>`、`>=`
   - 短路逻辑与逻辑非：`&&`、`||`、`!`（在解析期零膨胀降糖，不扩大 16 B POD 节点）
+  - 错误传播：`expr?`（对 `Result<T, E>` 与 `Option<T>` 在 MIR 降级期展开为单分支早退，零栈展开开销）
   - 复合赋值：`+=`、`-=`、`*=`
   - 类型转换：`as`
-  - 显式所有权转移 `move` 以及非 `Copy` 值的自动移动语义
+  - 显式所有权转移 `move`、非 `Copy` 值的自动移动与聚合可变引用重借（`&mut Vec<i32>` / `&mut Struct`）传递语义
 - **字面量**：整数字面量、`true` / `false`、字符串字面量（`"..."`）、字节串字面量（`b"..."`）与单字节字符字面量（`b'0'`，支持 `\n`、`\r`、`\t`、`\0`、`\\`、`\'`、`\"` 转义）。
 - **编译期零虚表格式化输出（`print!` / `println!`）**：
   - 支持 `{}` / `{:?}` 占位符与 `{{` / `}}` 转义；在解析期（`src/syntax/macros.rs`）直接拆解为扁平 `StmtView::Print` 节点序列，彻底绕过 `core::fmt::Formatter` 虚表与格式化分发开销。
@@ -102,12 +106,13 @@ Rux 在编译期静态完成零开销证明：
 | :--- | :--- | :--- | :--- |
 | `E0001` | `syntax` | 语法解析错误（`ParseError`） | 主错误位置源码下划线 |
 | `E0004` | `sema` | `match` 不穷尽（空分支、缺少枚举变体或标量缺少 `_`） | 枚举定义标注 + 补全缺失分支或 `_ => 0,` 的 `CodeFix` |
+| `E0046` | `sema` | `impl Trait for Struct` 缺少 `trait` 声明中要求的必需方法 | 标注缺失的方法签名名称 |
 | `E0268` | `sema` | 循环体外使用 `break` 或 `continue` | 主错误位置 |
 | `E0382` | `sema` | 使用、读取、借用或调用已移动的值 | 两点因果链（`[1]` 移动点 → `[2]` 移动后使用） |
 | `E0384` | `sema` | 向不可变绑定、不可变结构体字段或不可变数组元素赋值 | 两点因果提示（`[1]` 不可变声明 → `[2]` 写入点）+ `let mut` 建议 |
 | `E0425` | `sema` | 作用域内未找到变量或函数 | Damerau-Levenshtein 拼写纠错 + `CodeFix` |
 | `E0499` | `sema` | 同一变量/字段并发多次 `&mut` 借用，或 View-Mask 方法写入已可变借用字段 | 三点 Polonius NLL 因果链 |
-| `E0502` | `sema` | 同一目标同时存在 `&` 与 `&mut` 借用（含整结构体或 View-Mask 方法读写冲突） | 三点 Polonius NLL 因果链 |
+| `E0502` | `sema` | 同一目标同时存在 `&` 与 `&mut` 借用（含整结构体、View-Mask 冲突及 `Vec::push`/`clear` 扩容悬垂引用冲突） | 三点 Polonius NLL 因果链 |
 | `E0503` | `sema` | 读取处于可变借用期间的变量、字段或数组元素 | 三点 Polonius NLL 因果链 |
 | `E0505` | `sema` | 移出正处于借用状态的值 | 三点 Polonius NLL 因果链 |
 | `E0506` | `sema` | 向正处于借用状态的变量、字段或数组元素赋值 | 三点 Polonius NLL 因果链 |
@@ -122,8 +127,8 @@ Rux 在编译期静态完成零开销证明：
 
 为保持项目能力边界透明清晰，`0.1.0` 版本明确包含以下已知限制：
 
-- **不包含完整 `std`/`alloc`、Trait、闭包、异步（`async`/`await`）或过程宏**：仅内置零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）以及文档列出的 `std::fs::write` / `std::process::exit` 映射。
-- **不支持浮点类型（`f32`/`f64`）与堆分配容器（`Vec`、`String`、`HashMap`）**：数值运算以 32 位有符号整数（`i32`）为核心，配合定长 `[i32; N]` 数组与只读 `&[u8]` 字节切片。
+- **不包含完整 `std`/`alloc`、动态特质对象（`dyn Trait`）、闭包、异步（`async`/`await`）或过程宏**：支持轻量级静态 `trait` 分发与内置 `Vec<i32>` / `Option<T>` / `Result<T, E>`，其余运行时功能依托零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）与文档列出的 `std::fs::write` / `std::process::exit` 映射。
+- **暂不支持浮点类型（`f32`/`f64`）与动态泛型哈希表/字符串（`String`、`HashMap`）**：数值运算以 32 位有符号整数（`i32`）为核心，配合动态扩容 `Vec<i32>`、定长 `[i32; N]` 数组与只读 `&[u8]` 字节子切片。
 - **参数与位宽容量约束**：
   - 函数参数最多 4 个（`[u8; 4]`）。
   - 单函数 MIR 虚拟寄存器索引为 `u8`（上限 256）；`BorrowChecker` 使用 `BitSet256`（128 个变量位 + 128 个动态字段借用位）。

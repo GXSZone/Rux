@@ -31,7 +31,7 @@
 ## 核心特性
 
 - **零外部依赖**：`Cargo.toml` 仅依赖 Rust 标准库（`std`），不引入任何第三方 crate、LLVM 或系统链接器。
-- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、带载荷 `enum`、穷尽性 `match`、字节切片、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
+- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、静态 `trait` / `impl Trait for Struct`、带载荷 `enum`、穷尽性 `match`、`Option<T>` / `Result<T, E>` 与零栈展开 `?`、`if let`/`while let`、零 CRT 原生操作系统匿名页倍增 `Vec<i32>`、零开销字节子切片 `&bs[a..b]`、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
 - **跨方法 View-Mask 字段级借用**：在 56 字节常驻 `FunctionSignature` 中嵌入不动点传递闭包推导的 `(self_read_mask, self_write_mask)` 位掩码，允许在持有 `&mut obj.field_a` 期间安全调用仅访问无交集字段的 `&self` / `&mut self` 方法（官方 `rustc` 对此类模式会报 `E0499`/`E0502`），同时对真正重叠的字段写入仍精准拦截。
 - **机器强制的公理化架构**：9 个物理域构成严格下三角依赖矩阵，且指令集后端（`x86_64` | `aarch64`）与二进制容器发射器（`pe` | `elf` | `macho` | `jit`）呈对角正交隔离，每次 `cargo test` 均由架构守卫静态扫描验证。
 - **高密度 16B POD 中间表示与内存治理**：`PodExpr`（16 B）、`PodStmt`（16 B）、`Span`（8 B）与 `FunctionSignature`（56 B）均采用固定 `#[repr(C)]` 布局，与零反序列化只读 OS `mmap` 快照（`.ruxast`）位级同构，配合 LRU 内存水位线淘汰与跨模块 `interface_hash` 提前截断（Early Cutoff）。
@@ -50,9 +50,10 @@
 # 构建发布版编译器可执行文件
 cargo build --release
 
-# 使用宿主机 W^X JIT（-O2）编译并运行标准 Rust 示例
+# 使用宿主机 W^X JIT（-O2）编译并运行标准 Rust 示例（支持单文件或 Cargo 工程目录）
 cargo run --release -- run samples/showcase.rs --opt
 cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/rpn_calc --opt
 cargo run --release -- run samples/demo.rs --opt
 
 # 验证跨方法 View-Mask 字段分离借用示例
@@ -60,7 +61,7 @@ cargo run --release -- check samples/view_borrow_killer.rs
 cargo run --release -- run samples/view_borrow_killer.rs --opt
 
 # 直接生成零 CRT 独立原生可执行文件（支持传入 .rs 文件、Cargo.toml 或工程目录）
-cargo run --release -- build samples/showcase.rs --opt --target x86_64-windows --out target/showcase.exe
+cargo run --release -- build samples/rpn_calc --opt --target x86_64-windows --out target/rpn_calc.exe
 
 # 透视 POD 密度、MIR 优化、寄存器分配及四大平台二进制体积
 cargo run --release -- inspect samples/showcase.rs
@@ -76,19 +77,18 @@ cargo test
 
 ## 实测参考数据
 
-以下数据在 **Windows x86_64** 环境下使用 `rustc 1.95.0` 与 `rux 0.1.0`（`--release`）编译 [`samples/showcase.rs`](samples/showcase.rs) 实测采集（完整复现步骤与边界说明见 [验证体系与可复现基准测试](docs/zh-CN/verification-and-benchmarks.md)）：
+以下数据在 **Windows x86_64** 环境下使用 `rustc 1.95.0` 与 `rux 0.1.0`（`--release`）实测采集（完整复现步骤与边界说明见 [验证体系与可复现基准测试](docs/zh-CN/verification-and-benchmarks.md)）：
 
 | 指标维度 | `rustc -O` | `rux --opt` | 说明 |
 | :--- | :---: | :---: | :--- |
-| 独立 Win64 `.exe` 体积 | `125,440 B` | `2,560 B` | 零 CRT、无栈展开表、编译期 `println!` 拆解 |
-| 进程内编译 + 链接 + 发射耗时 | — | `797.4 µs` | 由 `rux build` 内部计时报告 |
-| 端到端进程壁钟耗时 | `193.97 ms` | `10.58 ms` | 含操作系统进程启动开销（`Measure-Command`） |
-| 独立 Linux x86_64 ELF64 | — | `1,191 B` | 链接后代码与数据段：`877 B` |
-| 独立 Linux AArch64 ELF64 | — | `1,229 B` | 链接后代码与数据段：`881 B` |
-| 独立 macOS ARM64 Mach-O | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
+| 单文件 [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | 零 CRT、`-O2` 可达函数裁剪、编译期 `println!` 拆解 |
+| 多模块 Cargo 工程 [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | 含零 CRT 页倍增 `Vec<i32>` 堆、子切片、`Option`/`Result` + `?` 与 `trait` |
+| 多模块工程 `rpn_calc` 进程内构建耗时 / 端到端壁钟耗时 | `—` / `378.04 ms` | `5.13 ms` / `25.66 ms` | 由 `rux build` 与 PowerShell 端到端实测报告 |
+| `showcase.rs` Linux x86_64 / AArch64 ELF64 | — | `983 B` / `997 B` | 静态单 `PT_LOAD` 段（`rpn_calc` 为 `11,783 B` / `10,154 B`） |
+| 独立 macOS ARM64 Mach-O（`showcase.rs` / `rpn_calc`） | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
 | [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | 报错拒绝（`E0502`/`E0499`） | 编译并运行通过 | 自动证明 2 处跨方法 View-Mask 字段无交集借用 |
 
-> **支持范围说明**：Rux（`0.1.0`）处于早期开源演进阶段，面向一个边界清晰、可静态验证的标准 Rust 系统级子集（以 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、`struct`/`impl`、带载荷 `enum` 与零 CRT 系统原语为主），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
+> **支持范围说明**：Rux（`0.1.0`）处于早期开源演进阶段，面向一个边界清晰、可静态验证的标准 Rust 系统级子集（涵盖 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、原生匿名页倍增 `Vec<i32>`、子切片 `&bs[a..b]`、`Option<T>`/`Result<T, E>` + `?`、`if let`/`while let`、`struct`/`impl`/静态 `trait`、带载荷 `enum` 与零 CRT 系统原语），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
 
 ## 架构概览
 

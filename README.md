@@ -31,7 +31,7 @@
 ## Key Characteristics
 
 - **Zero External Dependencies**: `Cargo.toml` depends solely on the Rust standard library (`std`)—no LLVM, no system linker, no third-party crates.
-- **Standard `.rs` Input & Verified `rustc` Parity**: Compiles standard Rust syntax (structs, `impl` blocks, tagged `enum`s, exhaustive `match`, slices, loops, `println!`) and verifies bit-exact output against official `rustc -O` on supported programs.
+- **Standard `.rs` Input & Verified `rustc` Parity**: Compiles standard Rust syntax (`struct`, `impl`, static `trait` / `impl Trait for Struct`, tagged `enum`, exhaustive `match`, built-in `Option<T>` / `Result<T, E>` with zero-unwinding `?`, `if let` / `while let`, zero-CRT OS-paged `Vec<i32>`, zero-overhead `&bs[a..b]` byte sub-slices, loops, and `println!`) and verifies bit-exact output against official `rustc -O` on supported programs.
 - **Inter-Procedural View-Mask Field Borrowing**: Embeds fixed-point `(self_read_mask, self_write_mask)` bitmasks into each 56-byte `FunctionSignature`, allowing callers holding `&mut obj.field_a` to invoke `&self` or `&mut self` methods that only touch disjoint fields—patterns that `rustc` rejects with `E0499`/`E0502`—while still catching real overlapping field mutations.
 - **Enforced Axiomatic Architecture**: Nine physical domains form a strictly lower-triangular dependency matrix with orthogonal diagonal submatrices for ISA backends (`x86_64` | `aarch64`) and binary emitters (`pe` | `elf` | `macho` | `jit`), mechanically verified on every `cargo test` run.
 - **Cache-Dense 16-Byte POD IR & Memory Governance**: `PodExpr` (16 B), `PodStmt` (16 B), `Span` (8 B), and `FunctionSignature` (56 B) use fixed `#[repr(C)]` layouts isomorphic to zero-deserialization read-only OS `mmap` snapshots (`.ruxast`), paired with LRU memory-budget eviction and cross-module `interface_hash` early cutoff.
@@ -50,9 +50,10 @@
 # Build the release compiler binary
 cargo build --release
 
-# Compile and run a standard Rust sample via host W^X JIT (-O2)
+# Compile and run a standard Rust sample or Cargo crate via host W^X JIT (-O2)
 cargo run --release -- run samples/showcase.rs --opt
 cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/rpn_calc --opt
 cargo run --release -- run samples/demo.rs --opt
 
 # Demonstrate inter-procedural View-Mask disjoint method borrowing
@@ -60,7 +61,7 @@ cargo run --release -- check samples/view_borrow_killer.rs
 cargo run --release -- run samples/view_borrow_killer.rs --opt
 
 # Emit a standalone zero-CRT executable (accepts a .rs file, Cargo.toml, or crate directory)
-cargo run --release -- build samples/showcase.rs --opt --target x86_64-windows --out target/showcase.exe
+cargo run --release -- build samples/rpn_calc --opt --target x86_64-windows --out target/rpn_calc.exe
 
 # Inspect POD density, MIR optimization, register allocation, and 4-OS binary sizes
 cargo run --release -- inspect samples/showcase.rs
@@ -76,19 +77,18 @@ cargo test
 
 ## Measured Reference Snapshot
 
-Measured on **Windows x86_64** with `rustc 1.95.0` and `rux 0.1.0` (`--release`), compiling [`samples/showcase.rs`](samples/showcase.rs) (see [Verification & Benchmarks](docs/en/verification-and-benchmarks.md) for reproduction commands and caveats):
+Measured on **Windows x86_64** with `rustc 1.95.0` and `rux 0.1.0` (`--release`) (see [Verification & Benchmarks](docs/en/verification-and-benchmarks.md) for reproduction commands and caveats):
 
 | Metric | `rustc -O` | `rux --opt` | Notes |
 | :--- | :---: | :---: | :--- |
-| Standalone Win64 `.exe` size | `125,440 B` | `2,560 B` | Zero CRT, no unwinding tables, compile-time `println!` lowering |
-| In-process compile + link + emit | — | `797.4 µs` | Reported by `rux build` |
-| End-to-end process wall time | `193.97 ms` | `10.58 ms` | Includes OS process startup (`Measure-Command`) |
-| Standalone Linux x86_64 ELF64 | — | `1,191 B` | Linked code + data: `877 B` |
-| Standalone Linux AArch64 ELF64 | — | `1,229 B` | Linked code + data: `881 B` |
-| Standalone macOS ARM64 Mach-O | — | `16,640 B` | Page-aligned 16 KB segment + ad-hoc SHA-256 signature |
+| Single-file [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | Zero CRT, `-O2` reachable-fn GC, compile-time `println!` lowering |
+| Multi-module crate [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | Includes zero-CRT page-doubling `Vec<i32>`, sub-slices, `Option`/`Result` + `?`, and `trait` |
+| `rpn_calc` in-process build / end-to-end wall time | `—` / `378.04 ms` | `5.13 ms` / `25.66 ms` | Reported by `rux build` and PowerShell measurement |
+| `showcase.rs` Linux x86_64 / AArch64 ELF64 | — | `983 B` / `997 B` | Single static `PT_LOAD` segment (`rpn_calc`: `11,783 B` / `10,154 B`) |
+| Standalone macOS ARM64 Mach-O (`showcase` / `rpn_calc`) | — | `16,640 B` | Page-aligned 16 KB segment + ad-hoc SHA-256 signature |
 | [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | Rejected (`E0502`/`E0499`) | Compiled & executed | 2 inter-procedural View-Mask borrows proven disjoint |
 
-> **Scope note**: Rux (`0.1.0`) is under active early development and targets a well-defined, statically verified subset of Rust (primarily `i32`/`i64`/`bool`/`&str`/`&[u8]`, fixed `[i32; N]` arrays, structs with `impl`, tagged enums, and zero-CRT OS intrinsics) rather than full `rustc` + `std` coverage. See [Language Support & Compatibility](docs/en/language-support.md) for the exact specification and known limitations.
+> **Scope note**: Rux (`0.1.0`) is under active early development and targets a well-defined, statically verified subset of Rust (covering `i32`/`i64`/`bool`/`&str`/`&[u8]`, fixed `[i32; N]` arrays, OS-paged `Vec<i32>`, `&bs[a..b]` sub-slices, `Option<T>`/`Result<T, E>` + `?`, `if let`/`while let`, structs with `impl` and static `trait`s, tagged enums, and zero-CRT OS intrinsics) rather than full `rustc` + `std` coverage. See [Language Support & Compatibility](docs/en/language-support.md) for the exact specification and known limitations.
 
 ## Architecture Overview
 

@@ -25,9 +25,9 @@ flowchart LR
   - `SwarLexer::tokenize` 单遍扫描源码字节，每个 `Token` 仅存 `(TokenKind, Span)` 偏移，不按词元堆分配字符串。
   - 空白跳过优先通过单次 `u64` 字比较（`0x2020_2020_2020_2020u64`）一次跨过 8 个连续空格，再回落到单字节空白与 `//` 行注释跳过。
   - 优先识别 `b"..."` 字节串字面量与 `b'c'` 单字节整数字面量。
-- **递归下降与 Pratt 解析器（`src/syntax/parser.rs`）**：
-  - 将标准 Rust 顶层项（`mod`、`use`、`const`、`struct`、`enum`、`impl`、`fn`）及运算符优先级直接解析入 `AstTable` 与 `PodPool`。
-  - 短路逻辑 `&&` / `||`、逻辑非 `!`、`for i in a..b` / `a..=b`、`loop` 以及复合赋值（`+=`、`-=`、`*=`）在解析期直接降糖为既有 16 B `PodExpr` / `PodStmt` 节点，零字节扩张。
+- **递归下降与 Pratt 解析器（`src/syntax/parser.rs`、`src/syntax/sugar.rs`）**：
+  - 将标准 Rust 顶层项（`mod`、`use`、`const`、`struct`、`enum`、`trait`、`impl`、`fn`）及运算符优先级直接解析入 `AstTable` 与 `PodPool`。
+  - 短路逻辑 `&&` / `||`、逻辑非 `!`、`for i in a..b` / `a..=b`、`for x in &vec`、`if let`、`while let`、`vec![...]`、`loop` 以及复合赋值（`+=`、`-=`、`*=`）在解析期直接降糖为既有 16 B `PodExpr` / `PodStmt` 节点（含 `SubSlice` 与 `Try` 变体），实现零内存膨胀。
 - **编译期零虚表 `print!` / `println!` 拆解（`src/syntax/macros.rs`）**：
   - `split_format_string` 将格式化串拆分为字面量片段与 `{}` / `{:?}` 占位符（正确处理 `{{` / `}}` 转义），展平为连续 `StmtView::Print` 语句序列，仅最后一项置 `newline = true`，彻底消除 `core::fmt::Formatter` 虚表。
 
@@ -38,9 +38,9 @@ flowchart LR
 1. **`populate_ast_view_masks`（`src/sema/view_mask.rs`）**：通过不动点传递闭包计算全部 `impl` 方法的 `(self_read_mask, self_write_mask)`，并回写到 `FunctionDef` 与 56 B `FunctionSignature`。
 2. **`SemaAnalyzer::analyze`（`src/sema/mod.rs`）**：
    - 预计算每个变量的末次使用语句索引 `last_use_stmt`（并将循环体内的使用延展至外层循环锚点），使 Polonius 非词法生命周期（NLL）在引用持有者末次使用后即刻释放借用。
-   - 使用 256 位 `BitSet256`（`words: [u64; 4]`）分别跟踪可变性、共享借用、可变借用与移动状态——低 128 位（`sym.0 & 127`）表示变量，高 128 位（`128..255`）按需分配给 `(base, field)` 字段对。
-   - 通过硬件尾随零指令 `trailing_zeros`（`first_intersecting_bit`）在 $O(1)$ 内定位冲突借用位，并组装三点因果链（`[1]` 借用起点 → `[2]` 冲突点 → `[3]` NLL 末次使用释放点）。
-   - 同时检查 `match` 穷尽性（`E0004`）、结构体字段存在性（`E0609`）、枚举变体合法性（`E0599`）与标识符作用域（`E0425`），附带 Damerau-Levenshtein 拼写纠错和 `CodeFix` 补丁。
+   - 使用 256 位 `BitSet256`（`words: [u64; 4]`）分别跟踪可变性、共享借用、可变借用与移动状态——低 128 位（`sym.0 & 127`）表示变量，高 128 位（`128..255`）按需分配给 `(base, field)` 字段对（并在语句末尾自动释放匿名临时实参借用 `stmt_temp_loans`）。
+   - 通过硬件尾随零指令 `trailing_zeros`（`first_intersecting_bit`）在 $O(1)$ 内定位冲突借用位，并组装三点因果链（`[1]` 借用起点 → `[2]` 冲突点 → `[3]` NLL 末次使用释放点），同时针对 `Vec::push`/`clear` 扩容重分配与活跃元素引用的交叉场景精准触发 `E0502` 悬垂引用拦截。
+   - 同时检查 `trait` 实现完整性（`E0046`）、`match` 穷尽性（`E0004`）、结构体字段存在性（`E0609`）、枚举变体合法性（`E0599`）与标识符作用域（`E0425`），附带 Damerau-Levenshtein 拼写纠错和 `CodeFix` 补丁。
 
 ---
 
@@ -48,12 +48,13 @@ flowchart LR
 
 ### 3.1 三地址 MIR（`src/mir/mod.rs`）
 
-`MirLowerer` 将单模块（`lower_module`）或多模块程序（`lower_program`）降级为自包含的 `MirFunction`，每个函数自带符号化的 `callees: Vec<String>` 与 `strings: Vec<String>` 表，彻底解除对单文件 `SymbolInterner` 的耦合。
+`MirLowerer`（配合 `src/mir/agg_help.rs`）将单模块（`lower_module`）或多模块程序（`lower_program`）降级为自包含的 `MirFunction`，每个函数自带符号化的 `callees: Vec<String>` 与 `strings: Vec<String>` 表，并通过内联调用栈双水位回退（`reg_watermark` / `agg_watermark`）与语句级死临时寄存器回收防止复杂函数触及 256 寄存器/栈槽上限。
 
-核心 `MirInst` 指令集共 17 条：
+核心 `MirInst` 指令集共 18 条：
 - 值与寄存器：`LoadImm`、`LoadParam`、`MoveReg`、`BinOp`
-- 紧凑字节切片：`LoadByteSlice`、`SliceLen`、`SliceLoadByte`
-- 聚合栈槽：`StackLoad`、`StackStore`（支持静态字段偏移与动态数组索引）
+- 紧凑字节切片：`LoadByteSlice`、`SliceLen`、`SliceLoadByte`（子切片 `&bs[a..b]` 通过纯 ALU 位打包降级，无分支无堆分配）
+- 原生页倍增动态向量：`VecOp(MirVecOp)`（`Init`、`Push`、`PopOption`、`Get`、`Set`）
+- 聚合栈槽：`StackLoad`、`StackStore`（支持静态字段偏移、动态数组索引、`Option`/`Result` + `?` 早退与跨函数 `&mut` 重借传递）
 - 调用与系统 I/O：`Call`（最多 4 个寄存器实参）、`SysCall(SysIntrinsic)`、`PrintInt`、`PrintStr`
 - 控制流：`Label`、`Jump`、`JumpIfZero`、`Ret`
 
@@ -100,16 +101,15 @@ flowchart LR
 
 `StaticLinker`（`src/link/linker.rs`）在二进制容器封装前统一完成全部链接工作：
 
-1. **精确同构代码折叠（ICF）**：对每个函数的机器码、重定位表与字符串表计算 64 位 FNV-1a 指纹，将完全同构的函数折叠复用同一份代码体并登记符号别名（产出 `IcfReport`）。
-2. **只读数据池布局**：将 NUL 结尾字符串与字节切片载荷紧凑拼接在 `LinkedImage::code` 尾部，统一回填 `ByteSliceHandle` 立即数与 `ImageBaseAddr` PC 相对 `lea`/`adr` 指令。
-3. **按需零 CRT 原生运行时合成（`src/link/runtime.rs`）**：
-   - 仅合成程序实际用到的运行时子程序（`print_str`、`print_i32`、`fs_write`、`fs_size`、`fs_read_byte`、`os_alloc_page`），所有临时缓冲区均分配在栈帧（`rsp`/`sp`）上以维持 `.text` 严格只读可执行（`RX`）：
-     - **Windows x86_64**：通过 11 个固定 `KERNEL32.dll` IAT 槽位调用系统 API（`ExitProcess`、`GetCommandLineA`、`GetStdHandle`、`WriteFile`、`CreateFileA`、`GetFileSize`、`SetFilePointer`、`ReadFile`、`CloseHandle`、`VirtualAlloc`、`VirtualFree`）。
-     - **Linux x86_64**：直接发射 SysV `syscall` 指令。
-     - **Linux AArch64**：直接发射 `svc #0` 指令。
-     - **macOS AArch64**：直接发射 Darwin `svc #0x80` 指令。
-     - **宿主机 JIT**：合成跳转至 `HostRuntimeCallbacks` Rust 函数指针的内存跳板。
-4. **重定位统一回填**：单遍修正全部 `UserFn`、运行时桩与数据重定位，产出完整自包含的 `LinkedImage`。
+1. **调用图可达函数裁剪（`-O2` 链接期 GC）**：在 `OptLevel::O2` 下自入口点遍历直接 `UserFn` 调用图（`compute_reachable_objects`），剔除已被 AST 内联展开或未被引用的死函数。
+2. **精确同构代码折叠（ICF）**：对每个保留函数的机器码、重定位表与字符串表计算 64 位 FNV-1a 指纹，将完全同构的函数折叠复用同一份代码体并登记符号别名（产出 `IcfReport`）。
+3. **只读数据池布局**：将 NUL 结尾字符串与字节切片载荷紧凑拼接在 `LinkedImage::code` 尾部，统一回填 `ByteSliceHandle` 立即数与 `ImageBaseAddr` PC 相对 `lea`/`adr` 指令。
+4. **按需零 CRT 原生运行时合成（`src/link/runtime.rs`）**：
+   - 仅合成程序实际用到的运行时子程序（`print_str`、`print_i32`、`fs_write`、`fs_size`、`fs_read_byte`、`os_alloc_page`、`vec_grow`），所有临时缓冲区均分配在栈帧（`rsp`/`sp`）上以维持 `.text` 严格只读可执行（`RX`）：
+     - **Windows x86_64**：通过 11 个固定 `KERNEL32.dll` IAT 槽位调用系统 API（含用于 `vec_grow` 页倍增分配与旧页回收的 `VirtualAlloc`/`VirtualFree`）。
+     - **Linux x86_64 / Linux AArch64 / macOS AArch64**：分别直接发射 `syscall`、`svc #0` 与 Darwin `svc #0x80`（含 `mmap`/`munmap` 原生页倍增）。
+     - **宿主机 JIT**：合成跳转至 `HostRuntimeCallbacks` Rust 函数指针及线程局部 `JIT_VEC_ARENA` 托管池的内存跳板。
+5. **重定位统一回填**：单遍修正全部 `UserFn`、运行时桩与数据重定位，产出完整自包含的 `LinkedImage`。
 
 ---
 

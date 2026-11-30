@@ -15,12 +15,14 @@ Rux compiles a clearly defined, statically verified subset of standard Rust (`.r
   - Standard library path aliases recognized directly by the parser: `std::fs::write` → `fs_write`, `std::process::exit` → `process_exit`.
 - **Attributes**: Outer `#[...]` and inner `#![...]` attributes are parsed; `#[derive(... Copy ...)]` marks structs with `is_copy = true` for ownership semantics.
 - **Constants**: Top-level `const NAME: i32 = <const_expr>;` evaluated at parse time with wrapping arithmetic, bitwise, and shift operators.
-- **Structs & `impl` blocks**:
+- **Structs, Static `trait`s & `impl` blocks**:
   - Named-field `struct` definitions (`StructDef`), struct literals, field access (`v.x`), and field assignment (`v.x = ...`).
   - `impl Type { ... }` blocks supporting associated constructors (`Self::new(...)`), `Self` return/init syntax, shared receiver (`&self`), and mutable receiver (`&mut self`).
-- **Algebraic Enums & `match`**:
+  - Lightweight static `trait TraitName { fn method(&self, ...); }` declarations and `impl TraitName for StructName { ... }` $O(1)$ static dispatch (zero vtable pointers), inheriting inter-procedural View-Mask field summaries and enforcing missing-method checks (`E0046`).
+- **Built-in Algebraic Types (`Option<T>` / `Result<T, E>`) & `match`**:
   - Unit variants and tuple-payload variants (up to 2 pattern bindings per `MatchArm`: `bindings: [SymbolId; 2]`).
-  - Exhaustive `match` expressions over enums and scalar `i32` values (requiring a wildcard `_ => ...` arm for scalars or non-exhaustive enums).
+  - Built-in zero-dependency `Option<T>` (`Some(x)` / `None`) and `Result<T, E>` (`Ok(v)` / `Err(e)`) with combinators (`.is_some()`, `.is_none()`, `.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_or(fallback)`).
+  - Zero-unwinding `?` early-return operator, `if let` / `while let` destructuring sugar, and exhaustive `match` expressions over enums and scalar `i32` values (requiring a wildcard `_ => ...` arm for scalars or non-exhaustive enums).
 - **Functions & Generics**:
   - Top-level `fn` definitions, up to 4 parameters in the native ABI (`args: [u8; 4]` in `MirInst::Call` / `param_types: [u32; 4]` in `FunctionSignature`).
   - Single-parameter generic functions (`fn identity<T>(x: T) -> T`) monomorphized at lowering time (`$mono_<ty>`).
@@ -33,20 +35,22 @@ Defined in `src/core/mod.rs` (`TypeId`):
 | :--- | :--- | :--- |
 | Scalars | `i32`, `i64`, `bool`, `()` | Core arithmetic and MIR virtual registers operate on 32-bit signed values (`i32`); `usize` casts (`as usize` / `as i32`) are lowered for indexing and byte arithmetic |
 | References | `&i32`, `&mut i32`, `&self`, `&mut self` | Tracked by `sema` Polonius NLL borrow checker; dereference read (`*r`) and write (`*r = v`) supported |
-| Strings & Byte Slices | `&str`, `&[u8]` | `&[u8]` literals (`b"..."`) pack into a single 32-bit `(rodata_offset_u16 << 16) \| len_u16` handle supporting `.len()` and bounds-checked `[idx]` |
-| Aggregates | `struct`, `enum`, `[i32; N]` | Lowered to per-function aggregate stack slots (`agg_slots`) |
+| Strings & Byte Slices | `&str`, `&[u8]` | `&[u8]` literals (`b"..."`) pack into a single 32-bit `(rodata_offset_u16 << 16) \| len_u16` handle supporting `.len()`, bounds-checked `[idx]`, and zero-overhead sub-slices `&bs[a..b]` / `&bs[a..]` / `&bs[..b]` |
+| Dynamic Heap Vector | `Vec<i32>` | Zero-CRT OS anonymous-page doubling heap vector (`VirtualAlloc`/`VirtualFree`, `mmap`/`munmap`) stored as `[ptr_lo, ptr_hi, len, cap]`, supporting `Vec::new()`, `Vec::with_capacity(n)`, `vec![...]`, `.push(x)`, `.pop() -> Option<i32>`, `.len()`, `.is_empty()`, `.clear()`, `v[i]`, `v[i] = x`, `&v[i]`, and `for x in &v` |
+| Aggregates | `struct`, `enum`, `[i32; N]`, `Option<T>`, `Result<T, E>` | Lowered to per-function aggregate stack slots (`agg_slots`) |
 | Generic placeholder | `T` | Monomorphized per call site |
 
 ### 1.3 Expressions, Statements & Macros
 
-- **Control flow**: `if` / `else if` / `else` (both statement and expression forms), `while`, `loop`, `for i in a..b`, `for i in a..=b`, `break`, `continue`, `return`, and implicit tail expressions.
+- **Control flow**: `if` / `else if` / `else` (both statement and expression forms), `if let`, `while let`, `while`, `loop`, `for i in a..b`, `for i in a..=b`, `for x in &vec`, `break`, `continue`, `return`, and implicit tail expressions.
 - **Operators**:
   - Arithmetic & bitwise: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`
   - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Short-circuit boolean & logical not: `&&`, `||`, `!` (desugared at parse time without expanding 16 B POD nodes)
+  - Error propagation: `expr?` (lowers `Result<T, E>` and `Option<T>` into zero-unwinding single-branch early returns)
   - Compound assignment: `+=`, `-=`, `*=`
   - Type cast: `as`
-  - Explicit ownership transfer: `move` and automatic non-`Copy` moves
+  - Explicit ownership transfer: `move`, automatic non-`Copy` moves, and aggregate mutable reborrowing (`&mut Vec<i32>` / `&mut Struct`) across calls
 - **Literals**: Integer literals, `true` / `false`, string literals (`"..."`), byte-string literals (`b"..."`), and byte character literals (`b'0'`, including `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`).
 - **Compile-time formatted output (`print!` / `println!`)**:
   - Format strings supporting `{}` / `{:?}` placeholders and `{{` / `}}` escapes are split at parse time (`src/syntax/macros.rs`) into flat `StmtView::Print` sequences—eliminating `core::fmt::Formatter` vtables and formatting machinery.
@@ -102,12 +106,13 @@ Rux resolves this statically with zero runtime cost:
 | :--- | :--- | :--- | :--- |
 | `E0001` | `syntax` | Syntax parse error (`ParseError`) | Primary span caret underline |
 | `E0004` | `sema` | Non-exhaustive `match` (empty arms, missing enum variants, or missing `_` on scalar match) | Enum definition label + `CodeFix` inserting missing arms or `_ => 0,` |
+| `E0046` | `sema` | Missing required method in `impl Trait for Struct` | Identifies missing trait method name |
 | `E0268` | `sema` | `break` or `continue` outside a loop | Primary span |
 | `E0382` | `sema` | Use, read, borrow, or method call on a moved value | 2-point causal chain (`[1]` move origin → `[2]` use after move) |
 | `E0384` | `sema` | Assigning to an immutable binding, struct field, or array element | 2-point causal hint (`[1]` immutable declaration → `[2]` mutation) + `let mut` help |
 | `E0425` | `sema` | Undefined variable or function in scope | Damerau-Levenshtein suggestion + `CodeFix` |
 | `E0499` | `sema` | Second simultaneous `&mut` borrow (variable, field, or conflicting View-Mask method write) | 3-point Polonius NLL causal chain |
-| `E0502` | `sema` | Simultaneous `&` and `&mut` borrow (variable, field, whole-struct, or View-Mask read/write conflict) | 3-point Polonius NLL causal chain |
+| `E0502` | `sema` | Simultaneous `&` and `&mut` borrow (variable, field, whole-struct, View-Mask conflict, or `Vec::push`/`clear` reallocation while element ref live) | 3-point Polonius NLL causal chain |
 | `E0503` | `sema` | Reading variable, field, or array element while mutably borrowed | 3-point Polonius NLL causal chain |
 | `E0505` | `sema` | Moving out of a currently borrowed value | 3-point Polonius NLL causal chain |
 | `E0506` | `sema` | Assigning to a variable, field, or array element while borrowed | 3-point Polonius NLL causal chain |
@@ -122,8 +127,8 @@ Rux resolves this statically with zero runtime cost:
 
 To keep Rux's scope transparent and predictable, the following limitations apply in `0.1.0`:
 
-- **No full `std`, `alloc`, traits, closures, async/await, or procedural macros**: Only the built-in zero-CRT intrinsics (`print!`, `println!`, `fs_*`, `os_alloc_page`) and documented `std::fs::write` / `std::process::exit` aliases are lowered.
-- **No floating-point (`f32`/`f64`) or heap-allocated collections (`Vec`, `String`, `HashMap`)**: Numeric computation is 32-bit signed integer (`i32`) based, with fixed-size `[i32; N]` arrays and read-only `&[u8]` byte slices.
+- **No full `std`, `alloc`, dynamic trait objects (`dyn Trait`), closures, async/await, or procedural macros**: Lightweight static `trait` dispatch and built-in `Vec<i32>` / `Option<T>` / `Result<T, E>` are supported alongside the built-in zero-CRT intrinsics (`print!`, `println!`, `fs_*`, `os_alloc_page`) and documented `std::fs::write` / `std::process::exit` aliases.
+- **No floating-point (`f32`/`f64`) or generic `String`/`HashMap`**: Numeric computation is 32-bit signed integer (`i32`) based, paired with dynamically growing `Vec<i32>`, fixed-size `[i32; N]` arrays, and read-only `&[u8]` byte sub-slices.
 - **Parameter & register limits**:
   - Functions take at most 4 register arguments (`[u8; 4]`).
   - Per-function MIR virtual registers are indexed by `u8` (max 256); `BorrowChecker` tracks loans in `BitSet256` (128 variable bits + 128 dynamic field-loan bits).

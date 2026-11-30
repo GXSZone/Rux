@@ -95,11 +95,11 @@ flowchart TD
 | 数据类型 | 精确尺寸 | 内存表示 | 职责 |
 | :--- | :---: | :--- | :--- |
 | `Span` | `8 B` | `{ start: u32, end: u32 }` | 并行数组存储的源码字节区间 |
-| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | 零填充编码全部 20 种 `ExprView` 变体 |
+| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | 零填充编码全部 22 种 `ExprView` 变体（含 `SubSlice` 与 `Try`） |
 | `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | 编码全部 13 种 `StmtView` 变体（`if`/`else` 分支语句连续存放） |
 | `FunctionSignature` | `56 B` | `#[repr(C)]` 摘要（`<= 64 B`，单缓存行容纳） | 常驻模块摘要，内嵌 `name_hash`、`semantic_hash`、`return_ty`、`param_types: [u32; 4]`、节点计数、源码区间、`param_count`、`is_generic`、`self_read_mask: u8`、`self_write_mask: u8` |
 
-`AstTable` 承载模块级声明契约（`imports`、`consts`、`structs`、`enums`、`functions`、`symbols` 与 `pod: PodPool`），并提供：
+`AstTable` 承载模块级声明契约（`imports`、`consts`、`structs`、`enums`、`traits`、`trait_impls`、`functions`、`symbols` 与 `pod: PodPool`），并提供：
 - **`AstTable::interface_hash()`**：对导出函数签名、结构体/枚举布局以及方法的 `(self_read_mask, self_write_mask)` 计算 64 位 FNV-1a 摘要，刻意排除函数体实现；当上游仅修改函数体而不改契约时，下游模块零重编直接复用既有目标代码并重新链接。
 
 ### 3.2 零反序列化只读 OS `mmap` 快照格式（`.ruxast`）

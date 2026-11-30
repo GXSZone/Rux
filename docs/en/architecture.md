@@ -95,11 +95,11 @@ All AST expressions and statements are stored in contiguous Structure-of-Arrays 
 | Type | Exact Size | Representation | Role |
 | :--- | :---: | :--- | :--- |
 | `Span` | `8 B` | `{ start: u32, end: u32 }` | Byte-offset source range stored in parallel arrays |
-| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 20 `ExprView` variants with zero padding |
+| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 22 `ExprView` variants (including `SubSlice` and `Try`) with zero padding |
 | `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 13 `StmtView` variants (`if`/`else` blocks stored contiguously) |
 | `FunctionSignature` | `56 B` | `#[repr(C)]` digest (`<= 64 B`, fits one cache line) | Always-resident module summary embedding `name_hash`, `semantic_hash`, `return_ty`, `param_types: [u32; 4]`, counts, span, `param_count`, `is_generic`, `self_read_mask: u8`, `self_write_mask: u8` |
 
-`AstTable` holds the module-level declaration contract (`imports`, `consts`, `structs`, `enums`, `functions`, `symbols`, and `pod: PodPool`) and computes:
+`AstTable` holds the module-level declaration contract (`imports`, `consts`, `structs`, `enums`, `traits`, `trait_impls`, `functions`, `symbols`, and `pod: PodPool`) and computes:
 - **`AstTable::interface_hash()`**: 64-bit FNV-1a digest over exported signatures, struct/enum layouts, and method `(self_read_mask, self_write_mask)`—deliberately excluding function bodies so downstream modules skip recompilation when an upstream body changes without changing its interface.
 
 ### 3.2 Zero-Deserialization OS `mmap` Format (`.ruxast`)

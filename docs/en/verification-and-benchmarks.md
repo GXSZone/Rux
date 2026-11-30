@@ -8,7 +8,7 @@ Rux treats correctness and architectural discipline as executable test contracts
 
 ## 1. Automated Test Suite Matrix
 
-Running `cargo test` executes **16 automated tests** across four targets:
+Running `cargo test` executes **17 automated tests** across four targets:
 
 ### 1.1 Unit Tests (`src/lib.rs` — `verify::tests`, 2 tests)
 
@@ -29,14 +29,15 @@ Running `cargo test` executes **16 automated tests** across four targets:
 - `test_icf_folding_and_nist_sha256_vector`
 - `test_full_pipeline_4_targets_native_exe_stdout_jit_arm64_and_lsp`
 
-### 1.4 Systems & Golden Parity Integration Tests (`tests/e2e_v2_systems_test.rs`, 6 tests)
+### 1.4 Systems & Golden Parity Integration Tests (`tests/e2e_v2_systems_test.rs`, 7 tests)
 
 - `test_1_four_way_differential_fuzzing_engine`
 - `test_2_algebraic_enums_exhaustive_match_and_self_hosting_lexer`
 - `test_3_multi_module_dag_parallel_parse_cross_module_cutoff_and_lsp`
 - `test_4_zero_libc_native_os_syscalls_and_dynamic_cli_args`
 - `test_5_causal_diagnostics_lsp_quickfix_and_super_optimizer`
-- `test_6_rustc_drop_in_compatibility_and_view_borrow_superiority`: Compiles standard `.rs` samples and synthesized programs with both `rustc -O` and `rux --opt`, asserts byte-for-byte identical stdout, verifies `>20x` binary size reduction, and confirms `samples/view_borrow_killer.rs` fails under `rustc` (`E0502`/`E0499`) while succeeding under `rux`.
+- `test_6_rustc_drop_in_compatibility_and_view_borrow_superiority`: Compiles standard `.rs` samples and synthesized programs with both `rustc -O` and `rux --opt`, asserts byte-for-byte identical stdout, verifies major binary size reduction, and confirms `samples/view_borrow_killer.rs` fails under `rustc` (`E0502`/`E0499`) while succeeding under `rux`.
+- `test_7_vec_heap_option_result_try_traits_and_cargo_rpn_showcase`: Verifies 5-way equivalence and `rustc -O` parity on a 2,500-element `Vec<i32>` crossing 3 OS anonymous-page doublings (256 -> 512 -> 1024 -> 2048 -> 4096), validates Polonius `E0502` on `Vec::push` invalidation and `E0046` on incomplete `trait` impls, and cross-checks the multi-module Cargo crate `samples/rpn_calc` (`Vec<i32>` + sub-slices + `Option`/`Result` + `?` + `trait`) bit-for-bit against `rustc -O` (`12,800 B` vs `129,024 B`).
 
 ---
 
@@ -64,38 +65,41 @@ cargo run --release -- fuzz --cases 200 --seed 0x5255585F46555A5A
 - **Toolchain**: `rustc 1.95.0 (59807616e 2026-04-14)` / `cargo 1.95.0 (f2d3ce0bd 2026-03-21)`
 - **Rux Build**: `rux 0.1.0` compiled with `cargo build --release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`)
 
-### 3.2 Standalone Executable Size & Compile Time (`samples/showcase.rs`)
+### 3.2 Standalone Executable Size & Compile Time Comparison
 
-| Compiler & Mode | Win64 `.exe` Size | In-Process Compile + Emit | End-to-End Process Wall Time |
+| Project / Compiler & Mode | Win64 `.exe` Size | In-Process Build Time | End-to-End Process Wall Time |
 | :--- | :---: | :---: | :---: |
 | `rustc -O samples/showcase.rs` | `125,440 B` | — | `193.97 ms` |
-| `rux build samples/showcase.rs --opt` | `2,560 B` | `797.4 µs` | `10.58 ms` |
+| `rux build samples/showcase.rs --opt` | `2,048 B` | `~0.8 ms` | `~10.6 ms` |
+| `rustc -O samples/rpn_calc/src/main.rs` (multi-module Cargo crate) | `129,024 B` | — | `378.04 ms` |
+| `rux build samples/rpn_calc --opt` (multi-module Cargo crate) | `12,800 B` | `5.13 ms` | `25.66 ms` |
 
-Additional sample standalone Win64 `.exe` sizes and in-process build times (`rux build --opt`):
+Additional sample standalone Win64 `.exe` sizes and Host JIT timings (`rux run --opt`):
 
-| Sample | Win64 `.exe` Size | In-Process Build Time | Host JIT (`rux run --opt`) Compile / Exec |
-| :--- | :---: | :---: | :---: |
-| `samples/demo.rs` | `2,048 B` | `707.7 µs` | `315.5 µs` / `3.0 µs` |
-| `samples/showcase.rs` | `2,560 B` | `797.4 µs` | `414.6 µs` / `3.6 µs` |
-| `samples/self_lexer.rs` | `4,096 B` | `1.07 ms` | `709.6 µs` / `6.5 µs` |
-| `samples/view_borrow_killer.rs` | `2,048 B` | — (`inspect`) | `330.5 µs` / `5.1 µs` |
+| Sample | Win64 `.exe` Size | Host JIT (`rux run --opt`) Compile / Exec |
+| :--- | :---: | :---: |
+| `samples/demo.rs` | `2,048 B` | `315.5 µs` / `3.0 µs` |
+| `samples/showcase.rs` | `2,048 B` | `414.6 µs` / `3.6 µs` |
+| `samples/self_lexer.rs` | `4,096 B` | `709.6 µs` / `6.5 µs` |
+| `samples/rpn_calc` (multi-module Cargo crate) | `12,800 B` | `3.77 ms` / `9.7 µs` |
+| `samples/view_borrow_killer.rs` | `2,048 B` | `330.5 µs` / `5.1 µs` |
 
-### 3.3 Cross-Target Binary Sizes (`rux inspect samples/showcase.rs`)
+### 3.3 Cross-Target Binary Sizes (`rux inspect`)
 
-| Target Triple | Standalone Binary Size | Linked Code + Rodata | Notes |
+| Target Triple | `samples/showcase.rs` (Size / Code+Data) | `samples/rpn_calc` (Size / Code+Data) | Notes |
 | :--- | :---: | :---: | :--- |
-| `x86_64-windows` | `2,560 B` | `917 B` | PE32+ `.text` + `.idata` |
-| `x86_64-linux` | `1,191 B` | `877 B` | Static ELF64 |
-| `aarch64-linux` | `1,229 B` | `881 B` | Static ELF64 (verified on `Arm64VerifierVm`) |
-| `aarch64-macos` | `16,640 B` | `881 B` | 16 KiB Apple Silicon page alignment + SHA-256 ad-hoc signature |
+| `x86_64-windows` | `2,048 B` / `697 B` | `12,800 B` / `11,494 B` | PE32+ `.text` + `.idata` (`-O2` reachable-fn GC) |
+| `x86_64-linux` | `983 B` / `669 B` | `11,783 B` / `11,469 B` | Static ELF64 |
+| `aarch64-linux` | `997 B` / `649 B` | `10,154 B` / `9,806 B` | Static ELF64 (verified on `Arm64VerifierVm`) |
+| `aarch64-macos` | `16,640 B` / `649 B` | `16,640 B` / `9,806 B` | 16 KiB Apple Silicon page alignment + SHA-256 ad-hoc signature |
 
 ### 3.4 Fuzzing, Lock-Free Slab & Incremental Watermark Benchmarks
 
 | Workload | Command | Measured Result |
 | :--- | :--- | :--- |
-| 200-case 4-way differential fuzzing | `rux fuzz --cases 200` | `PASS` in `144.26 ms` (`MIR O0=72,186 → O2=62,909`, `x86_64=553,165 B`, `AArch64=433,905 B`, `250` spill torture functions) |
-| 8-thread lock-free `ConcurrentPodArena` | `rux bench --max-memory 48K` | `204,800` 16 B `PodExpr` nodes in `92.6 µs` (`0.45 ns/node`, `SLAB_BATCH_SIZE=64`) |
-| 120-module incremental DB under `48 KiB` budget | `rux bench --max-memory 48K` | Compiled 120 modules in `2.39 ms`; resident `47,160 B / 49,152 B` (`signatures=6,720 B`, `active_asts=1`, `images=120`); `.ruxast` `mmap` `448 B` |
+| 200-case 4-way differential fuzzing (`Vec<i32>`, sub-slices, `Result` `?`, `trait`) | `rux fuzz --cases 200` | `PASS` in `259.15 ms` (`MIR O0=134,565 → O2=109,763`, `x86_64=935,245 B`, `AArch64=758,354 B`, `250` spill torture functions) |
+| 8-thread lock-free `ConcurrentPodArena` | `rux bench --max-memory 48K` | `204,800` 16 B `PodExpr` nodes in `414 µs` (`2.02 ns/node`, `SLAB_BATCH_SIZE=64`) |
+| 120-module incremental DB under `48 KiB` budget | `rux bench --max-memory 48K` | Compiled 120 modules in `3.15 ms`; resident `47,160 B / 49,152 B` (`signatures=6,720 B`, `active_asts=1`, `images=120`); `.ruxast` `mmap` `448 B` |
 
 ### 3.5 Important Comparison Caveats
 
