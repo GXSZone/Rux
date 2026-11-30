@@ -891,3 +891,115 @@ fn main() {}
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_8_high_vreg_u16_and_8_param_abi_parity() {
+    use std::process::Command;
+
+    let mut src = String::from(
+        "fn dot8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 {\n\
+         \x20   return a * 2 + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + g * 17 + h * 19;\n\
+         }\n\
+         fn nonleaf8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 {\n\
+         \x20   let head: i32 = dot8(a, b, c, d, e, f, g, h);\n\
+         \x20   return head + (e - f) * 3 + (g - h) * 5;\n\
+         }\n\
+         fn wide_vregs(seed: i32) -> i32 {\n",
+    );
+    // Generate > 280 simultaneously live scalar bindings so virtual register indices exceed `u8::MAX`!
+    src.push_str("    let x0: i32 = seed + 1;\n");
+    for i in 1..290 {
+        src.push_str(&format!(
+            "    let x{}: i32 = (x{} ^ {}) + 3;\n",
+            i,
+            i - 1,
+            (i * 17) & 0xFF
+        ));
+    }
+    src.push_str("    let mut acc: i32 = 0;\n");
+    for i in (0..290).step_by(7) {
+        src.push_str(&format!("    acc = acc ^ x{};\n", i));
+    }
+    src.push_str(
+        "    return acc;\n\
+         }\n\
+         fn main() {\n\
+         \x20   let s1: i32 = nonleaf8(1, 2, 3, 4, 5, 6, 7, 8);\n\
+         \x20   let s2: i32 = nonleaf8(9, 8, 7, 6, 5, 4, 3, 2);\n\
+         \x20   let w: i32 = wide_vregs(42);\n\
+         \x20   println!(\"abi8={} {} wide={}\", s1, s2, w);\n\
+         }\n",
+    );
+
+    let tbl = PodParser::parse_module(&src).expect("parse 8-param + u16 vreg test");
+    let sema = SemaAnalyzer::analyze(&tbl);
+    assert!(sema.is_ok(), "sema failed: {:?}", sema.diagnostics);
+
+    let mir_o0 = MirLowerer::lower_module(&tbl, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_module(&tbl, OptLevel::O2);
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+
+    let jit_img_o0 =
+        StaticLinker::link_host_jit(&mir_o0, OptLevel::O0, JitExecutor::host_callbacks()).unwrap();
+    let (_, jit_out_o0, _) = JitExecutor::execute(&jit_img_o0, 0, 0).unwrap();
+    assert_eq!(jit_out_o0, out_o2);
+
+    let jit_img_o2 =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (_, jit_out_o2, _) = JitExecutor::execute(&jit_img_o2, 0, 0).unwrap();
+    assert_eq!(jit_out_o2, out_o2);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    assert_eq!(
+        Arm64VerifierVm::execute_at(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap(),
+        0
+    );
+
+    // Ensure SysV64 ELF64 linking succeeds cleanly too.
+    let _linux_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Linux, OptLevel::O2).unwrap();
+
+    #[cfg(windows)]
+    {
+        let tmp_dir = std::env::temp_dir().join("rux_stage_b_8param_u16");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let rs_file = tmp_dir.join("p8.rs");
+        let rux_exe = tmp_dir.join("p8_rux.exe");
+        let rc_exe = tmp_dir.join("p8_rustc.exe");
+        fs::write(&rs_file, &src).unwrap();
+
+        let win_img =
+            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        write_binary_to_file(&emit_binary(&win_img, 0, 0).unwrap(), &rux_exe).unwrap();
+
+        let rc = Command::new("rustc")
+            .args(["-O", "-A", "warnings"])
+            .arg(&rs_file)
+            .arg("-o")
+            .arg(&rc_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+        let z_run = Command::new(&rux_exe).output().unwrap();
+        let r_run = Command::new(&rc_exe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

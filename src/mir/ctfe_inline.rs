@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 const CTFE_STEP_BUDGET: usize = 20_000;
 const CTFE_MAX_DEPTH: usize = 64;
 const INLINE_MAX_INSTS: usize = 36;
-const MAX_SAFE_VREG: usize = 236;
+const MAX_SAFE_VREG: usize = 16_384;
 
 pub(super) fn optimize_mir_module(module: &mut MirModule) {
     if module.functions.len() <= 1 && !has_self_calls(module) {
@@ -127,8 +127,8 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
     })
 }
 
-fn max_vreg_and_label(insts: &[MirInst]) -> (u8, u16) {
-    let mut max_r = 0u8;
+fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
+    let mut max_r = 0u16;
     let mut max_l = 0u16;
     for &inst in insts {
         match inst {
@@ -157,7 +157,7 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u8, u16) {
                 ..
             } => {
                 max_r = max_r.max(dst);
-                for &a in args.iter().take(arg_count.min(4) as usize) {
+                for &a in args.iter().take(arg_count.min(8) as usize) {
                     max_r = max_r.max(a);
                 }
             }
@@ -239,7 +239,7 @@ fn try_inline_leaf_calls(
                     imm,
                 }),
                 MirInst::LoadParam { dst, param_idx } => {
-                    if (param_idx as usize) < (arg_count.min(4) as usize) {
+                    if (param_idx as usize) < (arg_count.min(8) as usize) {
                         out.push(MirInst::MoveReg {
                             dst: dst + reg_bias,
                             src: call_args[param_idx as usize],
@@ -310,7 +310,7 @@ fn fold_ctfe_calls(
     pure_fns: &HashSet<usize>,
     ctfe_hits: &mut usize,
 ) -> Vec<MirInst> {
-    let mut consts: HashMap<u8, i32> = HashMap::new();
+    let mut consts: HashMap<u16, i32> = HashMap::new();
     let mut out = Vec::with_capacity(caller.insts.len());
 
     for &inst in &caller.insts {
@@ -346,8 +346,8 @@ fn fold_ctfe_calls(
                 args,
                 arg_count,
             } => {
-                let cnt = arg_count.min(4) as usize;
-                let mut const_args = [0i32; 4];
+                let cnt = arg_count.min(8) as usize;
+                let mut const_args = [0i32; 8];
                 let mut all_const = true;
                 for i in 0..cnt {
                     if let Some(&cv) = consts.get(&args[i]) {
@@ -415,8 +415,10 @@ fn eval_pure_fn_ctfe(
         return None;
     }
     let mf = snapshot.get(fn_idx)?;
-    let mut regs = [0i32; 256];
-    let mut stack = [0i32; 512];
+    let (max_r, _) = max_vreg_and_label(&mf.insts);
+    let mut regs = vec![0i32; (max_r as usize) + 1];
+    let stack_len = mf.agg_slots.max(512);
+    let mut stack = vec![0i32; stack_len];
     let mut labels: HashMap<u16, usize> = HashMap::new();
     for (i, &inst) in mf.insts.iter().enumerate() {
         if let MirInst::Label(l) = inst {
@@ -451,7 +453,7 @@ fn eval_pure_fn_ctfe(
                 } else {
                     0
                 };
-                regs[dst as usize] = stack[(base_slot as usize + off).min(511)];
+                regs[dst as usize] = stack[(base_slot as usize + off).min(stack_len - 1)];
             }
             MirInst::StackStore {
                 base_slot,
@@ -464,7 +466,7 @@ fn eval_pure_fn_ctfe(
                 } else {
                     0
                 };
-                stack[(base_slot as usize + off).min(511)] = regs[src as usize];
+                stack[(base_slot as usize + off).min(stack_len - 1)] = regs[src as usize];
             }
             MirInst::Call {
                 dst,
@@ -472,8 +474,8 @@ fn eval_pure_fn_ctfe(
                 args: cargs,
                 arg_count,
             } => {
-                let cnt = arg_count.min(4) as usize;
-                let mut sub = [0i32; 4];
+                let cnt = arg_count.min(8) as usize;
+                let mut sub = [0i32; 8];
                 for i in 0..cnt {
                     sub[i] = regs[cargs[i] as usize];
                 }

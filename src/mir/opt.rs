@@ -2,7 +2,7 @@
 //!
 //! Performs constant folding & propagation, bitwise/arithmetic algebraic simplification,
 //! power-of-two strength reduction (`x * 2^k -> x << k`), jump threading across short-circuit
-//! boolean joins, unreachable block pruning, and full 256-register backward-liveness DCE.
+//! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
 use crate::mir::vm::MirVm;
@@ -34,40 +34,50 @@ impl MirOptStats {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RegSet256([u64; 4]);
+#[derive(Clone, PartialEq, Eq)]
+struct RegBitSet {
+    words: Vec<u64>,
+}
 
-impl RegSet256 {
-    #[inline(always)]
-    fn single(r: u8) -> Self {
-        let mut s = Self::default();
-        s.0[(r >> 6) as usize] = 1u64 << (r & 63);
-        s
+impl RegBitSet {
+    fn new(word_len: usize) -> Self {
+        Self {
+            words: vec![0u64; word_len],
+        }
     }
 
     #[inline(always)]
-    fn contains(self, r: u8) -> bool {
-        (self.0[(r >> 6) as usize] & (1u64 << (r & 63))) != 0
+    fn clear(&mut self) {
+        self.words.fill(0);
     }
 
     #[inline(always)]
-    fn bitor(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] | rhs.0[0],
-            self.0[1] | rhs.0[1],
-            self.0[2] | rhs.0[2],
-            self.0[3] | rhs.0[3],
-        ])
+    fn insert(&mut self, r: u16) {
+        let w = (r >> 6) as usize;
+        if w < self.words.len() {
+            self.words[w] |= 1u64 << (r & 63);
+        }
     }
 
     #[inline(always)]
-    fn difference(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] & !rhs.0[0],
-            self.0[1] & !rhs.0[1],
-            self.0[2] & !rhs.0[2],
-            self.0[3] & !rhs.0[3],
-        ])
+    fn remove(&mut self, r: u16) {
+        let w = (r >> 6) as usize;
+        if w < self.words.len() {
+            self.words[w] &= !(1u64 << (r & 63));
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, r: u16) -> bool {
+        let w = (r >> 6) as usize;
+        w < self.words.len() && (self.words[w] & (1u64 << (r & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn or_from(&mut self, rhs: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(rhs.words.iter()) {
+            *a |= b;
+        }
     }
 }
 
@@ -96,8 +106,8 @@ impl MirOptimizer {
         (cur, stats)
     }
 
-    fn find_max_vreg(mir: &[MirInst]) -> u8 {
-        let mut max_r = 0u8;
+    fn find_max_vreg(mir: &[MirInst]) -> u16 {
+        let mut max_r = 0u16;
         for &inst in mir {
             match inst {
                 MirInst::LoadImm { dst, .. }
@@ -122,7 +132,7 @@ impl MirOptimizer {
                     ..
                 } => {
                     max_r = max_r.max(dst);
-                    for &a in args.iter().take(arg_count.min(4) as usize) {
+                    for &a in args.iter().take(arg_count.min(8) as usize) {
                         max_r = max_r.max(a);
                     }
                 }
@@ -145,16 +155,16 @@ impl MirOptimizer {
 
     fn pass_const_copy_algebraic(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
         let mut out = Vec::with_capacity(mir.len() + 8);
-        let mut consts: HashMap<u8, i32> = HashMap::new();
-        let mut copies: HashMap<u8, u8> = HashMap::new();
+        let mut consts: HashMap<u16, i32> = HashMap::new();
+        let mut copies: HashMap<u16, u16> = HashMap::new();
         let mut next_synth_reg = Self::find_max_vreg(mir).saturating_add(1);
 
-        let invalidate = |r: u8, c: &mut HashMap<u8, i32>, cp: &mut HashMap<u8, u8>| {
+        let invalidate = |r: u16, c: &mut HashMap<u16, i32>, cp: &mut HashMap<u16, u16>| {
             c.remove(&r);
             cp.remove(&r);
             cp.retain(|_, &mut s| s != r);
         };
-        let resolve = |mut r: u8, cp: &HashMap<u8, u8>| -> u8 {
+        let resolve = |mut r: u16, cp: &HashMap<u16, u16>| -> u16 {
             let mut hops = 0;
             while let Some(&s) = cp.get(&r) {
                 if s == r || hops >= 16 {
@@ -250,7 +260,7 @@ impl MirOptimizer {
                     }
 
                     // Power-of-two multiplication strength reduction: `x * 2^k -> x << k`
-                    if op == BinaryOp::Mul && next_synth_reg < 252 {
+                    if op == BinaryOp::Mul && next_synth_reg < 65_000 {
                         if let Some(cval) = cr.filter(|&v| v > 1 && (v as u32).is_power_of_two()) {
                             let shift = (cval as u32).trailing_zeros() as i32;
                             let sreg = next_synth_reg;
@@ -406,7 +416,7 @@ impl MirOptimizer {
                     mut args,
                     arg_count,
                 } => {
-                    for a in args.iter_mut().take(arg_count.min(4) as usize) {
+                    for a in args.iter_mut().take(arg_count.min(8) as usize) {
                         *a = resolve(*a, &copies);
                     }
                     invalidate(dst, &mut consts, &mut copies);
@@ -533,7 +543,7 @@ impl MirOptimizer {
         }
 
         // 2. Identify join blocks starting with `Label(L_join); JumpIfZero { cond_reg, target_label: L_false }`.
-        let mut cond_joins: HashMap<u16, (u8, u16, usize)> = HashMap::new();
+        let mut cond_joins: HashMap<u16, (u16, u16, usize)> = HashMap::new();
         for (&lbl, &pos) in &label_pos {
             if let Some(&MirInst::JumpIfZero {
                 cond_reg,
@@ -678,75 +688,78 @@ impl MirOptimizer {
                 lbl_idx.insert(l, i);
             }
         }
-        let mut live_in = vec![RegSet256::default(); n];
-        let mut live_out = vec![RegSet256::default(); n];
-        let empty = RegSet256::default();
+        let word_len = (Self::find_max_vreg(mir) as usize / 64) + 1;
+        let mut live_in = vec![RegBitSet::new(word_len); n];
+        let mut live_out = vec![RegBitSet::new(word_len); n];
+        let mut om = RegBitSet::new(word_len);
+        let mut im = RegBitSet::new(word_len);
 
         loop {
             let mut changed = false;
             for i in (0..n).rev() {
-                let mut om = empty;
+                om.clear();
                 match mir[i] {
                     MirInst::Ret { .. } => {}
                     MirInst::Jump(l) => {
                         if let Some(&t) = lbl_idx.get(&l) {
-                            om = om.bitor(live_in[t]);
+                            om.or_from(&live_in[t]);
                         }
                     }
                     MirInst::JumpIfZero { target_label, .. } => {
                         if let Some(&t) = lbl_idx.get(&target_label) {
-                            om = om.bitor(live_in[t]);
+                            om.or_from(&live_in[t]);
                         }
                         if i + 1 < n {
-                            om = om.bitor(live_in[i + 1]);
+                            om.or_from(&live_in[i + 1]);
                         }
                     }
                     _ => {
                         if i + 1 < n {
-                            om = om.bitor(live_in[i + 1]);
+                            om.or_from(&live_in[i + 1]);
                         }
                     }
                 }
-                let (um, dm) = match mir[i] {
+
+                im.words.copy_from_slice(&om.words);
+                match mir[i] {
                     MirInst::LoadImm { dst, .. }
                     | MirInst::LoadParam { dst, .. }
-                    | MirInst::LoadByteSlice { dst, .. } => (empty, RegSet256::single(dst)),
+                    | MirInst::LoadByteSlice { dst, .. } => im.remove(dst),
                     MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
-                        (RegSet256::single(src), RegSet256::single(dst))
+                        im.remove(dst);
+                        im.insert(src);
                     }
-                    MirInst::SliceLoadByte { dst, slice, index } => (
-                        RegSet256::single(slice).bitor(RegSet256::single(index)),
-                        RegSet256::single(dst),
-                    ),
-                    MirInst::BinOp { dst, lhs, rhs, .. } => (
-                        RegSet256::single(lhs).bitor(RegSet256::single(rhs)),
-                        RegSet256::single(dst),
-                    ),
+                    MirInst::SliceLoadByte { dst, slice, index } => {
+                        im.remove(dst);
+                        im.insert(slice);
+                        im.insert(index);
+                    }
+                    MirInst::BinOp { dst, lhs, rhs, .. } => {
+                        im.remove(dst);
+                        im.insert(lhs);
+                        im.insert(rhs);
+                    }
                     MirInst::StackLoad {
                         dst,
                         index_reg,
                         has_index,
                         ..
-                    } => (
+                    } => {
+                        im.remove(dst);
                         if has_index {
-                            RegSet256::single(index_reg)
-                        } else {
-                            empty
-                        },
-                        RegSet256::single(dst),
-                    ),
+                            im.insert(index_reg);
+                        }
+                    }
                     MirInst::StackStore {
                         index_reg,
                         has_index,
                         src,
                         ..
                     } => {
-                        let u = if has_index {
-                            RegSet256::single(src).bitor(RegSet256::single(index_reg))
-                        } else {
-                            RegSet256::single(src)
-                        };
-                        (u, empty)
+                        if has_index {
+                            im.insert(index_reg);
+                        }
+                        im.insert(src);
                     }
                     MirInst::Call {
                         dst,
@@ -754,46 +767,42 @@ impl MirOptimizer {
                         arg_count,
                         ..
                     } => {
-                        let mut u = empty;
-                        for a in args.iter().take(arg_count.min(4) as usize) {
-                            u = u.bitor(RegSet256::single(*a));
+                        im.remove(dst);
+                        for a in args.iter().take(arg_count.min(8) as usize) {
+                            im.insert(*a);
                         }
-                        (u, RegSet256::single(dst))
                     }
                     MirInst::SysCall { dst, op } => {
-                        let u = match op {
-                            SysIntrinsic::FsReadByte { index_reg, .. } => {
-                                RegSet256::single(index_reg)
-                            }
-                            SysIntrinsic::OsAllocPage { size_reg } => RegSet256::single(size_reg),
-                            _ => empty,
-                        };
-                        (u, RegSet256::single(dst))
+                        im.remove(dst);
+                        match op {
+                            SysIntrinsic::FsReadByte { index_reg, .. } => im.insert(index_reg),
+                            SysIntrinsic::OsAllocPage { size_reg } => im.insert(size_reg),
+                            _ => {}
+                        }
                     }
                     MirInst::VecOp(vop) => match vop {
-                        MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => (empty, empty),
-                        MirVecOp::Push { val_reg, .. } => (RegSet256::single(val_reg), empty),
+                        MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+                        MirVecOp::Push { val_reg, .. } => im.insert(val_reg),
                         MirVecOp::Get { dst, index_reg, .. } => {
-                            (RegSet256::single(index_reg), RegSet256::single(dst))
+                            im.remove(dst);
+                            im.insert(index_reg);
                         }
                         MirVecOp::Set {
                             index_reg, val_reg, ..
-                        } => (
-                            RegSet256::single(index_reg).bitor(RegSet256::single(val_reg)),
-                            empty,
-                        ),
+                        } => {
+                            im.insert(index_reg);
+                            im.insert(val_reg);
+                        }
                     },
-                    MirInst::PrintInt { src, .. } => (RegSet256::single(src), empty),
-                    MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {
-                        (empty, empty)
-                    }
-                    MirInst::JumpIfZero { cond_reg, .. } => (RegSet256::single(cond_reg), empty),
-                    MirInst::Ret { src } => (RegSet256::single(src), empty),
-                };
-                let im = um.bitor(om.difference(dm));
+                    MirInst::PrintInt { src, .. } => im.insert(src),
+                    MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
+                    MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
+                    MirInst::Ret { src } => im.insert(src),
+                }
+
                 if om != live_out[i] || im != live_in[i] {
-                    live_out[i] = om;
-                    live_in[i] = im;
+                    live_out[i].words.copy_from_slice(&om.words);
+                    live_in[i].words.copy_from_slice(&im.words);
                     changed = true;
                 }
             }

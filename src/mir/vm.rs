@@ -97,7 +97,7 @@ impl MirVm {
         }
     }
 
-    fn eval_sys_intrinsic(mf: &MirFunction, op: SysIntrinsic, regs: &[i32; 256]) -> i32 {
+    fn eval_sys_intrinsic(mf: &MirFunction, op: SysIntrinsic, regs: &[i32]) -> i32 {
         match op {
             SysIntrinsic::FsWrite {
                 path_str,
@@ -162,8 +162,52 @@ impl MirVm {
             return 0;
         }
         let mf = &module.functions[fn_idx];
-        let mut regs = [0i32; 256];
-        let mut stack = [0i32; 512];
+        let max_vreg = mf
+            .insts
+            .iter()
+            .fold(0usize, |m, &inst| match inst {
+                MirInst::LoadImm { dst, .. }
+                | MirInst::LoadParam { dst, .. }
+                | MirInst::LoadByteSlice { dst, .. }
+                | MirInst::SysCall { dst, .. } => m.max(dst as usize),
+                MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
+                    m.max(dst as usize).max(src as usize)
+                }
+                MirInst::SliceLoadByte { dst, slice, index } => {
+                    m.max(dst as usize).max(slice as usize).max(index as usize)
+                }
+                MirInst::BinOp { dst, lhs, rhs, .. } => {
+                    m.max(dst as usize).max(lhs as usize).max(rhs as usize)
+                }
+                MirInst::StackLoad { dst, index_reg, .. } => {
+                    m.max(dst as usize).max(index_reg as usize)
+                }
+                MirInst::StackStore { index_reg, src, .. } => {
+                    m.max(index_reg as usize).max(src as usize)
+                }
+                MirInst::Call { dst, args, arg_count, .. } => {
+                    let mut x = m.max(dst as usize);
+                    for &a in args.iter().take(arg_count.min(8) as usize) {
+                        x = x.max(a as usize);
+                    }
+                    x
+                }
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Push { val_reg, .. } => m.max(val_reg as usize),
+                    MirVecOp::Get { dst, index_reg, .. } => m.max(dst as usize).max(index_reg as usize),
+                    MirVecOp::Set { index_reg, val_reg, .. } => {
+                        m.max(index_reg as usize).max(val_reg as usize)
+                    }
+                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => m,
+                },
+                MirInst::PrintInt { src, .. }
+                | MirInst::Ret { src }
+                | MirInst::JumpIfZero { cond_reg: src, .. } => m.max(src as usize),
+                MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => m,
+            });
+        let stack_cap = mf.agg_slots.max(512) + 8;
+        let mut regs = vec![0i32; max_vreg + 1];
+        let mut stack = vec![0i32; stack_cap];
         let mut labels: HashMap<u16, usize> = HashMap::new();
         for (i, &inst) in mf.insts.iter().enumerate() {
             if let MirInst::Label(l) = inst {
@@ -216,7 +260,7 @@ impl MirVm {
                     } else {
                         0
                     };
-                    regs[dst as usize] = stack[(base_slot as usize + off).min(511)];
+                    regs[dst as usize] = stack[(base_slot as usize + off).min(stack_cap - 1)];
                 }
                 MirInst::StackStore {
                     base_slot,
@@ -229,7 +273,7 @@ impl MirVm {
                     } else {
                         0
                     };
-                    stack[(base_slot as usize + off).min(511)] = regs[src as usize];
+                    stack[(base_slot as usize + off).min(stack_cap - 1)] = regs[src as usize];
                 }
                 MirInst::Call {
                     dst,
@@ -237,8 +281,8 @@ impl MirVm {
                     args: cargs,
                     arg_count,
                 } => {
-                    let cnt = arg_count.min(4) as usize;
-                    let mut sub = [0i32; 4];
+                    let cnt = arg_count.min(8) as usize;
+                    let mut sub = [0i32; 8];
                     for i in 0..cnt {
                         sub[i] = regs[cargs[i] as usize];
                     }
@@ -267,14 +311,14 @@ impl MirVm {
                 }
                 MirInst::VecOp(vop) => match vop {
                     MirVecOp::Init { base_slot } => {
-                        let b = (base_slot as usize).min(508);
+                        let b = base_slot as usize;
                         stack[b] = 0;
                         stack[b + 1] = 0;
                         stack[b + 2] = 0;
                         stack[b + 3] = 0;
                     }
                     MirVecOp::Push { base_slot, val_reg } => {
-                        let b = (base_slot as usize).min(508);
+                        let b = base_slot as usize;
                         let cur_len = stack[b + 2].max(0) as usize;
                         let mut vid = stack[b];
                         if vid <= 0 {
@@ -303,8 +347,8 @@ impl MirVm {
                         base_slot,
                         dst_opt_slot,
                     } => {
-                        let b = (base_slot as usize).min(508);
-                        let opt = (dst_opt_slot as usize).min(510);
+                        let b = base_slot as usize;
+                        let opt = dst_opt_slot as usize;
                         let cur_len = stack[b + 2].max(0) as usize;
                         let vid = stack[b];
                         if cur_len == 0 || vid <= 0 {
@@ -332,7 +376,7 @@ impl MirVm {
                         base_slot,
                         index_reg,
                     } => {
-                        let b = (base_slot as usize).min(508);
+                        let b = base_slot as usize;
                         let cur_len = stack[b + 2].max(0) as usize;
                         let idx = regs[index_reg as usize];
                         let vid = stack[b];
@@ -351,7 +395,7 @@ impl MirVm {
                         index_reg,
                         val_reg,
                     } => {
-                        let b = (base_slot as usize).min(508);
+                        let b = base_slot as usize;
                         let cur_len = stack[b + 2].max(0) as usize;
                         let idx = regs[index_reg as usize];
                         let vid = stack[b];

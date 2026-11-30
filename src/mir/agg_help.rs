@@ -23,13 +23,13 @@ pub(super) fn resolve_struct_field_slot(
     all_modules: &[(String, AstTable)],
     sty: TypeId,
     field: SymbolId,
-) -> u8 {
+) -> u16 {
     if let TypeKind::Struct(i) = sty.classify() {
         if let Some(slot) = table
             .structs
             .get(i)
             .and_then(|d| d.fields.iter().find(|f| f.name == field))
-            .map(|f| f.slot_index as u8)
+            .map(|f| f.slot_index as u16)
         {
             return slot;
         }
@@ -41,7 +41,7 @@ pub(super) fn resolve_struct_field_slot(
                     .iter()
                     .find(|f| mtable.symbols.resolve(f.name) == fname)
                 {
-                    return fd.slot_index as u8;
+                    return fd.slot_index as u16;
                 }
             }
         }
@@ -127,7 +127,7 @@ pub(super) fn map_callee_agg_type(
     local_table: &AstTable,
     ctable: &AstTable,
     cty: TypeId,
-) -> Option<(TypeId, u8)> {
+) -> Option<(TypeId, u16)> {
     if cty == TypeId::VEC_I32 {
         return Some((TypeId::VEC_I32, 4));
     }
@@ -140,7 +140,7 @@ pub(super) fn map_callee_agg_type(
                 .iter()
                 .position(|s| local_table.symbols.resolve(s.name) == cname)
                 .unwrap_or(csidx);
-            Some((TypeId::struct_type(local_idx as u32), cdef.total_slots as u8))
+            Some((TypeId::struct_type(local_idx as u32), cdef.total_slots as u16))
         }
         TypeKind::Enum(ceidx) => {
             let cdef = ctable.enums.get(ceidx)?;
@@ -153,7 +153,7 @@ pub(super) fn map_callee_agg_type(
                 .iter()
                 .position(|e| local_table.symbols.resolve(e.name) == cname)
                 .unwrap_or(ceidx);
-            Some((TypeId::enum_type(local_idx as u32), cdef.total_slots as u8))
+            Some((TypeId::enum_type(local_idx as u32), cdef.total_slots as u16))
         }
         _ => None,
     }
@@ -161,7 +161,7 @@ pub(super) fn map_callee_agg_type(
 
 pub(super) fn call_exprs_pass_agg(
     table: &AstTable,
-    agg_vars: &HashMap<SymbolId, (u8, TypeId)>,
+    agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
     exprs: &[ExprId],
 ) -> bool {
     exprs.iter().any(|&eid| {

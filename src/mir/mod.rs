@@ -29,9 +29,9 @@ pub enum SysIntrinsic {
     /// `fs_size(path) -> i32` (returns file length in bytes, or `-1` on failure)
     FsSize { path_str: u16 },
     /// `fs_read_byte(path, index) -> i32` (returns byte `0..=255` at offset, or `-1` on EOF/error)
-    FsReadByte { path_str: u16, index_reg: u8 },
+    FsReadByte { path_str: u16, index_reg: u16 },
     /// `os_alloc_page(bytes) -> i32` (allocates, probes, and releases anonymous OS pages; returns aligned size or `-1`)
-    OsAllocPage { size_reg: u8 },
+    OsAllocPage { size_reg: u16 },
 }
 
 /// Zero-CRT OS page-backed `Vec<i32>` operations over a 4-slot (16-byte) stack descriptor:
@@ -39,86 +39,86 @@ pub enum SysIntrinsic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirVecOp {
     /// Zero-initializes the 16-byte stack descriptor (`ptr = 0, len = 0, cap = 0`).
-    Init { base_slot: u8 },
+    Init { base_slot: u16 },
     /// Appends `val_reg` to `Vec<i32>`, calling `__rux_rt_vec_grow` when `len == cap`.
-    Push { base_slot: u8, val_reg: u8 },
+    Push { base_slot: u16, val_reg: u16 },
     /// Pops into an `Option<i32>` 2-slot stack aggregate (`[0, 0]` if empty, `[1, val]` otherwise).
-    PopOption { base_slot: u8, dst_opt_slot: u8 },
+    PopOption { base_slot: u16, dst_opt_slot: u16 },
     /// Bounds-checked element read: `dst = (index < len) ? ptr[index] : 0`.
     Get {
-        dst: u8,
-        base_slot: u8,
-        index_reg: u8,
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
     },
     /// Bounds-checked element write: `if index < len { ptr[index] = val_reg }`.
     Set {
-        base_slot: u8,
-        index_reg: u8,
-        val_reg: u8,
+        base_slot: u16,
+        index_reg: u16,
+        val_reg: u16,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirInst {
     LoadImm {
-        dst: u8,
+        dst: u16,
         imm: i32,
     },
     LoadParam {
-        dst: u8,
+        dst: u16,
         param_idx: u8,
     },
     /// Loads a packed 32-bit `(rodata_offset_u16 << 16) | len_u16` byte-slice handle.
     LoadByteSlice {
-        dst: u8,
+        dst: u16,
         str_idx: u16,
     },
     /// Extracts `dst = src & 0xFFFF` from a packed 32-bit byte-slice handle.
     SliceLen {
-        dst: u8,
-        src: u8,
+        dst: u16,
+        src: u16,
     },
     /// Bounds-checked unsigned byte load from read-only image pool: `rodata[(slice >> 16) + index]`.
     SliceLoadByte {
-        dst: u8,
-        slice: u8,
-        index: u8,
+        dst: u16,
+        slice: u16,
+        index: u16,
     },
     MoveReg {
-        dst: u8,
-        src: u8,
+        dst: u16,
+        src: u16,
     },
     BinOp {
         op: BinaryOp,
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
     },
     StackLoad {
-        dst: u8,
-        base_slot: u8,
-        index_reg: u8,
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
         has_index: bool,
     },
     StackStore {
-        base_slot: u8,
-        index_reg: u8,
+        base_slot: u16,
+        index_reg: u16,
         has_index: bool,
-        src: u8,
+        src: u16,
     },
     Call {
-        dst: u8,
+        dst: u16,
         callee_idx: u16,
-        args: [u8; 4],
+        args: [u16; 8],
         arg_count: u8,
     },
     SysCall {
-        dst: u8,
+        dst: u16,
         op: SysIntrinsic,
     },
     VecOp(MirVecOp),
     PrintInt {
-        src: u8,
+        src: u16,
         newline: bool,
     },
     PrintStr {
@@ -128,11 +128,11 @@ pub enum MirInst {
     Label(u16),
     Jump(u16),
     JumpIfZero {
-        cond_reg: u8,
+        cond_reg: u16,
         target_label: u16,
     },
     Ret {
-        src: u8,
+        src: u16,
     },
 }
 
@@ -157,15 +157,15 @@ pub struct MirModule {
 
 #[derive(Debug, Clone, Copy)]
 enum PtrOrigin {
-    VReg(u8),
-    AggSlot(u8),
+    VReg(u16),
+    AggSlot(u16),
 }
 
 #[derive(Debug, Clone, Copy)]
 struct InlineRetTarget {
-    ret_reg: u8,
+    ret_reg: u16,
     exit_label: u16,
-    dest_agg: Option<(u8, TypeId)>,
+    dest_agg: Option<(u16, TypeId)>,
 }
 
 /// Cohesive per-function MIR builder (eliminating split procedural lowering state).
@@ -175,17 +175,17 @@ struct FnLowerer<'a> {
     module_prefix: Option<&'a str>,
     is_main_fn: bool,
     import_aliases: HashMap<String, String>,
-    var_regs: HashMap<SymbolId, u8>,
-    agg_vars: HashMap<SymbolId, (u8, TypeId)>,
+    var_regs: HashMap<SymbolId, u16>,
+    agg_vars: HashMap<SymbolId, (u16, TypeId)>,
     ref_agg_vars: HashSet<SymbolId>,
     ptr_origins: HashMap<SymbolId, PtrOrigin>,
     strings: Vec<String>,
     callees: Vec<String>,
     loop_stack: Vec<(u16, u16)>,
     inline_ret_stack: Vec<InlineRetTarget>,
-    next_reg: u8,
-    reg_floor: u8,
-    next_agg: u8,
+    next_reg: u16,
+    reg_floor: u16,
+    next_agg: u16,
     peak_agg: usize,
     next_lbl: u16,
     insts: Vec<MirInst>,
@@ -246,7 +246,7 @@ impl<'a> FnLowerer<'a> {
                     let slots = table
                         .structs
                         .get(sidx)
-                        .map(|s| s.total_slots as u8)
+                        .map(|s| s.total_slots as u16)
                         .unwrap_or(1);
                     let base = low.alloc_agg(slots);
                     low.agg_vars
@@ -265,7 +265,7 @@ impl<'a> FnLowerer<'a> {
                     let slots = table
                         .structs
                         .get(sidx)
-                        .map(|s| s.total_slots as u8)
+                        .map(|s| s.total_slots as u16)
                         .unwrap_or(1);
                     let base = low.alloc_agg(slots);
                     low.agg_vars.insert(psym, (base, pty));
@@ -278,7 +278,7 @@ impl<'a> FnLowerer<'a> {
                         .map(|e| e.max_payload_slots > 0)
                         .unwrap_or(false) =>
                 {
-                    let slots = table.enums[eidx].total_slots as u8;
+                    let slots = table.enums[eidx].total_slots as u16;
                     let base = low.alloc_agg(slots);
                     low.agg_vars.insert(psym, (base, pty));
                     continue;
@@ -329,21 +329,21 @@ impl<'a> FnLowerer<'a> {
     }
 
     #[inline(always)]
-    fn alloc_reg(&mut self) -> u8 {
+    fn alloc_reg(&mut self) -> u16 {
         let r = self.next_reg;
         self.next_reg = self.next_reg.saturating_add(1);
         r
     }
 
     #[inline(always)]
-    fn alloc_agg(&mut self, slots: u8) -> u8 {
+    fn alloc_agg(&mut self, slots: u16) -> u16 {
         let b = self.next_agg;
         self.next_agg = self.next_agg.saturating_add(slots.max(1));
         self.peak_agg = self.peak_agg.max(self.next_agg as usize);
         b
     }
 
-    fn recycle_dead_temp_regs(&mut self, keep_last: u8) {
+    fn recycle_dead_temp_regs(&mut self, keep_last: u16) {
         if self.next_reg < 140 {
             return;
         }
@@ -365,7 +365,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     #[inline(always)]
-    fn get_or_alloc_var(&mut self, sym: SymbolId) -> u8 {
+    fn get_or_alloc_var(&mut self, sym: SymbolId) -> u16 {
         if let Some(&r) = self.var_regs.get(&sym) {
             r
         } else {
@@ -436,7 +436,7 @@ impl<'a> FnLowerer<'a> {
             .find(|(_, d)| d.name == name)
     }
 
-    fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u8 {
+    fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u16 {
         resolve_struct_field_slot(self.table, self.all_modules, sty, field)
     }
 
@@ -453,11 +453,11 @@ impl<'a> FnLowerer<'a> {
         )
     }
 
-    fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u8)> {
+    fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u16)> {
         map_callee_agg_type(self.table, ctable, cty)
     }
 
-    fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u8)> {
+    fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u16)> {
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Var(sym) => {
@@ -466,14 +466,14 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::StructInit { struct_name, .. } => {
                 let (sidx, sdef) = self.find_struct_by_name(struct_name)?;
-                Some((TypeId::struct_type(sidx as u32), sdef.total_slots as u8))
+                Some((TypeId::struct_type(sidx as u32), sdef.total_slots as u16))
             }
             ExprView::EnumInit { enum_name, .. } => {
                 if let Some((eidx, edef)) = self.find_enum_by_name(enum_name) {
                     if edef.max_payload_slots == 0 {
                         return None;
                     }
-                    return Some((TypeId::enum_type(eidx as u32), edef.total_slots as u8));
+                    return Some((TypeId::enum_type(eidx as u32), edef.total_slots as u16));
                 }
                 let ename = self.table.symbols.resolve(enum_name);
                 if matches!(ename, "Option" | "Result") {
@@ -514,7 +514,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn resolve_vec_slot(&mut self, expr_id: ExprId) -> u8 {
+    fn resolve_vec_slot(&mut self, expr_id: ExprId) -> u16 {
         match self.table.pod.expr_node(expr_id).map(|(v, _)| v) {
             Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
                 self.agg_vars.get(&sym).map(|&(s, _)| s).unwrap_or(0)
@@ -533,7 +533,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn try_lower_sys_intrinsic(&mut self, callee_name: &str, args: &[ExprId]) -> Option<u8> {
+    fn try_lower_sys_intrinsic(&mut self, callee_name: &str, args: &[ExprId]) -> Option<u16> {
         let op = match callee_name {
             "fs_write" if args.len() >= 2 => {
                 let path_str = self.extract_str_arg(args[0])?;
@@ -606,7 +606,7 @@ impl<'a> FnLowerer<'a> {
             .unwrap_or(0)
     }
 
-    fn lower_match(&mut self, scrutinee: ExprId, arm_start: u32, arm_count: u16) -> u8 {
+    fn lower_match(&mut self, scrutinee: ExprId, arm_start: u32, arm_count: u16) -> u16 {
         let arms = self.table.pod.match_arms(arm_start, arm_count).to_vec();
         let result_reg = self.alloc_reg();
         self.insts.push(MirInst::LoadImm {
@@ -693,7 +693,7 @@ impl<'a> FnLowerer<'a> {
             });
 
             // Bind variant payload variables inside the arm scope (restoring shadowed locals afterward).
-            let mut shadowed: Vec<(SymbolId, Option<u8>)> = Vec::new();
+            let mut shadowed: Vec<(SymbolId, Option<u16>)> = Vec::new();
             if let Some(bslot) = payload_base {
                 for bi in 0..(arm.binding_count as usize).min(2) {
                     let bsym = arm.bindings[bi];
@@ -702,7 +702,7 @@ impl<'a> FnLowerer<'a> {
                         let pr = self.alloc_reg();
                         self.insts.push(MirInst::StackLoad {
                             dst: pr,
-                            base_slot: bslot + 1 + (bi as u8),
+                            base_slot: bslot + 1 + (bi as u16),
                             index_reg: 0,
                             has_index: false,
                         });
@@ -734,7 +734,7 @@ impl<'a> FnLowerer<'a> {
         result_reg
     }
 
-    fn agg_type_slots(&self, ty: TypeId) -> u8 {
+    fn agg_type_slots(&self, ty: TypeId) -> u16 {
         if ty == TypeId::VEC_I32 {
             return 4;
         }
@@ -743,24 +743,24 @@ impl<'a> FnLowerer<'a> {
                 .table
                 .structs
                 .get(sidx)
-                .map(|s| s.total_slots as u8)
+                .map(|s| s.total_slots as u16)
                 .unwrap_or(2),
             TypeKind::Enum(eidx) => self
                 .table
                 .enums
                 .get(eidx)
-                .map(|e| e.total_slots as u8)
+                .map(|e| e.total_slots as u16)
                 .unwrap_or(2),
-            TypeKind::ArrayI32(n) => n.max(1) as u8,
+            TypeKind::ArrayI32(n) => n.max(1) as u16,
             _ => 2,
         }
     }
 
-    fn copy_agg_slots(&mut self, src_base: u8, dst_base: u8, count: u8) -> u8 {
+    fn copy_agg_slots(&mut self, src_base: u16, dst_base: u16, count: u16) -> u16 {
         if src_base == dst_base {
             return 0;
         }
-        let mut tmp = 0u8;
+        let mut tmp = 0u16;
         for off in 0..count {
             let r = self.alloc_reg();
             self.insts.push(MirInst::StackLoad {
@@ -780,7 +780,7 @@ impl<'a> FnLowerer<'a> {
         tmp
     }
 
-    fn lower_agg_into_slots(&mut self, expr_id: ExprId, dest_base: u8, dest_ty: TypeId) -> u8 {
+    fn lower_agg_into_slots(&mut self, expr_id: ExprId, dest_base: u16, dest_ty: TypeId) -> u16 {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
         };
@@ -792,13 +792,13 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let sdef_opt = self.find_struct_by_name(struct_name).map(|(_, d)| d);
                 let items = self.table.pod.expr_list(list_start, list_len).to_vec();
-                let mut last_r = 0u8;
+                let mut last_r = 0u16;
                 for (fi, eid) in items.into_iter().enumerate() {
                     let vr = self.lower_expr(eid);
                     let off = sdef_opt
                         .and_then(|sdef| sdef.fields.get(fi))
-                        .map(|f| f.slot_index as u8)
-                        .unwrap_or(fi as u8);
+                        .map(|f| f.slot_index as u16)
+                        .unwrap_or(fi as u16);
                     self.insts.push(MirInst::StackStore {
                         base_slot: dest_base + off,
                         index_reg: 0,
@@ -845,7 +845,7 @@ impl<'a> FnLowerer<'a> {
                     for (pi, eid) in items.into_iter().enumerate() {
                         let pr = self.lower_expr(eid);
                         self.insts.push(MirInst::StackStore {
-                            base_slot: dest_base + 1 + (pi as u8),
+                            base_slot: dest_base + 1 + (pi as u16),
                             index_reg: 0,
                             has_index: false,
                             src: pr,
@@ -935,11 +935,11 @@ impl<'a> FnLowerer<'a> {
         callee_prefix: Option<&'a str>,
         func: &'a FunctionDef,
         call_exprs: &[ExprId],
-        dest_agg: Option<(u8, TypeId)>,
-    ) -> u8 {
+        dest_agg: Option<(u16, TypeId)>,
+    ) -> u16 {
         enum BoundParam {
-            Agg(u8, TypeId, bool),
-            Scalar(u8, Option<PtrOrigin>),
+            Agg(u16, TypeId, bool),
+            Scalar(u16, Option<PtrOrigin>),
         }
 
         let mut bound_params = Vec::with_capacity(func.params.len());
@@ -1075,7 +1075,7 @@ impl<'a> FnLowerer<'a> {
         ret_reg
     }
 
-    fn lower_try_expr(&mut self, inner: ExprId) -> u8 {
+    fn lower_try_expr(&mut self, inner: ExprId) -> u16 {
         let slot = match self.table.pod.expr_node(inner).map(|(v, _)| v) {
             Some(ExprView::Var(sym)) if self.agg_vars.contains_key(&sym) => self.agg_vars[&sym].0,
             _ => {
@@ -1152,7 +1152,7 @@ impl<'a> FnLowerer<'a> {
         ok_r
     }
 
-    fn lower_subslice_expr(&mut self, base: ExprId, start: ExprId, end: ExprId) -> u8 {
+    fn lower_subslice_expr(&mut self, base: ExprId, start: ExprId, end: ExprId) -> u16 {
         let br = self.lower_expr(base);
         let sr = self.lower_expr(start);
         let er = self.lower_expr(end);
@@ -1249,8 +1249,8 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
-    fn lower_stmts(&mut self, start: usize, len: usize) -> u8 {
-        let mut last = 0u8;
+    fn lower_stmts(&mut self, start: usize, len: usize) -> u16 {
+        let mut last = 0u16;
         for idx in start..(start + len) {
             let Some((stmt, _)) = self.table.pod.stmt_node(StmtId(idx as u32)) else {
                 break;
@@ -1275,14 +1275,14 @@ impl<'a> FnLowerer<'a> {
                                 _ => list_len as usize,
                             };
                             let count = declared_len.max(list_len as usize);
-                            let base = self.alloc_agg(count as u8);
+                            let base = self.alloc_agg(count as u16);
                             self.agg_vars
                                 .insert(name, (base, TypeId::array_i32(count as u32)));
                             let items = self.table.pod.expr_list(list_start, list_len).to_vec();
                             for (i, eid) in items.into_iter().enumerate() {
                                 let vr = self.lower_expr(eid);
                                 self.insts.push(MirInst::StackStore {
-                                    base_slot: base + i as u8,
+                                    base_slot: base + i as u16,
                                     index_reg: 0,
                                     has_index: false,
                                     src: vr,
@@ -1309,7 +1309,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         _ => {
                             let explicit_vec = if ty == TypeId::VEC_I32 {
-                                Some((TypeId::VEC_I32, 4u8))
+                                Some((TypeId::VEC_I32, 4u16))
                             } else {
                                 None
                             };
@@ -1551,7 +1551,7 @@ impl<'a> FnLowerer<'a> {
         last
     }
 
-    fn lower_expr(&mut self, expr_id: ExprId) -> u8 {
+    fn lower_expr(&mut self, expr_id: ExprId) -> u16 {
         let Some((expr, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
         };
@@ -1773,8 +1773,8 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
-                let cnt = exprs.len().min(4);
-                let mut args = [0u8; 4];
+                let cnt = exprs.len().min(8);
+                let mut args = [0u16; 8];
                 for i in 0..cnt {
                     args[i] = self.lower_expr(exprs[i]);
                 }

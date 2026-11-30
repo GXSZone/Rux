@@ -9,12 +9,12 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegLocation {
     Phys(u8),
-    Spill(u8),
+    Spill(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveInterval {
-    pub vreg: u8,
+    pub vreg: u16,
     pub start: usize,
     pub end: usize,
 }
@@ -22,7 +22,7 @@ pub struct LiveInterval {
 #[derive(Debug, Clone, Default)]
 pub struct RegAllocPlan {
     pub has_calls: bool,
-    pub locations: HashMap<u8, RegLocation>,
+    pub locations: HashMap<u16, RegLocation>,
     pub used_pool_indices: Vec<u8>,
     pub spill_slots: usize,
     pub phys_assigned_count: usize,
@@ -31,7 +31,7 @@ pub struct RegAllocPlan {
 
 impl RegAllocPlan {
     #[inline]
-    pub fn loc_of(&self, vreg: u8) -> RegLocation {
+    pub fn loc_of(&self, vreg: u16) -> RegLocation {
         self.locations
             .get(&vreg)
             .copied()
@@ -70,7 +70,7 @@ impl LinearScanRegAlloc {
         let mut active: Vec<(LiveInterval, u8)> = Vec::new();
         let mut locations = HashMap::new();
         let mut used_mask = 0u32;
-        let mut next_spill = 0u8;
+        let mut next_spill = 0u16;
         let mut phys_assigned_count = 0usize;
         let mut spilled_count = 0usize;
 
@@ -133,7 +133,7 @@ impl LinearScanRegAlloc {
     }
 
     fn live_intervals(mir: &[MirInst]) -> Vec<LiveInterval> {
-        let mut bounds: HashMap<u8, (usize, usize)> = HashMap::new();
+        let mut bounds: HashMap<u16, (usize, usize)> = HashMap::new();
         let mut lbl_pos = HashMap::new();
         let mut loops = Vec::new();
 
@@ -143,7 +143,7 @@ impl LinearScanRegAlloc {
             }
         }
 
-        let mut touch = |r: u8, p: usize| {
+        let mut touch = |r: u16, p: usize| {
             bounds
                 .entry(r)
                 .and_modify(|(s, e)| {
@@ -204,7 +204,7 @@ impl LinearScanRegAlloc {
                     arg_count,
                     ..
                 } => {
-                    for a in args.iter().take(arg_count.min(4) as usize) {
+                    for a in args.iter().take(arg_count.min(8) as usize) {
                         touch(*a, i);
                     }
                     touch(dst, i);

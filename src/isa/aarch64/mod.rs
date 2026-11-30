@@ -356,7 +356,7 @@ struct BranchPatch {
     kind: BranchKind,
 }
 
-fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl FnMut(u8)) {
+fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: impl FnMut(u16)) {
     match inst {
         MirInst::LoadImm { dst, .. }
         | MirInst::LoadParam { dst, .. }
@@ -403,7 +403,7 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl
             arg_count,
             ..
         } => {
-            for &a in args.iter().take(arg_count.min(4) as usize) {
+            for &a in args.iter().take(arg_count.min(8) as usize) {
                 on_read(a);
             }
             on_def(dst);
@@ -436,6 +436,19 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl
     }
 }
 
+fn max_vreg_in(mir: &[MirInst]) -> usize {
+    let mut max_r = 0usize;
+    let mut max_w = 0usize;
+    for &inst in mir {
+        visit_inst_vregs(
+            inst,
+            |r| max_r = max_r.max(r as usize),
+            |d| max_w = max_w.max(d as usize),
+        );
+    }
+    max_r.max(max_w)
+}
+
 fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
     let has_calls = mir.iter().any(|i| {
         matches!(
@@ -448,8 +461,9 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
         )
     });
 
-    let mut seen_use = [false; 256];
-    let mut seen_def = [false; 256];
+    let max_vreg = max_vreg_in(mir);
+    let mut seen_use = vec![false; max_vreg + 1];
+    let mut seen_def = vec![false; max_vreg + 1];
     for &inst in mir {
         visit_inst_vregs(
             inst,
@@ -460,9 +474,9 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
 
     let mut locations = HashMap::new();
     let mut count = 0usize;
-    for vreg in 0..256 {
+    for vreg in 0..=max_vreg {
         if seen_use[vreg] || seen_def[vreg] {
-            locations.insert(vreg as u8, RegLocation::Spill(count as u8));
+            locations.insert(vreg as u16, RegLocation::Spill(count as u16));
             count += 1;
         }
     }
@@ -477,9 +491,10 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
     }
 }
 
-fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u8> {
-    let mut defined = [false; 256];
-    let mut read = [false; 256];
+fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u16> {
+    let max_vreg = max_vreg_in(mir);
+    let mut defined = vec![false; max_vreg + 1];
+    let mut read = vec![false; max_vreg + 1];
     for &inst in mir {
         visit_inst_vregs(
             inst,
@@ -487,9 +502,9 @@ fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u8> {
             |d| defined[d as usize] = true,
         );
     }
-    (0..256usize)
+    (0..=max_vreg)
         .filter(|&r| read[r] && !defined[r])
-        .map(|r| r as u8)
+        .map(|r| r as u16)
         .collect()
 }
 
@@ -592,7 +607,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
         }
     };
 
-    let read_vreg = |code: &mut Vec<u8>, vreg: u8, scratch: u8| -> u8 {
+    let read_vreg = |code: &mut Vec<u8>, vreg: u16, scratch: u8| -> u8 {
         match plan.loc_of(vreg) {
             RegLocation::Phys(idx) => phys_of(idx),
             RegLocation::Spill(s) => {
@@ -602,7 +617,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
         }
     };
 
-    let read_vreg_into = |code: &mut Vec<u8>, vreg: u8, dst_phys: u8| {
+    let read_vreg_into = |code: &mut Vec<u8>, vreg: u16, dst_phys: u8| {
         match plan.loc_of(vreg) {
             RegLocation::Phys(idx) => {
                 let pr = phys_of(idx);
@@ -616,7 +631,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
         }
     };
 
-    let write_vreg_from = |code: &mut Vec<u8>, dst_vreg: u8, src_phys: u8| {
+    let write_vreg_from = |code: &mut Vec<u8>, dst_vreg: u16, src_phys: u8| {
         match plan.loc_of(dst_vreg) {
             RegLocation::Phys(idx) => {
                 let pr = phys_of(idx);
@@ -656,7 +671,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
         push_inst(code, enc_ret());
     };
 
-    let mut use_counts = [0u16; 256];
+    let mut use_counts = vec![0u16; max_vreg_in(&mf.insts) + 1];
     for &inst in &mf.insts {
         visit_inst_vregs(
             inst,
@@ -923,7 +938,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 args,
                 arg_count,
             } => {
-                let cnt = (arg_count as usize).min(4);
+                let cnt = (arg_count as usize).min(8);
                 for i in 0..cnt {
                     read_vreg_into(&mut code, args[i], i as u8);
                 }
@@ -1015,7 +1030,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
             }
 
             MirInst::VecOp(vop) => {
-                let emit_agg_addr_x = |code: &mut Vec<u8>, rd: u8, slot: u8| {
+                let emit_agg_addr_x = |code: &mut Vec<u8>, rd: u8, slot: u16| {
                     let mut rem = (agg_word_base + (slot as usize)) * 4;
                     if rem < 4096 {
                         push_inst(code, enc_add_x_from_sp_imm12(rd, rem as u16));

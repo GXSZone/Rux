@@ -48,7 +48,7 @@ const LEAF_POOL: [PhysReg; 7] = [R10D, R11D, EBX, R12D, R13D, R14D, R15D];
 const CALL_POOL: [PhysReg; 5] = [EBX, R12D, R13D, R14D, R15D];
 
 const WIN64_ARG_REGS: [PhysReg; 4] = [ECX, EDX, R8D, R9D];
-const SYSV64_ARG_REGS: [PhysReg; 4] = [EDI, ESI, EDX, ECX];
+const SYSV64_ARG_REGS: [PhysReg; 6] = [EDI, ESI, EDX, ECX, R8D, R9D];
 
 #[derive(Debug, Clone, Copy)]
 struct BranchFixup {
@@ -58,7 +58,7 @@ struct BranchFixup {
 }
 
 #[inline]
-fn arg_regs(abi: AbiKind) -> &'static [PhysReg; 4] {
+fn arg_regs(abi: AbiKind) -> &'static [PhysReg] {
     match abi {
         AbiKind::Win64 => &WIN64_ARG_REGS,
         AbiKind::SysV64 | AbiKind::Aapcs64 => &SYSV64_ARG_REGS,
@@ -66,7 +66,7 @@ fn arg_regs(abi: AbiKind) -> &'static [PhysReg; 4] {
 }
 
 /// Visits all virtual register reads and definitions of a single MIR instruction.
-fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl FnMut(u8)) {
+fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: impl FnMut(u16)) {
     match inst {
         MirInst::LoadImm { dst, .. }
         | MirInst::LoadParam { dst, .. }
@@ -113,7 +113,7 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl
             arg_count,
             ..
         } => {
-            for &a in args.iter().take(arg_count.min(4) as usize) {
+            for &a in args.iter().take(arg_count.min(8) as usize) {
                 on_read(a);
             }
             on_def(dst);
@@ -146,6 +146,19 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl
     }
 }
 
+fn max_vreg_in(mir: &[MirInst]) -> usize {
+    let mut max_r = 0usize;
+    let mut max_w = 0usize;
+    for &inst in mir {
+        visit_inst_vregs(
+            inst,
+            |r| max_r = max_r.max(r as usize),
+            |d| max_w = max_w.max(d as usize),
+        );
+    }
+    max_r.max(max_w)
+}
+
 /// Builds a direct stack-spill allocation plan for `-O0` compilation.
 fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
     let has_calls = mir.iter().any(|inst| {
@@ -159,8 +172,9 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
         )
     });
 
-    let mut seen_use = [false; 256];
-    let mut seen_def = [false; 256];
+    let max_vreg = max_vreg_in(mir);
+    let mut seen_use = vec![false; max_vreg + 1];
+    let mut seen_def = vec![false; max_vreg + 1];
     for &inst in mir {
         visit_inst_vregs(
             inst,
@@ -171,9 +185,9 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
 
     let mut locations = HashMap::new();
     let mut spill_slots = 0usize;
-    for vreg in 0..256 {
+    for vreg in 0..=max_vreg {
         if seen_use[vreg] || seen_def[vreg] {
-            locations.insert(vreg as u8, RegLocation::Spill(spill_slots as u8));
+            locations.insert(vreg as u16, RegLocation::Spill(spill_slots as u16));
             spill_slots += 1;
         }
     }
@@ -189,9 +203,10 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
 }
 
 /// Collects virtual registers read without any defining instruction (e.g. implicit unit `Ret { src: 0 }`).
-fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u8> {
-    let mut defined = [false; 256];
-    let mut read = [false; 256];
+fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u16> {
+    let max_vreg = max_vreg_in(mir);
+    let mut defined = vec![false; max_vreg + 1];
+    let mut read = vec![false; max_vreg + 1];
     for &inst in mir {
         visit_inst_vregs(
             inst,
@@ -199,19 +214,19 @@ fn collect_undef_read_vregs(mir: &[MirInst]) -> Vec<u8> {
             |d| defined[d as usize] = true,
         );
     }
-    (0..256usize)
+    (0..=max_vreg)
         .filter(|&r| read[r] && !defined[r])
-        .map(|r| r as u8)
+        .map(|r| r as u16)
         .collect()
 }
 
 #[inline]
-fn spill_disp(cs_bytes: i32, slot: u8) -> i32 {
+fn spill_disp(cs_bytes: i32, slot: u16) -> i32 {
     -(cs_bytes + (slot as i32 + 1) * 4)
 }
 
 #[inline]
-fn agg_slot_disp(cs_bytes: i32, spill_slots: usize, agg_slots: usize, slot: u8) -> i32 {
+fn agg_slot_disp(cs_bytes: i32, spill_slots: usize, agg_slots: usize, slot: u16) -> i32 {
     let spill_bytes = (spill_slots * 4) as i32;
     let agg_bytes = (agg_slots * 4) as i32;
     -(cs_bytes + spill_bytes + agg_bytes) + (slot as i32) * 4
@@ -401,7 +416,7 @@ fn load_vreg(
     pool: &[PhysReg],
     cs_bytes: i32,
     dst_phys: PhysReg,
-    vreg: u8,
+    vreg: u16,
 ) {
     match plan.loc_of(vreg) {
         RegLocation::Phys(idx) => emit_mov_rr32(code, dst_phys, pool[idx as usize]),
@@ -415,7 +430,7 @@ fn store_vreg(
     plan: &RegAllocPlan,
     pool: &[PhysReg],
     cs_bytes: i32,
-    dst_vreg: u8,
+    dst_vreg: u16,
     src_phys: PhysReg,
 ) {
     match plan.loc_of(dst_vreg) {
@@ -465,16 +480,33 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
         .unwrap_or(0);
     let agg_slots = mf.agg_slots.max(min_agg_slots);
 
+    let param_regs = arg_regs(abi);
+    let has_stack_params = mf.insts.iter().any(|inst| match *inst {
+        MirInst::LoadParam { param_idx, .. } => (param_idx as usize) >= param_regs.len(),
+        _ => false,
+    });
+    let max_call_args = mf
+        .insts
+        .iter()
+        .filter_map(|inst| match *inst {
+            MirInst::Call { arg_count, .. } => Some(arg_count.min(8) as usize),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let extra_out_slots = max_call_args.saturating_sub(param_regs.len());
+
     let pushed_cs = saved_regs.len();
     let spill_slots = plan.spill_slots;
-    let omit_frame = !has_calls && pushed_cs == 0 && spill_slots == 0 && agg_slots == 0;
+    let omit_frame =
+        !has_calls && !has_stack_params && pushed_cs == 0 && spill_slots == 0 && agg_slots == 0;
 
     let shadow = if has_calls && abi == AbiKind::Win64 {
         32usize
     } else {
         0usize
     };
-    let local_bytes = spill_slots * 4 + agg_slots * 4 + shadow;
+    let local_bytes = spill_slots * 4 + agg_slots * 4 + shadow + extra_out_slots * 8;
     let total_unaligned = pushed_cs * 8 + local_bytes;
     let aligned_total = (total_unaligned + 15) & !15;
     let sub_rsp = if omit_frame {
@@ -511,9 +543,7 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
         }
     }
 
-    let param_regs = arg_regs(abi);
-
-    let mut use_counts = [0u16; 256];
+    let mut use_counts = vec![0u16; max_vreg_in(&mf.insts) + 1];
     for &inst in &mf.insts {
         visit_inst_vregs(
             inst,
@@ -584,6 +614,12 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
             MirInst::LoadParam { dst, param_idx } => {
                 if let Some(&preg) = param_regs.get(param_idx as usize) {
                     store_vreg(&mut code, &plan, pool, cs_bytes, dst, preg);
+                } else if param_idx < 8 {
+                    let stack_slot = (param_idx as usize) - param_regs.len();
+                    let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
+                    let disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                    emit_load_rbp(&mut code, EAX, disp);
+                    store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
                 } else {
                     emit_mov_reg_imm32(&mut code, EAX, 0);
                     store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
@@ -784,8 +820,14 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                 args,
                 arg_count,
             } => {
-                let cnt = arg_count.min(4) as usize;
-                for i in 0..cnt {
+                let cnt = arg_count.min(8) as usize;
+                let reg_cnt = param_regs.len();
+                for i in reg_cnt..cnt {
+                    load_vreg(&mut code, &plan, pool, cs_bytes, EAX, args[i]);
+                    let out_off = shadow + (i - reg_cnt) * 8;
+                    code.extend_from_slice(&[0x89, 0x44, 0x24, out_off as u8]); // mov [rsp + disp8], eax
+                }
+                for i in 0..cnt.min(reg_cnt) {
                     load_vreg(&mut code, &plan, pool, cs_bytes, param_regs[i], args[i]);
                 }
                 let call_offset = emit_call_rel32(&mut code);
