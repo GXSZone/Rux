@@ -1,0 +1,79 @@
+name: Rux Cross-Platform CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-suite:
+    name: Test Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full test suite and golden rustc parity
+        run: cargo test --verbose
+
+  native-binary-execution:
+    name: Native Zero-CRT Execution (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            target: x86_64-linux
+            exe_ext: ""
+          - name: Linux AArch64
+            os: ubuntu-24.04-arm
+            target: aarch64-linux
+            exe_ext: ""
+          - name: macOS Apple Silicon AArch64
+            os: macos-latest
+            target: aarch64-macos
+            exe_ext: ""
+          - name: Windows x86_64
+            os: windows-latest
+            target: x86_64-windows
+            exe_ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build rux release binary
+        run: cargo build --release
+      - name: Run 200-case 4-way differential fuzzer
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./target/release/rux.exe fuzz --cases 200
+          else
+            ./target/release/rux fuzz --cases 200
+          fi
+        shell: bash
+      - name: Build and execute native showcase & rpn_calc binaries vs rustc -O
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUX=./target/release/rux${{ matrix.exe_ext }}
+          mkdir -p target/ci_verify
+
+          # 1. Single-file showcase parity
+          $RUX build samples/showcase.rs --opt --target ${{ matrix.target }} --out target/ci_verify/showcase_rux${{ matrix.exe_ext }}
+          rustc -O -A warnings samples/showcase.rs -o target/ci_verify/showcase_rustc${{ matrix.exe_ext }}
+          diff -u <(./target/ci_verify/showcase_rux${{ matrix.exe_ext }} | tr -d '\r') <(./target/ci_verify/showcase_rustc${{ matrix.exe_ext }} | tr -d '\r')
+
+          # 2. Multi-module Cargo crate rpn_calc parity
+          $RUX build samples/rpn_calc --opt --target ${{ matrix.target }} --out target/ci_verify/rpn_rux${{ matrix.exe_ext }}
+          rustc -O -A warnings samples/rpn_calc/src/main.rs -o target/ci_verify/rpn_rustc${{ matrix.exe_ext }}
+          diff -u <(./target/ci_verify/rpn_rux${{ matrix.exe_ext }} | tr -d '\r') <(./target/ci_verify/rpn_rustc${{ matrix.exe_ext }} | tr -d '\r')

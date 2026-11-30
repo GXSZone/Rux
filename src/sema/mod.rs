@@ -358,7 +358,7 @@ impl BorrowChecker {
         let mut had_conflict = false;
         if let Some(sdef) = table.structs.get(summary.struct_idx) {
             for (ord, fdef) in sdef.fields.iter().enumerate() {
-                let mask_bit = 1u8 << ord.min(7);
+                let mask_bit = 1u16 << ord.min(15);
                 let writes = (summary.write_mask & mask_bit) != 0;
                 let reads = (summary.read_mask & mask_bit) != 0;
                 if !writes && !reads {

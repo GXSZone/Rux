@@ -14,8 +14,8 @@ use std::collections::HashMap;
 pub(super) struct MethodViewSummary {
     pub struct_idx: usize,
     pub receiver_borrow: Option<BorrowKind>,
-    pub read_mask: u8,
-    pub write_mask: u8,
+    pub read_mask: u16,
+    pub write_mask: u16,
 }
 
 /// Computes transitive field read/write bitmasks for all `impl` receiver methods in `table`.
@@ -30,8 +30,8 @@ pub(super) fn compute_method_view_masks(table: &AstTable) -> HashMap<SymbolId, M
         let Some(&(self_sym, _)) = func.params.first() else {
             continue;
         };
-        let mut r_mask = 0u8;
-        let mut w_mask = 0u8;
+        let mut r_mask = 0u16;
+        let mut w_mask = 0u16;
         let mut edges = Vec::new();
 
         scan_stmts_for_self_fields(
@@ -65,8 +65,8 @@ pub(super) fn compute_method_view_masks(table: &AstTable) -> HashMap<SymbolId, M
             let Some(edges) = callee_edges.get(&fn_sym) else {
                 continue;
             };
-            let mut add_r = 0u8;
-            let mut add_w = 0u8;
+            let mut add_r = 0u16;
+            let mut add_w = 0u16;
             for &target_sym in edges {
                 if let Some(sub) = map.get(&target_sym) {
                     add_r |= sub.read_mask;
@@ -91,7 +91,7 @@ pub(super) fn compute_method_view_masks(table: &AstTable) -> HashMap<SymbolId, M
     map
 }
 
-/// Writes computed `(self_read_mask, self_write_mask)` summaries back into `AstTable` (56B signatures).
+/// Writes computed `(self_read_mask, self_write_mask)` summaries back into `AstTable` (64B signatures).
 pub fn populate_ast_view_masks(table: &mut AstTable) {
     let summaries = compute_method_view_masks(table);
     for func in &mut table.functions {
@@ -102,13 +102,13 @@ pub fn populate_ast_view_masks(table: &mut AstTable) {
     }
 }
 
-fn field_bit_in_struct(table: &AstTable, sidx: usize, field: SymbolId) -> u8 {
+fn field_bit_in_struct(table: &AstTable, sidx: usize, field: SymbolId) -> u16 {
     table
         .structs
         .get(sidx)
         .and_then(|sd| sd.fields.iter().position(|f| f.name == field))
-        .map(|pos| 1u8 << pos.min(7))
-        .unwrap_or(0xFF)
+        .map(|pos| 1u16 << pos.min(15))
+        .unwrap_or(0xFFFF)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,8 +118,8 @@ fn scan_stmts_for_self_fields(
     self_sym: SymbolId,
     start: usize,
     len: usize,
-    r_mask: &mut u8,
-    w_mask: &mut u8,
+    r_mask: &mut u16,
+    w_mask: &mut u16,
     edges: &mut Vec<SymbolId>,
 ) {
     for idx in start..(start + len) {
@@ -132,13 +132,13 @@ fn scan_stmts_for_self_fields(
             }
             StmtView::Move { source, .. } => {
                 if source == self_sym {
-                    *r_mask = 0xFF;
-                    *w_mask = 0xFF;
+                    *r_mask = 0xFFFF;
+                    *w_mask = 0xFFFF;
                 }
             }
             StmtView::Assign { target, value } => {
                 if target == self_sym {
-                    *w_mask = 0xFF;
+                    *w_mask = 0xFFFF;
                 }
                 scan_expr_for_self(table, sidx, self_sym, value, r_mask, w_mask, edges);
             }
@@ -203,8 +203,8 @@ fn scan_expr_for_self(
     sidx: usize,
     self_sym: SymbolId,
     expr_id: ExprId,
-    r_mask: &mut u8,
-    w_mask: &mut u8,
+    r_mask: &mut u16,
+    w_mask: &mut u16,
     edges: &mut Vec<SymbolId>,
 ) {
     if expr_id == ExprId::NONE {
@@ -216,16 +216,16 @@ fn scan_expr_for_self(
     match expr {
         ExprView::Var(sym) => {
             if sym == self_sym {
-                *r_mask = 0xFF;
+                *r_mask = 0xFFFF;
             }
         }
         ExprView::Borrow { kind, target } => {
             if target == self_sym {
                 match kind {
-                    BorrowKind::Shared => *r_mask = 0xFF,
+                    BorrowKind::Shared => *r_mask = 0xFFFF,
                     BorrowKind::Mutable => {
-                        *r_mask = 0xFF;
-                        *w_mask = 0xFF;
+                        *r_mask = 0xFFFF;
+                        *w_mask = 0xFFFF;
                     }
                 }
             }

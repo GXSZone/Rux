@@ -711,15 +711,15 @@ pub struct FunctionDef {
     pub is_generic: bool,
     pub receiver_struct: Option<usize>,
     pub receiver_borrow: Option<BorrowKind>,
-    pub self_read_mask: u8,
-    pub self_write_mask: u8,
+    pub self_read_mask: u16,
+    pub self_write_mask: u16,
     pub stmt_start: u32,
     pub stmt_len: u32,
     pub span: Span,
 }
 
-/// Compact 56-byte resident function signature digest (fits within a single 64B cache line).
-/// Embeds `self_read_mask` and `self_write_mask` with zero byte bloat for interprocedural view-mask borrowing.
+/// Compact 64-byte resident function signature digest (fits exactly one 64B cache line).
+/// Embeds 16-bit `self_read_mask` and `self_write_mask` with zero uninitialized padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct FunctionSignature {
@@ -731,10 +731,12 @@ pub struct FunctionSignature {
     pub stmt_count: u32,
     pub span_start: u32,
     pub span_end: u32,
+    pub extra_param_digest: u32,
+    pub self_read_mask: u16,
+    pub self_write_mask: u16,
     pub param_count: u8,
     pub is_generic: u8,
-    pub self_read_mask: u8,
-    pub self_write_mask: u8,
+    pub _reserved: u16,
 }
 
 /// Deeply encapsulated 16B SoA node pool hiding all backing vectors behind narrow semantic queries.
@@ -1065,6 +1067,8 @@ impl AstTable {
                 is_generic: 0,
                 self_read_mask: 0,
                 self_write_mask: 0,
+                extra_param_digest: 0,
+                _reserved: 0,
             }
         }
     }
@@ -1080,6 +1084,10 @@ impl AstTable {
         for (i, &(_, ty)) in func.params.iter().take(4).enumerate() {
             param_types[i] = ty.0;
         }
+        let mut extra_hash = 0x811c_9dc5u32;
+        for &(_, ty) in func.params.iter().skip(4) {
+            extra_hash = extra_hash.wrapping_mul(16777619) ^ ty.0;
+        }
         FunctionSignature {
             name_hash: fnv1a_64(name_str.as_bytes()),
             semantic_hash: fnv1a_64(&buf),
@@ -1093,6 +1101,8 @@ impl AstTable {
             is_generic: u8::from(func.is_generic),
             self_read_mask: func.self_read_mask,
             self_write_mask: func.self_write_mask,
+            extra_param_digest: if func.params.len() > 4 { extra_hash } else { 0 },
+            _reserved: 0,
         }
     }
 
@@ -1100,8 +1110,8 @@ impl AstTable {
         out.extend_from_slice(self.symbols.resolve(func.name).as_bytes());
         out.extend_from_slice(&func.return_ty.0.to_le_bytes());
         out.push(u8::from(func.is_generic));
-        out.push(func.self_read_mask);
-        out.push(func.self_write_mask);
+        out.extend_from_slice(&func.self_read_mask.to_le_bytes());
+        out.extend_from_slice(&func.self_write_mask.to_le_bytes());
         for &(psym, pty) in &func.params {
             out.extend_from_slice(self.symbols.resolve(psym).as_bytes());
             out.extend_from_slice(&pty.0.to_le_bytes());

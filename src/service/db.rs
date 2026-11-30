@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-// Compile-time invariant: resident function signature digest fits in 56 bytes (single 64B cache line).
-const _: [(); 56] = [(); std::mem::size_of::<FunctionSignature>()];
+// Compile-time invariant: resident function signature digest fits exactly one 64B cache line.
+const _: [(); 64] = [(); std::mem::size_of::<FunctionSignature>()];
 
 fn split_budget_unit(trimmed: &str) -> (&str, usize) {
     if let Some(s) = trimmed.strip_suffix("GB").or_else(|| trimmed.strip_suffix('G')) {

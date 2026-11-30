@@ -798,10 +798,31 @@ impl LspServer {
         let origin_line = module_origin
             .map(|m| format!("- **Module**: `[module {}]` (Interface Hash: `0x{:016x}`)\n", m, ast.interface_hash()))
             .unwrap_or_default();
-        let view_line = if fdef.receiver_struct.is_some() {
+        let view_line = if let Some(sidx) = fdef.receiver_struct {
+            let decode_fields = |mask: u16| -> String {
+                if let Some(sd) = ast.structs.get(sidx) {
+                    let names: Vec<&str> = sd
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .filter(|&(ord, _)| (mask & (1u16 << ord.min(15))) != 0)
+                        .map(|(_, f)| ast.symbols.resolve(f.name))
+                        .collect();
+                    if names.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                } else {
+                    format!("0x{:04x}", mask)
+                }
+            };
             format!(
-                "- **View-Mask Borrow**: `read=0b{:08b}`, `write=0b{:08b}` (disjoint `&mut self` field borrowing)\n",
-                fdef.self_read_mask, fdef.self_write_mask
+                "- **16-Bit View-Mask Borrow**: `read=0x{:04x} [{}]` · `write=0x{:04x} [{}]` (disjoint `&mut self` field borrowing)\n",
+                fdef.self_read_mask,
+                decode_fields(fdef.self_read_mask),
+                fdef.self_write_mask,
+                decode_fields(fdef.self_write_mask)
             )
         } else {
             String::new()
@@ -809,11 +830,12 @@ impl LspServer {
 
         format!(
             "{}```rust\nfn {}{}({}) -> {}\n```\n\
-             {}{}- **Semantic Hash**: `0x{:016x}` (56B Resident Signature)\n\
+             {}{}- **Semantic Hash**: `0x{:016x}` ({}B Resident Cache-Line Signature)\n\
              - **MIR Optimization (`-O2`)**: `{} -> {}` insts (`{:.1}%` reduction, `{}` consts folded, `{}` DCE)\n\
              - **Linear-Scan RegAlloc**: `{}` physical regs assigned, `{}` spilled (`{}` pool regs used, `{}` spill slots)\n\
              - **Host Machine Code (`{}`)**: `{}` bytes",
-            origin_hdr, fname, generic_suffix, params_str, ret_str, origin_line, view_line, sig.semantic_hash,
+            origin_hdr, fname, generic_suffix, params_str, ret_str, origin_line, view_line,
+            sig.semantic_hash, std::mem::size_of::<crate::core::pod_ast::FunctionSignature>(),
             mf.opt_stats.raw_inst_count, mf.opt_stats.opt_inst_count, mf.opt_stats.reduction_percent(),
             mf.opt_stats.constants_folded, mf.opt_stats.dead_insts_removed,
             obj.regalloc.phys_assigned_count, obj.regalloc.spilled_count,

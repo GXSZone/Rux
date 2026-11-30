@@ -587,6 +587,64 @@ fn test_6_rustc_drop_in_compatibility_and_view_borrow_superiority() {
     );
     assert!(String::from_utf8_lossy(&cli_run.stdout).contains("cargo_crate_val=42"));
 
+    // 6e. 16-Bit High-Precision View-Mask (>= 8 fields) & Decoded LSP Field Hover
+    let wide_src = concat!(
+        "struct WideState {\n",
+        "    f0: i32, f1: i32, f2: i32, f3: i32, f4: i32, f5: i32, f6: i32, f7: i32,\n",
+        "    f8: i32, f9: i32, f10: i32, f11: i32, f12: i32, f13: i32,\n",
+        "}\n",
+        "impl WideState {\n",
+        "    fn read_f12(&self) -> i32 { self.f12 }\n",
+        "    fn bump_f13(&mut self, delta: i32) { self.f13 += delta; }\n",
+        "}\n",
+        "fn main() {\n",
+        "    let mut w = WideState {\n",
+        "        f0: 0, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7,\n",
+        "        f8: 8, f9: 9, f10: 10, f11: 11, f12: 12, f13: 13,\n",
+        "    };\n",
+        "    let r_f11: &mut i32 = &mut w.f11;\n",
+        "    let v12: i32 = w.read_f12();\n",
+        "    w.bump_f13(v12);\n",
+        "    *r_f11 += 100;\n",
+        "    println!(\"wide={} {}\", w.f11, w.f13);\n",
+        "}\n",
+    );
+    let mut wide_tbl = PodParser::parse_module(wide_src).unwrap();
+    populate_ast_view_masks(&mut wide_tbl);
+    let wide_rep = SemaAnalyzer::analyze(&wide_tbl);
+    assert!(
+        wide_rep.is_ok() && wide_rep.interproc_view_borrows == 2,
+        "Expected 16-bit View-Mask to prove disjointness on fields #11/#12/#13, got {:?}",
+        wide_rep
+    );
+    let wide_mir = MirLowerer::lower_module(&wide_tbl, OptLevel::O2);
+    let (_, wide_out) = MirVm::execute(&wide_mir, &[0, 0]);
+    assert_eq!(wide_out, "wide=111 25\n");
+
+    let lsp_msgs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ws/wide.rs","text":{}}}}}}}"#,
+            JsonVal::Str(wide_src.to_string()).to_json_string()
+        ),
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ws/wide.rs"},"position":{"line":14,"character":23}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ];
+    let mut lsp_wire = String::new();
+    for m in &lsp_msgs {
+        lsp_wire.push_str(&format!("Content-Length: {}\r\n\r\n{}", m.len(), m));
+    }
+    let mut lsp_out = Vec::new();
+    LspServer::new()
+        .run_session(&mut Cursor::new(lsp_wire.into_bytes()), &mut lsp_out)
+        .unwrap();
+    let lsp_resp = String::from_utf8(lsp_out).unwrap();
+    assert!(
+        lsp_resp.contains("16-Bit View-Mask Borrow") && lsp_resp.contains("[f12]"),
+        "Expected LSP hover to decode 16-bit View-Mask field names, got:\n{}",
+        lsp_resp
+    );
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
