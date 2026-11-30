@@ -1386,7 +1386,9 @@ impl SemaAnalyzer {
                 let is_mut_param = if p_idx == 0 && func.receiver_struct.is_some() {
                     func.receiver_borrow != Some(BorrowKind::Shared)
                 } else {
-                    pty == TypeId::MUT_REF_I32 || pty == TypeId::VEC_I32
+                    pty == TypeId::MUT_REF_I32
+                        || matches!(pty.classify(), TypeKind::Vec(_))
+                        || pty == TypeId::STRING
                 };
                 checker.register_param(psym, pty, is_mut_param, func.name_span);
             }

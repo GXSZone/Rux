@@ -894,8 +894,6 @@ fn main() {}
 
 #[test]
 fn test_8_high_vreg_u16_and_8_param_abi_parity() {
-    use std::process::Command;
-
     let mut src = String::from(
         "fn dot8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 {\n\
          \x20   return a * 2 + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + g * 17 + h * 19;\n\
@@ -978,7 +976,7 @@ fn test_8_high_vreg_u16_and_8_param_abi_parity() {
                 .unwrap();
         write_binary_to_file(&emit_binary(&win_img, 0, 0).unwrap(), &rux_exe).unwrap();
 
-        let rc = Command::new("rustc")
+        let rc = std::process::Command::new("rustc")
             .args(["-O", "-A", "warnings"])
             .arg(&rs_file)
             .arg("-o")
@@ -990,8 +988,8 @@ fn test_8_high_vreg_u16_and_8_param_abi_parity() {
             "rustc failed:\n{}",
             String::from_utf8_lossy(&rc.stderr)
         );
-        let z_run = Command::new(&rux_exe).output().unwrap();
-        let r_run = Command::new(&rc_exe).output().unwrap();
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
             String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
@@ -1002,4 +1000,179 @@ fn test_8_high_vreg_u16_and_8_param_abi_parity() {
         );
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+}
+
+#[test]
+fn test_9_generic_vec_struct_and_zero_crt_string_parity() {
+    let src = r#"
+#[derive(Copy, Clone)]
+struct Token {
+    kind: i32,
+    line: i32,
+    val: i32,
+}
+
+fn inspect_pair(v: &Vec<Token>, s: &String) -> i32 {
+    let last = v.len() - 1;
+    v[last].val + (s.len() as i32)
+}
+
+fn main() {
+    let mut tokens: Vec<Token> = Vec::new();
+    for i in 0..1150 {
+        tokens.push(Token {
+            kind: i % 7,
+            line: i / 10 + 1,
+            val: i * 3 + 5,
+        });
+    }
+    tokens[5] = Token { kind: 42, line: 9, val: 999 };
+
+    let mut pre = vec![
+        Token { kind: 1, line: 1, val: 10 },
+        Token { kind: 2, line: 1, val: 20 },
+        Token { kind: 3, line: 2, val: 30 },
+    ];
+    let mut pre_sum: i32 = 0;
+    for item in &pre {
+        pre_sum += item.val + item.kind;
+    }
+
+    let mut pop_acc: i32 = 0;
+    while let Some(top) = pre.pop() {
+        pop_acc = pop_acc * 100 + top.val;
+    }
+
+    let mut msg = String::from("Rux");
+    msg.push(':');
+    msg.push(' ');
+    msg.push_str("Zero");
+    let mut tail = String::new();
+    tail.push_str("-CRT");
+    msg.push_str(&tail);
+    let bs = msg.as_bytes();
+    println!(
+        "msg=[{}] len={} b0={} b5={} last={}",
+        msg,
+        msg.len(),
+        bs[0],
+        msg.as_bytes()[5],
+        msg.as_bytes()[msg.len() - 1]
+    );
+
+    let mut big = String::new();
+    for k in 0..1200 {
+        if k % 2 == 0 {
+            big.push('A');
+        } else {
+            big.push('B');
+        }
+    }
+    let big_len = big.len() as i32;
+    let big_b0 = big.as_bytes()[0];
+    let big_b1199 = big.as_bytes()[1199];
+    big.clear();
+    let cleared = if big.is_empty() { 1 } else { 0 };
+
+    let summary = inspect_pair(&tokens, &msg);
+    println!(
+        "t5=({},{}) t1100=({},{}) pre={} pop={} big=({},{},{},{}) sum={}",
+        tokens[5].kind,
+        tokens[5].val,
+        tokens[1100].kind,
+        tokens[1100].val,
+        pre_sum,
+        pop_acc,
+        big_len,
+        big_b0,
+        big_b1199,
+        cleared,
+        summary
+    );
+}
+"#;
+
+    let ast = PodParser::parse_module(src).expect("Parse generic Vec<Struct> + String sample");
+    let sema = SemaAnalyzer::analyze(&ast);
+    assert!(sema.diagnostics.is_empty(), "Unexpected sema errors: {:?}", sema.diagnostics);
+
+    let mir_o0 = MirLowerer::lower_module(&ast, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+    assert!(out_o2.contains("msg=[Rux: Zero-CRT] len=13 b0=82 b5=90 last=84"), "got:\n{}", out_o2);
+    assert!(out_o2.contains("t5=(42,999) t1100=(1,3305) pre=66 pop=302010 big=(1200,65,66,1) sum=3465"), "got:\n{}", out_o2);
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (_, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_out, out_o2);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    assert_eq!(
+        Arm64VerifierVm::execute_at(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap(),
+        0
+    );
+
+    #[cfg(windows)]
+    {
+        let tmp_dir = std::env::temp_dir().join("rux_stage_c_vec_string");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let rs_file = tmp_dir.join("vs.rs");
+        let rux_exe = tmp_dir.join("vs_rux.exe");
+        let rc_exe = tmp_dir.join("vs_rustc.exe");
+        fs::write(&rs_file, src).unwrap();
+
+        let win_img =
+            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        write_binary_to_file(&emit_binary(&win_img, 0, 0).unwrap(), &rux_exe).unwrap();
+
+        let rc = std::process::Command::new("rustc")
+            .args(["-O", "-A", "warnings"])
+            .arg(&rs_file)
+            .arg("-o")
+            .arg(&rc_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // Borrow checker safety: catch E0502 dangling borrow across Vec<Token>::push reallocation!
+    let bad_src = r#"
+struct Token { kind: i32, val: i32 }
+fn main() {
+    let mut v: Vec<Token> = Vec::new();
+    v.push(Token { kind: 1, val: 10 });
+    let elem_ref = &v[0];
+    v.push(Token { kind: 2, val: 20 });
+    println!("{}", *elem_ref);
+}
+"#;
+    let bad_ast = PodParser::parse_module(bad_src).unwrap();
+    let bad_sema = SemaAnalyzer::analyze(&bad_ast);
+    assert!(
+        bad_sema.diagnostics.iter().any(|d| d.code == "E0502"),
+        "Expected E0502 for Vec<Token> reallocation while element borrow active, got {:?}",
+        bad_sema.diagnostics
+    );
 }

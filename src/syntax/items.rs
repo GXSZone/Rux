@@ -271,6 +271,7 @@ impl<'a> PodParser<'a> {
         self.slice_vars.clear();
         self.vec_vars.clear();
         self.string_vars.clear();
+        self.bytes_alias_str.clear();
         self.result_vars.clear();
         self.local_structs.clear();
         let fn_tok = self.expect(TokenKind::KwFn, "`fn`");

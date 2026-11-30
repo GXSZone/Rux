@@ -290,6 +290,9 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
             if cname == "Vec::new" || cname == "Vec::with_capacity" {
                 return TypeId::VEC_I32;
             }
+            if matches!(cname, "String::new" | "String::from" | "to_string") {
+                return TypeId::STRING;
+            }
             ast.functions.iter().find(|f| f.name == callee).map(|f| f.return_ty).unwrap_or(TypeId::I32)
         }
         ExprView::If { then_expr, .. } => infer_expr_type(ast, then_expr, sym_types),

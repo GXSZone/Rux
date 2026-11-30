@@ -539,6 +539,7 @@ pub(super) fn emit_for_collection_loop(
     table: &mut AstTable,
     coll_sym: SymbolId,
     is_slice: bool,
+    elem_ty: TypeId,
     var_sym: SymbolId,
     idx_sym: SymbolId,
     cur_sym: SymbolId,
@@ -573,7 +574,7 @@ pub(super) fn emit_for_collection_loop(
             StmtView::Let {
                 name: var_sym,
                 mutable: true,
-                ty: TypeId::I32,
+                ty: elem_ty,
                 init: elem_expr,
             },
             var_span,
@@ -591,6 +592,7 @@ pub(super) fn emit_while_let_loop(
     var_sym: SymbolId,
     binds: [SymbolId; 2],
     b_cnt: u8,
+    bind_ty: TypeId,
     user_body: Vec<(StmtView, Span)>,
     kw_span: Span,
     full_span: Span,
@@ -604,7 +606,7 @@ pub(super) fn emit_while_let_loop(
     body.push((StmtView::Let { name: scrut_sym, mutable: false, ty: TypeId::UNKNOWN, init: scrut_expr }, kw_span));
     body.push((StmtView::IfStmt { cond: not_ok, then_start: brk_start, then_len: 1, else_len: 0 }, kw_span));
     for (bsym, ext_e) in extractors {
-        body.push((StmtView::Let { name: bsym, mutable: true, ty: TypeId::I32, init: ext_e }, kw_span));
+        body.push((StmtView::Let { name: bsym, mutable: true, ty: bind_ty, init: ext_e }, kw_span));
     }
     body.extend(user_body);
     let (body_start, body_len) = table.pod.push_stmts(&body);

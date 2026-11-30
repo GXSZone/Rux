@@ -35,6 +35,7 @@ pub struct PodParser<'a> {
     pub(super) slice_vars: HashSet<SymbolId>,
     pub(super) vec_vars: HashMap<SymbolId, TypeId>,
     pub(super) string_vars: HashSet<SymbolId>,
+    pub(super) bytes_alias_str: HashMap<SymbolId, SymbolId>,
     pub(super) result_vars: HashSet<SymbolId>,
     pub(super) local_structs: HashMap<SymbolId, usize>,
     pub(super) synth_counter: u32,
@@ -55,6 +56,7 @@ impl<'a> PodParser<'a> {
             slice_vars: HashSet::new(),
             vec_vars: HashMap::new(),
             string_vars: HashSet::new(),
+            bytes_alias_str: HashMap::new(),
             result_vars: HashSet::new(),
             local_structs: HashMap::new(),
             synth_counter: 0,
@@ -345,6 +347,13 @@ impl<'a> PodParser<'a> {
         match self.table.pod.expr_node(expr).map(|(v, _)| v)? {
             ExprView::StructInit { struct_name, .. } => self.lookup_struct(struct_name).map(|(i, _)| i),
             ExprView::Var(sym) => self.local_structs.get(&sym).copied(),
+            ExprView::ArrayIndex { base, .. } => {
+                let elem_ty = self.vec_vars.get(&base)?;
+                match elem_ty.classify() {
+                    TypeKind::Struct(sidx) => Some(sidx),
+                    _ => None,
+                }
+            }
             ExprView::Call { callee, .. } => {
                 let f = self.table.functions.iter().find(|f| f.name == callee)?;
                 match f.return_ty.classify() {
@@ -354,6 +363,54 @@ impl<'a> PodParser<'a> {
             }
             _ => None,
         }
+    }
+
+    fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
+        if let Some(sidx) = self.infer_expr_struct_idx(expr) {
+            return TypeId::struct_type(sidx as u32);
+        }
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::EnumInit { enum_name, .. }) => self
+                .lookup_enum(enum_name)
+                .map(|(i, _)| TypeId::enum_type(i as u32))
+                .unwrap_or(TypeId::I32),
+            Some(e) if self.is_string_expr_view(e) => TypeId::STRING,
+            _ => TypeId::I32,
+        }
+    }
+
+    fn is_string_expr_view(&self, view: ExprView) -> bool {
+        match view {
+            ExprView::Var(sym) => self.string_vars.contains(&sym),
+            ExprView::Borrow { target, .. } => self.string_vars.contains(&target),
+            ExprView::Call { callee, .. } => matches!(
+                self.table.symbols.resolve(callee),
+                "String::new" | "String::from" | "to_string"
+            ),
+            _ => false,
+        }
+    }
+
+    fn is_string_expr(&self, expr: ExprId) -> bool {
+        self.table
+            .pod
+            .expr_node(expr)
+            .map(|(v, _)| self.is_string_expr_view(v))
+            .unwrap_or(false)
+    }
+
+    fn infer_vec_pop_elem_ty(&self, expr: ExprId) -> Option<TypeId> {
+        if let Some((ExprView::Call { callee, list_start, arg_count }, _)) = self.table.pod.expr_node(expr) {
+            if self.table.symbols.resolve(callee) == "Vec::pop" && arg_count >= 1 {
+                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                if let Some((ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }, _)) =
+                    self.table.pod.expr_node(recv)
+                {
+                    return self.vec_vars.get(&sym).copied();
+                }
+            }
+        }
+        None
     }
 
     fn is_vec_expr(&self, expr: ExprId) -> bool {
@@ -475,11 +532,26 @@ impl<'a> PodParser<'a> {
                     let cur_sym = self.fresh_synth_sym("for_cur");
                     let end_sym = self.fresh_synth_sym("for_end");
                     let is_slice = self.slice_vars.contains(&coll_sym);
+                    let elem_ty = if is_slice {
+                        TypeId::I32
+                    } else {
+                        self.vec_vars.get(&coll_sym).copied().unwrap_or(TypeId::I32)
+                    };
+                    let prev_local_struct = self.local_structs.get(&var_sym).copied();
+                    if let TypeKind::Struct(sidx) = elem_ty.classify() {
+                        self.local_structs.insert(var_sym, sidx);
+                    }
                     let (user_body, blk_span) = self.parse_stmt_vec();
+                    if let Some(prev_s) = prev_local_struct {
+                        self.local_structs.insert(var_sym, prev_s);
+                    } else if matches!(elem_ty.classify(), TypeKind::Struct(_)) {
+                        self.local_structs.remove(&var_sym);
+                    }
                     emit_for_collection_loop(
                         &mut self.table,
                         coll_sym,
                         is_slice,
+                        elem_ty,
                         var_sym,
                         idx_sym,
                         cur_sym,
@@ -524,8 +596,26 @@ impl<'a> PodParser<'a> {
                     let (enum_sym, var_sym, binds, b_cnt) = self.parse_enum_pattern();
                     self.expect(TokenKind::Eq, "`=`");
                     let scrut_expr = self.parse_expr(0);
+                    let bind_ty = self.infer_vec_pop_elem_ty(scrut_expr).unwrap_or(TypeId::I32);
+                    let prev_bind_struct = if binds[0] != SymbolId::NONE {
+                        self.local_structs.get(&binds[0]).copied()
+                    } else {
+                        None
+                    };
+                    if let TypeKind::Struct(sidx) = bind_ty.classify() {
+                        if binds[0] != SymbolId::NONE {
+                            self.local_structs.insert(binds[0], sidx);
+                        }
+                    }
                     let scrut_sym = self.fresh_synth_sym("wlet_scrut");
                     let (user_body, blk_span) = self.parse_stmt_vec();
+                    if binds[0] != SymbolId::NONE {
+                        if let Some(prev_s) = prev_bind_struct {
+                            self.local_structs.insert(binds[0], prev_s);
+                        } else if matches!(bind_ty.classify(), TypeKind::Struct(_)) {
+                            self.local_structs.remove(&binds[0]);
+                        }
+                    }
                     emit_while_let_loop(
                         &mut self.table,
                         scrut_sym,
@@ -534,6 +624,7 @@ impl<'a> PodParser<'a> {
                         var_sym,
                         binds,
                         b_cnt,
+                        bind_ty,
                         user_body,
                         kw.span,
                         Span::new(kw.span.start, blk_span.end),
@@ -549,11 +640,22 @@ impl<'a> PodParser<'a> {
             TokenKind::KwIf => {
                 let kw = self.advance();
                 let mut if_let_extractors = Vec::new();
+                let mut if_let_bind_ty = TypeId::I32;
+                let mut if_let_bound_sym = SymbolId::NONE;
+                let mut prev_if_bind_struct = None;
                 let cond = if self.peek().kind == TokenKind::KwLet {
                     self.advance();
                     let (enum_sym, var_sym, binds, b_cnt) = self.parse_enum_pattern();
                     self.expect(TokenKind::Eq, "`=`");
                     let scrut_expr = self.parse_expr(0);
+                    if_let_bind_ty = self.infer_vec_pop_elem_ty(scrut_expr).unwrap_or(TypeId::I32);
+                    if_let_bound_sym = binds[0];
+                    if if_let_bound_sym != SymbolId::NONE {
+                        prev_if_bind_struct = self.local_structs.get(&if_let_bound_sym).copied();
+                        if let TypeKind::Struct(sidx) = if_let_bind_ty.classify() {
+                            self.local_structs.insert(if_let_bound_sym, sidx);
+                        }
+                    }
                     let scrut_sym = self.fresh_synth_sym("iflet_scrut");
                     out.push((
                         StmtView::Let {
@@ -579,6 +681,13 @@ impl<'a> PodParser<'a> {
                     self.parse_expr(0)
                 };
                 let (mut then_items, then_span) = self.parse_stmt_vec();
+                if if_let_bound_sym != SymbolId::NONE {
+                    if let Some(prev_s) = prev_if_bind_struct {
+                        self.local_structs.insert(if_let_bound_sym, prev_s);
+                    } else if matches!(if_let_bind_ty.classify(), TypeKind::Struct(_)) {
+                        self.local_structs.remove(&if_let_bound_sym);
+                    }
+                }
                 if !if_let_extractors.is_empty() {
                     let mut prefix_lets = Vec::with_capacity(if_let_extractors.len());
                     for (bsym, ext_e) in if_let_extractors {
@@ -586,7 +695,7 @@ impl<'a> PodParser<'a> {
                             StmtView::Let {
                                 name: bsym,
                                 mutable: true,
-                                ty: TypeId::I32,
+                                ty: if_let_bind_ty,
                                 init: ext_e,
                             },
                             kw.span,
@@ -653,11 +762,6 @@ impl<'a> PodParser<'a> {
                         ExprView::Call { callee: new_callee, list_start: 0, arg_count: 0 },
                         m_tok.span,
                     );
-                    let elem_ty = match ty.classify() {
-                        TypeKind::Vec(e) => e,
-                        _ => TypeId::I32,
-                    };
-                    self.vec_vars.insert(name, elem_ty);
                     let mut elems = Vec::new();
                     let mut repeat_spec: Option<(ExprId, ExprId)> = None;
                     if self.peek().kind != TokenKind::RBracket {
@@ -678,8 +782,17 @@ impl<'a> PodParser<'a> {
                     }
                     self.expect(TokenKind::RBracket, "`]`");
                     let semi = self.expect(TokenKind::Semi, "`;`");
+                    let elem_ty = match ty.classify() {
+                        TypeKind::Vec(e) => e,
+                        _ => repeat_spec
+                            .map(|(v, _)| self.infer_expr_type_hint(v))
+                            .or_else(|| elems.first().map(|&v| self.infer_expr_type_hint(v)))
+                            .unwrap_or(TypeId::I32),
+                    };
+                    self.vec_vars.insert(name, elem_ty);
+                    let vec_ty = TypeId::vec_of(elem_ty);
                     let full_sp = Span::new(kw.span.start, semi.span.end);
-                    out.push((StmtView::Let { name, mutable, ty: TypeId::VEC_I32, init: init_call }, full_sp));
+                    out.push((StmtView::Let { name, mutable, ty: vec_ty, init: init_call }, full_sp));
                     if let Some((val_e, cnt_e)) = repeat_spec {
                         let (i_s, c_s, e_s) = (self.fresh_synth_sym("vr_i"), self.fresh_synth_sym("vr_c"), self.fresh_synth_sym("vr_e"));
                         let z = self.table.pod.push_expr(ExprView::IntLit(0), m_tok.span);
@@ -737,8 +850,21 @@ impl<'a> PodParser<'a> {
                         ty = TypeId::vec_of(elem_ty);
                     }
                 }
-                if ty == TypeId::STRING {
+                if ty == TypeId::STRING || self.is_string_expr(init) {
                     self.string_vars.insert(name);
+                    if ty == TypeId::UNKNOWN {
+                        ty = TypeId::STRING;
+                    }
+                }
+                if let Some((ExprView::Call { callee, list_start, arg_count }, _)) =
+                    self.table.pod.expr_node(init)
+                {
+                    if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some((ExprView::Var(str_sym), _)) = self.table.pod.expr_node(recv) {
+                            self.bytes_alias_str.insert(name, str_sym);
+                        }
+                    }
                 }
                 if self.is_result_expr(init)
                     || matches!(ty.classify(), TypeKind::Enum(eidx) if self.table.enums.get(eidx).map(|e| self.table.symbols.resolve(e.name) == "Result").unwrap_or(false))
@@ -1048,7 +1174,50 @@ impl<'a> PodParser<'a> {
                             continue;
                         }
                         if mname == "as_bytes" && args.is_empty() {
+                            if self.is_string_expr(expr) {
+                                expr = self.push_recv_call("String::as_bytes", expr, &[], sp);
+                            }
                             continue;
+                        }
+
+                        if self.is_string_expr(expr)
+                            && matches!(mname, "push_str" | "push" | "len" | "is_empty" | "clear")
+                        {
+                            if mname == "is_empty" {
+                                let slen = self.push_recv_call("String::len", expr, &[], sp);
+                                let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
+                                expr = self.table.pod.push_expr(
+                                    ExprView::Binary { op: BinaryOp::Eq, lhs: slen, rhs: z },
+                                    sp,
+                                );
+                                continue;
+                            }
+                            let mapped = if mname == "push" {
+                                "String::push_byte".to_string()
+                            } else {
+                                format!("String::{}", mname)
+                            };
+                            expr = self.push_recv_call(&mapped, expr, &args, sp);
+                            continue;
+                        }
+
+                        if args.is_empty() && matches!(mname, "len" | "is_empty") {
+                            if let Some((ExprView::Var(bs), _)) = self.table.pod.expr_node(expr) {
+                                if let Some(&str_sym) = self.bytes_alias_str.get(&bs) {
+                                    let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
+                                    let slen = self.push_recv_call("String::len", s_var, &[], sp);
+                                    if mname == "is_empty" {
+                                        let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
+                                        expr = self.table.pod.push_expr(
+                                            ExprView::Binary { op: BinaryOp::Eq, lhs: slen, rhs: z },
+                                            sp,
+                                        );
+                                    } else {
+                                        expr = slen;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
 
                         if self.is_vec_expr(expr) && matches!(mname, "push" | "pop" | "len" | "is_empty" | "clear") {
@@ -1097,6 +1266,18 @@ impl<'a> PodParser<'a> {
                     let rb = self.expect(TokenKind::RBracket, "`]`");
                     let sp = Span::new(self.span_of(expr).start, rb.span.end);
                     match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+                        Some(ExprView::Call { callee, list_start, arg_count })
+                            if self.table.symbols.resolve(callee) == "String::as_bytes"
+                                && arg_count >= 1 =>
+                        {
+                            let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                            expr = self.push_recv_call("String::byte_at", recv, &[index], sp);
+                        }
+                        Some(ExprView::Var(bs)) if self.bytes_alias_str.contains_key(&bs) => {
+                            let str_sym = self.bytes_alias_str[&bs];
+                            let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
+                            expr = self.push_recv_call("String::byte_at", s_var, &[index], sp);
+                        }
                         Some(ExprView::Var(sym)) if !self.slice_vars.contains(&sym) => {
                             expr = self.table.pod.push_expr(ExprView::ArrayIndex { base: sym, index }, sp);
                         }

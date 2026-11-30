@@ -128,10 +128,16 @@ pub(super) fn map_callee_agg_type(
     ctable: &AstTable,
     cty: TypeId,
 ) -> Option<(TypeId, u16)> {
-    if cty == TypeId::VEC_I32 {
-        return Some((TypeId::VEC_I32, 4));
+    if cty == TypeId::STRING {
+        return Some((TypeId::STRING, 4));
     }
     match cty.classify() {
+        TypeKind::Vec(elem) => {
+            let local_elem = map_callee_agg_type(local_table, ctable, elem)
+                .map(|(t, _)| t)
+                .unwrap_or(elem);
+            Some((TypeId::vec_of(local_elem), 4))
+        }
         TypeKind::Struct(csidx) => {
             let cdef = ctable.structs.get(csidx)?;
             let cname = ctable.symbols.resolve(cdef.name);

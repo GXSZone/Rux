@@ -6,33 +6,9 @@
 
 use crate::core::BinaryOp;
 use crate::mir::vm::MirVm;
+pub use crate::mir::MirOptStats;
 use crate::mir::{MirInst, MirVecOp, SysIntrinsic};
 use std::collections::{HashMap, HashSet};
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MirOptStats {
-    pub raw_inst_count: usize,
-    pub opt_inst_count: usize,
-    pub constants_folded: usize,
-    pub algebraic_simplified: usize,
-    pub copies_propagated: usize,
-    pub branches_folded: usize,
-    pub dead_insts_removed: usize,
-    pub inlined_calls: usize,
-    pub const_eval_calls: usize,
-    pub passes_run: usize,
-}
-
-impl MirOptStats {
-    pub fn reduction_percent(&self) -> f64 {
-        if self.raw_inst_count == 0 {
-            0.0
-        } else {
-            let saved = self.raw_inst_count.saturating_sub(self.opt_inst_count);
-            (saved as f64 / self.raw_inst_count as f64) * 100.0
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 struct RegBitSet {
