@@ -51,7 +51,12 @@ impl LinearScanRegAlloc {
                 i,
                 MirInst::Call { .. }
                     | MirInst::SysCall { .. }
-                    | MirInst::VecOp(MirVecOp::Push { .. })
+                    | MirInst::VecOp(
+                        MirVecOp::Push { .. }
+                            | MirVecOp::PushSlots { .. }
+                            | MirVecOp::PushByte { .. }
+                            | MirVecOp::PrintDynStr { .. }
+                    )
                     | MirInst::PrintInt { .. }
                     | MirInst::PrintStr { .. }
             )
@@ -218,9 +223,15 @@ impl LinearScanRegAlloc {
                     touch(dst, i);
                 }
                 MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
-                    MirVecOp::Push { val_reg, .. } => touch(val_reg, i),
-                    MirVecOp::Get { dst, index_reg, .. } => {
+                    MirVecOp::Init { .. }
+                    | MirVecOp::PopOption { .. }
+                    | MirVecOp::PushSlots { .. }
+                    | MirVecOp::PrintDynStr { .. } => {}
+                    MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
+                        touch(val_reg, i);
+                    }
+                    MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetByte { dst, index_reg, .. } => {
                         touch(index_reg, i);
                         touch(dst, i);
                     }
@@ -229,6 +240,10 @@ impl LinearScanRegAlloc {
                     } => {
                         touch(index_reg, i);
                         touch(val_reg, i);
+                    }
+                    MirVecOp::GetSlots { index_reg, .. }
+                    | MirVecOp::SetSlots { index_reg, .. } => {
+                        touch(index_reg, i);
                     }
                 },
                 MirInst::PrintInt { src, .. } | MirInst::Ret { src } => touch(src, i),

@@ -993,6 +993,7 @@ impl AstTable {
                 .map(|def| self.symbols.resolve(def.name).to_string())
                 .unwrap_or_else(|| "Enum".to_string()),
             TypeKind::ArrayI32(len) => format!("[i32; {}]", len),
+            TypeKind::Vec(elem) => format!("Vec<{}>", self.format_type(elem)),
             TypeKind::Primitive(label) => label.to_string(),
         }
     }

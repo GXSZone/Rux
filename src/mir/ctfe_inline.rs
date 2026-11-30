@@ -163,12 +163,22 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
             }
             MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
             MirInst::VecOp(vop) => match vop {
-                MirVecOp::Push { val_reg, .. } => max_r = max_r.max(val_reg),
-                MirVecOp::Get { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+                MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
+                    max_r = max_r.max(val_reg);
+                }
+                MirVecOp::Get { dst, index_reg, .. }
+                | MirVecOp::GetByte { dst, index_reg, .. } => {
+                    max_r = max_r.max(dst).max(index_reg);
+                }
                 MirVecOp::Set {
                     index_reg, val_reg, ..
                 } => max_r = max_r.max(index_reg).max(val_reg),
-                MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+                MirVecOp::GetSlots { index_reg, .. }
+                | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
+                MirVecOp::Init { .. }
+                | MirVecOp::PopOption { .. }
+                | MirVecOp::PushSlots { .. }
+                | MirVecOp::PrintDynStr { .. } => {}
             },
             MirInst::PrintInt { src, .. } | MirInst::Ret { src } => max_r = max_r.max(src),
             MirInst::JumpIfZero {
@@ -390,7 +400,7 @@ fn fold_ctfe_calls(
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }
             | MirInst::StackLoad { dst, .. }
-            | MirInst::VecOp(MirVecOp::Get { dst, .. })
+            | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
             | MirInst::SysCall { dst, .. } => {
                 consts.remove(&dst);
                 out.push(inst);

@@ -44,6 +44,7 @@ pub enum TypeKind {
     Struct(usize),
     ArrayI32(usize),
     Enum(usize),
+    Vec(TypeId),
 }
 
 impl TypeId {
@@ -57,11 +58,13 @@ impl TypeId {
     pub const GENERIC_T: TypeId = TypeId(7);
     pub const STR: TypeId = TypeId(8);
     pub const BYTES: TypeId = TypeId(9);
-    pub const VEC_I32: TypeId = TypeId(10);
+    pub const STRING: TypeId = TypeId(11);
+    pub const VEC_I32: TypeId = Self::vec_of(Self::I32);
 
     const STRUCT_BASE: u32 = 1000;
     const ARRAY_I32_BASE: u32 = 2000;
     const ENUM_BASE: u32 = 10_000;
+    const VEC_BASE: u32 = 30_000;
 
     #[inline(always)]
     pub const fn struct_type(idx: u32) -> TypeId {
@@ -79,8 +82,15 @@ impl TypeId {
     }
 
     #[inline(always)]
+    pub const fn vec_of(elem: TypeId) -> TypeId {
+        TypeId(Self::VEC_BASE + elem.0)
+    }
+
+    #[inline(always)]
     pub const fn classify(self) -> TypeKind {
-        if self.0 >= Self::ENUM_BASE {
+        if self.0 >= Self::VEC_BASE {
+            TypeKind::Vec(TypeId(self.0 - Self::VEC_BASE))
+        } else if self.0 >= Self::ENUM_BASE {
             TypeKind::Enum((self.0 - Self::ENUM_BASE) as usize)
         } else if self.0 >= Self::ARRAY_I32_BASE && self.0 < Self::ENUM_BASE {
             TypeKind::ArrayI32((self.0 - Self::ARRAY_I32_BASE) as usize)
@@ -98,7 +108,7 @@ impl TypeId {
                 7 => "T",
                 8 => "&str",
                 9 => "&[u8]",
-                10 => "Vec<i32>",
+                11 => "String",
                 _ => "Custom",
             };
             TypeKind::Primitive(label)

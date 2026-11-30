@@ -16,6 +16,7 @@ pub enum RelocTarget {
     RuntimePrintInt,
     RuntimePrintIntLn,
     RuntimePrintStr { str_idx: u16, newline: bool },
+    RuntimePrintDynStr,
     /// Patches a packed 32-bit `(rodata_offset_u16 << 16) | len_u16` byte-slice handle immediate.
     ByteSliceHandle { str_idx: u16 },
     /// Patches a PC-relative `lea` / `adr` pointing to `LinkedImage::code[0]` (`offset == 0`).

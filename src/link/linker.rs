@@ -401,6 +401,15 @@ impl StaticLinker {
                             rt.vec_grow()?,
                         )?;
                     }
+
+                    RelocTarget::RuntimePrintDynStr => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.print_str()?,
+                        )?;
+                    }
                 }
             }
         }
@@ -434,7 +443,8 @@ impl StaticLinker {
                 match reloc.target {
                     RelocTarget::RuntimePrintInt
                     | RelocTarget::RuntimePrintIntLn
-                    | RelocTarget::RuntimePrintStr { .. } => console_io = true,
+                    | RelocTarget::RuntimePrintStr { .. }
+                    | RelocTarget::RuntimePrintDynStr => console_io = true,
                     RelocTarget::RuntimeFsWrite { .. } => fs_write = true,
                     RelocTarget::RuntimeFsSize { .. } => fs_size = true,
                     RelocTarget::RuntimeFsReadByte { .. } => fs_read_byte = true,

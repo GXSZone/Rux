@@ -485,18 +485,16 @@ fn emit_win64_print_str(code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> 
 
     // mov rsi, rcx; mov rdi, rdx
     s.emit(&[0x48, 0x89, 0xCE, 0x48, 0x89, 0xD7]);
-    // mov ecx, -11 (STD_OUTPUT_HANDLE)
-    s.emit(&[0xB9, 0xF5, 0xFF, 0xFF, 0xFF]);
+    // push -11; pop rcx (STD_OUTPUT_HANDLE)
+    s.emit(&[0x6A, 0xF5, 0x59]);
     s.call_iat(Win64Import::GetStdHandle);
 
     // mov rcx, rax; mov rdx, rsi; mov r8d, edi; lea r9, [rsp + 0x28]
     s.emit(&[
         0x48, 0x89, 0xC1, 0x48, 0x89, 0xF2, 0x41, 0x89, 0xF8, 0x4C, 0x8D, 0x4C, 0x24, 0x28,
     ]);
-    // xor eax, eax; mov [rsp+0x20], rax; mov [rsp+0x28], rax
-    s.emit(&[
-        0x31, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28,
-    ]);
+    // xor eax, eax; mov [rsp+0x20], rax
+    s.emit(&[0x31, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x20]);
     s.call_iat(Win64Import::WriteFile);
 
     s.bind(0);
@@ -545,12 +543,12 @@ fn emit_x86_64_print_i32(
     // xor r9d, r9d; test rax, rax; jns .non_neg
     s.emit(&[0x45, 0x31, 0xC9, 0x48, 0x85, 0xC0]);
     s.jcc8(0x79, 0);
-    // neg rax; mov r9d, 1
-    s.emit(&[0x48, 0xF7, 0xD8, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00]);
+    // neg rax; inc r9d
+    s.emit(&[0x48, 0xF7, 0xD8, 0x41, 0xFF, 0xC1]);
     s.bind(0);
 
-    // mov ecx, 10
-    s.emit(&[0xB9, 0x0A, 0x00, 0x00, 0x00]);
+    // push 10; pop rcx
+    s.emit(&[0x6A, 0x0A, 0x59]);
     s.bind(1);
     s.emit(&[
         0x31, 0xD2, // xor edx, edx
@@ -1283,27 +1281,30 @@ fn emit_aarch64_os_alloc_page(code: &mut Vec<u8>, is_macos: bool) -> usize {
     s.append_to(code)
 }
 
-/// Win64 `__rux_rt_vec_grow(rcx = desc_ptr)`: doubles anonymous OS page capacity via `VirtualAlloc` / `VirtualFree`.
+/// Win64 `__rux_rt_vec_grow(rcx = desc_ptr, rdx = elem_bytes)`: doubles anonymous OS page capacity via `VirtualAlloc` / `VirtualFree`.
 fn emit_win64_vec_grow(code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> usize {
     const L_ALLOC: u8 = 0;
     const L_UPDATE: u8 = 1;
     let mut s = X64Stub::new();
-    // push rbx; push rsi; push rdi; push r12; push r13; sub rsp, 0x20 (80B total, 16B aligned + 32B shadow)
-    s.emit(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x20]);
+    // push rbx; push rbp; push rsi; push rdi; push r12; push r13; sub rsp, 0x28 (96B total, 16B aligned + 32B shadow)
+    s.emit(&[
+        0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28,
+    ]);
     s.emit(&[0x48, 0x89, 0xCB]); // mov rbx, rcx (desc_ptr)
+    s.emit(&[0x89, 0xD5]); // mov ebp, edx (elem_bytes, zero-extended)
     s.emit(&[0x48, 0x8B, 0x33]); // mov rsi, [rbx] (old_ptr)
     s.emit(&[0x44, 0x8B, 0x63, 0x0C]); // mov r12d, [rbx + 12] (old_cap)
 
     s.emit(&[0x41, 0xBD, 0x00, 0x04, 0x00, 0x00]); // mov r13d, 1024
-    s.emit(&[0x41, 0x81, 0xFC, 0x00, 0x04, 0x00, 0x00]); // cmp r12d, 1024
+    s.emit(&[0x45, 0x39, 0xEC]); // cmp r12d, r13d
     s.jcc8(0x72, L_ALLOC); // jb .alloc
     s.emit(&[0x45, 0x89, 0xE5, 0x41, 0xD1, 0xE5]); // mov r13d, r12d; shl r13d, 1
 
     s.bind(L_ALLOC);
     s.emit(&[
         0x31, 0xC9, // xor ecx, ecx (NULL)
-        0x44, 0x89, 0xEA, // mov edx, r13d
-        0x48, 0xC1, 0xE2, 0x02, // shl rdx, 2 (new_cap * 4)
+        0x44, 0x89, 0xEA, // mov edx, r13d (new_cap)
+        0x48, 0x0F, 0xAF, 0xD5, // imul rdx, rbp (new_cap * elem_bytes)
         0x41, 0xB8, 0x00, 0x30, 0x00, 0x00, // mov r8d, MEM_COMMIT | MEM_RESERVE (0x3000)
         0x41, 0xB9, 0x04, 0x00, 0x00, 0x00, // mov r9d, PAGE_READWRITE (0x04)
     ]);
@@ -1316,8 +1317,9 @@ fn emit_win64_vec_grow(code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> u
         0x48, 0x89, 0xF2, // mov rdx, rsi (save old_ptr)
         0x48, 0x89, 0xF8, // mov rax, rdi (save new_ptr)
         0x8B, 0x4B, 0x08, // mov ecx, [rbx + 8] (len)
+        0x48, 0x0F, 0xAF, 0xCD, // imul rcx, rbp (len * elem_bytes)
         0xFC, // cld
-        0xF3, 0xA5, // rep movsd
+        0xF3, 0xA4, // rep movsb
         0x48, 0x89, 0xC7, // mov rdi, rax (restore new_ptr in callee-saved rdi)
         0x48, 0x89, 0xD1, // mov rcx, rdx (lpAddress = old_ptr)
         0x31, 0xD2, // xor edx, edx (dwSize = 0)
@@ -1329,21 +1331,22 @@ fn emit_win64_vec_grow(code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> u
     s.emit(&[
         0x48, 0x89, 0x3B, // mov [rbx], rdi
         0x44, 0x89, 0x6B, 0x0C, // mov [rbx + 12], r13d
-        0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
-        0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3, // pop r13..rbx; ret
+        0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+        0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3, // pop r13..rbx; ret
     ]);
     s.append_to(code, iat_patches)
 }
 
-/// Linux x86_64 `__rux_rt_vec_grow(rdi = desc_ptr)`: doubles anonymous OS page capacity via `mmap` / `munmap`.
+/// Linux x86_64 `__rux_rt_vec_grow(rdi = desc_ptr, rsi = elem_bytes)`: doubles anonymous OS page capacity via `mmap` / `munmap`.
 fn emit_linux_x64_vec_grow(code: &mut Vec<u8>) -> usize {
     const L_ALLOC: u8 = 0;
     const L_UPDATE: u8 = 1;
     let mut dummy = Vec::new();
     let mut s = X64Stub::new();
-    // push rbx; push r12; push r13; push r14; push r15 (40B + 8B ret = 48B, 16B aligned)
-    s.emit(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    // push rbp; push rbx; push r12; push r13; push r14; push r15 (48B + 8B ret = 56B)
+    s.emit(&[0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
     s.emit(&[0x48, 0x89, 0xFB]); // mov rbx, rdi (desc_ptr)
+    s.emit(&[0x89, 0xF5]); // mov ebp, esi (elem_bytes zero-extended to rbp)
     s.emit(&[0x4C, 0x8B, 0x33]); // mov r14, [rbx] (old_ptr)
     s.emit(&[0x44, 0x8B, 0x63, 0x0C]); // mov r12d, [rbx + 12] (old_cap)
 
@@ -1356,7 +1359,7 @@ fn emit_linux_x64_vec_grow(code: &mut Vec<u8>) -> usize {
     s.emit(&[
         0x31, 0xFF, // xor edi, edi
         0x44, 0x89, 0xEE, // mov esi, r13d
-        0x48, 0xC1, 0xE6, 0x02, // shl rsi, 2
+        0x48, 0x0F, 0xAF, 0xF5, // imul rsi, rbp (new_cap * elem_bytes)
         0xBA, 0x03, 0x00, 0x00, 0x00, // mov edx, PROT_READ | PROT_WRITE
         0x41, 0xBA, 0x22, 0x00, 0x00, 0x00, // mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
         0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r8, -1
@@ -1372,11 +1375,12 @@ fn emit_linux_x64_vec_grow(code: &mut Vec<u8>) -> usize {
         0x4C, 0x89, 0xF6, // mov rsi, r14
         0x4C, 0x89, 0xFF, // mov rdi, r15
         0x8B, 0x4B, 0x08, // mov ecx, [rbx + 8] (len)
+        0x48, 0x0F, 0xAF, 0xCD, // imul rcx, rbp (len * elem_bytes)
         0xFC, // cld
-        0xF3, 0xA5, // rep movsd
+        0xF3, 0xA4, // rep movsb
         0x4C, 0x89, 0xF7, // mov rdi, r14 (old_ptr)
         0x44, 0x89, 0xE6, // mov esi, r12d (old_cap)
-        0x48, 0xC1, 0xE6, 0x02, // shl rsi, 2
+        0x48, 0x0F, 0xAF, 0xF5, // imul rsi, rbp (old_cap * elem_bytes)
         0xB8, 0x0B, 0x00, 0x00, 0x00, // mov eax, 11 (SYS_munmap)
         0x0F, 0x05, // syscall
     ]);
@@ -1385,27 +1389,29 @@ fn emit_linux_x64_vec_grow(code: &mut Vec<u8>) -> usize {
     s.emit(&[
         0x4C, 0x89, 0x3B, // mov [rbx], r15
         0x44, 0x89, 0x6B, 0x0C, // mov [rbx + 12], r13d
-        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3, // pop r15..rbx; ret
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3, // pop r15..rbp; ret
     ]);
     s.append_to(code, &mut dummy)
 }
 
-/// AArch64 `__rux_rt_vec_grow(x0 = desc_ptr)`: doubles anonymous OS page capacity via `mmap` / `munmap`.
+/// AArch64 `__rux_rt_vec_grow(x0 = desc_ptr, x1 = elem_bytes)`: doubles anonymous OS page capacity via `mmap` / `munmap`.
 fn emit_aarch64_vec_grow(code: &mut Vec<u8>, is_macos: bool) -> usize {
     const L_ALLOC: u8 = 0;
     const L_COPY_LOOP: u8 = 1;
     const L_COPY_DONE: u8 = 2;
     const L_UPDATE: u8 = 3;
     let mut s = A64Stub::new();
-    s.emit(a64_sub_imm_x(31, 31, 48));
+    s.emit(a64_sub_imm_x(31, 31, 64));
     s.emit(a64_str_x_sp(19, 0));
     s.emit(a64_str_x_sp(20, 1));
     s.emit(a64_str_x_sp(21, 2));
     s.emit(a64_str_x_sp(22, 3));
     s.emit(a64_str_x_sp(23, 4));
-    s.emit(a64_str_x_sp(30, 5));
+    s.emit(a64_str_x_sp(24, 5));
+    s.emit(a64_str_x_sp(30, 6));
 
     s.emit(a64_mov_x(19, 0)); // x19 = desc_ptr
+    s.emit(a64_mov_x(24, 1)); // x24 = elem_bytes
     s.emit(a64_ldr_w_uoff(9, 19, 0)); // w9 = ptr_lo
     s.emit(a64_ldr_w_uoff(10, 19, 1)); // w10 = ptr_hi
     s.emit(a64_orr_x_lsl32(20, 9, 10)); // x20 = old_ptr
@@ -1419,8 +1425,7 @@ fn emit_aarch64_vec_grow(code: &mut Vec<u8>, is_macos: bool) -> usize {
     s.bind(L_ALLOC);
     let flags = if is_macos { 0x1002u16 } else { 0x0022u16 };
     s.emit(a64_movz_x(0, 0));
-    s.emit(a64_add_reg_x(1, 22, 22));
-    s.emit(a64_add_reg_x(1, 1, 1)); // x1 = new_cap * 4
+    s.emit(a64_mul_x(1, 22, 24)); // x1 = new_cap * elem_bytes
     s.emit(a64_movz_x(2, 3));
     s.emit(a64_movz_x(3, flags));
     s.emit(a64_movz_x(9, 1));
@@ -1431,24 +1436,22 @@ fn emit_aarch64_vec_grow(code: &mut Vec<u8>, is_macos: bool) -> usize {
 
     s.cbz_x(20, L_UPDATE);
     s.emit(a64_ldr_w_uoff(9, 19, 2)); // w9 = len
-    s.emit(a64_add_reg_x(9, 9, 9));
-    s.emit(a64_add_reg_x(9, 9, 9)); // x9 = len * 4
+    s.emit(a64_mul_x(9, 9, 24)); // x9 = len * elem_bytes
     s.emit(a64_movz_x(10, 0)); // x10 = byte_off = 0
 
     s.bind(L_COPY_LOOP);
     s.emit(a64_cmp_reg_x(10, 9));
     s.b_cond(A64_COND_CS, L_COPY_DONE);
     s.emit(a64_add_reg_x(11, 20, 10));
-    s.emit(a64_ldr_w_uoff(12, 11, 0));
+    s.emit(a64_ldrb_uoff(12, 11, 0));
     s.emit(a64_add_reg_x(11, 23, 10));
-    s.emit(a64_str_w_uoff(12, 11, 0));
-    s.emit(a64_add_imm_x(10, 10, 4));
+    s.emit(a64_strb_uoff(12, 11, 0));
+    s.emit(a64_add_imm_x(10, 10, 1));
     s.b(L_COPY_LOOP);
 
     s.bind(L_COPY_DONE);
     s.emit(a64_mov_x(0, 20));
-    s.emit(a64_add_reg_x(1, 21, 21));
-    s.emit(a64_add_reg_x(1, 1, 1));
+    s.emit(a64_mul_x(1, 21, 24)); // x1 = old_cap * elem_bytes
     emit_a64_syscall(&mut s, is_macos, 215, 73);
 
     s.bind(L_UPDATE);
@@ -1462,8 +1465,9 @@ fn emit_aarch64_vec_grow(code: &mut Vec<u8>, is_macos: bool) -> usize {
     s.emit(a64_ldr_x_sp(21, 2));
     s.emit(a64_ldr_x_sp(22, 3));
     s.emit(a64_ldr_x_sp(23, 4));
-    s.emit(a64_ldr_x_sp(30, 5));
-    s.emit(a64_add_imm_x(31, 31, 48));
+    s.emit(a64_ldr_x_sp(24, 5));
+    s.emit(a64_ldr_x_sp(30, 6));
+    s.emit(a64_add_imm_x(31, 31, 64));
     s.emit(a64_ret());
     s.append_to(code)
 }
@@ -1610,6 +1614,11 @@ const fn a64_udiv_x(rd: u32, rn: u32, rm: u32) -> u32 {
 #[inline]
 const fn a64_msub_x(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
     0x9B00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+const fn a64_mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]

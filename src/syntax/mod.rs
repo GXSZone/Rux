@@ -3,6 +3,7 @@
 //! Boundary invariant: depends solely on `crate::core`, mapping standard `.rs` source text
 //! into `core::pod_ast::AstTable` with zero-overhead compile-time `println!` macro expansion.
 
+mod items;
 pub mod lexer;
 mod macros;
 pub mod parser;

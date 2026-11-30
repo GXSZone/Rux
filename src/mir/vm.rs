@@ -37,7 +37,7 @@ impl MirVm {
         }
 
         let mut stdout = String::new();
-        let mut heap_vecs: Vec<Vec<i32>> = Vec::new();
+        let mut heap_vecs: Vec<Vec<u8>> = Vec::new();
         let ret = Self::eval_fn(
             module,
             module.entry_index,
@@ -154,7 +154,7 @@ impl MirVm {
         args: &[i32],
         rodata: &[u8],
         fn_slice_handles: &[Vec<i32>],
-        heap_vecs: &mut Vec<Vec<i32>>,
+        heap_vecs: &mut Vec<Vec<u8>>,
         stdout: &mut String,
         depth: usize,
     ) -> i32 {
@@ -193,12 +193,22 @@ impl MirVm {
                     x
                 }
                 MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Push { val_reg, .. } => m.max(val_reg as usize),
-                    MirVecOp::Get { dst, index_reg, .. } => m.max(dst as usize).max(index_reg as usize),
+                    MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
+                        m.max(val_reg as usize)
+                    }
+                    MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetByte { dst, index_reg, .. } => {
+                        m.max(dst as usize).max(index_reg as usize)
+                    }
                     MirVecOp::Set { index_reg, val_reg, .. } => {
                         m.max(index_reg as usize).max(val_reg as usize)
                     }
-                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => m,
+                    MirVecOp::GetSlots { index_reg, .. }
+                    | MirVecOp::SetSlots { index_reg, .. } => m.max(index_reg as usize),
+                    MirVecOp::Init { .. }
+                    | MirVecOp::PopOption { .. }
+                    | MirVecOp::PushSlots { .. }
+                    | MirVecOp::PrintDynStr { .. } => m,
                 },
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
@@ -322,21 +332,18 @@ impl MirVm {
                         let cur_len = stack[b + 2].max(0) as usize;
                         let mut vid = stack[b];
                         if vid <= 0 {
-                            heap_vecs.push(Vec::with_capacity(1024));
+                            heap_vecs.push(Vec::with_capacity(4096));
                             vid = heap_vecs.len() as i32;
                             stack[b] = vid;
                             stack[b + 3] = 1024;
                         }
                         if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
-                            if hv.len() > cur_len {
-                                hv.truncate(cur_len);
-                            } else {
-                                while hv.len() < cur_len {
-                                    hv.push(0);
-                                }
+                            let need_bytes = cur_len * 4;
+                            if hv.len() != need_bytes {
+                                hv.resize(need_bytes, 0);
                             }
-                            hv.push(regs[val_reg as usize]);
-                            let new_len = hv.len() as i32;
+                            hv.extend_from_slice(&regs[val_reg as usize].to_le_bytes());
+                            let new_len = (cur_len + 1) as i32;
                             stack[b + 2] = new_len;
                             if new_len > stack[b + 3] {
                                 stack[b + 3] = (stack[b + 3].max(512)).saturating_mul(2);
@@ -360,10 +367,13 @@ impl MirVm {
                             let val = heap_vecs
                                 .get_mut((vid - 1) as usize)
                                 .map(|hv| {
-                                    let v = hv.get(new_len).copied().unwrap_or(0);
-                                    if hv.len() > new_len {
-                                        hv.truncate(new_len);
-                                    }
+                                    let off = new_len * 4;
+                                    let v = if off + 4 <= hv.len() {
+                                        i32::from_le_bytes([hv[off], hv[off + 1], hv[off + 2], hv[off + 3]])
+                                    } else {
+                                        0
+                                    };
+                                    hv.truncate(off);
                                     v
                                 })
                                 .unwrap_or(0);
@@ -383,10 +393,11 @@ impl MirVm {
                         if idx < 0 || (idx as usize) >= cur_len || vid <= 0 {
                             regs[dst as usize] = 0;
                         } else {
+                            let off = (idx as usize) * 4;
                             regs[dst as usize] = heap_vecs
                                 .get((vid - 1) as usize)
-                                .and_then(|hv| hv.get(idx as usize))
-                                .copied()
+                                .and_then(|hv| hv.get(off..off + 4))
+                                .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
                                 .unwrap_or(0);
                         }
                     }
@@ -400,10 +411,146 @@ impl MirVm {
                         let idx = regs[index_reg as usize];
                         let vid = stack[b];
                         if idx >= 0 && (idx as usize) < cur_len && vid > 0 {
+                            let off = (idx as usize) * 4;
                             if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
-                                if let Some(slot) = hv.get_mut(idx as usize) {
-                                    *slot = regs[val_reg as usize];
+                                if let Some(dst_slice) = hv.get_mut(off..off + 4) {
+                                    dst_slice.copy_from_slice(&regs[val_reg as usize].to_le_bytes());
                                 }
+                            }
+                        }
+                    }
+                    MirVecOp::PushSlots {
+                        base_slot,
+                        src_slot,
+                        stride_slots,
+                    } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let stride = stride_slots.max(1) as usize;
+                        let mut vid = stack[b];
+                        if vid <= 0 {
+                            heap_vecs.push(Vec::with_capacity(1024 * stride * 4));
+                            vid = heap_vecs.len() as i32;
+                            stack[b] = vid;
+                            stack[b + 3] = 1024;
+                        }
+                        if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                            let need_bytes = cur_len * stride * 4;
+                            if hv.len() != need_bytes {
+                                hv.resize(need_bytes, 0);
+                            }
+                            for k in 0..stride {
+                                hv.extend_from_slice(&stack[src_slot as usize + k].to_le_bytes());
+                            }
+                            let new_len = (cur_len + 1) as i32;
+                            stack[b + 2] = new_len;
+                            if new_len > stack[b + 3] {
+                                stack[b + 3] = (stack[b + 3].max(512)).saturating_mul(2);
+                            }
+                        }
+                    }
+                    MirVecOp::GetSlots {
+                        dst_slot,
+                        base_slot,
+                        index_reg,
+                        stride_slots,
+                    } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let stride = stride_slots.max(1) as usize;
+                        let idx = regs[index_reg as usize];
+                        let vid = stack[b];
+                        if idx < 0 || (idx as usize) >= cur_len || vid <= 0 {
+                            for k in 0..stride {
+                                stack[dst_slot as usize + k] = 0;
+                            }
+                        } else {
+                            let off = (idx as usize) * stride * 4;
+                            for k in 0..stride {
+                                let bo = off + k * 4;
+                                stack[dst_slot as usize + k] = heap_vecs
+                                    .get((vid - 1) as usize)
+                                    .and_then(|hv| hv.get(bo..bo + 4))
+                                    .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                                    .unwrap_or(0);
+                            }
+                        }
+                    }
+                    MirVecOp::SetSlots {
+                        base_slot,
+                        index_reg,
+                        src_slot,
+                        stride_slots,
+                    } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let stride = stride_slots.max(1) as usize;
+                        let idx = regs[index_reg as usize];
+                        let vid = stack[b];
+                        if idx >= 0 && (idx as usize) < cur_len && vid > 0 {
+                            let off = (idx as usize) * stride * 4;
+                            if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                                for k in 0..stride {
+                                    let bo = off + k * 4;
+                                    if let Some(dst_slice) = hv.get_mut(bo..bo + 4) {
+                                        dst_slice.copy_from_slice(&stack[src_slot as usize + k].to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MirVecOp::PushByte {
+                        base_slot,
+                        byte_reg,
+                    } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let mut vid = stack[b];
+                        if vid <= 0 {
+                            heap_vecs.push(Vec::with_capacity(1024));
+                            vid = heap_vecs.len() as i32;
+                            stack[b] = vid;
+                            stack[b + 3] = 1024;
+                        }
+                        if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                            if hv.len() != cur_len {
+                                hv.resize(cur_len, 0);
+                            }
+                            hv.push((regs[byte_reg as usize] & 0xFF) as u8);
+                            let new_len = (cur_len + 1) as i32;
+                            stack[b + 2] = new_len;
+                            if new_len > stack[b + 3] {
+                                stack[b + 3] = (stack[b + 3].max(512)).saturating_mul(2);
+                            }
+                        }
+                    }
+                    MirVecOp::GetByte {
+                        dst,
+                        base_slot,
+                        index_reg,
+                    } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let idx = regs[index_reg as usize];
+                        let vid = stack[b];
+                        if idx < 0 || (idx as usize) >= cur_len || vid <= 0 {
+                            regs[dst as usize] = 0;
+                        } else {
+                            regs[dst as usize] = heap_vecs
+                                .get((vid - 1) as usize)
+                                .and_then(|hv| hv.get(idx as usize))
+                                .copied()
+                                .unwrap_or(0) as i32;
+                        }
+                    }
+                    MirVecOp::PrintDynStr { base_slot } => {
+                        let b = base_slot as usize;
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let vid = stack[b];
+                        if cur_len > 0 && vid > 0 {
+                            if let Some(hv) = heap_vecs.get((vid - 1) as usize) {
+                                let slice = &hv[..cur_len.min(hv.len())];
+                                stdout.push_str(&String::from_utf8_lossy(slice));
                             }
                         }
                     }

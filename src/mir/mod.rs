@@ -34,13 +34,13 @@ pub enum SysIntrinsic {
     OsAllocPage { size_reg: u16 },
 }
 
-/// Zero-CRT OS page-backed `Vec<i32>` operations over a 4-slot (16-byte) stack descriptor:
+/// Zero-CRT OS page-backed `Vec<T>` & `String` operations over a 4-slot (16-byte) stack descriptor:
 /// `[slot+0: ptr_lo, slot+1: ptr_hi, slot+2: len, slot+3: cap]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirVecOp {
     /// Zero-initializes the 16-byte stack descriptor (`ptr = 0, len = 0, cap = 0`).
     Init { base_slot: u16 },
-    /// Appends `val_reg` to `Vec<i32>`, calling `__rux_rt_vec_grow` when `len == cap`.
+    /// Appends 32-bit `val_reg` to `Vec<i32>`, calling `__rux_rt_vec_grow(desc, 4)` when `len == cap`.
     Push { base_slot: u16, val_reg: u16 },
     /// Pops into an `Option<i32>` 2-slot stack aggregate (`[0, 0]` if empty, `[1, val]` otherwise).
     PopOption { base_slot: u16, dst_opt_slot: u16 },
@@ -56,6 +56,36 @@ pub enum MirVecOp {
         index_reg: u16,
         val_reg: u16,
     },
+    /// Appends a multi-slot aggregate element (`stride_slots * 4` bytes) from `src_slot`.
+    PushSlots {
+        base_slot: u16,
+        src_slot: u16,
+        stride_slots: u16,
+    },
+    /// Bounds-checked multi-slot element read into stack slots `[dst_slot..dst_slot+stride_slots]`.
+    GetSlots {
+        dst_slot: u16,
+        base_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+    },
+    /// Bounds-checked multi-slot element write from stack slots `[src_slot..src_slot+stride_slots]`.
+    SetSlots {
+        base_slot: u16,
+        index_reg: u16,
+        src_slot: u16,
+        stride_slots: u16,
+    },
+    /// Appends a single byte (`byte_reg & 0xFF`) to a zero-CRT `String`, growing with `elem_bytes = 1`.
+    PushByte { base_slot: u16, byte_reg: u16 },
+    /// Bounds-checked byte load (`u8 as i32`) from `String` at `index_reg`.
+    GetByte {
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
+    },
+    /// Prints a dynamic zero-CRT `String` slice `(ptr, len)` via `__rux_rt_print_str`.
+    PrintDynStr { base_slot: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +241,7 @@ impl<'a> FnLowerer<'a> {
             TypeKind::Struct(_) => "struct",
             TypeKind::Enum(_) => "enum",
             TypeKind::ArrayI32(_) => "array",
+            TypeKind::Vec(_) => "vec",
         };
         let symbol_name = if func.is_generic {
             format!("{}$mono_{}", prefixed, mono_suffix)
@@ -752,6 +783,7 @@ impl<'a> FnLowerer<'a> {
                 .map(|e| e.total_slots as u16)
                 .unwrap_or(2),
             TypeKind::ArrayI32(n) => n.max(1) as u16,
+            TypeKind::Vec(_) => 4,
             _ => 2,
         }
     }

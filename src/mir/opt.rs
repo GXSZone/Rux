@@ -140,12 +140,22 @@ impl MirOptimizer {
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => max_r = max_r.max(src),
                 MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Push { val_reg, .. } => max_r = max_r.max(val_reg),
-                    MirVecOp::Get { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+                    MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
+                        max_r = max_r.max(val_reg);
+                    }
+                    MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetByte { dst, index_reg, .. } => {
+                        max_r = max_r.max(dst).max(index_reg);
+                    }
                     MirVecOp::Set {
                         index_reg, val_reg, ..
                     } => max_r = max_r.max(index_reg).max(val_reg),
-                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+                    MirVecOp::GetSlots { index_reg, .. }
+                    | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
+                    MirVecOp::Init { .. }
+                    | MirVecOp::PopOption { .. }
+                    | MirVecOp::PushSlots { .. }
+                    | MirVecOp::PrintDynStr { .. } => {}
                 },
                 _ => {}
             }
@@ -441,11 +451,20 @@ impl MirOptimizer {
                     out.push(MirInst::SysCall { dst, op });
                 }
                 MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => out.push(inst),
+                    MirVecOp::Init { .. }
+                    | MirVecOp::PopOption { .. }
+                    | MirVecOp::PushSlots { .. }
+                    | MirVecOp::PrintDynStr { .. } => out.push(inst),
                     MirVecOp::Push { base_slot, val_reg } => {
                         out.push(MirInst::VecOp(MirVecOp::Push {
                             base_slot,
                             val_reg: resolve(val_reg, &copies),
+                        }));
+                    }
+                    MirVecOp::PushByte { base_slot, byte_reg } => {
+                        out.push(MirInst::VecOp(MirVecOp::PushByte {
+                            base_slot,
+                            byte_reg: resolve(byte_reg, &copies),
                         }));
                     }
                     MirVecOp::Get {
@@ -461,6 +480,19 @@ impl MirOptimizer {
                             index_reg: ir,
                         }));
                     }
+                    MirVecOp::GetByte {
+                        dst,
+                        base_slot,
+                        index_reg,
+                    } => {
+                        let ir = resolve(index_reg, &copies);
+                        invalidate(dst, &mut consts, &mut copies);
+                        out.push(MirInst::VecOp(MirVecOp::GetByte {
+                            dst,
+                            base_slot,
+                            index_reg: ir,
+                        }));
+                    }
                     MirVecOp::Set {
                         base_slot,
                         index_reg,
@@ -470,6 +502,32 @@ impl MirOptimizer {
                             base_slot,
                             index_reg: resolve(index_reg, &copies),
                             val_reg: resolve(val_reg, &copies),
+                        }));
+                    }
+                    MirVecOp::GetSlots {
+                        dst_slot,
+                        base_slot,
+                        index_reg,
+                        stride_slots,
+                    } => {
+                        out.push(MirInst::VecOp(MirVecOp::GetSlots {
+                            dst_slot,
+                            base_slot,
+                            index_reg: resolve(index_reg, &copies),
+                            stride_slots,
+                        }));
+                    }
+                    MirVecOp::SetSlots {
+                        base_slot,
+                        index_reg,
+                        src_slot,
+                        stride_slots,
+                    } => {
+                        out.push(MirInst::VecOp(MirVecOp::SetSlots {
+                            base_slot,
+                            index_reg: resolve(index_reg, &copies),
+                            src_slot,
+                            stride_slots,
                         }));
                     }
                 },
@@ -781,9 +839,14 @@ impl MirOptimizer {
                         }
                     }
                     MirInst::VecOp(vop) => match vop {
-                        MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
-                        MirVecOp::Push { val_reg, .. } => im.insert(val_reg),
-                        MirVecOp::Get { dst, index_reg, .. } => {
+                        MirVecOp::Init { .. }
+                        | MirVecOp::PopOption { .. }
+                        | MirVecOp::PushSlots { .. }
+                        | MirVecOp::PrintDynStr { .. } => {}
+                        MirVecOp::Push { val_reg, .. }
+                        | MirVecOp::PushByte { byte_reg: val_reg, .. } => im.insert(val_reg),
+                        MirVecOp::Get { dst, index_reg, .. }
+                        | MirVecOp::GetByte { dst, index_reg, .. } => {
                             im.remove(dst);
                             im.insert(index_reg);
                         }
@@ -792,6 +855,10 @@ impl MirOptimizer {
                         } => {
                             im.insert(index_reg);
                             im.insert(val_reg);
+                        }
+                        MirVecOp::GetSlots { index_reg, .. }
+                        | MirVecOp::SetSlots { index_reg, .. } => {
+                            im.insert(index_reg);
                         }
                     },
                     MirInst::PrintInt { src, .. } => im.insert(src),
@@ -821,7 +888,7 @@ impl MirOptimizer {
                 | MirInst::SliceLoadByte { dst, .. }
                 | MirInst::MoveReg { dst, .. }
                 | MirInst::BinOp { dst, .. }
-                | MirInst::VecOp(MirVecOp::Get { dst, .. })
+                | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
                 | MirInst::StackLoad { dst, .. } => !live_out[i].contains(dst),
                 _ => false,
             };
