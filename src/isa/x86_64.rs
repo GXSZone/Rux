@@ -228,6 +228,8 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
                         | MirVecOp::PushSlots { .. }
                         | MirVecOp::PushByte { .. }
                         | MirVecOp::PrintDynStr { .. }
+                        | MirVecOp::AllocZero { .. }
+                        | MirVecOp::Free { .. }
                 )
                 | MirInst::PrintInt { .. }
                 | MirInst::PrintStr { .. }
@@ -1555,5 +1557,52 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
         relocs,
         strings: mf.strings.clone(),
         regalloc: plan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::SymbolId;
+    use crate::mir::MirOptStats;
+
+    fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
+        MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "test_fn".to_string(),
+            agg_slots: 4,
+            strings: Vec::new(),
+            callees: Vec::new(),
+            insts,
+            opt_stats: MirOptStats::default(),
+        }
+    }
+
+    #[test]
+    fn test_o0_spill_only_plan_detects_alloc_zero_and_free_calls() {
+        let alloc_fn = make_test_fn(vec![
+            MirInst::VecOp(MirVecOp::AllocZero {
+                base_slot: 0,
+                stride_slots: 1,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::Ret { src: 0 },
+        ]);
+        let free_fn = make_test_fn(vec![
+            MirInst::VecOp(MirVecOp::Free {
+                base_slot: 0,
+                elem_bytes: 4,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::Ret { src: 0 },
+        ]);
+        let leaf_fn = make_test_fn(vec![
+            MirInst::LoadImm { dst: 0, imm: 7 },
+            MirInst::Ret { src: 0 },
+        ]);
+
+        assert!(build_spill_only_plan(&alloc_fn.insts).has_calls);
+        assert!(build_spill_only_plan(&free_fn.insts).has_calls);
+        assert!(!build_spill_only_plan(&leaf_fn.insts).has_calls);
     }
 }

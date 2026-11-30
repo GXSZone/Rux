@@ -48,6 +48,11 @@ impl Win64Import {
     pub const fn slot_index(self) -> usize {
         self as usize
     }
+
+    #[inline(always)]
+    pub const fn name(self) -> &'static str {
+        Self::ALL_NAMES[self as usize]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +99,16 @@ impl IcfReport {
     }
 }
 
+/// Byte-exact breakdown of a linked machine-code image for container inspection and bloat reporting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageLayoutStats {
+    pub user_code_bytes: usize,
+    pub runtime_stub_bytes: usize,
+    pub rodata_bytes: usize,
+    /// `(symbol_name, start_offset, byte_len)` for each emitted user function.
+    pub function_spans: Vec<(String, usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkedImage {
     pub target: TargetTriple,
@@ -104,9 +119,37 @@ pub struct LinkedImage {
     pub entry_offset: usize,
     pub has_console_io: bool,
     pub has_sys_io: bool,
+    pub uses_cli_args: bool,
     pub win64_iat_patches: Vec<IatPatch>,
     pub symbol_offsets: HashMap<String, usize>,
     pub icf: IcfReport,
+    pub sections: ImageLayoutStats,
+}
+
+impl LinkedImage {
+    /// Returns the deduplicated, order-preserving list of active `KERNEL32.dll` imports
+    /// required by this image (`ExitProcess`, optional `GetCommandLineA`, and `win64_iat_patches`).
+    pub fn active_win64_imports(&self) -> Vec<Win64Import> {
+        let mut seen = [false; Win64Import::COUNT];
+        let mut active = Vec::with_capacity(Win64Import::COUNT);
+
+        let mut push_unique = |imp: Win64Import| {
+            let idx = imp.slot_index();
+            if !seen[idx] {
+                seen[idx] = true;
+                active.push(imp);
+            }
+        };
+
+        push_unique(Win64Import::ExitProcess);
+        if self.uses_cli_args {
+            push_unique(Win64Import::GetCommandLineA);
+        }
+        for patch in &self.win64_iat_patches {
+            push_unique(patch.import);
+        }
+        active
+    }
 }
 
 pub use linker::StaticLinker;

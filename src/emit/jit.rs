@@ -223,6 +223,16 @@ const fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
+/// Execution outcome returned by `JitExecutor::execute_audited`, capturing the live heap allocation
+/// count in `JIT_VEC_ARENA` prior to post-run cleanup.
+#[derive(Debug, Clone)]
+pub struct JitExecReport {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub elapsed: Duration,
+    pub live_allocs: usize,
+}
+
 pub struct JitExecutor;
 
 /// Type alias matching top-level `JitRunner` contract.
@@ -263,12 +273,12 @@ impl JitExecutor {
     }
 
     /// Executes a `LinkedImage` on the host CPU with strict W^X memory protection (`RW` -> `RX`),
-    /// returning `(exit_code, captured_stdout, elapsed)`.
-    pub fn execute(
+    /// sampling `live_allocs` before clearing `JIT_VEC_ARENA`.
+    pub fn execute_audited(
         image: &LinkedImage,
         arg0: i32,
         arg1: i32,
-    ) -> Result<(i32, String, Duration), String> {
+    ) -> Result<JitExecReport, String> {
         let host = TargetTriple::host();
         if image.target != host {
             return Err(format!(
@@ -305,11 +315,28 @@ impl JitExecutor {
         let alloc_size = align_up(image.code.len(), 0x4000);
         let run_res =
             platform::run_machine_code(&image.code, alloc_size, image.entry_offset, arg0, arg1);
+        let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len());
         JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
         let (exit_code, elapsed) = run_res?;
 
         let captured = JIT_STDOUT_BUFFER.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
-        Ok((exit_code, captured, elapsed))
+        Ok(JitExecReport {
+            exit_code,
+            stdout: captured,
+            elapsed,
+            live_allocs,
+        })
+    }
+
+    /// Executes a `LinkedImage` on the host CPU with strict W^X memory protection (`RW` -> `RX`),
+    /// returning `(exit_code, captured_stdout, elapsed)`.
+    pub fn execute(
+        image: &LinkedImage,
+        arg0: i32,
+        arg1: i32,
+    ) -> Result<(i32, String, Duration), String> {
+        let report = Self::execute_audited(image, arg0, arg1)?;
+        Ok((report.exit_code, report.stdout, report.elapsed))
     }
 
     #[inline]
@@ -545,5 +572,101 @@ mod platform {
 
             Ok((ret, elapsed))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::OptLevel;
+    use crate::link::{IcfReport, ImageLayoutStats};
+    use std::collections::HashMap;
+
+    fn make_host_image(code: Vec<u8>) -> LinkedImage {
+        LinkedImage {
+            target: TargetTriple::host(),
+            opt_level: OptLevel::O0,
+            code,
+            entry_offset: 0,
+            has_console_io: false,
+            has_sys_io: true,
+            uses_cli_args: false,
+            win64_iat_patches: Vec::new(),
+            symbol_offsets: HashMap::new(),
+            icf: IcfReport::default(),
+            sections: ImageLayoutStats::default(),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn emit_x64_alloc_stub(free_after: bool) -> Vec<u8> {
+        let cb = JitExecutor::host_callbacks();
+        let grow = (cb.vec_grow_fn as u64).to_le_bytes();
+        let free = (cb.vec_free_fn as u64).to_le_bytes();
+        let mut code = Vec::new();
+        if cfg!(windows) {
+            // sub rsp, 0x38; xor eax, eax; mov [rsp+0x20], rax; mov [rsp+0x28], rax
+            code.extend_from_slice(&[
+                0x48, 0x83, 0xEC, 0x38, 0x31, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89,
+                0x44, 0x24, 0x28,
+            ]);
+            // lea rcx, [rsp+0x20]; mov edx, 4; mov rax, grow; call rax
+            code.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20, 0xBA, 0x04, 0x00, 0x00, 0x00]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&grow);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            if free_after {
+                code.extend_from_slice(&[
+                    0x48, 0x8D, 0x4C, 0x24, 0x20, 0xBA, 0x04, 0x00, 0x00, 0x00,
+                ]);
+                code.extend_from_slice(&[0x48, 0xB8]);
+                code.extend_from_slice(&free);
+                code.extend_from_slice(&[0xFF, 0xD0]);
+            }
+            // mov eax, 42; add rsp, 0x38; ret
+            code.extend_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
+        } else {
+            // sub rsp, 0x18; xor eax, eax; mov [rsp], rax; mov [rsp+8], rax
+            code.extend_from_slice(&[
+                0x48, 0x83, 0xEC, 0x18, 0x31, 0xC0, 0x48, 0x89, 0x04, 0x24, 0x48, 0x89, 0x44,
+                0x24, 0x08,
+            ]);
+            // mov rdi, rsp; mov esi, 4; mov rax, grow; call rax
+            code.extend_from_slice(&[0x48, 0x89, 0xE7, 0xBE, 0x04, 0x00, 0x00, 0x00]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&grow);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            if free_after {
+                code.extend_from_slice(&[0x48, 0x89, 0xE7, 0xBE, 0x04, 0x00, 0x00, 0x00]);
+                code.extend_from_slice(&[0x48, 0xB8]);
+                code.extend_from_slice(&free);
+                code.extend_from_slice(&[0xFF, 0xD0]);
+            }
+            // mov eax, 42; add rsp, 0x18; ret
+            code.extend_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x18, 0xC3]);
+        }
+        code
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_execute_audited_samples_live_allocs_before_arena_clear() {
+        let leak_img = make_host_image(emit_x64_alloc_stub(false));
+        let leak_report = JitExecutor::execute_audited(&leak_img, 0, 0).unwrap();
+        assert_eq!(leak_report.exit_code, 42);
+        assert_eq!(leak_report.live_allocs, 1);
+        assert_eq!(host_jit_live_alloc_count(), 0);
+
+        let clean_img = make_host_image(emit_x64_alloc_stub(true));
+        let clean_report = JitExecutor::execute_audited(&clean_img, 0, 0).unwrap();
+        assert_eq!(clean_report.exit_code, 42);
+        assert_eq!(clean_report.live_allocs, 0);
+        assert_eq!(host_jit_live_alloc_count(), 0);
+    }
+
+    #[test]
+    fn test_execute_audited_rejects_empty_code() {
+        let empty = make_host_image(Vec::new());
+        assert!(JitExecutor::execute_audited(&empty, 0, 0).is_err());
     }
 }

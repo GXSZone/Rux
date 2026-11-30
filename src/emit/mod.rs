@@ -10,7 +10,7 @@ pub mod macho;
 pub mod pe;
 
 use crate::core::TargetTriple;
-use crate::link::LinkedImage;
+use crate::link::{LinkedImage, Win64Import};
 use std::fs;
 use std::path::Path;
 
@@ -18,6 +18,30 @@ pub use elf::ElfEmitter;
 pub use jit::{JitExecutor, JitRunner};
 pub use macho::MachOEmitter;
 pub use pe::PeEmitter;
+
+/// Structural byte-level breakdown of an emitted standalone executable container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerBreakdown {
+    pub target: TargetTriple,
+    pub header_bytes: usize,
+    pub startup_stub_bytes: usize,
+    pub text_section_raw: usize,
+    pub idata_section_raw: usize,
+    pub idata_payload_bytes: usize,
+    pub rodata_bytes: usize,
+    pub linkedit_bytes: usize,
+    pub total_bytes: usize,
+    pub active_imports: Vec<Win64Import>,
+}
+
+/// Computes the exact structural byte breakdown for `image` on its target container format.
+pub fn inspect_container_breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+    match image.target {
+        TargetTriple::X86_64Windows => PeEmitter::breakdown(image),
+        TargetTriple::X86_64Linux | TargetTriple::AArch64Linux => ElfEmitter::breakdown(image),
+        TargetTriple::AArch64MacOS => MachOEmitter::breakdown(image),
+    }
+}
 
 /// Standalone native executable binary image ready to be written to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]

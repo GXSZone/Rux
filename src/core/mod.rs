@@ -60,13 +60,32 @@ impl TypeId {
     pub const STR: TypeId = TypeId(8);
     pub const BYTES: TypeId = TypeId(9);
     pub const STRING: TypeId = TypeId(11);
-    pub const VEC_I32: TypeId = Self::vec_of(Self::I32);
+    pub const U8: TypeId = TypeId(12);
+    pub const U16: TypeId = TypeId(13);
+    pub const U32: TypeId = TypeId(14);
+    pub const U64: TypeId = TypeId(15);
+    pub const USIZE: TypeId = TypeId(16);
+    pub const ISIZE: TypeId = TypeId(17);
+    pub const VEC_I32: TypeId = TypeId(Self::VEC_BASE + Self::I32.0);
 
     const STRUCT_BASE: u32 = 1000;
     const ARRAY_I32_BASE: u32 = 2000;
     const ENUM_BASE: u32 = 10_000;
     const VEC_BASE: u32 = 30_000;
-    const MAP_FLAG: u32 = 0x4000_0000;
+    const MAP_BASE: u32 = 0x0400_0000;
+    const MAP_STRIDE: u32 = 45_000;
+    const MAP_END: u32 = Self::MAP_BASE + Self::MAP_STRIDE * Self::MAP_STRIDE;
+    const INTERNED_TAG: u32 = 0x8000_0000;
+
+    #[inline(always)]
+    pub const fn is_unsigned(self) -> bool {
+        matches!(self.0, 12 | 13 | 14 | 15 | 16)
+    }
+
+    #[inline(always)]
+    pub const fn is_integer(self) -> bool {
+        matches!(self.0, 2 | 3 | 12 | 13 | 14 | 15 | 16 | 17)
+    }
 
     #[inline(always)]
     pub const fn struct_type(idx: u32) -> TypeId {
@@ -83,23 +102,42 @@ impl TypeId {
         TypeId(Self::ENUM_BASE + idx)
     }
 
-    #[inline(always)]
-    pub const fn vec_of(elem: TypeId) -> TypeId {
-        TypeId(Self::VEC_BASE + elem.0)
+    #[inline]
+    pub fn vec_of(elem: TypeId) -> TypeId {
+        if elem.0 < Self::MAP_BASE - Self::VEC_BASE {
+            TypeId(Self::VEC_BASE + elem.0)
+        } else {
+            TypeId(Self::INTERNED_TAG | type_arena::intern_vec(elem.0))
+        }
     }
 
-    #[inline(always)]
-    pub const fn map_of(key: TypeId, val: TypeId) -> TypeId {
-        TypeId(Self::MAP_FLAG | ((key.0 & 0x3FFF) << 16) | (val.0 & 0xFFFF))
+    #[inline]
+    pub fn map_of(key: TypeId, val: TypeId) -> TypeId {
+        if key.0 < Self::MAP_STRIDE && val.0 < Self::MAP_STRIDE {
+            TypeId(Self::MAP_BASE + key.0 * Self::MAP_STRIDE + val.0)
+        } else {
+            TypeId(Self::INTERNED_TAG | type_arena::intern_map(key.0, val.0))
+        }
     }
 
-    #[inline(always)]
-    pub const fn classify(self) -> TypeKind {
-        if (self.0 & Self::MAP_FLAG) != 0 {
+    #[inline]
+    pub fn classify(self) -> TypeKind {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            return match type_arena::lookup(idx) {
+                Some((false, elem, _)) => TypeKind::Vec(TypeId(elem)),
+                Some((true, k, v)) => TypeKind::Map(TypeId(k), TypeId(v)),
+                None => TypeKind::Primitive("Custom"),
+            };
+        }
+        if self.0 >= Self::MAP_BASE && self.0 < Self::MAP_END {
+            let encoded = self.0 - Self::MAP_BASE;
             TypeKind::Map(
-                TypeId((self.0 >> 16) & 0x3FFF),
-                TypeId(self.0 & 0xFFFF),
+                TypeId(encoded / Self::MAP_STRIDE),
+                TypeId(encoded % Self::MAP_STRIDE),
             )
+        } else if self.0 >= Self::MAP_END {
+            TypeKind::Primitive("Custom")
         } else if self.0 >= Self::VEC_BASE {
             TypeKind::Vec(TypeId(self.0 - Self::VEC_BASE))
         } else if self.0 >= Self::ENUM_BASE {
@@ -121,10 +159,83 @@ impl TypeId {
                 8 => "&str",
                 9 => "&[u8]",
                 11 => "String",
+                12 => "u8",
+                13 => "u16",
+                14 => "u32",
+                15 => "u64",
+                16 => "usize",
+                17 => "isize",
                 _ => "Custom",
             };
             TypeKind::Primitive(label)
         }
+    }
+}
+
+mod type_arena {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct RawEntry {
+        is_map: bool,
+        first: u32,
+        second: u32,
+    }
+
+    #[derive(Default)]
+    struct Arena {
+        entries: Vec<RawEntry>,
+        index: HashMap<RawEntry, u32>,
+    }
+
+    static ARENA: OnceLock<RwLock<Arena>> = OnceLock::new();
+
+    fn arena() -> &'static RwLock<Arena> {
+        ARENA.get_or_init(|| RwLock::new(Arena::default()))
+    }
+
+    fn intern(entry: RawEntry) -> u32 {
+        let lock = arena();
+        if let Ok(guard) = lock.read() {
+            if let Some(&idx) = guard.index.get(&entry) {
+                return idx;
+            }
+        }
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&idx) = guard.index.get(&entry) {
+            return idx;
+        }
+        let idx = u32::try_from(guard.entries.len())
+            .expect("Composite type arena exceeded 31-bit index space");
+        assert!(idx < 0x8000_0000, "Composite type index overflowed tag bit");
+        guard.entries.push(entry);
+        guard.index.insert(entry, idx);
+        idx
+    }
+
+    pub(super) fn intern_vec(elem: u32) -> u32 {
+        intern(RawEntry {
+            is_map: false,
+            first: elem,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_map(key: u32, val: u32) -> u32 {
+        intern(RawEntry {
+            is_map: true,
+            first: key,
+            second: val,
+        })
+    }
+
+    pub(super) fn lookup(idx: usize) -> Option<(bool, u32, u32)> {
+        let guard = arena().read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .get(idx)
+            .map(|e| (e.is_map, e.first, e.second))
     }
 }
 
@@ -289,5 +400,105 @@ impl SymbolInterner {
             .get(id.0 as usize)
             .map(|s| s.as_str())
             .unwrap_or("<unknown>")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_type_id_unsigned_and_integer_classification() {
+        assert_eq!(std::mem::size_of::<TypeId>(), 4);
+        assert!(TypeId::U8.is_unsigned());
+        assert!(TypeId::U16.is_unsigned());
+        assert!(TypeId::U32.is_unsigned());
+        assert!(TypeId::U64.is_unsigned());
+        assert!(TypeId::USIZE.is_unsigned());
+        assert!(!TypeId::ISIZE.is_unsigned());
+        assert!(!TypeId::I32.is_unsigned());
+        assert!(!TypeId::I64.is_unsigned());
+        assert!(!TypeId::BOOL.is_unsigned());
+
+        for ty in [
+            TypeId::I32,
+            TypeId::I64,
+            TypeId::U8,
+            TypeId::U16,
+            TypeId::U32,
+            TypeId::U64,
+            TypeId::USIZE,
+            TypeId::ISIZE,
+        ] {
+            assert!(ty.is_integer());
+        }
+        assert!(!TypeId::BOOL.is_integer());
+        assert!(!TypeId::STRING.is_integer());
+        assert_eq!(TypeId::U8.classify(), TypeKind::Primitive("u8"));
+        assert_eq!(TypeId::U16.classify(), TypeKind::Primitive("u16"));
+        assert_eq!(TypeId::U32.classify(), TypeKind::Primitive("u32"));
+        assert_eq!(TypeId::U64.classify(), TypeKind::Primitive("u64"));
+        assert_eq!(TypeId::USIZE.classify(), TypeKind::Primitive("usize"));
+        assert_eq!(TypeId::ISIZE.classify(), TypeKind::Primitive("isize"));
+    }
+
+    #[test]
+    fn test_map_of_no_14bit_truncation_for_vec_keys() {
+        assert_eq!(TypeId::VEC_I32, TypeId::vec_of(TypeId::I32));
+
+        let vec_i32 = TypeId::VEC_I32;
+        let vec_str = TypeId::vec_of(TypeId::STRING);
+        let vec_enum = TypeId::vec_of(TypeId::enum_type(42));
+        let m1 = TypeId::map_of(vec_i32, TypeId::I32);
+        let m2 = TypeId::map_of(vec_str, vec_enum);
+        let m3 = TypeId::map_of(TypeId::enum_type(13_618), TypeId::I32);
+
+        assert_eq!(m1.classify(), TypeKind::Map(vec_i32, TypeId::I32));
+        assert_eq!(m2.classify(), TypeKind::Map(vec_str, vec_enum));
+        assert_eq!(m3.classify(), TypeKind::Map(TypeId::enum_type(13_618), TypeId::I32));
+        assert_ne!(m1, m3);
+    }
+
+    #[test]
+    fn test_nested_vec_and_map_collision_free_and_no_u32_overflow() {
+        // 1. Vec<Vec<Vec<i32>>> vs Enum(16002) in HashMap keys (former % 64_000 collision).
+        let v1 = TypeId::vec_of(TypeId::I32);
+        let v2 = TypeId::vec_of(v1);
+        let v3 = TypeId::vec_of(v2);
+        assert_eq!(v3.classify(), TypeKind::Vec(v2));
+
+        let map_v3 = TypeId::map_of(v3, TypeId::I32);
+        let map_enum = TypeId::map_of(TypeId::enum_type(16_002), TypeId::I32);
+        assert_ne!(map_v3, map_enum);
+        assert_eq!(map_v3.classify(), TypeKind::Map(v3, TypeId::I32));
+        assert_eq!(map_enum.classify(), TypeKind::Map(TypeId::enum_type(16_002), TypeId::I32));
+
+        // 2. HashMap<i32, HashMap<i32, i32>> round-trip.
+        let inner_map = TypeId::map_of(TypeId::I32, TypeId::I32);
+        let nested_map = TypeId::map_of(TypeId::I32, inner_map);
+        assert_eq!(nested_map.classify(), TypeKind::Map(TypeId::I32, inner_map));
+        assert_eq!(inner_map.classify(), TypeKind::Map(TypeId::I32, TypeId::I32));
+
+        // 3. Vec<HashMap<Struct(12), i32>> (former u32 overflow panic) & Vec<HashMap<Vec<i32>, i32>>.
+        let s12_map = TypeId::map_of(TypeId::struct_type(12), TypeId::I32);
+        let vec_s12_map = TypeId::vec_of(s12_map);
+        assert_eq!(vec_s12_map.classify(), TypeKind::Vec(s12_map));
+        assert_eq!(s12_map.classify(), TypeKind::Map(TypeId::struct_type(12), TypeId::I32));
+
+        let vec_map_vec = TypeId::vec_of(TypeId::map_of(v1, TypeId::I32));
+        assert_eq!(
+            vec_map_vec.classify(),
+            TypeKind::Vec(TypeId::map_of(v1, TypeId::I32))
+        );
+
+        // 4. High struct index and deep heterogeneous composition + interning idempotency.
+        let big_map = TypeId::map_of(TypeId::struct_type(1048), TypeId::STRING);
+        let vec_big_map = TypeId::vec_of(big_map);
+        let deep = TypeId::map_of(vec_big_map, nested_map);
+        let deep_again = TypeId::map_of(TypeId::vec_of(TypeId::map_of(TypeId::struct_type(1048), TypeId::STRING)), nested_map);
+        assert_eq!(deep, deep_again);
+        assert_eq!(deep.classify(), TypeKind::Map(vec_big_map, nested_map));
+        assert_eq!(vec_big_map.classify(), TypeKind::Vec(big_map));
+        assert_eq!(big_map.classify(), TypeKind::Map(TypeId::struct_type(1048), TypeId::STRING));
     }
 }

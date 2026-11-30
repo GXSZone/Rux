@@ -7,7 +7,7 @@
 use crate::core::TargetTriple;
 use crate::link::{LinkedImage, Win64Import};
 
-use super::EmittedBinary;
+use super::{ContainerBreakdown, EmittedBinary};
 
 const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
 const FILE_ALIGNMENT: usize = 0x0200; // 512 Bytes
@@ -29,11 +29,58 @@ const fn align_up(value: usize, align: usize) -> usize {
 pub struct PeEmitter;
 
 impl PeEmitter {
+    /// Returns the exact Win64 PE32+ container byte breakdown for `image`.
+    pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+        if image.target != TargetTriple::X86_64Windows {
+            return Err(format!(
+                "PeEmitter requires target `x86_64-windows`, got `{}`",
+                image.target.as_str()
+            ));
+        }
+        if !image.code.is_empty() && image.entry_offset >= image.code.len() {
+            return Err(format!(
+                "Entry offset {} out of bounds for code length {}",
+                image.entry_offset,
+                image.code.len()
+            ));
+        }
+
+        let active_imports = image.active_win64_imports();
+        let startup_stub_bytes = if image.uses_cli_args {
+            Self::build_win64_cli_start_stub(0, 0).0.len()
+        } else {
+            Self::build_win64_minimal_start_stub(0, 0).0.len()
+        };
+        let text_virtual_size = startup_stub_bytes + image.code.len();
+        let text_section_raw = align_up(text_virtual_size.max(1), FILE_ALIGNMENT);
+        let text_aligned_vsize = align_up(text_virtual_size.max(1), SECTION_ALIGNMENT);
+        let idata_rva = TEXT_RVA
+            .checked_add(text_aligned_vsize as u32)
+            .ok_or_else(|| "PE .idata RVA overflow".to_string())?;
+        let (idata_content, _, _) = Self::build_idata(idata_rva, &active_imports);
+        let idata_payload_bytes = idata_content.len();
+        let idata_section_raw = align_up(idata_payload_bytes.max(1), FILE_ALIGNMENT);
+        let total_bytes = HEADERS_RAW_SIZE + text_section_raw + idata_section_raw;
+
+        Ok(ContainerBreakdown {
+            target: TargetTriple::X86_64Windows,
+            header_bytes: HEADERS_RAW_SIZE,
+            startup_stub_bytes,
+            text_section_raw,
+            idata_section_raw,
+            idata_payload_bytes,
+            rodata_bytes: image.sections.rodata_bytes,
+            linkedit_bytes: 0,
+            total_bytes,
+            active_imports,
+        })
+    }
+
     /// Packages a relocated `LinkedImage` into a standalone Windows x86_64 PE32+ executable.
     ///
-    /// - Emits a full 11-slot `KERNEL32.dll` `.idata` import table matching `Win64Import::ALL_NAMES`.
-    /// - Synthesizes a pure-register dynamic CLI argument parser in `_start` via `GetCommandLineA`,
-    ///   falling back to compile-time defaults `(arg0, arg1)` when CLI integers are omitted.
+    /// - Emits a demand-trimmed `KERNEL32.dll` `.idata` import table containing only `image.active_win64_imports()`.
+    /// - When `image.uses_cli_args` is true, synthesizes a dynamic `GetCommandLineA` parser in `_start`;
+    ///   otherwise emits a minimal 32B `_start` stub skipping `GetCommandLineA` parsing.
     pub fn emit(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedBinary, String> {
         if image.target != TargetTriple::X86_64Windows {
             return Err(format!(
@@ -49,9 +96,21 @@ impl PeEmitter {
             ));
         }
 
-        // 1. Build dynamic CLI `_start` stub (padded to 16-byte boundary).
-        let (mut stub, gcl_disp_pos, entry_rel_pos, exit_disp_pos) =
-            Self::build_win64_cli_start_stub(arg0, arg1);
+        // 0. Build active KERNEL32.dll import list and compact slot remapping table.
+        let active_imports = image.active_win64_imports();
+        let mut slot_map = [None; Win64Import::COUNT];
+        for (compact_idx, &imp) in active_imports.iter().enumerate() {
+            slot_map[imp.slot_index()] = Some(compact_idx);
+        }
+
+        // 1. Build `_start` stub (full CLI parser if `uses_cli_args`, otherwise minimal 32B stub).
+        let (mut stub, gcl_disp_pos, entry_rel_pos, exit_disp_pos) = if image.uses_cli_args {
+            let (s, gcl, entry, exit) = Self::build_win64_cli_start_stub(arg0, arg1);
+            (s, Some(gcl), entry, exit)
+        } else {
+            let (s, entry, exit) = Self::build_win64_minimal_start_stub(arg0, arg1);
+            (s, None, entry, exit)
+        };
         let stub_len = stub.len();
 
         // 2. Compute `.text` section layout.
@@ -59,7 +118,7 @@ impl PeEmitter {
         let text_raw_size = align_up(text_virtual_size.max(1), FILE_ALIGNMENT);
         let text_aligned_vsize = align_up(text_virtual_size.max(1), SECTION_ALIGNMENT);
 
-        // 3. Compute `.idata` RVA, raw file pointer, and full 11-import table contents.
+        // 3. Compute `.idata` RVA, raw file pointer, and trimmed active import table contents.
         let idata_rva = TEXT_RVA
             .checked_add(text_aligned_vsize as u32)
             .ok_or_else(|| "PE .idata RVA overflow".to_string())?;
@@ -67,7 +126,7 @@ impl PeEmitter {
             .checked_add(text_raw_size as u32)
             .ok_or_else(|| "PE .idata PointerToRawData overflow".to_string())?;
 
-        let (idata_content, iat_rva, iat_byte_len) = Self::build_idata(idata_rva);
+        let (idata_content, iat_rva, iat_byte_len) = Self::build_idata(idata_rva, &active_imports);
         let idata_virtual_size = idata_content.len() as u32;
         let idata_raw_size = align_up(idata_content.len().max(1), FILE_ALIGNMENT);
         let idata_aligned_vsize = align_up(idata_content.len().max(1), SECTION_ALIGNMENT);
@@ -76,12 +135,16 @@ impl PeEmitter {
             .checked_add(idata_aligned_vsize as u32)
             .ok_or_else(|| "PE SizeOfImage overflow".to_string())?;
 
-        // 4. Patch `_start` stub relocations (`GetCommandLineA`, user `entry`, and `ExitProcess`).
-        let gcl_slot_rva = (iat_rva as i64) + (Win64Import::GetCommandLineA.slot_index() as i64) * 8;
-        let gcl_next_rva = (TEXT_RVA as i64) + (gcl_disp_pos as i64) + 4;
-        let gcl_disp32 = i32::try_from(gcl_slot_rva - gcl_next_rva)
-            .map_err(|_| "PE GetCommandLineA IAT RIP displacement overflow".to_string())?;
-        stub[gcl_disp_pos..gcl_disp_pos + 4].copy_from_slice(&gcl_disp32.to_le_bytes());
+        // 4. Patch `_start` stub relocations (`GetCommandLineA` if present, user `entry`, and `ExitProcess`).
+        if let Some(gcl_pos) = gcl_disp_pos {
+            let gcl_compact = slot_map[Win64Import::GetCommandLineA.slot_index()]
+                .ok_or_else(|| "Missing active Win64Import::GetCommandLineA slot".to_string())?;
+            let gcl_slot_rva = (iat_rva as i64) + (gcl_compact as i64) * 8;
+            let gcl_next_rva = (TEXT_RVA as i64) + (gcl_pos as i64) + 4;
+            let gcl_disp32 = i32::try_from(gcl_slot_rva - gcl_next_rva)
+                .map_err(|_| "PE GetCommandLineA IAT RIP displacement overflow".to_string())?;
+            stub[gcl_pos..gcl_pos + 4].copy_from_slice(&gcl_disp32.to_le_bytes());
+        }
 
         let entry_target_in_text = (stub_len + image.entry_offset) as i64;
         let entry_next_in_text = (entry_rel_pos + 4) as i64;
@@ -89,26 +152,30 @@ impl PeEmitter {
             .map_err(|_| "PE entry call rel32 displacement overflow".to_string())?;
         stub[entry_rel_pos..entry_rel_pos + 4].copy_from_slice(&entry_rel32.to_le_bytes());
 
-        let exit_slot_rva = (iat_rva as i64) + (Win64Import::ExitProcess.slot_index() as i64) * 8;
+        let exit_compact = slot_map[Win64Import::ExitProcess.slot_index()]
+            .ok_or_else(|| "Missing active Win64Import::ExitProcess slot".to_string())?;
+        let exit_slot_rva = (iat_rva as i64) + (exit_compact as i64) * 8;
         let exit_next_rva = (TEXT_RVA as i64) + (exit_disp_pos as i64) + 4;
         let exit_disp32 = i32::try_from(exit_slot_rva - exit_next_rva)
             .map_err(|_| "PE ExitProcess IAT RIP displacement overflow".to_string())?;
         stub[exit_disp_pos..exit_disp_pos + 4].copy_from_slice(&exit_disp32.to_le_bytes());
 
-        // 5. Assemble `.text` section and patch `LinkedImage::win64_iat_patches`.
+        // 5. Assemble `.text` section and remap `LinkedImage::win64_iat_patches` via `slot_map`.
         let mut text_section = vec![0u8; text_raw_size];
         text_section[..stub_len].copy_from_slice(&stub);
         text_section[stub_len..stub_len + image.code.len()].copy_from_slice(&image.code);
 
         for patch in &image.win64_iat_patches {
             let slot = patch.import.slot_index();
-            if slot >= Win64Import::COUNT {
-                return Err(format!(
-                    "Win64 IAT patch slot {} exceeds import count {}",
-                    slot,
-                    Win64Import::COUNT
-                ));
-            }
+            let compact_slot = slot_map
+                .get(slot)
+                .and_then(|&s| s)
+                .ok_or_else(|| {
+                    format!(
+                        "Win64 IAT patch import `{}` missing from active imports",
+                        patch.import.name()
+                    )
+                })?;
             let patch_end = patch
                 .disp32_offset_in_code
                 .checked_add(4)
@@ -124,7 +191,7 @@ impl PeEmitter {
 
             let disp_pos_in_text = stub_len + patch.disp32_offset_in_code;
             let next_rip_rva = (TEXT_RVA as i64) + (disp_pos_in_text as i64) + 4;
-            let target_slot_rva = (iat_rva as i64) + (slot as i64) * 8;
+            let target_slot_rva = (iat_rva as i64) + (compact_slot as i64) * 8;
             let disp32 = i32::try_from(target_slot_rva - next_rip_rva)
                 .map_err(|_| "Win64 IAT patch RIP displacement overflow".to_string())?;
             text_section[disp_pos_in_text..disp_pos_in_text + 4]
@@ -159,6 +226,40 @@ impl PeEmitter {
             bytes: out,
             entry_vaddr: IMAGE_BASE + (TEXT_RVA as u64),
         })
+    }
+
+    /// Synthesizes a minimal 32-byte Win64 `_start` stub when the entry function requires no CLI args.
+    /// Returns `(stub_bytes, entry_rel32_pos, exit_disp32_pos)`.
+    fn build_win64_minimal_start_stub(arg0: i32, arg1: i32) -> (Vec<u8>, usize, usize) {
+        let mut buf = Vec::with_capacity(32);
+        // sub rsp, 40 (32B Win64 shadow space + 8B 16-byte stack alignment)
+        buf.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        if arg0 == 0 {
+            buf.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+        } else {
+            buf.push(0xB9); // mov ecx, imm32
+            buf.extend_from_slice(&arg0.to_le_bytes());
+        }
+        if arg1 == 0 {
+            buf.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+        } else {
+            buf.push(0xBA); // mov edx, imm32
+            buf.extend_from_slice(&arg1.to_le_bytes());
+        }
+        // call entry
+        buf.push(0xE8);
+        let entry_rel_pos = buf.len();
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        // mov ecx, eax
+        buf.extend_from_slice(&[0x89, 0xC1]);
+        // call qword ptr [rip + ExitProcess_IAT]
+        buf.extend_from_slice(&[0xFF, 0x15]);
+        let exit_disp_pos = buf.len();
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+
+        let aligned = align_up(buf.len(), 16);
+        buf.resize(aligned, 0xCC);
+        (buf, entry_rel_pos, exit_disp_pos)
     }
 
     /// Synthesizes the Win64 `_start` entry stub with pure-register `GetCommandLineA` parsing.
@@ -330,14 +431,14 @@ impl PeEmitter {
         (stub, gcl_disp_pos, entry_rel_pos, exit_disp_pos)
     }
 
-    /// Builds the `.idata` section containing all `Win64Import::ALL_NAMES` slots in order `0..=10`.
+    /// Builds the `.idata` section containing only the active `Win64Import` slots in compact order.
     /// Returns `(idata_bytes, iat_rva, iat_byte_size)`.
-    fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32) {
-        let num_imports = Win64Import::COUNT;
+    fn build_idata(idata_rva: u32, active_imports: &[Win64Import]) -> (Vec<u8>, u32, u32) {
+        let num_imports = active_imports.len();
 
         // IDT: 2 * 20B = 40B (KERNEL32 descriptor + null terminator)
         let idt_size = 40usize;
-        // ILT & IAT: (11 + 1) * 8B = 96B each
+        // ILT & IAT: (num_imports + 1) * 8B each
         let table_size = (num_imports + 1) * 8;
         let ilt_off = idt_size;
         let iat_off = ilt_off + table_size;
@@ -348,9 +449,10 @@ impl PeEmitter {
         let mut hn_off = dll_name_off + dll_name_padded.len();
 
         let mut hint_name_rvas = Vec::with_capacity(num_imports);
-        let mut hint_name_blob = Vec::with_capacity(192);
+        let mut hint_name_blob = Vec::with_capacity(num_imports * 16);
 
-        for name in Win64Import::ALL_NAMES {
+        for &imp in active_imports {
+            let name = imp.name();
             hint_name_rvas.push(idata_rva + (hn_off as u32));
             hint_name_blob.extend_from_slice(&0u16.to_le_bytes()); // Hint = 0
             hint_name_blob.extend_from_slice(name.as_bytes());
@@ -586,4 +688,138 @@ fn put_u32(buf: &mut [u8], pos: &mut usize, val: u32) {
 fn put_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
     buf[*pos..*pos + 8].copy_from_slice(&val.to_le_bytes());
     *pos += 8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::OptLevel;
+    use crate::link::{IatPatch, IcfReport, ImageLayoutStats};
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_pe_breakdown_matches_emitted_size_and_trims_idata() {
+        let image = LinkedImage {
+            target: TargetTriple::X86_64Windows,
+            opt_level: OptLevel::O2,
+            // mov eax, 42; ret
+            code: vec![0xB8, 42, 0, 0, 0, 0xC3],
+            entry_offset: 0,
+            has_console_io: false,
+            has_sys_io: false,
+            uses_cli_args: false,
+            win64_iat_patches: Vec::new(),
+            symbol_offsets: HashMap::from([("main".to_string(), 0)]),
+            icf: IcfReport::default(),
+            sections: ImageLayoutStats {
+                user_code_bytes: 6,
+                runtime_stub_bytes: 0,
+                rodata_bytes: 0,
+                function_spans: vec![("main".to_string(), 0, 6)],
+            },
+        };
+
+        let bd = PeEmitter::breakdown(&image).unwrap();
+        let bin = PeEmitter::emit(&image, 0, 0).unwrap();
+        assert_eq!(bd.total_bytes, bin.bytes.len());
+        assert_eq!(bd.startup_stub_bytes, 32);
+        assert_eq!(bd.active_imports, vec![Win64Import::ExitProcess]);
+        // 40B IDT + 16B ILT + 16B IAT + 14B KERNEL32.dll + 14B ExitProcess = 100B (down from 408B!)
+        assert_eq!(bd.idata_payload_bytes, 100);
+        assert_eq!(bd.total_bytes, 1536);
+
+        #[cfg(windows)]
+        {
+            let exe = std::env::temp_dir().join("rux_pe_minimal_trim_test.exe");
+            crate::emit::write_binary_to_file(&bin, &exe).unwrap();
+            let out = std::process::Command::new(&exe).output().unwrap();
+            assert_eq!(out.status.code(), Some(42));
+            let _ = std::fs::remove_file(&exe);
+        }
+    }
+
+    #[test]
+    fn test_pe_dynamic_iat_remapping_preserves_cli_args_and_patches() {
+        // Test 1: Verify `IatPatch` `disp32` is dynamically remapped to compact IAT slot 2 (`VirtualAlloc`)
+        // when active imports are `[ExitProcess (0), GetCommandLineA (1), VirtualAlloc (2)]`.
+        let patched_img = LinkedImage {
+            target: TargetTriple::X86_64Windows,
+            opt_level: OptLevel::O2,
+            // call qword ptr [rip + disp32]; ret
+            code: vec![0xFF, 0x15, 0, 0, 0, 0, 0xC3],
+            entry_offset: 0,
+            has_console_io: false,
+            has_sys_io: true,
+            uses_cli_args: true,
+            win64_iat_patches: vec![IatPatch {
+                disp32_offset_in_code: 2,
+                import: Win64Import::VirtualAlloc,
+            }],
+            symbol_offsets: HashMap::from([("main".to_string(), 0)]),
+            icf: IcfReport::default(),
+            sections: ImageLayoutStats::default(),
+        };
+        let patched_bd = PeEmitter::breakdown(&patched_img).unwrap();
+        let patched_bin = PeEmitter::emit(&patched_img, 0, 0).unwrap();
+        assert_eq!(patched_bd.total_bytes, patched_bin.bytes.len());
+        assert_eq!(
+            patched_bd.active_imports,
+            vec![
+                Win64Import::ExitProcess,
+                Win64Import::GetCommandLineA,
+                Win64Import::VirtualAlloc,
+            ]
+        );
+        // Expected `.idata` RVA = TEXT_RVA (0x1000) + align_up(stub + 7, 0x1000) = 0x2000;
+        // IDT=40B, ILT=(3+1)*8=32B => iat_rva = 0x2000 + 72; VirtualAlloc is slot 2 => +16.
+        let stub_len = patched_bd.startup_stub_bytes;
+        let disp_file_off = HEADERS_RAW_SIZE + stub_len + 2;
+        let actual_disp32 = i32::from_le_bytes(
+            patched_bin.bytes[disp_file_off..disp_file_off + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let expected_slot_rva = (0x2000 + 40 + 32 + 2 * 8) as i64;
+        let expected_next_rip = (TEXT_RVA as usize + stub_len + 6) as i64;
+        assert_eq!(actual_disp32 as i64, expected_slot_rva - expected_next_rip);
+
+        // Test 2: Live execution on Windows with default args (10, 4) and CLI overrides (25, -8).
+        let cli_image = LinkedImage {
+            target: TargetTriple::X86_64Windows,
+            opt_level: OptLevel::O2,
+            // mov eax, ecx; add eax, edx; ret
+            code: vec![0x89, 0xC8, 0x01, 0xD0, 0xC3],
+            entry_offset: 0,
+            has_console_io: false,
+            has_sys_io: false,
+            uses_cli_args: true,
+            win64_iat_patches: Vec::new(),
+            symbol_offsets: HashMap::from([("main".to_string(), 0)]),
+            icf: IcfReport::default(),
+            sections: ImageLayoutStats::default(),
+        };
+
+        let bd = PeEmitter::breakdown(&cli_image).unwrap();
+        let bin = PeEmitter::emit(&cli_image, 10, 4).unwrap();
+        assert_eq!(bd.total_bytes, bin.bytes.len());
+        assert_eq!(
+            bd.active_imports,
+            vec![Win64Import::ExitProcess, Win64Import::GetCommandLineA]
+        );
+        assert!(bd.startup_stub_bytes > 32);
+
+        #[cfg(windows)]
+        {
+            let exe = std::env::temp_dir().join("rux_pe_cli_remap_test.exe");
+            crate::emit::write_binary_to_file(&bin, &exe).unwrap();
+            let out_def = std::process::Command::new(&exe).output().unwrap();
+            assert_eq!(out_def.status.code(), Some(14));
+            let out_cli = std::process::Command::new(&exe)
+                .args(["25", "-8"])
+                .output()
+                .unwrap();
+            assert_eq!(out_cli.status.code(), Some(17));
+            let _ = std::fs::remove_file(&exe);
+        }
+    }
 }

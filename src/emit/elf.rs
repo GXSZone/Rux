@@ -6,7 +6,7 @@
 use crate::core::TargetTriple;
 use crate::link::LinkedImage;
 
-use super::EmittedBinary;
+use super::{ContainerBreakdown, EmittedBinary};
 
 const BASE_VADDR: u64 = 0x0040_0000;
 const EHDR_SIZE: usize = 64;
@@ -23,6 +23,42 @@ const PF_R: u32 = 4;
 pub struct ElfEmitter;
 
 impl ElfEmitter {
+    /// Returns the exact ELF64 container byte breakdown for `image`.
+    pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+        if !image.code.is_empty() && image.entry_offset >= image.code.len() {
+            return Err(format!(
+                "Entry offset {} out of bounds for code length {}",
+                image.entry_offset,
+                image.code.len()
+            ));
+        }
+        let stub = match image.target {
+            TargetTriple::X86_64Linux => Self::build_x86_64_start_stub(image.entry_offset, 0, 0)?,
+            TargetTriple::AArch64Linux => Self::build_aarch64_start_stub(image.entry_offset, 0, 0)?,
+            other => {
+                return Err(format!(
+                    "ElfEmitter requires `x86_64-linux` or `aarch64-linux`, got `{}`",
+                    other.as_str()
+                ));
+            }
+        };
+        let startup_stub_bytes = stub.len();
+        let text_section_raw = startup_stub_bytes + image.code.len();
+        let total_bytes = HEADER_TOTAL_SIZE + text_section_raw;
+        Ok(ContainerBreakdown {
+            target: image.target,
+            header_bytes: HEADER_TOTAL_SIZE,
+            startup_stub_bytes,
+            text_section_raw,
+            idata_section_raw: 0,
+            idata_payload_bytes: 0,
+            rodata_bytes: image.sections.rodata_bytes,
+            linkedit_bytes: 0,
+            total_bytes,
+            active_imports: Vec::new(),
+        })
+    }
+
     /// Packages a relocated `LinkedImage` into a zero-libc static ELF64 executable.
     ///
     /// - `X86_64Linux`: `EM_X86_64 = 62`, SysV `_start` parsing `argc`/`argv[1..=2]` from `[rsp]`, `SYS_exit = 60`.

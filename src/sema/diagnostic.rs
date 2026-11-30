@@ -32,6 +32,52 @@ pub struct SemaDiagnostic {
     pub fix: Option<CodeFix>,
 }
 
+/// Aggregated semantic analysis report returned by `SemaAnalyzer::analyze`.
+#[derive(Debug, Default, Clone)]
+pub struct SemaReport {
+    pub checked_functions: usize,
+    pub total_loans: usize,
+    pub split_field_loans: usize,
+    pub interproc_view_borrows: usize,
+    pub diagnostics: Vec<SemaDiagnostic>,
+}
+
+impl SemaReport {
+    pub fn is_ok(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+
+    pub(super) fn push_simple(&mut self, code: &'static str, message: String, span: Span) {
+        self.diagnostics.push(SemaDiagnostic {
+            code,
+            message,
+            span,
+            labels: Vec::new(),
+            help: None,
+            fix: None,
+        });
+    }
+
+    pub(super) fn push_rich(
+        &mut self,
+        code: &'static str,
+        message: String,
+        span: Span,
+        labels: Vec<DiagnosticLabel>,
+        help: Option<String>,
+        fix: Option<CodeFix>,
+    ) {
+        self.diagnostics.push(SemaDiagnostic {
+            code,
+            message,
+            span,
+            labels,
+            help,
+            fix,
+        });
+    }
+}
+
 /// Computes optimal Damerau-Levenshtein edit distance (insertions, deletions, substitutions, adjacent transpositions).
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let ca: Vec<char> = a.chars().collect();

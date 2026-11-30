@@ -10,6 +10,7 @@ use crate::core::hash::fnv1a_64;
 use crate::core::{
     BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, SymbolInterner, TypeId, TypeKind,
 };
+use std::collections::HashSet;
 
 const RUXAST_MAGIC: [u8; 8] = *b"RUXAST01";
 const RUXAST_HDR_ALIGNED: usize = 48;
@@ -718,8 +719,15 @@ pub struct FunctionDef {
     pub span: Span,
 }
 
+/// Side-table attribute flags for functions (avoids breaking external `FunctionDef` struct literals).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FnAttrFlags {
+    pub is_test: bool,
+    pub is_cfg_test: bool,
+}
+
 /// Compact 64-byte resident function signature digest (fits exactly one 64B cache line).
-/// Embeds 16-bit `self_read_mask` and `self_write_mask` with zero uninitialized padding.
+/// Embeds 16-bit `self_read_mask`, `self_write_mask`, and function flags in `_reserved` with zero uninitialized padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct FunctionSignature {
@@ -737,6 +745,26 @@ pub struct FunctionSignature {
     pub param_count: u8,
     pub is_generic: u8,
     pub _reserved: u16,
+}
+
+impl FunctionSignature {
+    pub const FN_FLAG_TEST: u16 = 1 << 0;
+    pub const FN_FLAG_CFG_TEST: u16 = 1 << 1;
+
+    #[inline(always)]
+    pub const fn fn_flags(self) -> u16 {
+        self._reserved
+    }
+
+    #[inline(always)]
+    pub const fn is_test_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_TEST) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_cfg_test_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_CFG_TEST) != 0
+    }
 }
 
 /// Deeply encapsulated 16B SoA node pool hiding all backing vectors behind narrow semantic queries.
@@ -925,7 +953,7 @@ impl PodPool {
     }
 }
 
-pub(in crate::core) fn validate_ruxast_bytes(raw: &[u8]) -> Result<(), String> {
+pub fn validate_ruxast_bytes(raw: &[u8]) -> Result<(), String> {
     if raw.len() < RUXAST_HDR_ALIGNED {
         return Err("Truncated .ruxast header".into());
     }
@@ -934,18 +962,68 @@ pub(in crate::core) fn validate_ruxast_bytes(raw: &[u8]) -> Result<(), String> {
     if header.magic != RUXAST_MAGIC {
         return Err("Invalid .ruxast magic".into());
     }
+    let min_off = RUXAST_HDR_ALIGNED as u64;
+    if header.exprs_offset < min_off
+        || header.stmts_offset < header.exprs_offset
+        || header.spans_offset < header.stmts_offset
+    {
+        return Err("Non-monotonic .ruxast section offsets".into());
+    }
+    let raw_len = raw.len() as u64;
+    let expr_bytes = (header.expr_count as u64)
+        .checked_mul(std::mem::size_of::<PodExpr>() as u64)
+        .ok_or_else(|| "Overflow in .ruxast expr section size".to_string())?;
+    let stmt_bytes = (header.stmt_count as u64)
+        .checked_mul(std::mem::size_of::<PodStmt>() as u64)
+        .ok_or_else(|| "Overflow in .ruxast stmt section size".to_string())?;
+    let span_bytes = (header.expr_count as u64)
+        .checked_mul(std::mem::size_of::<Span>() as u64)
+        .ok_or_else(|| "Overflow in .ruxast span section size".to_string())?;
+
+    let exprs_end = header
+        .exprs_offset
+        .checked_add(expr_bytes)
+        .ok_or_else(|| "Overflow in .ruxast exprs_end".to_string())?;
+    let stmts_end = header
+        .stmts_offset
+        .checked_add(stmt_bytes)
+        .ok_or_else(|| "Overflow in .ruxast stmts_end".to_string())?;
+    let spans_end = header
+        .spans_offset
+        .checked_add(span_bytes)
+        .ok_or_else(|| "Overflow in .ruxast spans_end".to_string())?;
+
+    if exprs_end > header.stmts_offset
+        || stmts_end > header.spans_offset
+        || exprs_end > raw_len
+        || stmts_end > raw_len
+        || spans_end > raw_len
+    {
+        return Err("Out-of-bounds .ruxast section extent".into());
+    }
     Ok(())
 }
 
 pub(in crate::core) fn read_mapped_expr(raw: &[u8], id: ExprId) -> Option<(ExprView, Span)> {
-    let header: PodAstHeader =
-        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const PodAstHeader) };
-    let idx = id.0 as usize;
-    if idx >= header.expr_count as usize {
+    if raw.len() < std::mem::size_of::<PodAstHeader>() {
         return None;
     }
-    let expr_off = header.exprs_offset as usize + idx * std::mem::size_of::<PodExpr>();
-    let span_off = header.spans_offset as usize + idx * std::mem::size_of::<Span>();
+    let header: PodAstHeader =
+        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const PodAstHeader) };
+    let idx = usize::try_from(id.0).ok()?;
+    let expr_count = usize::try_from(header.expr_count).ok()?;
+    if idx >= expr_count {
+        return None;
+    }
+    let exprs_offset = usize::try_from(header.exprs_offset).ok()?;
+    let spans_offset = usize::try_from(header.spans_offset).ok()?;
+    let expr_off = exprs_offset.checked_add(idx.checked_mul(std::mem::size_of::<PodExpr>())?)?;
+    let span_off = spans_offset.checked_add(idx.checked_mul(std::mem::size_of::<Span>())?)?;
+    if expr_off.checked_add(std::mem::size_of::<PodExpr>())? > raw.len()
+        || span_off.checked_add(std::mem::size_of::<Span>())? > raw.len()
+    {
+        return None;
+    }
     unsafe {
         let pod = std::ptr::read_unaligned(raw.as_ptr().add(expr_off) as *const PodExpr);
         let span = std::ptr::read_unaligned(raw.as_ptr().add(span_off) as *const Span);
@@ -954,13 +1032,21 @@ pub(in crate::core) fn read_mapped_expr(raw: &[u8], id: ExprId) -> Option<(ExprV
 }
 
 pub(in crate::core) fn read_mapped_stmt(raw: &[u8], id: StmtId) -> Option<StmtView> {
-    let header: PodAstHeader =
-        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const PodAstHeader) };
-    let idx = id.0 as usize;
-    if idx >= header.stmt_count as usize {
+    if raw.len() < std::mem::size_of::<PodAstHeader>() {
         return None;
     }
-    let off = header.stmts_offset as usize + idx * std::mem::size_of::<PodStmt>();
+    let header: PodAstHeader =
+        unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const PodAstHeader) };
+    let idx = usize::try_from(id.0).ok()?;
+    let stmt_count = usize::try_from(header.stmt_count).ok()?;
+    if idx >= stmt_count {
+        return None;
+    }
+    let stmts_offset = usize::try_from(header.stmts_offset).ok()?;
+    let off = stmts_offset.checked_add(idx.checked_mul(std::mem::size_of::<PodStmt>())?)?;
+    if off.checked_add(std::mem::size_of::<PodStmt>())? > raw.len() {
+        return None;
+    }
     let pod: PodStmt = unsafe { std::ptr::read_unaligned(raw.as_ptr().add(off) as *const PodStmt) };
     Some(pod.decode())
 }
@@ -977,9 +1063,45 @@ pub struct AstTable {
     pub functions: Vec<FunctionDef>,
     pub symbols: SymbolInterner,
     pub pod: PodPool,
+    pub fn_attrs: Vec<FnAttrFlags>,
+    pub struct_has_drop: Vec<bool>,
 }
 
 impl AstTable {
+    #[inline]
+    pub fn fn_attrs(&self, fn_idx: usize) -> FnAttrFlags {
+        self.fn_attrs.get(fn_idx).copied().unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn is_test_fn(&self, fn_idx: usize) -> bool {
+        self.fn_attrs(fn_idx).is_test
+    }
+
+    #[inline]
+    pub fn is_cfg_test_fn(&self, fn_idx: usize) -> bool {
+        self.fn_attrs(fn_idx).is_cfg_test
+    }
+
+    pub fn set_fn_attrs(&mut self, fn_idx: usize, attrs: FnAttrFlags) {
+        if self.fn_attrs.len() <= fn_idx {
+            self.fn_attrs.resize(fn_idx + 1, FnAttrFlags::default());
+        }
+        self.fn_attrs[fn_idx] = attrs;
+    }
+
+    #[inline]
+    pub fn struct_has_drop(&self, struct_idx: usize) -> bool {
+        self.struct_has_drop.get(struct_idx).copied().unwrap_or(false)
+    }
+
+    pub fn set_struct_has_drop(&mut self, struct_idx: usize, has_drop: bool) {
+        if self.struct_has_drop.len() <= struct_idx {
+            self.struct_has_drop.resize(struct_idx + 1, false);
+        }
+        self.struct_has_drop[struct_idx] = has_drop;
+    }
+
     pub fn format_type(&self, ty: TypeId) -> String {
         match ty.classify() {
             TypeKind::Struct(idx) => self
@@ -1001,51 +1123,70 @@ impl AstTable {
 
     #[inline]
     fn write_sym_bytes(&self, buf: &mut Vec<u8>, sym: SymbolId) {
-        buf.extend_from_slice(self.symbols.resolve(sym).as_bytes());
+        let s = self.symbols.resolve(sym).as_bytes();
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s);
     }
 
     fn write_import_bytes(&self, buf: &mut Vec<u8>, imp: &ImportDecl) {
         self.write_sym_bytes(buf, imp.module_name);
         if let Some(item) = imp.item_name {
+            buf.push(1);
             self.write_sym_bytes(buf, item);
+        } else {
+            buf.push(0);
         }
     }
 
     fn write_trait_bytes(&self, buf: &mut Vec<u8>, tdef: &TraitDef) {
         self.write_sym_bytes(buf, tdef.name);
+        buf.extend_from_slice(&(tdef.required_methods.len() as u32).to_le_bytes());
         for &m in &tdef.required_methods {
             self.write_sym_bytes(buf, m);
         }
     }
 
-    fn mix_interface_hash(&self, sig: &mut FunctionSignature, scope_name: Option<&str>) {
-        let mut buf = Vec::with_capacity(128);
-        if let Some(scope) = scope_name {
-            buf.extend_from_slice(scope.as_bytes());
-        } else {
-            buf.extend_from_slice(&sig.semantic_hash.to_le_bytes());
+    fn write_trait_impl_bytes(&self, buf: &mut Vec<u8>, impl_def: &TraitImplDef) {
+        self.write_sym_bytes(buf, impl_def.trait_name);
+        self.write_sym_bytes(buf, impl_def.struct_name);
+        buf.extend_from_slice(&(impl_def.implemented_methods.len() as u32).to_le_bytes());
+        for &m in &impl_def.implemented_methods {
+            self.write_sym_bytes(buf, m);
         }
-        buf.extend_from_slice(&self.interface_hash().to_le_bytes());
-        sig.semantic_hash = fnv1a_64(&buf);
     }
 
     /// Computes a 64-bit fingerprint of exported declarations (excluding function bodies) for cross-module Salsa early cutoff.
     pub fn interface_hash(&self) -> u64 {
         let mut buf = Vec::with_capacity(256);
+        buf.push(b'I');
         for imp in &self.imports {
             self.write_import_bytes(&mut buf, imp);
         }
-        for sdef in &self.structs {
-            self.write_struct_bytes(&mut buf, sdef);
+        buf.push(b'C');
+        for cdef in &self.constants {
+            self.write_sym_bytes(&mut buf, cdef.name);
+            buf.extend_from_slice(&cdef.value.to_le_bytes());
         }
+        buf.push(b'S');
+        for (idx, sdef) in self.structs.iter().enumerate() {
+            self.write_struct_bytes(&mut buf, sdef);
+            buf.push(u8::from(self.struct_has_drop(idx)));
+        }
+        buf.push(b'E');
         for edef in &self.enums {
             self.write_enum_bytes(&mut buf, edef);
         }
+        buf.push(b'T');
         for tdef in &self.traits {
             self.write_trait_bytes(&mut buf, tdef);
         }
-        for func in &self.functions {
-            self.write_fn_header_bytes(&mut buf, func);
+        buf.push(b'P');
+        for impl_def in &self.trait_impls {
+            self.write_trait_impl_bytes(&mut buf, impl_def);
+        }
+        buf.push(b'F');
+        for (idx, func) in self.functions.iter().enumerate() {
+            self.write_fn_header_bytes(&mut buf, func, self.fn_attrs(idx));
         }
         fnv1a_64(&buf)
     }
@@ -1055,19 +1196,44 @@ impl AstTable {
         if let Some(func) = target_fn {
             return self.compute_single_fn_signature(func);
         }
-        if let Some(first_fn) = self.functions.first() {
-            let mut sig = self.compute_single_fn_signature(first_fn);
-            if self.functions.len() > 1
-                || !self.structs.is_empty()
-                || !self.enums.is_empty()
-                || !self.imports.is_empty()
-            {
-                self.mix_interface_hash(&mut sig, None);
-            }
-            sig
-        } else {
+        if self.functions.is_empty() {
             self.compute_scope_signature(scope_name)
+        } else {
+            self.compute_module_signature()
         }
+    }
+
+    fn compute_module_signature(&self) -> FunctionSignature {
+        let first_fn = &self.functions[0];
+        let mut sig = self.compute_single_fn_signature(first_fn);
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(&self.interface_hash().to_le_bytes());
+
+        let mut all_stmts = HashSet::new();
+        let mut all_exprs = HashSet::new();
+        let mut max_span_end = first_fn.span.end;
+        for (idx, func) in self.functions.iter().enumerate() {
+            max_span_end = max_span_end.max(func.span.end);
+            self.write_fn_header_bytes(&mut buf, func, self.fn_attrs(idx));
+            let mut fn_stmts = HashSet::new();
+            let mut fn_exprs = HashSet::new();
+            self.hash_fn_stmts(
+                func.stmt_start,
+                func.stmt_len,
+                0,
+                &mut fn_stmts,
+                &mut fn_exprs,
+                &mut buf,
+            );
+            all_stmts.extend(fn_stmts);
+            all_exprs.extend(fn_exprs);
+        }
+
+        sig.semantic_hash = fnv1a_64(&buf);
+        sig.expr_count = all_exprs.len() as u32;
+        sig.stmt_count = all_stmts.len() as u32;
+        sig.span_end = max_span_end;
+        sig
     }
 
     fn compute_scope_signature(&self, scope_name: &str) -> FunctionSignature {
@@ -1105,12 +1271,333 @@ impl AstTable {
         sig
     }
 
+    fn hash_fn_expr(
+        &self,
+        expr_id: ExprId,
+        depth: usize,
+        visited_exprs: &mut HashSet<u32>,
+        out: &mut Vec<u8>,
+    ) {
+        if expr_id == ExprId::NONE || depth > 128 {
+            out.push(0xFF);
+            return;
+        }
+        let Some((view, _)) = self.pod.expr_node(expr_id) else {
+            out.push(0xFE);
+            return;
+        };
+        visited_exprs.insert(expr_id.0);
+        match view {
+            ExprView::Tombstone => out.push(0),
+            ExprView::IntLit(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            ExprView::BoolLit(v) => {
+                out.push(2);
+                out.push(u8::from(v));
+            }
+            ExprView::StrLit(s) => {
+                out.push(3);
+                self.write_sym_bytes(out, s);
+            }
+            ExprView::Var(s) => {
+                out.push(4);
+                self.write_sym_bytes(out, s);
+            }
+            ExprView::Binary { op, lhs, rhs } => {
+                out.push(5);
+                out.push(op as u8);
+                self.hash_fn_expr(lhs, depth + 1, visited_exprs, out);
+                self.hash_fn_expr(rhs, depth + 1, visited_exprs, out);
+            }
+            ExprView::Borrow { kind, target } => {
+                out.push(6);
+                out.push(kind as u8);
+                self.write_sym_bytes(out, target);
+            }
+            ExprView::BorrowField { kind, base, field } => {
+                out.push(7);
+                out.push(kind as u8);
+                self.write_sym_bytes(out, base);
+                self.write_sym_bytes(out, field);
+            }
+            ExprView::Deref(inner) => {
+                out.push(8);
+                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
+            }
+            ExprView::FieldAccess { base, field } => {
+                out.push(9);
+                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
+                self.write_sym_bytes(out, field);
+            }
+            ExprView::ArrayIndex { base, index } => {
+                out.push(10);
+                self.write_sym_bytes(out, base);
+                self.hash_fn_expr(index, depth + 1, visited_exprs, out);
+            }
+            ExprView::StructInit {
+                struct_name,
+                list_start,
+                list_len,
+            } => {
+                out.push(11);
+                self.write_sym_bytes(out, struct_name);
+                let items = self.pod.expr_list(list_start, list_len);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for &item in items {
+                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            } => {
+                out.push(12);
+                let items = self.pod.expr_list(list_start, list_len);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for &item in items {
+                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                out.push(13);
+                self.write_sym_bytes(out, callee);
+                let items = self.pod.expr_list(list_start, arg_count);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for &item in items {
+                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                out.push(14);
+                out.push(u8::from(has_else));
+                self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
+                self.hash_fn_expr(then_expr, depth + 1, visited_exprs, out);
+                if has_else {
+                    self.hash_fn_expr(else_expr, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::ByteStrLit(s) => {
+                out.push(15);
+                self.write_sym_bytes(out, s);
+            }
+            ExprView::SliceLen(inner) => {
+                out.push(16);
+                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
+            }
+            ExprView::SliceIndex { base, index } => {
+                out.push(17);
+                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
+                self.hash_fn_expr(index, depth + 1, visited_exprs, out);
+            }
+            ExprView::EnumInit {
+                enum_name,
+                variant,
+                list_start,
+                payload_len,
+            } => {
+                out.push(18);
+                self.write_sym_bytes(out, enum_name);
+                self.write_sym_bytes(out, variant);
+                let items = self.pod.expr_list(list_start, payload_len as u16);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for &item in items {
+                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::Match {
+                scrutinee,
+                arm_start,
+                arm_count,
+            } => {
+                out.push(19);
+                self.hash_fn_expr(scrutinee, depth + 1, visited_exprs, out);
+                let arms = self.pod.match_arms(arm_start, arm_count);
+                out.extend_from_slice(&(arms.len() as u32).to_le_bytes());
+                for arm in arms {
+                    self.write_sym_bytes(out, arm.enum_name);
+                    self.write_sym_bytes(out, arm.variant_name);
+                    out.push(u8::from(arm.is_wildcard));
+                    out.push(arm.binding_count);
+                    for i in 0..(arm.binding_count as usize).min(2) {
+                        self.write_sym_bytes(out, arm.bindings[i]);
+                    }
+                    self.hash_fn_expr(arm.body, depth + 1, visited_exprs, out);
+                }
+            }
+            ExprView::SubSlice { base, start, end } => {
+                out.push(20);
+                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
+                self.hash_fn_expr(start, depth + 1, visited_exprs, out);
+                self.hash_fn_expr(end, depth + 1, visited_exprs, out);
+            }
+            ExprView::Try(inner) => {
+                out.push(21);
+                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
+            }
+        }
+    }
+
+    fn hash_fn_stmts(
+        &self,
+        start: u32,
+        len: u32,
+        depth: usize,
+        visited_stmts: &mut HashSet<u32>,
+        visited_exprs: &mut HashSet<u32>,
+        out: &mut Vec<u8>,
+    ) {
+        if depth > 128 {
+            return;
+        }
+        out.extend_from_slice(&len.to_le_bytes());
+        for offset in 0..len {
+            let sid = start.saturating_add(offset);
+            if !visited_stmts.insert(sid) {
+                continue;
+            }
+            let Some((stmt, _)) = self.pod.stmt_node(StmtId(sid)) else {
+                break;
+            };
+            match stmt {
+                StmtView::Let {
+                    name,
+                    mutable,
+                    ty,
+                    init,
+                } => {
+                    out.push(1);
+                    out.push(u8::from(mutable));
+                    out.extend_from_slice(&ty.0.to_le_bytes());
+                    self.write_sym_bytes(out, name);
+                    self.hash_fn_expr(init, depth + 1, visited_exprs, out);
+                }
+                StmtView::Assign { target, value } => {
+                    out.push(2);
+                    self.write_sym_bytes(out, target);
+                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                }
+                StmtView::FieldAssign { base, field, value } => {
+                    out.push(3);
+                    self.write_sym_bytes(out, base);
+                    self.write_sym_bytes(out, field);
+                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                }
+                StmtView::IndexAssign { base, index, value } => {
+                    out.push(4);
+                    self.write_sym_bytes(out, base);
+                    self.hash_fn_expr(index, depth + 1, visited_exprs, out);
+                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                }
+                StmtView::DerefAssign { target, value } => {
+                    out.push(5);
+                    self.write_sym_bytes(out, target);
+                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                }
+                StmtView::Move { source, dest } => {
+                    out.push(6);
+                    self.write_sym_bytes(out, source);
+                    self.write_sym_bytes(out, dest);
+                }
+                StmtView::While {
+                    cond,
+                    body_start,
+                    body_len,
+                } => {
+                    out.push(7);
+                    self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
+                    self.hash_fn_stmts(
+                        body_start,
+                        body_len,
+                        depth + 1,
+                        visited_stmts,
+                        visited_exprs,
+                        out,
+                    );
+                }
+                StmtView::IfStmt {
+                    cond,
+                    then_start,
+                    then_len,
+                    else_len,
+                } => {
+                    out.push(8);
+                    self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
+                    self.hash_fn_stmts(
+                        then_start,
+                        then_len as u32,
+                        depth + 1,
+                        visited_stmts,
+                        visited_exprs,
+                        out,
+                    );
+                    if else_len > 0 {
+                        self.hash_fn_stmts(
+                            then_start.saturating_add(then_len as u32),
+                            else_len as u32,
+                            depth + 1,
+                            visited_stmts,
+                            visited_exprs,
+                            out,
+                        );
+                    }
+                }
+                StmtView::Print { value, newline } => {
+                    out.push(9);
+                    out.push(u8::from(newline));
+                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                }
+                StmtView::Return(e) => {
+                    out.push(10);
+                    self.hash_fn_expr(e, depth + 1, visited_exprs, out);
+                }
+                StmtView::Expr(e) => {
+                    out.push(11);
+                    self.hash_fn_expr(e, depth + 1, visited_exprs, out);
+                }
+                StmtView::Break => out.push(12),
+                StmtView::Continue => out.push(13),
+            }
+        }
+    }
+
     fn compute_single_fn_signature(&self, func: &FunctionDef) -> FunctionSignature {
         let name_str = self.symbols.resolve(func.name);
-        let (expr_cnt, stmt_cnt, _) = self.pod.footprint();
-        let mut buf = Vec::with_capacity(expr_cnt * 16 + stmt_cnt * 16 + 64);
-        self.write_fn_header_bytes(&mut buf, func);
-        self.pod.append_semantic_stream(&mut buf);
+        let fn_idx = self
+            .functions
+            .iter()
+            .position(|f| std::ptr::eq(f, func))
+            .or_else(|| {
+                self.functions.iter().position(|f| {
+                    f.name == func.name
+                        && f.stmt_start == func.stmt_start
+                        && f.stmt_len == func.stmt_len
+                })
+            });
+        let attrs = fn_idx.map(|i| self.fn_attrs(i)).unwrap_or_default();
+
+        let mut buf = Vec::with_capacity((func.stmt_len as usize) * 32 + 64);
+        self.write_fn_header_bytes(&mut buf, func, attrs);
+        let mut visited_stmts = HashSet::new();
+        let mut visited_exprs = HashSet::new();
+        self.hash_fn_stmts(
+            func.stmt_start,
+            func.stmt_len,
+            0,
+            &mut visited_stmts,
+            &mut visited_exprs,
+            &mut buf,
+        );
 
         let mut param_types = [0u32; 4];
         for (i, &(_, ty)) in func.params.iter().take(4).enumerate() {
@@ -1120,13 +1607,14 @@ impl AstTable {
         for &(_, ty) in func.params.iter().skip(4) {
             extra_hash = extra_hash.wrapping_mul(16777619) ^ ty.0;
         }
+        let fn_flags = u16::from(attrs.is_test) | (u16::from(attrs.is_cfg_test) << 1);
         FunctionSignature {
             name_hash: fnv1a_64(name_str.as_bytes()),
             semantic_hash: fnv1a_64(&buf),
             return_ty: func.return_ty.0,
             param_types,
-            expr_count: expr_cnt as u32,
-            stmt_count: stmt_cnt as u32,
+            expr_count: visited_exprs.len() as u32,
+            stmt_count: visited_stmts.len() as u32,
             span_start: func.span.start,
             span_end: func.span.end,
             param_count: func.params.len().min(255) as u8,
@@ -1134,42 +1622,182 @@ impl AstTable {
             self_read_mask: func.self_read_mask,
             self_write_mask: func.self_write_mask,
             extra_param_digest: if func.params.len() > 4 { extra_hash } else { 0 },
-            _reserved: 0,
+            _reserved: fn_flags,
         }
     }
 
-    fn write_fn_header_bytes(&self, out: &mut Vec<u8>, func: &FunctionDef) {
-        out.extend_from_slice(self.symbols.resolve(func.name).as_bytes());
+    fn write_fn_header_bytes(&self, out: &mut Vec<u8>, func: &FunctionDef, attrs: FnAttrFlags) {
+        self.write_sym_bytes(out, func.name);
         out.extend_from_slice(&func.return_ty.0.to_le_bytes());
         out.push(u8::from(func.is_generic));
+        out.push(u8::from(attrs.is_test));
+        out.push(u8::from(attrs.is_cfg_test));
+        match func.receiver_struct {
+            Some(rs) => {
+                out.push(1);
+                out.extend_from_slice(&(rs as u64).to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match func.receiver_borrow {
+            Some(BorrowKind::Shared) => out.push(1),
+            Some(BorrowKind::Mutable) => out.push(2),
+            None => out.push(0),
+        }
         out.extend_from_slice(&func.self_read_mask.to_le_bytes());
         out.extend_from_slice(&func.self_write_mask.to_le_bytes());
         for &(psym, pty) in &func.params {
-            out.extend_from_slice(self.symbols.resolve(psym).as_bytes());
+            self.write_sym_bytes(out, psym);
             out.extend_from_slice(&pty.0.to_le_bytes());
         }
     }
 
     fn write_struct_bytes(&self, out: &mut Vec<u8>, sdef: &StructDef) {
-        out.extend_from_slice(self.symbols.resolve(sdef.name).as_bytes());
+        self.write_sym_bytes(out, sdef.name);
         out.extend_from_slice(&sdef.size_bytes.to_le_bytes());
         out.push(u8::from(sdef.is_copy));
         for field in &sdef.fields {
-            out.extend_from_slice(self.symbols.resolve(field.name).as_bytes());
+            self.write_sym_bytes(out, field.name);
             out.extend_from_slice(&field.ty.0.to_le_bytes());
             out.extend_from_slice(&field.offset_bytes.to_le_bytes());
         }
     }
 
     fn write_enum_bytes(&self, out: &mut Vec<u8>, edef: &EnumDef) {
-        out.extend_from_slice(self.symbols.resolve(edef.name).as_bytes());
+        self.write_sym_bytes(out, edef.name);
         out.extend_from_slice(&edef.total_slots.to_le_bytes());
         for var in &edef.variants {
-            out.extend_from_slice(self.symbols.resolve(var.name).as_bytes());
+            self.write_sym_bytes(out, var.name);
             out.extend_from_slice(&var.discriminant.to_le_bytes());
             for &pty in &var.payload_types {
                 out.extend_from_slice(&pty.0.to_le_bytes());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pod_strict_sizes_and_ruxast_validation() {
+        assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+        assert_eq!(std::mem::size_of::<PodStmt>(), 16);
+        assert_eq!(std::mem::size_of::<Span>(), 8);
+        assert_eq!(std::mem::size_of::<FunctionSignature>(), 64);
+
+        let mut pool = PodPool::default();
+        let e = pool.push_expr(ExprView::IntLit(7), Span::new(0, 1));
+        pool.push_stmts(&[(StmtView::Return(e), Span::new(0, 8))]);
+        let valid = pool.encode_ruxast_snapshot();
+        assert!(validate_ruxast_bytes(&valid).is_ok());
+
+        let mut bad_non_mono = valid.clone();
+        bad_non_mono[24..32].copy_from_slice(&16u64.to_le_bytes());
+        assert!(validate_ruxast_bytes(&bad_non_mono).is_err());
+
+        let mut bad_oob = valid.clone();
+        bad_oob[8..12].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(validate_ruxast_bytes(&bad_oob).is_err());
+    }
+
+    #[test]
+    fn test_interface_hash_and_single_fn_signature_isolation() {
+        let mut table = AstTable::default();
+        let f1_name = table.symbols.intern("alpha");
+        let f2_name = table.symbols.intern("beta");
+
+        let e1 = table.pod.push_expr(ExprView::IntLit(1), Span::new(0, 1));
+        let (s1, l1) = table.pod.push_stmts(&[(StmtView::Return(e1), Span::new(0, 2))]);
+        let e2 = table.pod.push_expr(ExprView::IntLit(2), Span::new(3, 4));
+        let (s2, l2) = table.pod.push_stmts(&[(StmtView::Return(e2), Span::new(3, 5))]);
+
+        table.functions.push(FunctionDef {
+            name: f1_name,
+            name_span: Span::new(0, 5),
+            params: vec![],
+            return_ty: TypeId::I32,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start: s1,
+            stmt_len: l1,
+            span: Span::new(0, 5),
+        });
+        table.functions.push(FunctionDef {
+            name: f2_name,
+            name_span: Span::new(6, 10),
+            params: vec![],
+            return_ty: TypeId::I32,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start: s2,
+            stmt_len: l2,
+            span: Span::new(6, 10),
+        });
+
+        let sig1_before = table.signature("mod", Some(&table.functions[0]));
+        let mod_sig_before = table.signature("mod", None);
+        let iface_before = table.interface_hash();
+
+        // Mutate beta's body without touching alpha:
+        // - alpha's single-fn signature must remain identical.
+        // - whole-module signature(None) MUST change so IncrementalDatabase does not falsely early-cutoff.
+        let e2_new = table.pod.push_expr(ExprView::IntLit(999), Span::new(3, 6));
+        let (s2_new, l2_new) = table.pod.push_stmts(&[(StmtView::Return(e2_new), Span::new(3, 7))]);
+        table.functions[1].stmt_start = s2_new;
+        table.functions[1].stmt_len = l2_new;
+        let sig1_after = table.signature("mod", Some(&table.functions[0]));
+        let mod_sig_after = table.signature("mod", None);
+        assert_eq!(sig1_before.semantic_hash, sig1_after.semantic_hash);
+        assert_eq!(sig1_before.expr_count, 1);
+        assert_eq!(sig1_before.stmt_count, 1);
+        assert_ne!(mod_sig_before.semantic_hash, mod_sig_after.semantic_hash);
+        assert_eq!(mod_sig_after.expr_count, 2);
+        assert_eq!(mod_sig_after.stmt_count, 2);
+
+        // Mutate receiver_struct and receiver_borrow: interface_hash and fn signature must reflect them.
+        table.functions[0].receiver_struct = Some(0);
+        table.functions[0].receiver_borrow = Some(BorrowKind::Shared);
+        let iface_recv_shared = table.interface_hash();
+        let sig1_recv_shared = table.signature("mod", Some(&table.functions[0]));
+        assert_ne!(iface_before, iface_recv_shared);
+        assert_ne!(sig1_after.semantic_hash, sig1_recv_shared.semantic_hash);
+
+        table.functions[0].receiver_borrow = Some(BorrowKind::Mutable);
+        let iface_recv_mut = table.interface_hash();
+        let sig1_recv_mut = table.signature("mod", Some(&table.functions[0]));
+        assert_ne!(iface_recv_shared, iface_recv_mut);
+        assert_ne!(sig1_recv_shared.semantic_hash, sig1_recv_mut.semantic_hash);
+
+        // Mutate constants, trait_impls, and fn_attrs: interface_hash must change.
+        let cname = table.symbols.intern("MAX");
+        table.constants.push(ConstDef { name: cname, value: 10, span: Span::new(0, 1) });
+        let iface_const = table.interface_hash();
+        assert_ne!(iface_before, iface_const);
+
+        let drop_sym = table.symbols.intern("Drop");
+        let st_sym = table.symbols.intern("Boxed");
+        table.trait_impls.push(TraitImplDef {
+            trait_name: drop_sym,
+            struct_name: st_sym,
+            implemented_methods: vec![],
+            span: Span::new(0, 1),
+        });
+        let iface_impl = table.interface_hash();
+        assert_ne!(iface_const, iface_impl);
+
+        table.set_fn_attrs(0, FnAttrFlags { is_test: true, is_cfg_test: true });
+        let iface_test = table.interface_hash();
+        assert_ne!(iface_impl, iface_test);
+        let sig1_test = table.signature("mod", Some(&table.functions[0]));
+        assert!(sig1_test.is_test_fn());
+        assert!(sig1_test.is_cfg_test_fn());
     }
 }

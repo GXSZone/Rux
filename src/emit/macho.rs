@@ -7,7 +7,7 @@ use crate::core::hash::sha256;
 use crate::core::TargetTriple;
 use crate::link::LinkedImage;
 
-use super::EmittedBinary;
+use super::{ContainerBreakdown, EmittedBinary};
 
 // Mach-O 64 header constants (Little-Endian)
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -78,6 +78,50 @@ fn pad_segname(name: &[u8]) -> [u8; 16] {
 pub struct MachOEmitter;
 
 impl MachOEmitter {
+    /// Returns the exact Mach-O 64 container byte breakdown for `image`.
+    pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+        if image.target != TargetTriple::AArch64MacOS {
+            return Err(format!(
+                "MachOEmitter requires target `aarch64-macos`, got `{}`",
+                image.target.as_str()
+            ));
+        }
+        if !image.code.is_empty() && image.entry_offset >= image.code.len() {
+            return Err(format!(
+                "Entry offset {} out of bounds for code length {}",
+                image.entry_offset,
+                image.code.len()
+            ));
+        }
+        if image.entry_offset % 4 != 0 {
+            return Err(format!(
+                "Mach-O ARM64 entry_offset ({}) must be 4-byte aligned",
+                image.entry_offset
+            ));
+        }
+
+        let stub = Self::build_darwin_arm64_stub(image.entry_offset, 0, 0)?;
+        let startup_stub_bytes = stub.len();
+        let text_sect_size = startup_stub_bytes + image.code.len();
+        let text_seg_size = align_up(TEXT_SECT_OFFSET + text_sect_size, MACHO_SEG_ALIGN);
+        let n_code_slots = text_seg_size.div_ceil(CODESIG_PAGE_SIZE);
+        let cd_total_len = 88 + IDENT_PADDED.len() + n_code_slots * (SHA256_HASH_SIZE as usize);
+        let superblob_total_len = 20 + cd_total_len;
+
+        Ok(ContainerBreakdown {
+            target: TargetTriple::AArch64MacOS,
+            header_bytes: TEXT_SECT_OFFSET,
+            startup_stub_bytes,
+            text_section_raw: text_seg_size - TEXT_SECT_OFFSET,
+            idata_section_raw: 0,
+            idata_payload_bytes: 0,
+            rodata_bytes: image.sections.rodata_bytes,
+            linkedit_bytes: superblob_total_len,
+            total_bytes: text_seg_size + superblob_total_len,
+            active_imports: Vec::new(),
+        })
+    }
+
     /// Packages a relocated `LinkedImage` into an ad-hoc signed 64-bit ARM64 Mach-O executable.
     ///
     /// - Uses `LC_MAIN` (`x0 = argc, x1 = argv`) to parse signed decimal CLI arguments `argv[1]`

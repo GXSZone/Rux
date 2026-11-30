@@ -2,1370 +2,38 @@
 //!
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax` and `mir`,
 //! operating purely on immutable `&AstTable`).
-//! `BorrowChecker` encapsulates `BitSet256` loan/move bitmaps, causal loan origins, NLL release
-//! sites, struct/enum type tracking, and Damerau-Levenshtein fix-it synthesis.
+//! Submodule DAG: `diagnostic` -> `view_mask` -> `pattern` / `borrow` -> `mod`.
 
+pub mod borrow;
 pub mod diagnostic;
+pub mod pattern;
 pub mod view_mask;
 
 pub use diagnostic::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
+    SemaReport,
 };
 pub use view_mask::populate_ast_view_masks;
 
-use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm, StmtView};
+use borrow::{is_struct_non_copy, is_type_copy, BorrowChecker};
+use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use view_mask::{compute_method_view_masks, verify_trait_impls, MethodViewSummary};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct BitSet256 {
-    words: [u64; 4],
-}
-
-impl BitSet256 {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self { words: [0; 4] }
-    }
-
-    #[inline(always)]
-    fn insert(&mut self, bit: u32) {
-        let i = (bit as usize) >> 6;
-        if i < 4 {
-            self.words[i] |= 1u64 << (bit & 63);
-        }
-    }
-
-    #[inline(always)]
-    fn remove(&mut self, bit: u32) {
-        let i = (bit as usize) >> 6;
-        if i < 4 {
-            self.words[i] &= !(1u64 << (bit & 63));
-        }
-    }
-
-    #[inline(always)]
-    fn contains(&self, bit: u32) -> bool {
-        let i = (bit as usize) >> 6;
-        i < 4 && (self.words[i] & (1u64 << (bit & 63))) != 0
-    }
-
-    #[inline(always)]
-    fn first_intersecting_bit(&self, other: &Self) -> Option<u32> {
-        for w in 0..4 {
-            let common = self.words[w] & other.words[w];
-            if common != 0 {
-                return Some((w as u32) * 64 + common.trailing_zeros());
-            }
-        }
-        None
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct SemaReport {
-    pub checked_functions: usize,
-    pub total_loans: usize,
-    pub split_field_loans: usize,
-    pub interproc_view_borrows: usize,
-    pub diagnostics: Vec<SemaDiagnostic>,
-}
-
-impl SemaReport {
-    pub fn is_ok(&self) -> bool {
-        self.diagnostics.is_empty()
-    }
-
-    fn push_simple(&mut self, code: &'static str, message: String, span: Span) {
-        self.diagnostics.push(SemaDiagnostic {
-            code,
-            message,
-            span,
-            labels: Vec::new(),
-            help: None,
-            fix: None,
-        });
-    }
-
-    fn push_rich(
-        &mut self,
-        code: &'static str,
-        message: String,
-        span: Span,
-        labels: Vec<DiagnosticLabel>,
-        help: Option<String>,
-        fix: Option<CodeFix>,
-    ) {
-        self.diagnostics.push(SemaDiagnostic {
-            code,
-            message,
-            span,
-            labels,
-            help,
-            fix,
-        });
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ActiveLoanOrigin {
-    loan_span: Span,
-    holder: Option<SymbolId>,
-    kind: BorrowKind,
-}
-
-/// Cohesive per-function Polonius NLL ownership, split-field borrow, causal tracking, and enum/struct analyzer.
-struct BorrowChecker {
-    mutable_vars: BitSet256,
-    shared_loans: BitSet256,
-    mutable_loans: BitSet256,
-    moved_vars: BitSet256,
-    declared_vars: HashSet<SymbolId>,
-    decl_spans: HashMap<SymbolId, Span>,
-    move_origins: HashMap<u32, Span>,
-    loan_origins: HashMap<u32, ActiveLoanOrigin>,
-    ref_kinds: HashMap<SymbolId, BorrowKind>,
-    holder_loans: HashMap<SymbolId, (u32, BorrowKind)>,
-    stmt_temp_loans: Vec<(u32, BorrowKind)>,
-    last_use_stmt: HashMap<SymbolId, usize>,
-    field_bits: HashMap<(SymbolId, SymbolId), u32>,
-    base_field_masks: HashMap<SymbolId, BitSet256>,
-    var_enums: HashMap<SymbolId, usize>,
-    var_structs: HashMap<SymbolId, usize>,
-    next_field_bit: u32,
-}
-
-impl BorrowChecker {
-    fn new() -> Self {
-        Self {
-            mutable_vars: BitSet256::new(),
-            shared_loans: BitSet256::new(),
-            mutable_loans: BitSet256::new(),
-            moved_vars: BitSet256::new(),
-            declared_vars: HashSet::new(),
-            decl_spans: HashMap::new(),
-            move_origins: HashMap::new(),
-            loan_origins: HashMap::new(),
-            ref_kinds: HashMap::new(),
-            holder_loans: HashMap::new(),
-            stmt_temp_loans: Vec::new(),
-            last_use_stmt: HashMap::new(),
-            field_bits: HashMap::new(),
-            base_field_masks: HashMap::new(),
-            var_enums: HashMap::new(),
-            var_structs: HashMap::new(),
-            next_field_bit: 128,
-        }
-    }
-
-    #[inline(always)]
-    fn var_bit(sym: SymbolId) -> u32 {
-        sym.0 & 127
-    }
-
-    fn field_bit(&mut self, base: SymbolId, field: SymbolId) -> u32 {
-        if let Some(&b) = self.field_bits.get(&(base, field)) {
-            return b;
-        }
-        let bit = self.next_field_bit.min(255);
-        self.next_field_bit = (self.next_field_bit + 1).min(255);
-        self.field_bits.insert((base, field), bit);
-        self.base_field_masks.entry(base).or_default().insert(bit);
-        bit
-    }
-
-    fn any_field_loaned(&self, base: SymbolId, shared: bool, mutable: bool) -> Option<u32> {
-        let mask = self.base_field_masks.get(&base)?;
-        if mutable {
-            if let Some(bit) = self.mutable_loans.first_intersecting_bit(mask) {
-                return Some(bit);
-            }
-        }
-        if shared {
-            if let Some(bit) = self.shared_loans.first_intersecting_bit(mask) {
-                return Some(bit);
-            }
-        }
-        None
-    }
-
-    fn push_pattern_bindings(&mut self, arm: &MatchArm) -> Vec<SymbolId> {
-        let mut newly_bound = Vec::new();
-        for i in 0..arm.binding_count as usize {
-            let bsym = arm.bindings[i];
-            if bsym != SymbolId::NONE && self.declared_vars.insert(bsym) {
-                newly_bound.push(bsym);
-            }
-        }
-        newly_bound
-    }
-
-    fn pop_pattern_bindings(&mut self, bindings: Vec<SymbolId>) {
-        for bsym in bindings {
-            self.declared_vars.remove(&bsym);
-        }
-    }
-
-    fn build_loan_causal_chain(
-        &self,
-        table: &AstTable,
-        conflict_bit: u32,
-        conflict_span: Span,
-        conflict_desc: &str,
-    ) -> (Vec<DiagnosticLabel>, Option<String>) {
-        let mut labels = Vec::new();
-        let mut help = None;
-        if let Some(orig) = self.loan_origins.get(&conflict_bit) {
-            let kind_str = match orig.kind {
-                BorrowKind::Shared => "immutable (`&`)",
-                BorrowKind::Mutable => "mutable (`&mut`)",
-            };
-            labels.push(DiagnosticLabel {
-                span: orig.loan_span,
-                message: format!("[1] {} borrow originates here", kind_str),
-            });
-            labels.push(DiagnosticLabel {
-                span: conflict_span,
-                message: format!("[2] {}", conflict_desc),
-            });
-            if let Some(holder) = orig.holder {
-                if let Some(&last_idx) = self.last_use_stmt.get(&holder) {
-                    if let Some((_, rel_sp)) = table.pod.stmt_node(StmtId(last_idx as u32)) {
-                        labels.push(DiagnosticLabel {
-                            span: rel_sp,
-                            message: format!(
-                                "[3] borrow held by `{}` stays live until its last NLL use here",
-                                table.symbols.resolve(holder)
-                            ),
-                        });
-                        help = Some(format!(
-                            "Polonius NLL automatically releases `{}` right after that last use; move the conflicting statement past it",
-                            table.symbols.resolve(holder)
-                        ));
-                    }
-                }
-            }
-        }
-        (labels, help)
-    }
-
-    fn build_immutable_causal_hint(
-        &self,
-        sym: SymbolId,
-        name: &str,
-        conflict_span: Span,
-        action: &str,
-    ) -> (Vec<DiagnosticLabel>, Option<String>) {
-        let mut labels = Vec::new();
-        if let Some(&dsp) = self.decl_spans.get(&sym) {
-            labels.push(DiagnosticLabel {
-                span: dsp,
-                message: format!("[1] `{}` declared as immutable binding here", name),
-            });
-            labels.push(DiagnosticLabel {
-                span: conflict_span,
-                message: format!("[2] {}", action),
-            });
-        }
-        let help = Some(format!(
-            "declare `{}` as mutable: `let mut {} = ...;`",
-            name, name
-        ));
-        (labels, help)
-    }
-
-    #[inline]
-    fn record_use(&mut self, sym: SymbolId, stmt_idx: usize, loop_anchor: Option<usize>) {
-        let eff = loop_anchor.map(|l| l.max(stmt_idx)).unwrap_or(stmt_idx);
-        self.last_use_stmt
-            .entry(sym)
-            .and_modify(|prev| {
-                if eff > *prev {
-                    *prev = eff;
-                }
-            })
-            .or_insert(eff);
-    }
-
-    fn register_param(&mut self, sym: SymbolId, ty: TypeId, mutable: bool, span: Span) {
-        self.declared_vars.insert(sym);
-        self.decl_spans.insert(sym, span);
-        if mutable {
-            self.mutable_vars.insert(Self::var_bit(sym));
-        }
-        match ty.classify() {
-            TypeKind::Enum(idx) => {
-                self.var_enums.insert(sym, idx);
-            }
-            TypeKind::Struct(idx) => {
-                self.var_structs.insert(sym, idx);
-            }
-            _ => {}
-        }
-    }
-
-    fn check_method_view_call(
-        &mut self,
-        table: &AstTable,
-        callee: SymbolId,
-        base: SymbolId,
-        summary: MethodViewSummary,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let bbit = Self::var_bit(base);
-        let bname = table.symbols.resolve(base);
-        let mname = table.symbols.resolve(callee);
-
-        if self.moved_vars.contains(bbit) {
-            report.push_simple("E0382", format!("Use of moved receiver `{}`", bname), span);
-            return;
-        }
-        if summary.receiver_borrow == Some(BorrowKind::Mutable) && !self.mutable_vars.contains(bbit)
-        {
-            let (labels, help) = self.build_immutable_causal_hint(
-                base,
-                bname,
-                span,
-                "cannot invoke `&mut self` method on immutable receiver",
-            );
-            report.push_rich(
-                "E0596",
-                format!("Cannot borrow immutable `{}` as mutable for `{}`", bname, mname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        if self.mutable_loans.contains(bbit)
-            || (summary.write_mask != 0 && self.shared_loans.contains(bbit))
-        {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, bbit, span, "conflicting method receiver borrow");
-            report.push_rich(
-                "E0502",
-                format!("Cannot invoke `{}` on `{}` while whole struct is borrowed", mname, bname),
-                span,
-                labels,
-                help,
-                None,
-            );
-            return;
-        }
-
-        let mut had_conflict = false;
-        if let Some(sdef) = table.structs.get(summary.struct_idx) {
-            for (ord, fdef) in sdef.fields.iter().enumerate() {
-                let mask_bit = 1u16 << ord.min(15);
-                let writes = (summary.write_mask & mask_bit) != 0;
-                let reads = (summary.read_mask & mask_bit) != 0;
-                if !writes && !reads {
-                    continue;
-                }
-                let fbit = self.field_bit(base, fdef.name);
-                let fname = table.symbols.resolve(fdef.name);
-
-                if writes && self.mutable_loans.contains(fbit) {
-                    had_conflict = true;
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        fbit,
-                        span,
-                        &format!("method `{}` mutates `{}.{}` which is already mutably borrowed", mname, bname, fname),
-                    );
-                    report.push_rich(
-                        "E0499",
-                        format!(
-                            "Cannot call `{}`: mutates `{}.{}` while already mutably borrowed",
-                            mname, bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                } else if writes && self.shared_loans.contains(fbit) {
-                    had_conflict = true;
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        fbit,
-                        span,
-                        &format!("method `{}` mutates `{}.{}` while immutably borrowed", mname, bname, fname),
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot call `{}`: mutates `{}.{}` while immutably borrowed",
-                            mname, bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                } else if reads && self.mutable_loans.contains(fbit) {
-                    had_conflict = true;
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        fbit,
-                        span,
-                        &format!("method `{}` reads `{}.{}` while mutably borrowed", mname, bname, fname),
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot call `{}`: reads `{}.{}` while mutably borrowed",
-                            mname, bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-            }
-        }
-
-        if !had_conflict && self.any_field_loaned(base, true, true).is_some() {
-            report.interproc_view_borrows += 1;
-        }
-    }
-
-    fn check_vec_mutate(
-        &mut self,
-        table: &AstTable,
-        method: &str,
-        base: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let bbit = Self::var_bit(base);
-        let bname = table.symbols.resolve(base);
-        if !self.mutable_vars.contains(bbit) {
-            let (labels, help) = self.build_immutable_causal_hint(
-                base,
-                bname,
-                span,
-                "cannot mutate immutable `Vec`",
-            );
-            report.push_rich(
-                "E0596",
-                format!("Cannot borrow immutable `{}` as mutable for `{}`", bname, method),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        if self.mutable_loans.contains(bbit) {
-            let (labels, help) = self.build_loan_causal_chain(
-                table,
-                bbit,
-                span,
-                &format!("`{}` mutates/reallocates `{}` while already mutably borrowed", method, bname),
-            );
-            report.push_rich(
-                "E0499",
-                format!("Cannot borrow `{}` as mutable more than once at a time (`{}`)", bname, method),
-                span,
-                labels,
-                help,
-                None,
-            );
-        } else if self.shared_loans.contains(bbit) {
-            let (labels, help) = self.build_loan_causal_chain(
-                table,
-                bbit,
-                span,
-                &format!("`{}` may reallocate `{}` while an element reference is still live", method, bname),
-            );
-            report.push_rich(
-                "E0502",
-                format!("Cannot borrow `{}` as mutable (`{}`) because it is also borrowed as immutable", bname, method),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn declare_let(
-        &mut self,
-        name: SymbolId,
-        mutable: bool,
-        ty: TypeId,
-        inferred_enum: Option<usize>,
-        inferred_struct: Option<usize>,
-        span: Span,
-    ) {
-        self.declared_vars.insert(name);
-        self.decl_spans.insert(name, span);
-        let vbit = Self::var_bit(name);
-        if mutable {
-            self.mutable_vars.insert(vbit);
-        }
-        self.moved_vars.remove(vbit);
-        match ty.classify() {
-            TypeKind::Enum(idx) => {
-                self.var_enums.insert(name, idx);
-            }
-            TypeKind::Struct(idx) => {
-                self.var_structs.insert(name, idx);
-            }
-            _ => {
-                if let Some(idx) = inferred_enum {
-                    self.var_enums.insert(name, idx);
-                }
-                if let Some(idx) = inferred_struct {
-                    self.var_structs.insert(name, idx);
-                }
-            }
-        }
-    }
-
-    fn verify_struct_field(
-        &self,
-        table: &AstTable,
-        base: SymbolId,
-        field: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let Some(&sidx) = self.var_structs.get(&base) else {
-            return;
-        };
-        let Some(sdef) = table.structs.get(sidx) else {
-            return;
-        };
-        if sdef.fields.iter().any(|f| f.name == field) {
-            return;
-        }
-        let sname = table.symbols.resolve(sdef.name);
-        let fname = table.symbols.resolve(field);
-        let candidates: Vec<&str> = sdef
-            .fields
-            .iter()
-            .map(|f| table.symbols.resolve(f.name))
-            .collect();
-        let suggested = suggest_closest(fname, candidates.iter().copied());
-        let help = suggested.map(|sug| format!("did you mean `{}.{}`?", table.symbols.resolve(base), sug));
-        let f_start = span.end.saturating_sub(fname.len() as u32);
-        let fix = suggested.map(|sug| CodeFix {
-            title: format!("Replace field with `{}`", sug),
-            span: Span::new(f_start, span.end),
-            replacement: sug.to_string(),
-        });
-        report.push_rich(
-            "E0609",
-            format!("No field `{}` on struct `{}`", fname, sname),
-            span,
-            Vec::new(),
-            help,
-            fix,
-        );
-    }
-
-    fn resolve_enum_for_match(
-        &self,
-        table: &AstTable,
-        scrutinee: ExprId,
-        arms: &[MatchArm],
-    ) -> Option<usize> {
-        for arm in arms {
-            if arm.enum_name != SymbolId::NONE {
-                if let Some(idx) = table.enums.iter().position(|e| e.name == arm.enum_name) {
-                    return Some(idx);
-                }
-            }
-        }
-        match table.pod.expr_node(scrutinee).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) => self.var_enums.get(&sym).copied(),
-            Some(ExprView::EnumInit { enum_name, .. }) => {
-                table.enums.iter().position(|e| e.name == enum_name)
-            }
-            Some(ExprView::Call { callee, .. }) => table
-                .functions
-                .iter()
-                .find(|f| f.name == callee)
-                .and_then(|f| match f.return_ty.classify() {
-                    TypeKind::Enum(idx) => Some(idx),
-                    _ => None,
-                }),
-            _ => None,
-        }
-    }
-
-    fn check_match_exhaustiveness(
-        &self,
-        table: &AstTable,
-        scrutinee: ExprId,
-        arms: &[MatchArm],
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        if arms.is_empty() {
-            report.push_simple("E0004", "Non-exhaustive `match`: empty match arms".into(), span);
-            return;
-        }
-        let has_wildcard = arms.iter().any(|a| a.is_wildcard);
-        if let Some(enum_idx) = self.resolve_enum_for_match(table, scrutinee, arms) {
-            let edef: &EnumDef = &table.enums[enum_idx];
-            let enum_label = table.symbols.resolve(edef.name);
-            let variant_names: Vec<&str> = edef
-                .variants
-                .iter()
-                .map(|v| table.symbols.resolve(v.name))
-                .collect();
-            let mut covered = HashSet::new();
-            for arm in arms {
-                if arm.is_wildcard {
-                    continue;
-                }
-                if let Some(vdef) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
-                    covered.insert(vdef.name);
-                } else {
-                    let v_raw = table.symbols.resolve(arm.variant_name);
-                    let suggested = suggest_closest(v_raw, variant_names.iter().copied());
-                    let help =
-                        suggested.map(|sug| format!("did you mean `{}::{}`?", enum_label, sug));
-                    let fix = suggested.map(|sug| CodeFix {
-                        title: format!("Replace variant with `{}::{}`", enum_label, sug),
-                        span: arm.span,
-                        replacement: format!("{}::{} => 0", enum_label, sug),
-                    });
-                    report.push_rich(
-                        "E0599",
-                        format!("Unknown variant `{}` for enum `{}`", v_raw, enum_label),
-                        arm.span,
-                        Vec::new(),
-                        help,
-                        fix,
-                    );
-                }
-            }
-            if !has_wildcard {
-                let mut missing_names = Vec::new();
-                let mut stub_arms = Vec::new();
-                for vdef in &edef.variants {
-                    if !covered.contains(&vdef.name) {
-                        let vname = table.symbols.resolve(vdef.name);
-                        missing_names.push(vname);
-                        if vdef.payload_types.is_empty() {
-                            stub_arms.push(format!("{}::{} => 0,", enum_label, vname));
-                        } else {
-                            let binds: Vec<String> = (0..vdef.payload_types.len())
-                                .map(|i| format!("v{}", i))
-                                .collect();
-                            stub_arms.push(format!(
-                                "{}::{}({}) => 0,",
-                                enum_label,
-                                vname,
-                                binds.join(", ")
-                            ));
-                        }
-                    }
-                }
-                if !missing_names.is_empty() {
-                    let insert_pos = span.end.saturating_sub(1);
-                    let patch = format!(" {} ", stub_arms.join(" "));
-                    report.push_rich(
-                        "E0004",
-                        format!(
-                            "Non-exhaustive patterns on `{}`: missing `{}`",
-                            enum_label,
-                            missing_names.join("`, `")
-                        ),
-                        span,
-                        vec![DiagnosticLabel {
-                            span: edef.name_span,
-                            message: format!("enum `{}` defined here", enum_label),
-                        }],
-                        Some(format!("ensure all variants are handled: {}", stub_arms.join(" "))),
-                        Some(CodeFix {
-                            title: format!("Add missing `{}` match arms", enum_label),
-                            span: Span::new(insert_pos, insert_pos),
-                            replacement: patch,
-                        }),
-                    );
-                }
-            }
-        } else if !has_wildcard {
-            let insert_pos = span.end.saturating_sub(1);
-            report.push_rich(
-                "E0004",
-                "Non-exhaustive scalar `match`: wildcard `_` arm required".into(),
-                span,
-                Vec::new(),
-                Some("scalar `i32` match requires a catch-all `_ => ...` arm".into()),
-                Some(CodeFix {
-                    title: "Add wildcard `_ => 0` arm".into(),
-                    span: Span::new(insert_pos, insert_pos),
-                    replacement: " _ => 0, ".into(),
-                }),
-            );
-        }
-    }
-
-    fn check_move(
-        &mut self,
-        table: &AstTable,
-        source: SymbolId,
-        dest: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let sbit = Self::var_bit(source);
-        let sname = table.symbols.resolve(source);
-        if self.moved_vars.contains(sbit) {
-            let mut labels = Vec::new();
-            if let Some(&msp) = self.move_origins.get(&sbit) {
-                labels.push(DiagnosticLabel {
-                    span: msp,
-                    message: format!("[1] value `{}` previously moved here", sname),
-                });
-                labels.push(DiagnosticLabel {
-                    span,
-                    message: "[2] value used here after move".into(),
-                });
-            }
-            report.push_rich(
-                "E0382",
-                format!("Use of moved value `{}`", sname),
-                span,
-                labels,
-                Some(format!(
-                    "consider borrowing `&{}` instead of transferring ownership with `move`",
-                    sname
-                )),
-                None,
-            );
-        }
-        let conflict_bit = if self.shared_loans.contains(sbit) || self.mutable_loans.contains(sbit)
-        {
-            Some(sbit)
-        } else {
-            self.any_field_loaned(source, true, true)
-        };
-        if let Some(cbit) = conflict_bit {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, cbit, span, "move out of borrowed value occurs here");
-            report.push_rich(
-                "E0505",
-                format!("Cannot move out of `{}` while borrowed", sname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        self.moved_vars.insert(sbit);
-        self.move_origins.insert(sbit, span);
-        self.declared_vars.insert(dest);
-        self.decl_spans.insert(dest, span);
-        self.moved_vars.remove(Self::var_bit(dest));
-        if let Some(&sidx) = self.var_structs.get(&source) {
-            self.var_structs.insert(dest, sidx);
-        }
-        if let Some(&eidx) = self.var_enums.get(&source) {
-            self.var_enums.insert(dest, eidx);
-        }
-    }
-
-    fn check_var_assign(
-        &mut self,
-        table: &AstTable,
-        target: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let tbit = Self::var_bit(target);
-        let tname = table.symbols.resolve(target);
-        if !self.mutable_vars.contains(tbit) {
-            let (labels, help) = self.build_immutable_causal_hint(
-                target,
-                tname,
-                span,
-                "cannot assign twice to immutable variable",
-            );
-            report.push_rich(
-                "E0384",
-                format!("Cannot assign twice to immutable variable `{}`", tname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        let conflict_bit = if self.shared_loans.contains(tbit) || self.mutable_loans.contains(tbit)
-        {
-            Some(tbit)
-        } else {
-            self.any_field_loaned(target, true, true)
-        };
-        if let Some(cbit) = conflict_bit {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, cbit, span, "conflicting assignment occurs here");
-            report.push_rich(
-                "E0506",
-                format!("Cannot assign to `{}` because it is borrowed", tname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        self.moved_vars.remove(tbit);
-    }
-
-    fn check_field_assign(
-        &mut self,
-        table: &AstTable,
-        base: SymbolId,
-        field: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        self.verify_struct_field(table, base, field, span, report);
-        let bbit = Self::var_bit(base);
-        let fbit = self.field_bit(base, field);
-        let bname = table.symbols.resolve(base);
-        let fname = table.symbols.resolve(field);
-        if !self.mutable_vars.contains(bbit) {
-            let (labels, help) =
-                self.build_immutable_causal_hint(base, bname, span, "cannot mutate field on immutable struct");
-            report.push_rich(
-                "E0384",
-                format!("Cannot mutate `{}.{}` on immutable `{}`", bname, fname, bname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        let conflict = if self.shared_loans.contains(fbit) || self.mutable_loans.contains(fbit) {
-            Some(fbit)
-        } else if self.shared_loans.contains(bbit) || self.mutable_loans.contains(bbit) {
-            Some(bbit)
-        } else {
-            None
-        };
-        if let Some(cbit) = conflict {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, cbit, span, "conflicting field mutation occurs here");
-            report.push_rich(
-                "E0506",
-                format!("Cannot assign to `{}.{}` while borrowed", bname, fname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn check_index_assign(
-        &self,
-        table: &AstTable,
-        base: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let bbit = Self::var_bit(base);
-        let bname = table.symbols.resolve(base);
-        if !self.mutable_vars.contains(bbit) {
-            let (labels, help) =
-                self.build_immutable_causal_hint(base, bname, span, "cannot mutate element of immutable array");
-            report.push_rich(
-                "E0384",
-                format!("Cannot index-assign immutable array `{}`", bname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-        if self.shared_loans.contains(bbit) || self.mutable_loans.contains(bbit) {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, bbit, span, "conflicting element write occurs here");
-            report.push_rich(
-                "E0506",
-                format!("Cannot mutate `{}[..]` while borrowed", bname),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn check_deref_assign(
-        &self,
-        table: &AstTable,
-        target: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        if self.ref_kinds.get(&target) == Some(&BorrowKind::Shared) {
-            let tname = table.symbols.resolve(target);
-            let mut labels = Vec::new();
-            if let Some(&dsp) = self.decl_spans.get(&target) {
-                labels.push(DiagnosticLabel {
-                    span: dsp,
-                    message: format!("[1] `{}` holds a shared `&` reference", tname),
-                });
-                labels.push(DiagnosticLabel {
-                    span,
-                    message: "[2] mutation through `&` is forbidden".into(),
-                });
-            }
-            report.push_rich(
-                "E0594",
-                format!("Cannot assign to `*{}` behind `&` shared reference", tname),
-                span,
-                labels,
-                Some(format!("change `{}` to a mutable borrow `&mut ...`", tname)),
-                None,
-            );
-        }
-    }
-
-    fn check_var_read(
-        &self,
-        table: &AstTable,
-        sym: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let name = table.symbols.resolve(sym);
-        if !self.declared_vars.contains(&sym) {
-            let candidates: Vec<&str> = self
-                .declared_vars
-                .iter()
-                .map(|&s| table.symbols.resolve(s))
-                .collect();
-            let suggested = suggest_closest(name, candidates.iter().copied());
-            let help = suggested.map(|sug| format!("did you mean local variable `{}`?", sug));
-            let fix = suggested.map(|sug| CodeFix {
-                title: format!("Replace with `{}`", sug),
-                span,
-                replacement: sug.to_string(),
-            });
-            report.push_rich(
-                "E0425",
-                format!("Cannot find value `{}` in this scope", name),
-                span,
-                Vec::new(),
-                help,
-                fix,
-            );
-            return;
-        }
-
-        let vbit = Self::var_bit(sym);
-        if self.moved_vars.contains(vbit) {
-            let mut labels = Vec::new();
-            if let Some(&msp) = self.move_origins.get(&vbit) {
-                labels.push(DiagnosticLabel {
-                    span: msp,
-                    message: format!("[1] value `{}` moved here", name),
-                });
-                labels.push(DiagnosticLabel {
-                    span,
-                    message: "[2] value read here after move".into(),
-                });
-            }
-            report.push_rich(
-                "E0382",
-                format!("Read of moved value `{}`", name),
-                span,
-                labels,
-                Some(format!("borrow `&{}` instead of moving if you still need `{}`", name, name)),
-                None,
-            );
-        }
-        let conflict = if self.mutable_loans.contains(vbit) {
-            Some(vbit)
-        } else {
-            self.any_field_loaned(sym, false, true)
-        };
-        if let Some(cbit) = conflict {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, cbit, span, "read of mutably borrowed value occurs here");
-            report.push_rich(
-                "E0503",
-                format!("Cannot use `{}` while mutably borrowed", name),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn check_field_read(
-        &mut self,
-        table: &AstTable,
-        base: SymbolId,
-        field: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        self.verify_struct_field(table, base, field, span, report);
-        let bbit = Self::var_bit(base);
-        let fbit = self.field_bit(base, field);
-        let conflict = if self.mutable_loans.contains(fbit) {
-            Some(fbit)
-        } else if self.mutable_loans.contains(bbit) {
-            Some(bbit)
-        } else {
-            None
-        };
-        if let Some(cbit) = conflict {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, cbit, span, "conflicting field read occurs here");
-            report.push_rich(
-                "E0503",
-                format!(
-                    "Cannot read `{}.{}` while mutably borrowed",
-                    table.symbols.resolve(base),
-                    table.symbols.resolve(field)
-                ),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn check_index_read(
-        &self,
-        table: &AstTable,
-        base: SymbolId,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        let bbit = Self::var_bit(base);
-        if self.mutable_loans.contains(bbit) {
-            let (labels, help) =
-                self.build_loan_causal_chain(table, bbit, span, "conflicting array read occurs here");
-            report.push_rich(
-                "E0503",
-                format!(
-                    "Cannot index `{}` while mutably borrowed",
-                    table.symbols.resolve(base)
-                ),
-                span,
-                labels,
-                help,
-                None,
-            );
-        }
-    }
-
-    fn acquire_var_loan(
-        &mut self,
-        table: &AstTable,
-        kind: BorrowKind,
-        target: SymbolId,
-        holder: Option<SymbolId>,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        report.total_loans += 1;
-        let tbit = Self::var_bit(target);
-        let tname = table.symbols.resolve(target);
-        if self.moved_vars.contains(tbit) {
-            report.push_simple("E0382", format!("Cannot borrow moved value `{}`", tname), span);
-        }
-        match kind {
-            BorrowKind::Shared => {
-                let conflict = if self.mutable_loans.contains(tbit) {
-                    Some(tbit)
-                } else {
-                    self.any_field_loaned(target, false, true)
-                };
-                if let Some(cbit) = conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "immutable borrow conflicts with active mutable loan",
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot borrow `{}` as immutable because it is also borrowed as mutable",
-                            tname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                self.shared_loans.insert(tbit);
-            }
-            BorrowKind::Mutable => {
-                if !self.mutable_vars.contains(tbit) {
-                    let (labels, help) = self.build_immutable_causal_hint(
-                        target,
-                        tname,
-                        span,
-                        "cannot borrow immutable variable as mutable",
-                    );
-                    report.push_rich(
-                        "E0596",
-                        format!("Cannot borrow immutable `{}` as mutable", tname),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                let mut_conflict = if self.mutable_loans.contains(tbit) {
-                    Some(tbit)
-                } else {
-                    self.any_field_loaned(target, false, true)
-                };
-                if let Some(cbit) = mut_conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "second mutable borrow occurs here",
-                    );
-                    report.push_rich(
-                        "E0499",
-                        format!("Cannot borrow `{}` as mutable more than once at a time", tname),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                let shr_conflict = if self.shared_loans.contains(tbit) {
-                    Some(tbit)
-                } else {
-                    self.any_field_loaned(target, true, false)
-                };
-                if let Some(cbit) = shr_conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "mutable borrow conflicts with active shared loan",
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot borrow `{}` as mutable because it is also borrowed as immutable",
-                            tname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                self.mutable_loans.insert(tbit);
-            }
-        }
-        self.loan_origins.insert(
-            tbit,
-            ActiveLoanOrigin {
-                loan_span: span,
-                holder,
-                kind,
-            },
-        );
-        if let Some(h) = holder {
-            self.ref_kinds.insert(h, kind);
-            self.holder_loans.insert(h, (tbit, kind));
-        } else {
-            self.stmt_temp_loans.push((tbit, kind));
-        }
-    }
-
-    fn acquire_field_loan(
-        &mut self,
-        table: &AstTable,
-        kind: BorrowKind,
-        base: SymbolId,
-        field: SymbolId,
-        holder: Option<SymbolId>,
-        span: Span,
-        report: &mut SemaReport,
-    ) {
-        self.verify_struct_field(table, base, field, span, report);
-        report.total_loans += 1;
-        report.split_field_loans += 1;
-        let bbit = Self::var_bit(base);
-        let fbit = self.field_bit(base, field);
-        let bname = table.symbols.resolve(base);
-        let fname = table.symbols.resolve(field);
-
-        match kind {
-            BorrowKind::Shared => {
-                let conflict = if self.mutable_loans.contains(fbit) {
-                    Some(fbit)
-                } else if self.mutable_loans.contains(bbit) {
-                    Some(bbit)
-                } else {
-                    None
-                };
-                if let Some(cbit) = conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "shared field borrow conflicts with active mutable loan",
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot borrow `{}.{}` as immutable while mutably borrowed",
-                            bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                self.shared_loans.insert(fbit);
-            }
-            BorrowKind::Mutable => {
-                if !self.mutable_vars.contains(bbit) {
-                    let (labels, help) = self.build_immutable_causal_hint(
-                        base,
-                        bname,
-                        span,
-                        "cannot mutably borrow field of immutable struct",
-                    );
-                    report.push_rich(
-                        "E0596",
-                        format!(
-                            "Cannot borrow `{}.{}` as mutable on immutable `{}`",
-                            bname, fname, bname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                let mut_conflict = if self.mutable_loans.contains(fbit) {
-                    Some(fbit)
-                } else if self.mutable_loans.contains(bbit) {
-                    Some(bbit)
-                } else {
-                    None
-                };
-                if let Some(cbit) = mut_conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "second mutable borrow of same field occurs here",
-                    );
-                    report.push_rich(
-                        "E0499",
-                        format!(
-                            "Cannot borrow `{}.{}` as mutable more than once at a time",
-                            bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                let shr_conflict = if self.shared_loans.contains(fbit) {
-                    Some(fbit)
-                } else if self.shared_loans.contains(bbit) {
-                    Some(bbit)
-                } else {
-                    None
-                };
-                if let Some(cbit) = shr_conflict {
-                    let (labels, help) = self.build_loan_causal_chain(
-                        table,
-                        cbit,
-                        span,
-                        "mutable field borrow conflicts with active shared loan",
-                    );
-                    report.push_rich(
-                        "E0502",
-                        format!(
-                            "Cannot borrow `{}.{}` as mutable while immutably borrowed",
-                            bname, fname
-                        ),
-                        span,
-                        labels,
-                        help,
-                        None,
-                    );
-                }
-                self.mutable_loans.insert(fbit);
-            }
-        }
-        self.loan_origins.insert(
-            fbit,
-            ActiveLoanOrigin {
-                loan_span: span,
-                holder,
-                kind,
-            },
-        );
-        if let Some(h) = holder {
-            self.ref_kinds.insert(h, kind);
-            self.holder_loans.insert(h, (fbit, kind));
-        } else {
-            self.stmt_temp_loans.push((fbit, kind));
-        }
-    }
-
-    fn release_expired_nll(&mut self, stmt_idx: usize) {
-        for (tbit, tkind) in std::mem::take(&mut self.stmt_temp_loans) {
-            let still_held = self
-                .holder_loans
-                .values()
-                .any(|&(b, k)| b == tbit && k == tkind);
-            if !still_held {
-                match tkind {
-                    BorrowKind::Shared => self.shared_loans.remove(tbit),
-                    BorrowKind::Mutable => self.mutable_loans.remove(tbit),
-                }
-                if !self.holder_loans.values().any(|&(b, _)| b == tbit) {
-                    self.loan_origins.remove(&tbit);
-                }
-            }
-        }
-        let expired: Vec<SymbolId> = self
-            .holder_loans
-            .keys()
-            .copied()
-            .filter(|sym| {
-                self.last_use_stmt
-                    .get(sym)
-                    .map(|&last| last <= stmt_idx)
-                    .unwrap_or(true)
-            })
-            .collect();
-        for sym in expired {
-            if let Some((bit, kind)) = self.holder_loans.remove(&sym) {
-                match kind {
-                    BorrowKind::Shared => self.shared_loans.remove(bit),
-                    BorrowKind::Mutable => self.mutable_loans.remove(bit),
-                }
-                self.loan_origins.remove(&bit);
-            }
-        }
-    }
+#[inline]
+fn is_builtin_callee(cname: &str) -> bool {
+    cname.contains("::")
+        || cname.starts_with("__rux_")
+        || matches!(
+            cname,
+            "fs_write"
+                | "fs_size"
+                | "fs_read_byte"
+                | "os_alloc_page"
+                | "process_exit"
+                | "__elem_borrow"
+        )
 }
 
 pub struct SemaAnalyzer;
@@ -1380,15 +48,27 @@ impl SemaAnalyzer {
         report.diagnostics.extend(verify_trait_impls(table));
         let view_masks = compute_method_view_masks(table);
 
-        for func in &table.functions {
+        for (fn_idx, func) in table.functions.iter().enumerate() {
+            if table.fn_attrs.get(fn_idx).is_some_and(|a| a.is_test) && !func.params.is_empty() {
+                report.push_simple(
+                    "E0401",
+                    format!(
+                        "`#[test]` function `{}` cannot take arguments",
+                        table.symbols.resolve(func.name)
+                    ),
+                    func.name_span,
+                );
+            }
             let mut checker = BorrowChecker::new();
+            checker.enter_scope();
             for (p_idx, &(psym, pty)) in func.params.iter().enumerate() {
                 let is_mut_param = if p_idx == 0 && func.receiver_struct.is_some() {
                     func.receiver_borrow != Some(BorrowKind::Shared)
                 } else {
-                    pty == TypeId::MUT_REF_I32
-                        || matches!(pty.classify(), TypeKind::Vec(_))
-                        || pty == TypeId::STRING
+                    !pty.is_integer()
+                        && (pty == TypeId::MUT_REF_I32
+                            || matches!(pty.classify(), TypeKind::Vec(_))
+                            || pty == TypeId::STRING)
                 };
                 checker.register_param(psym, pty, is_mut_param, func.name_span);
             }
@@ -1408,6 +88,7 @@ impl SemaAnalyzer {
                 &mut checker,
                 &mut report,
             );
+            checker.exit_scope();
         }
         report
     }
@@ -1506,7 +187,10 @@ impl SemaAnalyzer {
             ExprView::BorrowField { base, .. } => {
                 checker.record_use(base, stmt_idx, loop_anchor);
             }
-            ExprView::Deref(t) | ExprView::FieldAccess { base: t, .. } | ExprView::SliceLen(t) | ExprView::Try(t) => {
+            ExprView::Deref(t)
+            | ExprView::FieldAccess { base: t, .. }
+            | ExprView::SliceLen(t)
+            | ExprView::Try(t) => {
                 Self::scan_expr(table, t, stmt_idx, loop_anchor, checker);
             }
             ExprView::SubSlice { base, start, end } => {
@@ -1590,7 +274,10 @@ impl SemaAnalyzer {
             ),
             Some(ExprView::Call { callee, .. }) => {
                 if table.symbols.resolve(callee) == "Vec::pop" {
-                    let opt_idx = table.enums.iter().position(|e| table.symbols.resolve(e.name) == "Option");
+                    let opt_idx = table
+                        .enums
+                        .iter()
+                        .position(|e| table.symbols.resolve(e.name) == "Option");
                     return (opt_idx, None);
                 }
                 if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
@@ -1608,11 +295,7 @@ impl SemaAnalyzer {
 
     fn verify_call_target(table: &AstTable, callee: SymbolId, span: Span, report: &mut SemaReport) {
         let cname = table.symbols.resolve(callee);
-        if cname.contains("::")
-            || matches!(
-                cname,
-                "fs_write" | "fs_size" | "fs_read_byte" | "os_alloc_page" | "process_exit" | "__elem_borrow"
-            )
+        if is_builtin_callee(cname)
             || table.functions.iter().any(|f| f.name == callee)
             || table
                 .imports
@@ -1649,6 +332,67 @@ impl SemaAnalyzer {
         );
     }
 
+    fn should_move_var_for_let(
+        table: &AstTable,
+        ty: TypeId,
+        init: ExprId,
+        checker: &BorrowChecker,
+    ) -> Option<SymbolId> {
+        let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(init) else {
+            return None;
+        };
+        if checker.var_is_non_copy_struct(table, src_sym) {
+            return Some(src_sym);
+        }
+        if let TypeKind::Struct(sidx) = ty.classify() {
+            if is_struct_non_copy(table, sidx) {
+                return Some(src_sym);
+            }
+        }
+        None
+    }
+
+    fn should_move_call_arg(
+        table: &AstTable,
+        callee: SymbolId,
+        arg_idx: usize,
+        arg_expr: ExprId,
+        checker: &BorrowChecker,
+    ) -> Option<SymbolId> {
+        let Some((ExprView::Var(arg_sym), _)) = table.pod.expr_node(arg_expr) else {
+            return None;
+        };
+        if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
+            if arg_idx == 0 && func.receiver_struct.is_some() && func.receiver_borrow.is_some() {
+                return None;
+            }
+            if let Some(&(_, param_ty)) = func.params.get(arg_idx) {
+                if matches!(
+                    param_ty,
+                    TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                ) {
+                    return None;
+                }
+                if param_ty != TypeId::UNKNOWN {
+                    if let TypeKind::Struct(sidx) = param_ty.classify() {
+                        if is_struct_non_copy(table, sidx) && !checker.is_ref_var(arg_sym) {
+                            return Some(arg_sym);
+                        }
+                        return None;
+                    }
+                    if !checker.is_param_or_ref(arg_sym) && !is_type_copy(table, param_ty) {
+                        return Some(arg_sym);
+                    }
+                    return None;
+                }
+            }
+        }
+        if checker.var_is_non_copy(table, arg_sym) {
+            return Some(arg_sym);
+        }
+        None
+    }
+
     fn check_stmts(
         table: &AstTable,
         view_masks: &HashMap<SymbolId, MethodViewSummary>,
@@ -1670,8 +414,14 @@ impl SemaAnalyzer {
                     init,
                 } => {
                     Self::check_expr(table, view_masks, init, Some(name), checker, report);
+                    let move_src = Self::should_move_var_for_let(table, ty, init, checker);
                     let (inf_enum, inf_struct) = Self::infer_init_types(table, init);
                     checker.declare_let(name, mutable, ty, inf_enum, inf_struct, sp);
+                    if let Some(src_sym) = move_src {
+                        if src_sym != name {
+                            checker.check_move(table, src_sym, name, sp, report);
+                        }
+                    }
                 }
                 StmtView::Move { source, dest } => {
                     checker.check_move(table, source, dest, sp, report);
@@ -1679,6 +429,11 @@ impl SemaAnalyzer {
                 StmtView::Assign { target, value } => {
                     checker.check_var_assign(table, target, sp, report);
                     Self::check_expr(table, view_masks, value, None, checker, report);
+                    if let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(value) {
+                        if src_sym != target && checker.var_is_non_copy_struct(table, src_sym) {
+                            checker.check_move(table, src_sym, target, sp, report);
+                        }
+                    }
                 }
                 StmtView::FieldAssign { base, field, value } => {
                     checker.check_field_assign(table, base, field, sp, report);
@@ -1699,6 +454,7 @@ impl SemaAnalyzer {
                     body_len,
                 } => {
                     Self::check_expr(table, view_masks, cond, None, checker, report);
+                    checker.enter_scope();
                     Self::check_stmts(
                         table,
                         view_masks,
@@ -1708,6 +464,7 @@ impl SemaAnalyzer {
                         checker,
                         report,
                     );
+                    checker.exit_scope();
                 }
                 StmtView::IfStmt {
                     cond,
@@ -1716,6 +473,7 @@ impl SemaAnalyzer {
                     else_len,
                 } => {
                     Self::check_expr(table, view_masks, cond, None, checker, report);
+                    checker.enter_scope();
                     Self::check_stmts(
                         table,
                         view_masks,
@@ -1725,7 +483,9 @@ impl SemaAnalyzer {
                         checker,
                         report,
                     );
+                    checker.exit_scope();
                     if else_len > 0 {
+                        checker.enter_scope();
                         Self::check_stmts(
                             table,
                             view_masks,
@@ -1735,6 +495,7 @@ impl SemaAnalyzer {
                             checker,
                             report,
                         );
+                        checker.exit_scope();
                     }
                 }
                 StmtView::Break => {
@@ -1756,10 +517,7 @@ impl SemaAnalyzer {
                             "`continue` outside of a loop".into(),
                             sp,
                             Vec::new(),
-                            Some(
-                                "`continue` can only be used inside an enclosing loop body"
-                                    .into(),
-                            ),
+                            Some("`continue` can only be used inside an enclosing loop body".into()),
                             None,
                         );
                     }
@@ -1847,12 +605,14 @@ impl SemaAnalyzer {
                 let cname = table.symbols.resolve(callee);
                 if cname == "__elem_borrow" && call_args.len() == 2 {
                     Self::check_expr(table, view_masks, call_args[0], assigned_to, checker, report);
-                    if let Some((ExprView::ArrayIndex { index, .. }, _)) = table.pod.expr_node(call_args[1]) {
+                    if let Some((ExprView::ArrayIndex { index, .. }, _)) =
+                        table.pod.expr_node(call_args[1])
+                    {
                         Self::check_expr(table, view_masks, index, None, checker, report);
                     }
                     return;
                 }
-                if matches!(cname, "HashMap::get") {
+                if cname == "HashMap::get" {
                     if let Some(&first_arg) = call_args.first() {
                         if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
                             for &item in &call_args[1..] {
@@ -1878,7 +638,12 @@ impl SemaAnalyzer {
                 }
                 if matches!(
                     cname,
-                    "Vec::push" | "Vec::pop" | "Vec::clear" | "HashMap::insert" | "HashMap::remove" | "HashMap::clear"
+                    "Vec::push"
+                        | "Vec::pop"
+                        | "Vec::clear"
+                        | "HashMap::insert"
+                        | "HashMap::remove"
+                        | "HashMap::clear"
                 ) {
                     if let Some(&first_arg) = call_args.first() {
                         if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
@@ -1893,15 +658,37 @@ impl SemaAnalyzer {
                 if let (Some(&summary), Some(&first_arg)) = (view_masks.get(&callee), call_args.first())
                 {
                     if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
-                        for &item in &call_args[1..] {
+                        for (off, &item) in call_args[1..].iter().enumerate() {
                             Self::check_expr(table, view_masks, item, None, checker, report);
+                            if let Some(arg_sym) =
+                                Self::should_move_call_arg(table, callee, off + 1, item, checker)
+                            {
+                                checker.mark_var_moved(table, arg_sym, sp, report);
+                            }
                         }
-                        checker.check_method_view_call(table, callee, base_sym, summary, sp, report);
+                        if summary.receiver_borrow.is_some() {
+                            checker.check_method_view_call(table, callee, base_sym, summary, sp, report);
+                        } else {
+                            Self::check_expr(table, view_masks, first_arg, None, checker, report);
+                            if let Some(arg_sym) =
+                                Self::should_move_call_arg(table, callee, 0, first_arg, checker)
+                            {
+                                checker.mark_var_moved(table, arg_sym, sp, report);
+                            }
+                        }
                         return;
                     }
                 }
-                for &item in call_args {
+                let builtin = is_builtin_callee(cname);
+                for (arg_idx, &item) in call_args.iter().enumerate() {
                     Self::check_expr(table, view_masks, item, None, checker, report);
+                    if !builtin {
+                        if let Some(arg_sym) =
+                            Self::should_move_call_arg(table, callee, arg_idx, item, checker)
+                        {
+                            checker.mark_var_moved(table, arg_sym, sp, report);
+                        }
+                    }
                 }
             }
             ExprView::EnumInit {
@@ -1920,7 +707,7 @@ impl SemaAnalyzer {
             } => {
                 Self::check_expr(table, view_masks, scrutinee, None, checker, report);
                 let arms = table.pod.match_arms(arm_start, arm_count);
-                checker.check_match_exhaustiveness(table, scrutinee, arms, sp, report);
+                checker.check_match(table, scrutinee, arms, sp, report);
                 for arm in arms {
                     let newly_bound = checker.push_pattern_bindings(arm);
                     Self::check_expr(table, view_masks, arm.body, None, checker, report);
@@ -1941,5 +728,511 @@ impl SemaAnalyzer {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::pod_ast::{FnAttrFlags, FunctionDef, StructDef, StructFieldDef};
+    use crate::core::BinaryOp;
+
+    fn make_fn(table: &mut AstTable, name: &str, stmts: Vec<(StmtView, Span)>) -> usize {
+        let sym = table.symbols.intern(name);
+        let (stmt_start, stmt_len) = table.pod.push_stmts(&stmts);
+        let idx = table.functions.len();
+        table.functions.push(FunctionDef {
+            name: sym,
+            name_span: Span::new(0, 4),
+            params: vec![],
+            return_ty: TypeId::UNIT,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start,
+            stmt_len,
+            span: Span::new(0, 10),
+        });
+        idx
+    }
+
+    #[test]
+    fn test_sema_unsigned_copy_and_builtin_calls_pass() {
+        let mut table = AstTable::default();
+        let x = table.symbols.intern("x");
+        let y = table.symbols.intern("y");
+        let z = table.symbols.intern("z");
+        let s = table.symbols.intern("s");
+
+        let lit1 = table.pod.push_expr(ExprView::IntLit(10), Span::new(0, 2));
+        let vx = table.pod.push_expr(ExprView::Var(x), Span::new(3, 4));
+        let lit2 = table.pod.push_expr(ExprView::IntLit(2), Span::new(5, 6));
+        let shl = table.pod.push_expr(
+            ExprView::Binary { op: BinaryOp::Shl, lhs: vx, rhs: lit2 },
+            Span::new(3, 7),
+        );
+        let vx2 = table.pod.push_expr(ExprView::Var(x), Span::new(8, 9));
+        let vy = table.pod.push_expr(ExprView::Var(y), Span::new(10, 11));
+        let cmp = table.pod.push_expr(
+            ExprView::Binary { op: BinaryOp::Lt, lhs: vx2, rhs: vy },
+            Span::new(8, 12),
+        );
+
+        let str_arg = table.pod.push_expr(ExprView::StrLit(s), Span::new(13, 16));
+        let mut stmts = vec![
+            (StmtView::Let { name: x, mutable: false, ty: TypeId::U32, init: lit1 }, Span::new(0, 2)),
+            (StmtView::Let { name: y, mutable: false, ty: TypeId::U64, init: shl }, Span::new(3, 7)),
+            (StmtView::Let { name: z, mutable: false, ty: TypeId::USIZE, init: cmp }, Span::new(8, 12)),
+        ];
+        for bname in [
+            "__rux_str_trim",
+            "__rux_fs_read_to_string",
+            "__rux_cli_argc",
+            "__rux_push_int",
+            "__rux_assert_fail",
+            "__rux_hashmap_cap",
+        ] {
+            let callee = table.symbols.intern(bname);
+            let (ls, lc) = table.pod.push_expr_list(&[str_arg]);
+            let call = table.pod.push_expr(
+                ExprView::Call { callee, list_start: ls, arg_count: lc },
+                Span::new(14, 20),
+            );
+            stmts.push((StmtView::Expr(call), Span::new(14, 20)));
+        }
+
+        let fn_idx = make_fn(&mut table, "test_unsigned", stmts);
+        table.set_fn_attrs(fn_idx, FnAttrFlags { is_test: true, is_cfg_test: true });
+        assert!(table.fn_attrs.get(fn_idx).is_some_and(|a| a.is_test && a.is_cfg_test));
+        let report = SemaAnalyzer::analyze(&table);
+        assert!(report.is_ok(), "Unexpected diagnostics: {:?}", report.diagnostics);
+    }
+
+    #[test]
+    fn test_sema_has_drop_struct_enforces_move_and_scope() {
+        let mut table = AstTable::default();
+        let s_name = table.symbols.intern("Guard");
+        let f_name = table.symbols.intern("fd");
+        table.structs.push(StructDef {
+            name: s_name,
+            name_span: Span::new(0, 5),
+            fields: vec![StructFieldDef {
+                name: f_name,
+                ty: TypeId::I32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: Span::new(6, 8),
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: true,
+            span: Span::new(0, 10),
+        });
+        table.set_struct_has_drop(0, true);
+
+        let a = table.symbols.intern("a");
+        let b = table.symbols.intern("b");
+        let init_val = table.pod.push_expr(ExprView::IntLit(1), Span::new(10, 11));
+        let (ls, ll) = table.pod.push_expr_list(&[init_val]);
+        let sinit = table.pod.push_expr(
+            ExprView::StructInit { struct_name: s_name, list_start: ls, list_len: ll },
+            Span::new(10, 20),
+        );
+        let va = table.pod.push_expr(ExprView::Var(a), Span::new(21, 22));
+        let va_after = table.pod.push_expr(ExprView::Var(a), Span::new(23, 24));
+        let stmts = vec![
+            (StmtView::Let { name: a, mutable: false, ty: TypeId::struct_type(0), init: sinit }, Span::new(10, 20)),
+            (StmtView::Let { name: b, mutable: false, ty: TypeId::struct_type(0), init: va }, Span::new(21, 22)),
+            (StmtView::Expr(va_after), Span::new(23, 24)),
+        ];
+        make_fn(&mut table, "drop_move_fn", stmts);
+
+        let report = SemaAnalyzer::analyze(&table);
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == "E0382"),
+            "Expected E0382 move error for has_drop struct, got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_sema_lexical_scope_rejects_inner_var_leak() {
+        let mut table = AstTable::default();
+        let inner = table.symbols.intern("inner_v");
+        let cond = table.pod.push_expr(ExprView::BoolLit(true), Span::new(0, 4));
+        let lit = table.pod.push_expr(ExprView::IntLit(5), Span::new(5, 6));
+        let (then_start, then_len) = table.pod.push_stmts(&[(
+            StmtView::Let { name: inner, mutable: false, ty: TypeId::I32, init: lit },
+            Span::new(5, 10),
+        )]);
+        let read_inner = table.pod.push_expr(ExprView::Var(inner), Span::new(15, 22));
+        let stmts = vec![
+            (
+                StmtView::IfStmt {
+                    cond,
+                    then_start,
+                    then_len: then_len as u16,
+                    else_len: 0,
+                },
+                Span::new(0, 12),
+            ),
+            (StmtView::Expr(read_inner), Span::new(15, 22)),
+        ];
+        make_fn(&mut table, "scope_test", stmts);
+
+        let report = SemaAnalyzer::analyze(&table);
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == "E0425"),
+            "Expected E0425 for inner variable used outside block, got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_sema_over_130_symbols_no_bitmask_collision() {
+        let mut table = AstTable::default();
+        let s_name = table.symbols.intern("Owned");
+        let f_name = table.symbols.intern("val");
+        table.structs.push(StructDef {
+            name: s_name,
+            name_span: Span::new(0, 5),
+            fields: vec![StructFieldDef {
+                name: f_name,
+                ty: TypeId::I32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: Span::new(6, 9),
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: false,
+            span: Span::new(0, 10),
+        });
+        table.set_struct_has_drop(0, true);
+
+        let mut vars = Vec::with_capacity(140);
+        for i in 0..140 {
+            vars.push(table.symbols.intern(&format!("v_{}", i)));
+        }
+        // Guarantee symbol IDs span well past 128 (`v_0` and `v_128` collide under `& 127`).
+        assert!(vars[139].0 >= 139);
+
+        let mut stmts = Vec::new();
+        let zero_lit = table.pod.push_expr(ExprView::IntLit(42), Span::new(0, 2));
+        for (i, &vsym) in vars.iter().enumerate() {
+            let (ls, ll) = table.pod.push_expr_list(&[zero_lit]);
+            let init = if i == 0 || i == 135 {
+                table.pod.push_expr(
+                    ExprView::StructInit {
+                        struct_name: s_name,
+                        list_start: ls,
+                        list_len: ll,
+                    },
+                    Span::new(10, 20),
+                )
+            } else {
+                zero_lit
+            };
+            let ty = if i == 0 || i == 135 {
+                TypeId::struct_type(0)
+            } else {
+                TypeId::I32
+            };
+            stmts.push((
+                StmtView::Let {
+                    name: vsym,
+                    mutable: i >= 128,
+                    ty,
+                    init,
+                },
+                Span::new(10, 20),
+            ));
+        }
+
+        // Move v_0 (whose sym.0 % 128 collides with v_128), then read v_128 and mutate v_128: must NOT false-positive.
+        let moved_dest = table.symbols.intern("moved_dest");
+        stmts.push((
+            StmtView::Move {
+                source: vars[0],
+                dest: moved_dest,
+            },
+            Span::new(30, 40),
+        ));
+        let read_v128 = table.pod.push_expr(ExprView::Var(vars[128]), Span::new(41, 45));
+        stmts.push((StmtView::Expr(read_v128), Span::new(41, 45)));
+        stmts.push((
+            StmtView::Assign {
+                target: vars[128],
+                value: zero_lit,
+            },
+            Span::new(46, 55),
+        ));
+
+        // Also read v_7 (whose sym.0 % 128 collides with v_135) after moving v_135.
+        let moved_hi = table.symbols.intern("moved_hi");
+        stmts.push((
+            StmtView::Move {
+                source: vars[135],
+                dest: moved_hi,
+            },
+            Span::new(56, 65),
+        ));
+        let read_v7 = table.pod.push_expr(ExprView::Var(vars[7]), Span::new(66, 70));
+        stmts.push((StmtView::Expr(read_v7), Span::new(66, 70)));
+
+        make_fn(&mut table, "many_syms_fn", stmts);
+        let report = SemaAnalyzer::analyze(&table);
+        assert!(
+            report.is_ok(),
+            "Expected zero false-positive borrow/move errors for >130 symbols, got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_sema_call_by_value_move_enforces_e0382_and_allows_borrow() {
+        let mut table = AstTable::default();
+        let guard_sym = table.symbols.intern("Guard");
+        let copy_sym = table.symbols.intern("Point");
+        let f_sym = table.symbols.intern("fd");
+        table.structs.push(StructDef {
+            name: guard_sym,
+            name_span: Span::new(0, 5),
+            fields: vec![StructFieldDef {
+                name: f_sym,
+                ty: TypeId::I32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: Span::new(6, 8),
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: false,
+            span: Span::new(0, 10),
+        });
+        table.set_struct_has_drop(0, true);
+        table.structs.push(StructDef {
+            name: copy_sym,
+            name_span: Span::new(11, 16),
+            fields: vec![StructFieldDef {
+                name: f_sym,
+                ty: TypeId::I32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: Span::new(17, 19),
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: true,
+            span: Span::new(11, 20),
+        });
+
+        let p_sym = table.symbols.intern("g");
+        let consume_sym = table.symbols.intern("consume");
+        table.functions.push(FunctionDef {
+            name: consume_sym,
+            name_span: Span::new(20, 27),
+            params: vec![(p_sym, TypeId::struct_type(0))],
+            return_ty: TypeId::UNIT,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start: 0,
+            stmt_len: 0,
+            span: Span::new(20, 30),
+        });
+        let borrow_sym = table.symbols.intern("borrow_guard");
+        table.functions.push(FunctionDef {
+            name: borrow_sym,
+            name_span: Span::new(31, 43),
+            params: vec![(p_sym, TypeId::struct_type(0))],
+            return_ty: TypeId::UNIT,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start: 0,
+            stmt_len: 0,
+            span: Span::new(31, 45),
+        });
+        let consume_copy_sym = table.symbols.intern("consume_copy");
+        table.functions.push(FunctionDef {
+            name: consume_copy_sym,
+            name_span: Span::new(46, 58),
+            params: vec![(p_sym, TypeId::struct_type(1))],
+            return_ty: TypeId::UNIT,
+            is_generic: false,
+            receiver_struct: None,
+            receiver_borrow: None,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            stmt_start: 0,
+            stmt_len: 0,
+            span: Span::new(46, 60),
+        });
+
+        let a = table.symbols.intern("a");
+        let b = table.symbols.intern("b");
+        let pt = table.symbols.intern("pt");
+        let lit1 = table.pod.push_expr(ExprView::IntLit(1), Span::new(61, 62));
+        let (ls_g, ll_g) = table.pod.push_expr_list(&[lit1]);
+        let init_a = table.pod.push_expr(
+            ExprView::StructInit {
+                struct_name: guard_sym,
+                list_start: ls_g,
+                list_len: ll_g,
+            },
+            Span::new(61, 70),
+        );
+        let init_b = table.pod.push_expr(
+            ExprView::StructInit {
+                struct_name: guard_sym,
+                list_start: ls_g,
+                list_len: ll_g,
+            },
+            Span::new(71, 80),
+        );
+        let init_pt = table.pod.push_expr(
+            ExprView::StructInit {
+                struct_name: copy_sym,
+                list_start: ls_g,
+                list_len: ll_g,
+            },
+            Span::new(81, 90),
+        );
+
+        // Case 1: borrow_guard(&b); borrow_guard(&b); consume(b); => valid (0 diagnostics)
+        let borrow_b1 = table.pod.push_expr(
+            ExprView::Borrow {
+                kind: BorrowKind::Shared,
+                target: b,
+            },
+            Span::new(91, 93),
+        );
+        let (bl1_s, bl1_l) = table.pod.push_expr_list(&[borrow_b1]);
+        let call_borrow1 = table.pod.push_expr(
+            ExprView::Call {
+                callee: borrow_sym,
+                list_start: bl1_s,
+                arg_count: bl1_l,
+            },
+            Span::new(91, 105),
+        );
+        let borrow_b2 = table.pod.push_expr(
+            ExprView::Borrow {
+                kind: BorrowKind::Shared,
+                target: b,
+            },
+            Span::new(106, 108),
+        );
+        let (bl2_s, bl2_l) = table.pod.push_expr_list(&[borrow_b2]);
+        let call_borrow2 = table.pod.push_expr(
+            ExprView::Call {
+                callee: borrow_sym,
+                list_start: bl2_s,
+                arg_count: bl2_l,
+            },
+            Span::new(106, 120),
+        );
+        let vb = table.pod.push_expr(ExprView::Var(b), Span::new(121, 122));
+        let (vb_s, vb_l) = table.pod.push_expr_list(&[vb]);
+        let call_consume_b = table.pod.push_expr(
+            ExprView::Call {
+                callee: consume_sym,
+                list_start: vb_s,
+                arg_count: vb_l,
+            },
+            Span::new(121, 130),
+        );
+
+        // Case 2: consume_copy(pt); consume_copy(pt); => valid (Copy struct)
+        let vpt1 = table.pod.push_expr(ExprView::Var(pt), Span::new(131, 133));
+        let (vp1_s, vp1_l) = table.pod.push_expr_list(&[vpt1]);
+        let call_pt1 = table.pod.push_expr(
+            ExprView::Call {
+                callee: consume_copy_sym,
+                list_start: vp1_s,
+                arg_count: vp1_l,
+            },
+            Span::new(131, 145),
+        );
+        let vpt2 = table.pod.push_expr(ExprView::Var(pt), Span::new(146, 148));
+        let (vp2_s, vp2_l) = table.pod.push_expr_list(&[vpt2]);
+        let call_pt2 = table.pod.push_expr(
+            ExprView::Call {
+                callee: consume_copy_sym,
+                list_start: vp2_s,
+                arg_count: vp2_l,
+            },
+            Span::new(146, 160),
+        );
+
+        make_fn(
+            &mut table,
+            "borrow_and_copy_ok",
+            vec![
+                (StmtView::Let { name: b, mutable: false, ty: TypeId::struct_type(0), init: init_b }, Span::new(71, 80)),
+                (StmtView::Let { name: pt, mutable: false, ty: TypeId::struct_type(1), init: init_pt }, Span::new(81, 90)),
+                (StmtView::Expr(call_borrow1), Span::new(91, 105)),
+                (StmtView::Expr(call_borrow2), Span::new(106, 120)),
+                (StmtView::Expr(call_consume_b), Span::new(121, 130)),
+                (StmtView::Expr(call_pt1), Span::new(131, 145)),
+                (StmtView::Expr(call_pt2), Span::new(146, 160)),
+            ],
+        );
+        let ok_report = SemaAnalyzer::analyze(&table);
+        assert!(
+            ok_report.is_ok(),
+            "Expected borrow + final move and Copy calls to succeed, got: {:?}",
+            ok_report.diagnostics
+        );
+
+        // Case 3: consume(a); consume(a); => must emit E0382 on second call
+        let va1 = table.pod.push_expr(ExprView::Var(a), Span::new(161, 162));
+        let (va1_s, va1_l) = table.pod.push_expr_list(&[va1]);
+        let call_consume1 = table.pod.push_expr(
+            ExprView::Call {
+                callee: consume_sym,
+                list_start: va1_s,
+                arg_count: va1_l,
+            },
+            Span::new(161, 172),
+        );
+        let va2 = table.pod.push_expr(ExprView::Var(a), Span::new(173, 174));
+        let (va2_s, va2_l) = table.pod.push_expr_list(&[va2]);
+        let call_consume2 = table.pod.push_expr(
+            ExprView::Call {
+                callee: consume_sym,
+                list_start: va2_s,
+                arg_count: va2_l,
+            },
+            Span::new(173, 184),
+        );
+        make_fn(
+            &mut table,
+            "double_consume_err",
+            vec![
+                (StmtView::Let { name: a, mutable: false, ty: TypeId::struct_type(0), init: init_a }, Span::new(61, 70)),
+                (StmtView::Expr(call_consume1), Span::new(161, 172)),
+                (StmtView::Expr(call_consume2), Span::new(173, 184)),
+            ],
+        );
+
+        let err_report = SemaAnalyzer::analyze(&table);
+        let e0382_count = err_report.diagnostics.iter().filter(|d| d.code == "E0382").count();
+        assert_eq!(
+            e0382_count, 1,
+            "Expected exactly 1 E0382 for `consume(a); consume(a);`, got: {:?}",
+            err_report.diagnostics
+        );
     }
 }

@@ -8,15 +8,54 @@ use crate::core::hash::fnv1a_64;
 use crate::core::{IsaKind, OptLevel, SymbolInterner, TargetTriple};
 use crate::isa::{emit_function_object, ObjectCode, RelocTarget};
 use crate::link::runtime::{RuntimeKind, RuntimeNeeds, SynthesizedRuntime};
-use crate::link::{HostRuntimeCallbacks, IcfReport, LinkedImage};
-use crate::mir::MirModule;
-use std::collections::HashMap;
+use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkedImage};
+use crate::mir::{MirInst, MirModule};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy)]
 struct PoolStrEntry {
     raw_off: usize,
     raw_len: usize,
     nl_off: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CanonicalTarget {
+    UserFnSelf,
+    UserFnIndex(usize),
+    UserFnSymbol(String),
+    RuntimePrintInt,
+    RuntimePrintIntLn,
+    RuntimePrintStr {
+        str_bytes: Vec<u8>,
+        newline: bool,
+    },
+    RuntimePrintDynStr,
+    ByteSliceHandle {
+        str_bytes: Vec<u8>,
+    },
+    ImageBaseAddr,
+    RuntimeFsWrite {
+        path_bytes: Vec<u8>,
+        content_bytes: Vec<u8>,
+    },
+    RuntimeFsSize {
+        path_bytes: Vec<u8>,
+    },
+    RuntimeFsReadByte {
+        path_bytes: Vec<u8>,
+    },
+    RuntimeOsAllocPage,
+    RuntimeVecGrow,
+    RuntimeVecFree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalReloc {
+    call_offset: usize,
+    addr_load_offset: Option<usize>,
+    aux_addr_load_offset: Option<usize>,
+    target: CanonicalTarget,
 }
 
 pub struct StaticLinker;
@@ -42,7 +81,8 @@ impl StaticLinker {
         target: TargetTriple,
         opt: OptLevel,
     ) -> Result<LinkedImage, String> {
-        Self::link_objects_impl(objects, entry_index, target, opt, RuntimeKind::Standalone)
+        // Without MIR metadata, conservatively preserve CLI parsing for standalone object links.
+        Self::link_objects_impl(objects, entry_index, target, opt, RuntimeKind::Standalone, true)
     }
 
     /// Compiles and links a `MirModule` into a standalone OS-native `LinkedImage`.
@@ -61,8 +101,19 @@ impl StaticLinker {
                 mir_mod.functions.len()
             ));
         }
+        let entry_uses_params = mir_mod.functions[mir_mod.entry_index]
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, MirInst::LoadParam { .. }));
         let objects = Self::compile_module_objects(mir_mod, target, opt);
-        Self::link_standalone_objects(&objects, mir_mod.entry_index, target, opt)
+        Self::link_objects_impl(
+            &objects,
+            mir_mod.entry_index,
+            target,
+            opt,
+            RuntimeKind::Standalone,
+            entry_uses_params,
+        )
     }
 
     /// Backward-compatible standalone compile-and-link entry point.
@@ -99,6 +150,7 @@ impl StaticLinker {
             target,
             opt,
             RuntimeKind::HostJit(callbacks),
+            true,
         )
     }
 
@@ -123,13 +175,13 @@ impl StaticLinker {
         Self::link_host_jit(mir_mod, opt, callbacks)
     }
 
-    /// Performs exact Identical Code Folding (FNV-1a 64-bit bucketing + byte-exact comparison)
-    /// over pure relocation-free functions.
+    /// Performs exact Identical Code Folding (FNV-1a 64-bit bucketing + exact code/reloc/string comparison)
+    /// across both relocation-free functions and canonicalized functions with relocations/strings.
     pub fn fold_identical_objects(
         objects: &[ObjectCode],
         align: usize,
     ) -> (Vec<u8>, HashMap<String, usize>, IcfReport) {
-        let (code, _emitted_offsets, symbol_offsets, report) =
+        let (code, _emitted_offsets, symbol_offsets, report, _spans) =
             Self::layout_objects(objects, align, true, None);
         (code, symbol_offsets, report)
     }
@@ -167,6 +219,7 @@ impl StaticLinker {
         target: TargetTriple,
         opt: OptLevel,
         rt_kind: RuntimeKind,
+        entry_uses_params: bool,
     ) -> Result<LinkedImage, String> {
         if objects.is_empty() {
             return Err("Cannot link empty ObjectCode slice".to_string());
@@ -190,8 +243,9 @@ impl StaticLinker {
             None
         };
 
-        let (mut code, emitted_offsets, mut symbol_offsets, icf) =
+        let (mut code, emitted_offsets, mut symbol_offsets, icf, function_spans) =
             Self::layout_objects(objects, fn_align, opt == OptLevel::O2, gc_mask.as_deref());
+        let user_code_bytes = code.len();
 
         let entry_offset = *symbol_offsets
             .get(&objects[entry_index].symbol_name)
@@ -200,6 +254,7 @@ impl StaticLinker {
         // Scan active (non-folded) objects to determine exact runtime subroutine requirements.
         let needs = Self::scan_runtime_needs(objects, &emitted_offsets);
         let mut win64_iat_patches = Vec::new();
+        let rt_start = code.len();
         let rt = SynthesizedRuntime::synthesize(
             &mut code,
             target,
@@ -208,9 +263,12 @@ impl StaticLinker {
             &mut win64_iat_patches,
             &mut symbol_offsets,
         )?;
+        let runtime_stub_bytes = code.len().saturating_sub(rt_start);
 
-        // Append deduplicated NUL-terminated string pool after all executable instructions.
+        // Append suffix-merged, deduplicated NUL-terminated string pool after all executable instructions.
+        let rodata_start = code.len();
         let fn_strings = Self::append_string_pool(&mut code, objects, &emitted_offsets)?;
+        let rodata_bytes = code.len().saturating_sub(rodata_start);
 
         // Apply inter-procedural, runtime, byte-slice handle, and image-base relocations.
         let isa = target.isa();
@@ -431,9 +489,16 @@ impl StaticLinker {
             entry_offset,
             has_console_io: needs.has_console_io(),
             has_sys_io: needs.has_sys_io(),
+            uses_cli_args: entry_uses_params,
             win64_iat_patches,
             symbol_offsets,
             icf,
+            sections: ImageLayoutStats {
+                user_code_bytes,
+                runtime_stub_bytes,
+                rodata_bytes,
+                function_spans,
+            },
         })
     }
 
@@ -485,19 +550,16 @@ impl StaticLinker {
         objects: &[ObjectCode],
         emitted_offsets: &[Option<usize>],
     ) -> Result<Vec<Vec<PoolStrEntry>>, String> {
-        let mut pool_dedup: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut fn_entries = Vec::with_capacity(objects.len());
+        let mut per_fn_needs: Vec<Vec<(bool, bool)>> = Vec::with_capacity(objects.len());
+        let mut unique_set: BTreeSet<Vec<u8>> = BTreeSet::new();
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() || obj.strings.is_empty() {
-                fn_entries.push(Vec::new());
+                per_fn_needs.push(Vec::new());
                 continue;
             }
-            let mut entries = Vec::with_capacity(obj.strings.len());
+            let mut fn_needs = Vec::with_capacity(obj.strings.len());
             for (sidx, s) in obj.strings.iter().enumerate() {
-                let raw_bytes = s.as_bytes();
-                let raw_off = Self::intern_nul_terminated(code, &mut pool_dedup, raw_bytes);
-
                 let needs_nl = obj.relocs.iter().any(|r| {
                     matches!(
                         r.target,
@@ -507,15 +569,94 @@ impl StaticLinker {
                         } if str_idx as usize == sidx
                     )
                 });
+                let needs_raw = !needs_nl
+                    || obj.relocs.iter().any(|r| match r.target {
+                        RelocTarget::RuntimePrintStr {
+                            str_idx,
+                            newline: false,
+                        }
+                        | RelocTarget::ByteSliceHandle { str_idx }
+                        | RelocTarget::RuntimeFsSize { path_str: str_idx }
+                        | RelocTarget::RuntimeFsReadByte { path_str: str_idx } => {
+                            str_idx as usize == sidx
+                        }
+                        RelocTarget::RuntimeFsWrite {
+                            path_str,
+                            content_str,
+                        } => path_str as usize == sidx || content_str as usize == sidx,
+                        _ => false,
+                    });
+
+                let raw_bytes = s.as_bytes();
+                if needs_raw {
+                    unique_set.insert(raw_bytes.to_vec());
+                }
+                if needs_nl {
+                    let mut nl_bytes = Vec::with_capacity(raw_bytes.len() + 1);
+                    nl_bytes.extend_from_slice(raw_bytes);
+                    nl_bytes.push(b'\n');
+                    unique_set.insert(nl_bytes);
+                }
+                fn_needs.push((needs_raw, needs_nl));
+            }
+            per_fn_needs.push(fn_needs);
+        }
+
+        // Sort descending by byte length (ascending lexicographical tie-break) for deterministic suffix merging.
+        let mut sorted_strings: Vec<Vec<u8>> = unique_set.into_iter().collect();
+        sorted_strings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut placed: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut offsets: HashMap<Vec<u8>, usize> = HashMap::with_capacity(sorted_strings.len());
+        for cur in sorted_strings {
+            if let Some((long_bytes, long_off)) = placed
+                .iter()
+                .find(|(long_bytes, _)| long_bytes.ends_with(&cur))
+            {
+                let shared_off = long_off + (long_bytes.len() - cur.len());
+                offsets.insert(cur, shared_off);
+            } else {
+                let off = code.len();
+                code.extend_from_slice(&cur);
+                code.push(0);
+                placed.push((cur.clone(), off));
+                offsets.insert(cur, off);
+            }
+        }
+
+        let mut fn_entries = Vec::with_capacity(objects.len());
+        for (idx, obj) in objects.iter().enumerate() {
+            if emitted_offsets[idx].is_none() || obj.strings.is_empty() {
+                fn_entries.push(Vec::new());
+                continue;
+            }
+            let mut entries = Vec::with_capacity(obj.strings.len());
+            for (sidx, s) in obj.strings.iter().enumerate() {
+                let (needs_raw, needs_nl) = per_fn_needs[idx][sidx];
+                let raw_bytes = s.as_bytes();
+                let raw_off = if needs_raw {
+                    *offsets.get(raw_bytes).ok_or_else(|| {
+                        format!(
+                            "Missing rodata pool offset for string index {} in `{}`",
+                            sidx, obj.symbol_name
+                        )
+                    })?
+                } else {
+                    0
+                };
                 let nl_off = if needs_nl {
                     let mut nl_bytes = Vec::with_capacity(raw_bytes.len() + 1);
                     nl_bytes.extend_from_slice(raw_bytes);
                     nl_bytes.push(b'\n');
-                    Some(Self::intern_nul_terminated(code, &mut pool_dedup, &nl_bytes))
+                    Some(*offsets.get(&nl_bytes).ok_or_else(|| {
+                        format!(
+                            "Missing newline rodata pool offset for string index {} in `{}`",
+                            sidx, obj.symbol_name
+                        )
+                    })?)
                 } else {
                     None
                 };
-
                 entries.push(PoolStrEntry {
                     raw_off,
                     raw_len: raw_bytes.len(),
@@ -526,22 +667,6 @@ impl StaticLinker {
         }
 
         Ok(fn_entries)
-    }
-
-    #[inline]
-    fn intern_nul_terminated(
-        code: &mut Vec<u8>,
-        pool_dedup: &mut HashMap<Vec<u8>, usize>,
-        payload: &[u8],
-    ) -> usize {
-        if let Some(&existing) = pool_dedup.get(payload) {
-            return existing;
-        }
-        let off = code.len();
-        code.extend_from_slice(payload);
-        code.push(0);
-        pool_dedup.insert(payload.to_vec(), off);
-        off
     }
 
     #[inline]
@@ -562,69 +687,310 @@ impl StaticLinker {
             })
     }
 
+    fn canonicalize_relocs(
+        fn_idx: usize,
+        objects: &[ObjectCode],
+        rep_of: &[Option<usize>],
+    ) -> Option<Vec<CanonicalReloc>> {
+        let obj = &objects[fn_idx];
+        let mut out = Vec::with_capacity(obj.relocs.len());
+        for reloc in &obj.relocs {
+            let target = match &reloc.target {
+                RelocTarget::UserFn(callee_name) => {
+                    if let Some(target_idx) = Self::resolve_user_fn_index(callee_name, objects, rep_of) {
+                        if target_idx == fn_idx {
+                            CanonicalTarget::UserFnSelf
+                        } else {
+                            let canon_idx = rep_of[target_idx].unwrap_or(target_idx);
+                            if canon_idx == fn_idx {
+                                CanonicalTarget::UserFnSelf
+                            } else {
+                                CanonicalTarget::UserFnIndex(canon_idx)
+                            }
+                        }
+                    } else {
+                        CanonicalTarget::UserFnSymbol(callee_name.clone())
+                    }
+                }
+                RelocTarget::RuntimePrintInt => CanonicalTarget::RuntimePrintInt,
+                RelocTarget::RuntimePrintIntLn => CanonicalTarget::RuntimePrintIntLn,
+                RelocTarget::RuntimePrintStr { str_idx, newline } => {
+                    let s = obj.strings.get(*str_idx as usize)?;
+                    CanonicalTarget::RuntimePrintStr {
+                        str_bytes: s.as_bytes().to_vec(),
+                        newline: *newline,
+                    }
+                }
+                RelocTarget::RuntimePrintDynStr => CanonicalTarget::RuntimePrintDynStr,
+                RelocTarget::ByteSliceHandle { str_idx } => {
+                    let s = obj.strings.get(*str_idx as usize)?;
+                    CanonicalTarget::ByteSliceHandle {
+                        str_bytes: s.as_bytes().to_vec(),
+                    }
+                }
+                RelocTarget::ImageBaseAddr => CanonicalTarget::ImageBaseAddr,
+                RelocTarget::RuntimeFsWrite {
+                    path_str,
+                    content_str,
+                } => {
+                    let p = obj.strings.get(*path_str as usize)?;
+                    let c = obj.strings.get(*content_str as usize)?;
+                    CanonicalTarget::RuntimeFsWrite {
+                        path_bytes: p.as_bytes().to_vec(),
+                        content_bytes: c.as_bytes().to_vec(),
+                    }
+                }
+                RelocTarget::RuntimeFsSize { path_str } => {
+                    let p = obj.strings.get(*path_str as usize)?;
+                    CanonicalTarget::RuntimeFsSize {
+                        path_bytes: p.as_bytes().to_vec(),
+                    }
+                }
+                RelocTarget::RuntimeFsReadByte { path_str } => {
+                    let p = obj.strings.get(*path_str as usize)?;
+                    CanonicalTarget::RuntimeFsReadByte {
+                        path_bytes: p.as_bytes().to_vec(),
+                    }
+                }
+                RelocTarget::RuntimeOsAllocPage => CanonicalTarget::RuntimeOsAllocPage,
+                RelocTarget::RuntimeVecGrow => CanonicalTarget::RuntimeVecGrow,
+                RelocTarget::RuntimeVecFree => CanonicalTarget::RuntimeVecFree,
+            };
+            out.push(CanonicalReloc {
+                call_offset: reloc.call_offset,
+                addr_load_offset: reloc.addr_load_offset,
+                aux_addr_load_offset: reloc.aux_addr_load_offset,
+                target,
+            });
+        }
+        Some(out)
+    }
+
+    fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+        let mut h = fnv1a_64(code);
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+        };
+        mix(&relocs.len().to_le_bytes());
+        for r in relocs {
+            mix(&r.call_offset.to_le_bytes());
+            match r.addr_load_offset {
+                Some(v) => {
+                    mix(&[1]);
+                    mix(&v.to_le_bytes());
+                }
+                None => mix(&[0]),
+            }
+            match r.aux_addr_load_offset {
+                Some(v) => {
+                    mix(&[1]);
+                    mix(&v.to_le_bytes());
+                }
+                None => mix(&[0]),
+            }
+            match &r.target {
+                CanonicalTarget::UserFnSelf => mix(&[1]),
+                CanonicalTarget::UserFnIndex(idx) => {
+                    mix(&[2]);
+                    mix(&idx.to_le_bytes());
+                }
+                CanonicalTarget::UserFnSymbol(sym) => {
+                    mix(&[3]);
+                    mix(&sym.len().to_le_bytes());
+                    mix(sym.as_bytes());
+                }
+                CanonicalTarget::RuntimePrintInt => mix(&[4]),
+                CanonicalTarget::RuntimePrintIntLn => mix(&[5]),
+                CanonicalTarget::RuntimePrintStr { str_bytes, newline } => {
+                    mix(&[6, u8::from(*newline)]);
+                    mix(&str_bytes.len().to_le_bytes());
+                    mix(str_bytes);
+                }
+                CanonicalTarget::RuntimePrintDynStr => mix(&[7]),
+                CanonicalTarget::ByteSliceHandle { str_bytes } => {
+                    mix(&[8]);
+                    mix(&str_bytes.len().to_le_bytes());
+                    mix(str_bytes);
+                }
+                CanonicalTarget::ImageBaseAddr => mix(&[9]),
+                CanonicalTarget::RuntimeFsWrite {
+                    path_bytes,
+                    content_bytes,
+                } => {
+                    mix(&[10]);
+                    mix(&path_bytes.len().to_le_bytes());
+                    mix(path_bytes);
+                    mix(&content_bytes.len().to_le_bytes());
+                    mix(content_bytes);
+                }
+                CanonicalTarget::RuntimeFsSize { path_bytes } => {
+                    mix(&[11]);
+                    mix(&path_bytes.len().to_le_bytes());
+                    mix(path_bytes);
+                }
+                CanonicalTarget::RuntimeFsReadByte { path_bytes } => {
+                    mix(&[12]);
+                    mix(&path_bytes.len().to_le_bytes());
+                    mix(path_bytes);
+                }
+                CanonicalTarget::RuntimeOsAllocPage => mix(&[13]),
+                CanonicalTarget::RuntimeVecGrow => mix(&[14]),
+                CanonicalTarget::RuntimeVecFree => mix(&[15]),
+            }
+        }
+        h
+    }
+
     fn layout_objects(
         objects: &[ObjectCode],
         align: usize,
         enable_icf: bool,
         reachable: Option<&[bool]>,
-    ) -> (Vec<u8>, Vec<Option<usize>>, HashMap<String, usize>, IcfReport) {
+    ) -> (
+        Vec<u8>,
+        Vec<Option<usize>>,
+        HashMap<String, usize>,
+        IcfReport,
+        Vec<(String, usize, usize)>,
+    ) {
         let step = align.max(1);
-        let mut code = Vec::new();
-        let mut emitted_offsets = Vec::with_capacity(objects.len());
-        let mut symbol_offsets = HashMap::with_capacity(objects.len());
-        let mut report = IcfReport {
-            total_functions: objects.len(),
-            ..IcfReport::default()
-        };
-
-        // FNV-1a 64-bit bucket map: hash -> Vec<(object_index, code_offset)>
-        let mut icf_buckets: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+        let mut rep_of: Vec<Option<usize>> = Vec::with_capacity(objects.len());
+        let mut raw_code_bytes = 0usize;
 
         for (idx, obj) in objects.iter().enumerate() {
-            report.raw_code_bytes += obj.code.len();
-            if let Some(mask) = reachable {
-                if !mask.get(idx).copied().unwrap_or(true) {
-                    emitted_offsets.push(None);
-                    report.folded_functions += 1;
-                    continue;
-                }
-            }
-            let eligible = enable_icf && obj.strings.is_empty() && obj.relocs.is_empty();
+            raw_code_bytes += obj.code.len();
+            let is_live = reachable
+                .map(|mask| mask.get(idx).copied().unwrap_or(true))
+                .unwrap_or(true);
+            rep_of.push(if is_live { Some(idx) } else { None });
+        }
 
-            if eligible {
-                let hash = fnv1a_64(&obj.code);
-                if let Some(candidates) = icf_buckets.get(&hash) {
-                    if let Some(&(_, existing_offset)) = candidates
-                        .iter()
-                        .find(|&&(prev_idx, _)| objects[prev_idx].code == obj.code)
-                    {
-                        symbol_offsets.insert(obj.symbol_name.clone(), existing_offset);
-                        emitted_offsets.push(None);
-                        report.folded_functions += 1;
+        if enable_icf {
+            // Fixed-point equivalence clustering so transitive call-chain isomorphism folds too.
+            for _pass in 0..4 {
+                let mut changed = false;
+                let mut icf_buckets: HashMap<u64, Vec<(usize, Vec<CanonicalReloc>)>> = HashMap::new();
+                for idx in 0..objects.len() {
+                    if rep_of[idx] != Some(idx) {
                         continue;
                     }
+                    let Some(canon_relocs) = Self::canonicalize_relocs(idx, objects, &rep_of) else {
+                        continue;
+                    };
+                    let hash = Self::hash_canonical_fn(&objects[idx].code, &canon_relocs);
+                    if let Some(candidates) = icf_buckets.get(&hash) {
+                        if let Some((prev_idx, _)) = candidates.iter().find(|(prev_idx, prev_relocs)| {
+                            objects[*prev_idx].code == objects[idx].code
+                                && *prev_relocs == canon_relocs
+                        }) {
+                            let target_rep = *prev_idx;
+                            for slot in &mut rep_of {
+                                if *slot == Some(idx) {
+                                    *slot = Some(target_rep);
+                                }
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    icf_buckets
+                        .entry(hash)
+                        .or_default()
+                        .push((idx, canon_relocs));
                 }
-
-                align_code_buffer(&mut code, step);
-                let offset = code.len();
-                code.extend_from_slice(&obj.code);
-                symbol_offsets.insert(obj.symbol_name.clone(), offset);
-                emitted_offsets.push(Some(offset));
-                report.unique_functions += 1;
-                report.folded_code_bytes += obj.code.len();
-                icf_buckets.entry(hash).or_default().push((idx, offset));
-            } else {
-                align_code_buffer(&mut code, step);
-                let offset = code.len();
-                code.extend_from_slice(&obj.code);
-                symbol_offsets.insert(obj.symbol_name.clone(), offset);
-                emitted_offsets.push(Some(offset));
-                report.unique_functions += 1;
-                report.folded_code_bytes += obj.code.len();
+                if !changed {
+                    break;
+                }
             }
         }
 
-        (code, emitted_offsets, symbol_offsets, report)
+        let mut code = Vec::new();
+        let mut emitted_offsets = vec![None; objects.len()];
+        let mut symbol_offsets = HashMap::with_capacity(objects.len());
+        let mut function_spans = Vec::new();
+        let mut report = IcfReport {
+            total_functions: objects.len(),
+            raw_code_bytes,
+            ..IcfReport::default()
+        };
+
+        for (idx, obj) in objects.iter().enumerate() {
+            match rep_of[idx] {
+                None => {
+                    report.folded_functions += 1;
+                }
+                Some(rep_idx) if rep_idx == idx => {
+                    align_code_buffer(&mut code, step);
+                    let offset = code.len();
+                    code.extend_from_slice(&obj.code);
+                    symbol_offsets.insert(obj.symbol_name.clone(), offset);
+                    emitted_offsets[idx] = Some(offset);
+                    function_spans.push((obj.symbol_name.clone(), offset, obj.code.len()));
+                    report.unique_functions += 1;
+                    report.folded_code_bytes += obj.code.len();
+                }
+                Some(rep_idx) => {
+                    let existing_offset = emitted_offsets[rep_idx]
+                        .expect("ICF canonical representative must precede folded aliases");
+                    symbol_offsets.insert(obj.symbol_name.clone(), existing_offset);
+                    report.folded_functions += 1;
+                }
+            }
+        }
+
+        (code, emitted_offsets, symbol_offsets, report, function_spans)
+    }
+
+    fn resolve_user_fn_index(
+        callee_name: &str,
+        objects: &[ObjectCode],
+        rep_of: &[Option<usize>],
+    ) -> Option<usize> {
+        let is_alive = |idx: usize| rep_of.get(idx).and_then(|&x| x).is_some();
+
+        for (idx, obj) in objects.iter().enumerate() {
+            if is_alive(idx) && obj.symbol_name == callee_name {
+                return Some(idx);
+            }
+        }
+
+        let mono_prefix = format!("{}$mono_", callee_name);
+        for (idx, obj) in objects.iter().enumerate() {
+            if is_alive(idx) && obj.symbol_name.starts_with(&mono_prefix) {
+                return Some(idx);
+            }
+        }
+
+        let short_name = callee_name.rsplit("::").next().unwrap_or(callee_name);
+        for (idx, obj) in objects.iter().enumerate() {
+            if is_alive(idx) && obj.symbol_name == short_name {
+                return Some(idx);
+            }
+        }
+        let short_mono = format!("{}$mono_", short_name);
+        for (idx, obj) in objects.iter().enumerate() {
+            if is_alive(idx) && obj.symbol_name.starts_with(&short_mono) {
+                return Some(idx);
+            }
+        }
+        for (idx, obj) in objects.iter().enumerate() {
+            if is_alive(idx) {
+                let obj_short = obj
+                    .symbol_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(obj.symbol_name.as_str());
+                if obj_short == short_name || obj_short.starts_with(&short_mono) {
+                    return Some(idx);
+                }
+            }
+        }
+
+        None
     }
 
     fn resolve_user_fn(
@@ -847,5 +1213,269 @@ fn align_code_buffer(code: &mut Vec<u8>, align: usize) {
         if rem != 0 {
             code.resize(code.len() + (step - rem), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::SymbolId;
+    use crate::isa::CodeReloc;
+    use crate::link::Win64Import;
+    use crate::mir::regalloc::RegAllocPlan;
+    use crate::mir::{MirFunction, MirOptStats};
+
+    fn make_dummy_obj(
+        name: &str,
+        code: Vec<u8>,
+        strings: Vec<&str>,
+        relocs: Vec<CodeReloc>,
+    ) -> ObjectCode {
+        ObjectCode {
+            symbol_name: name.to_string(),
+            code,
+            relocs,
+            strings: strings.into_iter().map(String::from).collect(),
+            regalloc: RegAllocPlan::default(),
+        }
+    }
+
+    fn read_cstr(buf: &[u8], off: usize) -> Vec<u8> {
+        let end = buf[off..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|p| off + p)
+            .unwrap_or(buf.len());
+        buf[off..end].to_vec()
+    }
+
+    #[test]
+    fn test_suffix_merging_shares_tail_and_nul_terminator() {
+        // Long string `alpha_beta_gamma` contains suffixes `beta_gamma`, `gamma`, and `""`.
+        // `gamma\n` differs in its trailing byte and must be placed separately.
+        let mut code = vec![0x90; 16];
+        let obj = make_dummy_obj(
+            "main",
+            vec![0xC3],
+            vec!["gamma", "alpha_beta_gamma", "beta_gamma", "", "gamma"],
+            vec![
+                CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 0 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 1 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 2 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 3 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::RuntimePrintStr {
+                        str_idx: 4,
+                        newline: true,
+                    },
+                    addr_load_offset: Some(0),
+                    aux_addr_load_offset: None,
+                },
+            ],
+        );
+
+        let objects = [obj];
+        let emitted = [Some(0)];
+        let rodata_start = code.len();
+        let entries = StaticLinker::append_string_pool(&mut code, &objects, &emitted).unwrap();
+        let rodata_len = code.len() - rodata_start;
+
+        // Only `"alpha_beta_gamma\0"` (17B) + `"gamma\n\0"` (7B) = 24B are emitted.
+        assert_eq!(rodata_len, 24);
+        assert_eq!(read_cstr(&code, entries[0][1].raw_off), b"alpha_beta_gamma");
+        assert_eq!(
+            entries[0][2].raw_off,
+            entries[0][1].raw_off + ("alpha_beta_gamma".len() - "beta_gamma".len())
+        );
+        assert_eq!(read_cstr(&code, entries[0][2].raw_off), b"beta_gamma");
+        assert_eq!(
+            entries[0][0].raw_off,
+            entries[0][1].raw_off + ("alpha_beta_gamma".len() - "gamma".len())
+        );
+        assert_eq!(read_cstr(&code, entries[0][0].raw_off), b"gamma");
+        assert_eq!(
+            entries[0][3].raw_off,
+            entries[0][1].raw_off + "alpha_beta_gamma".len()
+        );
+        assert_eq!(read_cstr(&code, entries[0][3].raw_off), b"");
+        let nl_off = entries[0][4].nl_off.expect("newline offset");
+        assert_eq!(read_cstr(&code, nl_off), b"gamma\n");
+    }
+
+    #[test]
+    fn test_icf_folds_reloc_and_string_isomorphic_functions_safely() {
+        // Two monomorphized functions with identical instructions, Vec relocs, and reordered string tables
+        // resolving to the exact same string literal `"ok"`, plus self-recursion.
+        let code_bytes = vec![0xB8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3];
+        let o_a = make_dummy_obj(
+            "vec_fn$mono_i32",
+            code_bytes.clone(),
+            vec!["unused", "ok"],
+            vec![
+                CodeReloc {
+                    call_offset: 1,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 1 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 5,
+                    target: RelocTarget::RuntimeVecGrow,
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 10,
+                    target: RelocTarget::UserFn("vec_fn$mono_i32".to_string()),
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+            ],
+        );
+        let o_b = make_dummy_obj(
+            "vec_fn$mono_u32",
+            code_bytes.clone(),
+            vec!["ok"],
+            vec![
+                CodeReloc {
+                    call_offset: 1,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 0 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 5,
+                    target: RelocTarget::RuntimeVecGrow,
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 10,
+                    target: RelocTarget::UserFn("vec_fn$mono_u32".to_string()),
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+            ],
+        );
+        // Distinct string literal `"diff"` must NOT fold with `o_a`/`o_b`.
+        let o_diff = make_dummy_obj(
+            "vec_fn$mono_diff",
+            code_bytes,
+            vec!["diff"],
+            vec![
+                CodeReloc {
+                    call_offset: 1,
+                    target: RelocTarget::ByteSliceHandle { str_idx: 0 },
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 5,
+                    target: RelocTarget::RuntimeVecGrow,
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+                CodeReloc {
+                    call_offset: 10,
+                    target: RelocTarget::UserFn("vec_fn$mono_diff".to_string()),
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                },
+            ],
+        );
+
+        let (_code, sym_offs, icf) = StaticLinker::fold_identical_objects(&[o_a, o_b, o_diff], 1);
+        assert_eq!(icf.total_functions, 3);
+        assert_eq!(icf.unique_functions, 2);
+        assert_eq!(icf.folded_functions, 1);
+        assert_eq!(sym_offs["vec_fn$mono_i32"], sym_offs["vec_fn$mono_u32"]);
+        assert_ne!(sym_offs["vec_fn$mono_i32"], sym_offs["vec_fn$mono_diff"]);
+    }
+
+    #[test]
+    fn test_image_layout_stats_and_active_win64_imports() {
+        let mut mod_no_cli = MirModule {
+            functions: vec![MirFunction {
+                name_sym: SymbolId(0),
+                symbol_name: "main".to_string(),
+                agg_slots: 0,
+                strings: vec!["hi".to_string()],
+                callees: Vec::new(),
+                insts: vec![
+                    MirInst::PrintStr {
+                        str_idx: 0,
+                        newline: true,
+                    },
+                    MirInst::LoadImm { dst: 0, imm: 0 },
+                    MirInst::Ret { src: 0 },
+                ],
+                opt_stats: MirOptStats::default(),
+            }],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn: HashMap::new(),
+        };
+
+        let img_no_cli =
+            StaticLinker::link_standalone(&mod_no_cli, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        assert!(!img_no_cli.uses_cli_args);
+        assert_eq!(
+            img_no_cli.sections.user_code_bytes
+                + img_no_cli.sections.runtime_stub_bytes
+                + img_no_cli.sections.rodata_bytes,
+            img_no_cli.code.len()
+        );
+        assert_eq!(img_no_cli.sections.function_spans.len(), 1);
+        assert_eq!(
+            img_no_cli.active_win64_imports(),
+            vec![
+                Win64Import::ExitProcess,
+                Win64Import::GetStdHandle,
+                Win64Import::WriteFile
+            ]
+        );
+
+        mod_no_cli.functions[0].insts.insert(
+            0,
+            MirInst::LoadParam {
+                dst: 1,
+                param_idx: 0,
+            },
+        );
+        let img_with_cli =
+            StaticLinker::link_standalone(&mod_no_cli, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        assert!(img_with_cli.uses_cli_args);
+        assert_eq!(
+            img_with_cli.active_win64_imports(),
+            vec![
+                Win64Import::ExitProcess,
+                Win64Import::GetCommandLineA,
+                Win64Import::GetStdHandle,
+                Win64Import::WriteFile
+            ]
+        );
     }
 }
