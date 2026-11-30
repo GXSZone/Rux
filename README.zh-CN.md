@@ -31,7 +31,7 @@
 ## 核心特性
 
 - **零外部依赖**：`Cargo.toml` 仅依赖 Rust 标准库（`std`），不引入任何第三方 crate、LLVM 或系统链接器。
-- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、零开销局部标量捕获闭包、静态 `trait` / `impl Trait for Struct`、带载荷 `enum`、穷尽性 `match`、`Option<T>` / `Result<T, E>` 与零栈展开 `?`、`if let`/`while let`、零 CRT 原生匿名页倍增泛型 `Vec<T>` 与 `String`、零开销字节子切片 `&bs[a..b]`、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
+- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、零开销局部标量捕获闭包、静态 `trait` / `impl Trait for Struct`、带载荷 `enum`、穷尽性 `match`、`Option<T>` / `Result<T, E>` 与零栈展开 `?`、`if let`/`while let`、零 CRT 原生匿名页倍增 `Vec<T>`、`String` 与开放寻址 `HashMap<K, V>`、作用域确定性 RAII `Drop` 页回收 `VirtualFree`/`munmap`、零开销字节子切片 `&bs[a..b]`、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
 - **跨方法 View-Mask 字段级借用**：在 64 字节单缓存行常驻 `FunctionSignature` 中嵌入 16 位不动点传递闭包推导的 `(self_read_mask: u16, self_write_mask: u16)` 位掩码（独立追踪前 16 个字段），允许在持有 `&mut obj.field_a` 期间安全调用仅访问无交集字段的 `&self` / `&mut self` 方法（官方 `rustc` 对此类模式会报 `E0499`/`E0502`），同时对真正重叠的字段写入仍精准拦截。
 - **机器强制的公理化架构**：9 个物理域构成严格下三角依赖矩阵，且指令集后端（`x86_64` | `aarch64`）与二进制容器发射器（`pe` | `elf` | `macho` | `jit`）呈对角正交隔离，每次 `cargo test` 均由架构守卫静态扫描验证。
 - **高密度 16B POD 中间表示与内存治理**：`PodExpr`（16 B）、`PodStmt`（16 B）、`Span`（8 B）与 `FunctionSignature`（64 B）均采用固定 `#[repr(C)]` 布局，与零反序列化只读 OS `mmap` 快照（`.ruxast`）位级同构，配合 LRU 内存水位线淘汰与跨模块 `interface_hash` 提前截断（Early Cutoff）。
@@ -82,15 +82,15 @@ cargo test
 
 | 指标维度 | `rustc -O` | `rux --opt` | 说明 |
 | :--- | :---: | :---: | :--- |
-| 单文件 [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | 零 CRT、`-O2` 可达函数裁剪、编译期 `println!` 拆解 |
-| 全栈工程 [`samples/telemetry_engine`](samples/telemetry_engine/Cargo.toml) Win64 `.exe` | `128,000 B` | `6,144 B` | 体积缩小 **20.8 倍**；含泛型、闭包、`Vec<Struct>`、`String`、`Option`/`Result` + `?`、`trait` 与 View-Mask |
-| 多模块 Cargo 工程 [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | 含零 CRT 页倍增 `Vec<i32>` 堆、子切片、`Option`/`Result` + `?` 与 `trait` |
-| `telemetry_engine` 进程内构建 / 端到端壁钟耗时 | `—` / `321.25 ms` | `3.01 ms` / `16.37 ms` | 壁钟加速 **19.6 倍**；`rpn_calc` 为 `7.73 ms` / `19.45 ms` 对比 `409.19 ms` |
-| Linux x86_64 / AArch64 静态 ELF64（`showcase.rs`） | — | `964 B` / `997 B` | 静态单 `PT_LOAD` 段（`telemetry_engine`：`4,785 B` / `4,432 B`；`rpn_calc`：`11,806 B` / `10,214 B`） |
+| 单文件 [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | 零 CRT、`-O2` 可达函数裁剪、`644 B` 代码+数据（编译 `1.02 ms` 对比 `197.5 ms`） |
+| 全栈工程 [`samples/telemetry_engine`](samples/telemetry_engine/Cargo.toml) Win64 `.exe` | `128,000 B` | `6,144 B` | 体积缩小 **20.8 倍**（代码+数据 `4,537 B`）；含泛型、闭包、`Vec<Struct>`、`String`、`Option`/`Result` + `?`、`trait` 与 View-Mask |
+| 多模块 Cargo 工程 [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | 体积缩小 **10.1 倍**（代码+数据 `11,115 B`）；含带 RAII `Drop` 回收的 `Vec<i32>`、子切片、`Option`/`Result` + `?` 与 `trait` |
+| 进程内构建 / 运行耗时（`telemetry_engine` / `rpn_calc`） | `237.5 ms` / `432.1 ms`（`rustc -O`） | `2.69 ms` / `6.78 ms` | 编译速度提升 **88.4 倍** / **63.7 倍**；JIT 运行耗时 `66.9 µs` / `57.8 µs` |
+| Linux x86_64 / AArch64 静态 ELF64（`showcase.rs`） | — | `937 B` / `997 B` | 静态单 `PT_LOAD` 段（`telemetry_engine`：`4,856 B` / `4,670 B`；`rpn_calc`：`11,431 B` / `10,310 B`） |
 | 独立 macOS ARM64 Mach-O（`showcase` / `telemetry` / `rpn`） | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
 | [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | 报错拒绝（`E0502`/`E0499`） | 编译并运行通过 | 自动证明 2 处跨方法 View-Mask 字段无交集借用 |
 
-> **支持范围说明**：Rux（`0.1.0`）面向一个边界清晰、可静态验证的标准 Rust 系统级子集（涵盖 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、泛型原生匿名页倍增 `Vec<T>`、零 CRT `String`、子切片 `&bs[a..b]`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、无捕获及局部标量捕获闭包、`Option<T>`/`Result<T, E>` + `?`、`if let`/`while let`、`struct`/`impl`/静态 `trait`、带载荷 `enum`、最多 8 参数调用与零 CRT 系统原语），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
+> **支持范围说明**：Rux（`0.1.0`）面向一个边界清晰、可静态验证的标准 Rust 系统级子集（涵盖 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、支持作用域 RAII `Drop` 回收的原生匿名页 `Vec<T>`/`String`/`HashMap<K, V>`、子切片 `&bs[a..b]`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、无捕获及局部标量捕获闭包、`Option<T>`/`Result<T, E>` + `?`、`if let`/`while let`、`struct`/`impl`/静态 `trait`、带载荷 `enum`、最多 8 参数调用与零 CRT 系统原语），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
 
 ## 架构概览
 

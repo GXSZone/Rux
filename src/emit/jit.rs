@@ -136,11 +136,45 @@ pub extern "C" fn host_jit_vec_grow(desc_ptr: *mut u32, elem_bytes: usize) {
             buf[..copy_bytes].copy_from_slice(src);
         }
         let new_addr = buf.as_mut_ptr() as usize as u64;
-        JIT_VEC_ARENA.with(|arena| arena.borrow_mut().push(buf));
+        JIT_VEC_ARENA.with(|arena| {
+            let mut list = arena.borrow_mut();
+            if !old_ptr.is_null() {
+                let old_addr = old_ptr as usize;
+                list.retain(|b| b.as_ptr() as usize != old_addr);
+            }
+            list.push(buf);
+        });
         *desc_ptr = (new_addr & 0xFFFF_FFFF) as u32;
         *desc_ptr.add(1) = (new_addr >> 32) as u32;
         *desc_ptr.add(3) = new_cap as u32;
     }
+}
+
+/// Host callback for `__rux_rt_vec_free(desc_ptr, elem_bytes)`: releases backing buffer from `JIT_VEC_ARENA` and zeroes descriptor.
+pub extern "C" fn host_jit_vec_free(desc_ptr: *mut u32, _elem_bytes: usize) {
+    if desc_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `desc_ptr` points to a valid 4-slot `[ptr_lo, ptr_hi, len, cap]` stack descriptor in the active JIT frame.
+    unsafe {
+        let ptr_lo = *desc_ptr as u64;
+        let ptr_hi = *desc_ptr.add(1) as u64;
+        let old_addr = ((ptr_hi << 32) | ptr_lo) as usize;
+        *desc_ptr = 0;
+        *desc_ptr.add(1) = 0;
+        *desc_ptr.add(2) = 0;
+        *desc_ptr.add(3) = 0;
+        if old_addr != 0 {
+            JIT_VEC_ARENA.with(|arena| {
+                arena.borrow_mut().retain(|b| b.as_ptr() as usize != old_addr);
+            });
+        }
+    }
+}
+
+/// Returns the number of live heap allocations currently retained in the host JIT arena (for RAII leak verification).
+pub fn host_jit_live_alloc_count() -> usize {
+    JIT_VEC_ARENA.with(|arena| arena.borrow().len())
 }
 
 /// Decodes a NUL-terminated UTF-8 file path pointer from the linked image pool.
@@ -205,6 +239,7 @@ impl JitExecutor {
         let fs_rb: extern "C" fn(*const u8, i32) -> i32 = host_jit_fs_read_byte;
         let os_pg: extern "C" fn(i32) -> i32 = host_jit_os_alloc_page;
         let vg: extern "C" fn(*mut u32, usize) = host_jit_vec_grow;
+        let vf: extern "C" fn(*mut u32, usize) = host_jit_vec_free;
         HostRuntimeCallbacks {
             print_i32_fn: p_i32 as usize,
             print_str_fn: p_str as usize,
@@ -213,6 +248,7 @@ impl JitExecutor {
             fs_read_byte_fn: fs_rb as usize,
             os_alloc_page_fn: os_pg as usize,
             vec_grow_fn: vg as usize,
+            vec_free_fn: vf as usize,
         }
     }
 

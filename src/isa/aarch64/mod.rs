@@ -420,7 +420,9 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
             MirVecOp::Init { .. }
             | MirVecOp::PopOption { .. }
             | MirVecOp::PushSlots { .. }
-            | MirVecOp::PrintDynStr { .. } => {}
+            | MirVecOp::PrintDynStr { .. }
+            | MirVecOp::AllocZero { .. }
+            | MirVecOp::Free { .. } => {}
             MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
                 on_read(val_reg)
             }
@@ -581,7 +583,9 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 | MirVecOp::Set { base_slot, .. }
                 | MirVecOp::PushByte { base_slot, .. }
                 | MirVecOp::GetByte { base_slot, .. }
-                | MirVecOp::PrintDynStr { base_slot },
+                | MirVecOp::PrintDynStr { base_slot }
+                | MirVecOp::AllocZero { base_slot, .. }
+                | MirVecOp::Free { base_slot, .. },
             ) => Some(base_slot as usize + 4),
             _ => None,
         })
@@ -1366,6 +1370,43 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                         relocs.push(CodeReloc {
                             call_offset,
                             target: RelocTarget::RuntimePrintDynStr,
+                            addr_load_offset: None,
+                            aux_addr_load_offset: None,
+                        });
+                    }
+                    MirVecOp::AllocZero {
+                        base_slot,
+                        stride_slots,
+                    } => {
+                        let elem_bytes = (stride_slots.max(1) as i32) * 4;
+                        emit_agg_addr_x(&mut code, 0, base_slot);
+                        push_inst(&mut code, enc_str_w_uoff(31, 0, 0));
+                        push_inst(&mut code, enc_str_w_uoff(31, 0, 1));
+                        push_inst(&mut code, enc_str_w_uoff(31, 0, 2));
+                        emit_load_imm_w(&mut code, 1, elem_bytes);
+                        let call_offset = code.len();
+                        push_inst(&mut code, enc_bl(0));
+                        relocs.push(CodeReloc {
+                            call_offset,
+                            target: RelocTarget::RuntimeVecGrow,
+                            addr_load_offset: None,
+                            aux_addr_load_offset: None,
+                        });
+                        emit_agg_addr_x(&mut code, SCRATCH0, base_slot);
+                        push_inst(&mut code, enc_ldr_w_uoff(SCRATCH1, SCRATCH0, 3));
+                        push_inst(&mut code, enc_str_w_uoff(SCRATCH1, SCRATCH0, 2));
+                    }
+                    MirVecOp::Free {
+                        base_slot,
+                        elem_bytes,
+                    } => {
+                        emit_agg_addr_x(&mut code, 0, base_slot);
+                        emit_load_imm_w(&mut code, 1, elem_bytes.max(1) as i32);
+                        let call_offset = code.len();
+                        push_inst(&mut code, enc_bl(0));
+                        relocs.push(CodeReloc {
+                            call_offset,
+                            target: RelocTarget::RuntimeVecFree,
                             addr_load_offset: None,
                             aux_addr_load_offset: None,
                         });

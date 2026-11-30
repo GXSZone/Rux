@@ -37,7 +37,8 @@ Rux 编译一个边界明确、可静态验证的标准 Rust（`.rs`）系统级
 | 标量类型 | `i32`、`i64`、`bool`、`()` | 核心算术与 `u16` 索引的 MIR 虚拟寄存器基于 32 位有符号整数（`i32`）；支持 `as usize` / `as i32` 转型用于数组索引与字节计算 |
 | 引用类型 | `&i32`、`&mut i32`、`&self`、`&mut self` | 由 `sema` Polonius NLL 借用检查器静态跟踪，支持解引用读取（`*r`）与写入（`*r = v`） |
 | 字符串与字节切片 | `&str`、`String`、`&[u8]` | 字节串字面量（`b"..."`）编码为单 32 位句柄 `(rodata_offset_u16 << 16) \| len_u16`，支持 `.len()`、`[idx]` 与 `&bs[a..b]` 子切片；零 CRT 原生页倍增 **`String`**（`[ptr_lo, ptr_hi, len, cap]`）支持 `String::new()`、`String::from("...")`、`.push_str(...)`、`.push('c')`、`.len()`、`.is_empty()`、`.clear()`、`.as_bytes()[i]` 与 `println!("{}", s)` |
-| 动态堆向量 | `Vec<T>`（`Vec<i32>`、`Vec<Struct>`、`Vec<Enum>`） | 基于操作系统原生匿名页倍增（`VirtualAlloc`/`VirtualFree`、`mmap`/`munmap`）的零 CRT 堆向量，以 `[ptr_lo, ptr_hi, len, cap]` 布局支持 `Vec::new()`、`Vec::with_capacity(n)`、`vec![...]`、多槽元素 `.push(x)`、`.pop() -> Option<T>`、`.len()`、`.is_empty()`、`.clear()`、`v[i]`、`v[i] = x`、`&v[i]` 与 `for x in &v` |
+| 动态堆向量 | `Vec<T>`（`Vec<i32>`、`Vec<Struct>`、`Vec<Enum>`） | 基于操作系统原生匿名页倍增（`VirtualAlloc`/`VirtualFree`、`mmap`/`munmap`）的零 CRT 堆向量与作用域确定性逆序 RAII `Drop` 自动回收，以 `[ptr_lo, ptr_hi, len, cap]` 布局支持 `Vec::new()`、`Vec::with_capacity(n)`、`vec![...]`、多槽元素 `.push(x)`、`.pop() -> Option<T>`、`.len()`、`.is_empty()`、`.clear()`、`v[i]`、`v[i] = x`、`&v[i]` 与 `for x in &v` |
+| 开放寻址哈希表 | `HashMap<K, V>`（`i32`/`i64`/`bool`/`String` 键；标量/`Struct`/`Enum`/`String` 值） | 零 CRT 原生页开放寻址哈希表（`use std::collections::HashMap;`），采用 Split-FNV 无右移哈希、墓碑线性探查与倍增跨页 rehash；支持 `new()`、`with_capacity(n)`、`insert(k, v) -> Option<V>`、`get(&k) -> Option<V>`（含 `.copied()`、`.cloned()`、`Some(&v)`）、`contains_key(&k)`、`remove(&k) -> Option<V>`、`len()`、`is_empty()`、`clear()`、`map[&k]`（含 `map[&k].field`）、`String` 键级联释放及活跃借用期间变更新增的 Polonius `E0502` 拦截 |
 | 聚合类型 | `struct`、`enum`、`[i32; N]`、`Option<T>`、`Result<T, E>` | 降级为 `u16` 索引的函数局部聚合栈槽（`agg_slots`） |
 | 泛型占位 | `T`、`A`、`B`... | 按具体类型实参跨 `struct`/`enum`/`impl<T>`/`fn` 急切单态化 |
 
@@ -128,8 +129,8 @@ Rux 在编译期静态完成零开销证明：
 
 为保持项目能力边界透明清晰，`0.1.0` 版本明确包含以下已知限制：
 
-- **不包含完整 `std`/`alloc`、动态特质对象（`dyn Trait`）、堆逃逸可变引用闭包、异步（`async`/`await`）或过程宏**：支持轻量级静态 `trait` 分发、内置泛型 `Vec<T>` / 零 CRT `String` / `Option<T>` / `Result<T, E>`、用户泛型与无捕获或局部标量捕获闭包，其余运行时功能依托零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）与文档列出的 `std::fs::write` / `std::process::exit` 映射。
-- **暂不支持浮点类型（`f32`/`f64`）与动态泛型哈希表（`HashMap`）**：数值运算以 32 位有符号整数（`i32`）为核心，配合动态扩容 `Vec<T>`（`Vec<i32>`、`Vec<Struct>`、`Vec<Enum>`）、零 CRT `String`、定长 `[i32; N]` 数组与只读 `&[u8]` 字节子切片。
+- **不包含完整 `std`/`alloc`、动态特质对象（`dyn Trait`）、堆逃逸可变引用闭包、异步（`async`/`await`）或过程宏**：支持轻量级静态 `trait` 分发、内置支持 RAII 自动回收的 `Vec<T>` / `String` / `HashMap<K, V>` / `Option<T>` / `Result<T, E>`、用户泛型与无捕获或局部标量捕获闭包，其余运行时功能依托零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）与文档列出的 `std::fs::write` / `std::process::exit` / `std::collections::HashMap` 映射。
+- **暂不支持浮点类型（`f32`/`f64`）、任意泛型 `Hash + Eq` 约束与 `HashMap` 桶迭代器（`for (k, v) in &map`）**：数值运算以整数与布尔（`i32`/`i64`/`bool`）为核心，配合支持 RAII 页回收的 `Vec<T>`、`String`、`HashMap<K, V>`、定长 `[i32; N]` 数组与只读 `&[u8]` 字节子切片。
 - **参数与位宽容量约束**：
   - 函数参数最多 8 个（`[u16; 8]`，第 0..3 参数走寄存器、第 4..7 参数走 Win64/SysV64/AAPCS64 原生栈传递）。
   - 单函数 MIR 虚拟寄存器与聚合栈槽索引已全面升级为 **`u16`**（解除原 256 上限）；`BorrowChecker` 使用 `BitSet256`（128 个变量位 + 128 个动态字段借用位）。

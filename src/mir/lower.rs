@@ -1,51 +1,27 @@
 ﻿//! Per-function AST-to-MIR lowering pass (`FnLowerer` and `MirLowerer`).
 
-use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, MatchArm, StmtView, StructDef};
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BinaryOp, ExprId, OptLevel, StmtId, SymbolId, TypeId, TypeKind};
 use super::agg_help::{
-    build_import_aliases, call_exprs_pass_agg, map_callee_agg_type, resolve_ast_callee,
-    resolve_nested_agg_slot, resolve_struct_field_slot,
+    build_import_aliases, call_exprs_pass_agg, resolve_arm_discriminant as help_resolve_arm_disc,
+    resolve_nested_agg_slot,
 };
-use super::ctfe_inline;
-use super::ir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic};
+use super::fn_ctx::{FnLowerer, InlineRetTarget, PtrOrigin};
+use super::hashmap::{HashMapBuilder, MapKeyInput, MapLayout};
+use super::ir::{MirFunction, MirInst, MirVecOp, SysIntrinsic};
 use super::opt::{MirOptStats, MirOptimizer};
-use super::vec_str::MirEmitView;
+use super::vec_str::{DropResource, DropScopeTracker, MirEmitView};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy)]
-enum PtrOrigin {
-    VReg(u16),
-    AggSlot(u16),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct InlineRetTarget {
-    ret_reg: u16,
-    exit_label: u16,
-    dest_agg: Option<(u16, TypeId)>,
-}
-
-/// Cohesive per-function MIR builder (eliminating split procedural lowering state).
-struct FnLowerer<'a> {
-    table: &'a AstTable,
-    all_modules: &'a [(String, AstTable)],
-    module_prefix: Option<&'a str>,
-    is_main_fn: bool,
-    import_aliases: HashMap<String, String>,
-    var_regs: HashMap<SymbolId, u16>,
-    agg_vars: HashMap<SymbolId, (u16, TypeId)>,
-    ref_agg_vars: HashSet<SymbolId>,
-    ptr_origins: HashMap<SymbolId, PtrOrigin>,
-    strings: Vec<String>,
-    callees: Vec<String>,
-    loop_stack: Vec<(u16, u16)>,
-    inline_ret_stack: Vec<InlineRetTarget>,
-    next_reg: u16,
-    reg_floor: u16,
-    next_agg: u16,
-    peak_agg: usize,
-    next_lbl: u16,
-    insts: Vec<MirInst>,
+pub(super) fn compile_fn(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    module_prefix: Option<&str>,
+    func: &FunctionDef,
+    concrete_ty: TypeId,
+    opt: OptLevel,
+) -> MirFunction {
+    FnLowerer::compile(table, all_modules, module_prefix, func, concrete_ty, opt)
 }
 
 impl<'a> FnLowerer<'a> {
@@ -69,6 +45,7 @@ impl<'a> FnLowerer<'a> {
             TypeKind::Enum(_) => "enum",
             TypeKind::ArrayI32(_) => "array",
             TypeKind::Vec(_) => "vec",
+            TypeKind::Map(_, _) => "map",
         };
         let symbol_name = if func.is_generic {
             format!("{}$mono_{}", prefixed, mono_suffix)
@@ -89,6 +66,7 @@ impl<'a> FnLowerer<'a> {
             strings: Vec::new(),
             callees: Vec::new(),
             loop_stack: Vec::new(),
+            drop_tracker: DropScopeTracker::default(),
             inline_ret_stack: Vec::new(),
             next_reg: 0,
             reg_floor: 0,
@@ -98,59 +76,10 @@ impl<'a> FnLowerer<'a> {
             insts: Vec::with_capacity(func.stmt_len as usize * 4 + 8),
         };
 
-        for (i, &(psym, pty)) in func.params.iter().enumerate() {
-            if i == 0 {
-                if let Some(sidx) = func.receiver_struct {
-                    let slots = table
-                        .structs
-                        .get(sidx)
-                        .map(|s| s.total_slots as u16)
-                        .unwrap_or(1);
-                    let base = low.alloc_agg(slots);
-                    low.agg_vars
-                        .insert(psym, (base, TypeId::struct_type(sidx as u32)));
-                    continue;
-                }
-            }
-            if matches!(pty.classify(), TypeKind::Vec(_)) || pty == TypeId::STRING {
-                let base = low.alloc_agg(4);
-                low.agg_vars.insert(psym, (base, pty));
-                continue;
-            }
-            match pty.classify() {
-                TypeKind::Struct(sidx) => {
-                    let slots = table
-                        .structs
-                        .get(sidx)
-                        .map(|s| s.total_slots as u16)
-                        .unwrap_or(1);
-                    let base = low.alloc_agg(slots);
-                    low.agg_vars.insert(psym, (base, pty));
-                    continue;
-                }
-                TypeKind::Enum(eidx)
-                    if table
-                        .enums
-                        .get(eidx)
-                        .map(|e| e.max_payload_slots > 0)
-                        .unwrap_or(false) =>
-                {
-                    let slots = table.enums[eidx].total_slots as u16;
-                    let base = low.alloc_agg(slots);
-                    low.agg_vars.insert(psym, (base, pty));
-                    continue;
-                }
-                _ => {}
-            }
-            let r = low.alloc_reg();
-            low.var_regs.insert(psym, r);
-            low.insts.push(MirInst::LoadParam {
-                dst: r,
-                param_idx: i as u8,
-            });
-        }
-
-        let ret_reg = low.lower_stmts(func.stmt_start as usize, func.stmt_len as usize);
+        low.bind_fn_params_on_entry(func);
+        low.drop_tracker.push_frame();
+        let ret_reg = low.lower_stmts_inner(func.stmt_start as usize, func.stmt_len as usize, false);
+        low.pop_drops();
         if !matches!(low.insts.last(), Some(MirInst::Ret { .. })) {
             if func.return_ty == TypeId::UNIT {
                 let z = low.alloc_reg();
@@ -185,307 +114,160 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    #[inline(always)]
-    fn alloc_reg(&mut self) -> u16 {
-        let r = self.next_reg;
-        self.next_reg = self.next_reg.saturating_add(1);
-        r
-    }
-
-    #[inline(always)]
-    fn alloc_agg(&mut self, slots: u16) -> u16 {
-        let b = self.next_agg;
-        self.next_agg = self.next_agg.saturating_add(slots.max(1));
-        self.peak_agg = self.peak_agg.max(self.next_agg as usize);
-        b
-    }
-
-    fn recycle_dead_temp_regs(&mut self, keep_last: u16) {
-        if self.next_reg < 140 {
-            return;
-        }
-        let mut floor = self.reg_floor.max(keep_last.saturating_add(1));
-        for &r in self.var_regs.values() {
-            floor = floor.max(r.saturating_add(1));
-        }
-        for po in self.ptr_origins.values() {
-            if let PtrOrigin::VReg(r) = *po {
-                floor = floor.max(r.saturating_add(1));
-            }
-        }
-        for it in &self.inline_ret_stack {
-            floor = floor.max(it.ret_reg.saturating_add(1));
-        }
-        if floor < self.next_reg {
-            self.next_reg = floor;
-        }
-    }
-
-    #[inline(always)]
-    fn get_or_alloc_var(&mut self, sym: SymbolId) -> u16 {
-        if let Some(&r) = self.var_regs.get(&sym) {
-            r
-        } else {
-            let r = self.alloc_reg();
-            self.var_regs.insert(sym, r);
-            r
-        }
-    }
-
-    #[inline(always)]
-    fn alloc_label(&mut self) -> u16 {
-        let l = self.next_lbl;
-        self.next_lbl += 1;
-        l
-    }
-
-    fn intern_str(&mut self, s: &str) -> u16 {
-        if let Some(i) = self.strings.iter().position(|x| x == s) {
-            return i as u16;
-        }
-        let id = self.strings.len() as u16;
-        self.strings.push(s.to_string());
-        id
-    }
-
-    fn intern_callee(&mut self, raw_callee: &str) -> u16 {
-        let resolved = if raw_callee.contains("::") {
-            raw_callee.to_string()
-        } else if let Some(aliased) = self.import_aliases.get(raw_callee) {
-            aliased.clone()
-        } else if let Some(pfx) = self.module_prefix {
-            if !pfx.is_empty()
-                && self
-                    .table
-                    .functions
-                    .iter()
-                    .any(|f| self.table.symbols.resolve(f.name) == raw_callee)
-            {
-                format!("{}::{}", pfx, raw_callee)
-            } else {
-                raw_callee.to_string()
-            }
-        } else {
-            raw_callee.to_string()
-        };
-
-        if let Some(i) = self.callees.iter().position(|x| x == &resolved) {
-            return i as u16;
-        }
-        let id = self.callees.len() as u16;
-        self.callees.push(resolved);
-        id
-    }
-
-    fn find_struct_by_name(&self, name: SymbolId) -> Option<(usize, &'a StructDef)> {
-        self.table
-            .structs
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == name)
-    }
-
-    fn find_enum_by_name(&self, name: SymbolId) -> Option<(usize, &'a EnumDef)> {
-        self.table
-            .enums
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == name)
-    }
-
-    fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u16 {
-        resolve_struct_field_slot(self.table, self.all_modules, sty, field)
-    }
-
-    fn resolve_ast_callee(
-        &self,
-        callee_sym: SymbolId,
-    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
-        resolve_ast_callee(
-            self.table,
-            self.module_prefix,
-            self.all_modules,
-            &self.import_aliases,
-            callee_sym,
-        )
-    }
-
-    fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u16)> {
-        map_callee_agg_type(self.table, ctable, cty)
-    }
-
-    fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u16)> {
-        let (view, _) = self.table.pod.expr_node(expr_id)?;
-        match view {
-            ExprView::Var(sym) => {
-                let &(_, ty) = self.agg_vars.get(&sym)?;
-                Some((ty, self.agg_type_slots(ty)))
-            }
-            ExprView::StructInit { struct_name, .. } => {
-                let (sidx, sdef) = self.find_struct_by_name(struct_name)?;
-                Some((TypeId::struct_type(sidx as u32), sdef.total_slots as u16))
-            }
-            ExprView::EnumInit { enum_name, .. } => {
-                if let Some((eidx, edef)) = self.find_enum_by_name(enum_name) {
-                    if edef.max_payload_slots == 0 {
-                        return None;
+    fn prepare_map_key(&mut self, layout: MapLayout, arg_eid: ExprId, consume_var: bool) -> MapKeyInput {
+        let view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
+        if layout.key_is_string {
+            match view {
+                Some(ExprView::Var(sym)) => {
+                    if let Some(&(slot, ty)) = self.agg_vars.get(&sym) {
+                        if ty == TypeId::STRING {
+                            if consume_var {
+                                self.drop_tracker.move_out(sym);
+                            }
+                            return MapKeyInput::DynString {
+                                slot,
+                                owned_temp: false,
+                            };
+                        }
                     }
-                    return Some((TypeId::enum_type(eidx as u32), edef.total_slots as u16));
                 }
-                let ename = self.table.symbols.resolve(enum_name);
-                if matches!(ename, "Option" | "Result") {
-                    return Some((TypeId::enum_type(0), 2));
+                Some(ExprView::Borrow { target: sym, .. }) => {
+                    if let Some(&(slot, ty)) = self.agg_vars.get(&sym) {
+                        if ty == TypeId::STRING {
+                            return MapKeyInput::DynString {
+                                slot,
+                                owned_temp: false,
+                            };
+                        }
+                    }
                 }
-                None
+                Some(ExprView::Call { callee, .. })
+                    if matches!(
+                        self.table.symbols.resolve(callee),
+                        "String::new" | "String::from" | "to_string"
+                    ) =>
+                {
+                    let tmp = self.alloc_agg(4);
+                    let _ = self.lower_agg_into_slots(arg_eid, tmp, TypeId::STRING);
+                    return MapKeyInput::DynString {
+                        slot: tmp,
+                        owned_temp: true,
+                    };
+                }
+                _ => {}
             }
-            ExprView::ArrayIndex { base, .. } => {
-                let &(_, ty) = self.agg_vars.get(&base)?;
-                let TypeKind::Vec(elem) = ty.classify() else {
-                    return None;
-                };
-                if matches!(elem.classify(), TypeKind::Struct(_) | TypeKind::Enum(_)) {
-                    Some((elem, self.agg_type_slots(elem)))
-                } else {
-                    None
-                }
-            }
-            ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            } => {
-                let cname = self.table.symbols.resolve(callee);
-                if matches!(cname, "Vec::new" | "Vec::with_capacity") {
-                    return Some((TypeId::VEC_I32, 4));
-                }
-                if matches!(cname, "String::new" | "String::from" | "to_string") {
-                    return Some((TypeId::STRING, 4));
-                }
-                if cname == "Vec::pop" {
-                    let exprs = self.table.pod.expr_list(list_start, arg_count);
-                    let stride = exprs
-                        .first()
-                        .map(|&e| self.vec_elem_stride_for_expr(e))
-                        .unwrap_or(1);
-                    let eidx = self
-                        .table
-                        .enums
-                        .iter()
-                        .position(|e| self.table.symbols.resolve(e.name) == "Option")
-                        .unwrap_or(0);
-                    return Some((TypeId::enum_type(eidx as u32), 1 + stride));
-                }
-                let (ctable, _, func) = self.resolve_ast_callee(callee)?;
-                self.map_callee_agg_type(ctable, func.return_ty)
-            }
-            ExprView::If {
-                then_expr,
-                else_expr,
-                has_else,
-                ..
-            } => self.infer_expr_agg_info(then_expr).or_else(|| {
-                if has_else && else_expr != ExprId::NONE {
-                    self.infer_expr_agg_info(else_expr)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
+            let slice_r = self.lower_expr(arg_eid);
+            return MapKeyInput::SliceLit(slice_r);
         }
-    }
-
-    fn resolve_vec_slot_and_elem(&self, expr_id: ExprId) -> (u16, TypeId) {
-        match self.table.pod.expr_node(expr_id).map(|(v, _)| v) {
-            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => self
-                .agg_vars
-                .get(&sym)
-                .map(|&(s, ty)| match ty.classify() {
-                    TypeKind::Vec(elem) => (s, elem),
-                    _ => (s, TypeId::I32),
-                })
-                .unwrap_or((0, TypeId::I32)),
-            Some(ExprView::Deref(inner)) => self.resolve_vec_slot_and_elem(inner),
-            _ => (0, TypeId::I32),
-        }
-    }
-
-    fn vec_elem_stride(&self, elem_ty: TypeId) -> u16 {
-        match elem_ty.classify() {
-            TypeKind::Struct(_) | TypeKind::Enum(_) => self.agg_type_slots(elem_ty),
-            TypeKind::ArrayI32(n) => (n as u16).max(1),
-            TypeKind::Vec(_) => 4,
-            TypeKind::Primitive(_) if elem_ty == TypeId::STRING => 4,
-            TypeKind::Primitive(_) => 1,
-        }
-    }
-
-    fn vec_elem_stride_for_expr(&self, expr_id: ExprId) -> u16 {
-        let (_, elem_ty) = self.resolve_vec_slot_and_elem(expr_id);
-        self.vec_elem_stride(elem_ty)
-    }
-
-    fn lower_string_push_str(&mut self, dest_slot: u16, arg_expr: ExprId) {
-        let view = self.table.pod.expr_node(arg_expr).map(|(v, _)| v);
-        let src_info = match view {
-            Some(ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)) => {
-                let sidx = self.intern_str(self.table.symbols.resolve(sym));
-                let sreg = self.alloc_reg();
-                self.insts.push(MirInst::LoadByteSlice {
-                    dst: sreg,
-                    str_idx: sidx,
+        if let Some(ExprView::BorrowField { base, field, .. }) = view {
+            if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
+                let fslot = self.resolve_field_slot(sty, field);
+                let r = self.alloc_reg();
+                self.insts.push(MirInst::StackLoad {
+                    dst: r,
+                    base_slot: bslot + fslot,
+                    index_reg: 0,
+                    has_index: false,
                 });
-                let lreg = self.alloc_reg();
-                self.insts
-                    .push(MirInst::SliceLen { dst: lreg, src: sreg });
-                Some((true, sreg, lreg))
+                return MapKeyInput::ScalarReg(r);
             }
-            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
-                if let Some((src_slot, ty)) = self.agg_vars.get(&sym).copied() {
-                    if ty == TypeId::STRING {
-                        let lreg = self.alloc_reg();
-                        self.insts.push(MirInst::StackLoad {
-                            dst: lreg,
-                            base_slot: src_slot + 2,
-                            index_reg: 0,
-                            has_index: false,
-                        });
-                        Some((false, src_slot, lreg))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some((is_lit, src_id, len_reg)) = src_info {
-            MirEmitView {
-                insts: &mut self.insts,
-                next_reg: &mut self.next_reg,
-                next_lbl: &mut self.next_lbl,
-            }
-            .emit_string_append(dest_slot, is_lit, src_id, len_reg);
+        }
+        MapKeyInput::ScalarReg(self.lower_expr(arg_eid))
+    }
+
+    fn prepare_map_val_slot(&mut self, layout: MapLayout, arg_eid: ExprId) -> u16 {
+        let is_agg = layout.val_stride > 1
+            || matches!(
+                layout.val_ty.classify(),
+                TypeKind::Struct(_) | TypeKind::Enum(_) | TypeKind::Vec(_) | TypeKind::Map(_, _)
+            )
+            || layout.val_ty == TypeId::STRING;
+        if is_agg {
+            let tmp = self.alloc_agg(layout.val_stride);
+            let _ = self.lower_agg_into_slots(arg_eid, tmp, layout.val_ty);
+            tmp
+        } else {
+            let vr = self.lower_expr(arg_eid);
+            let tmp = self.alloc_agg(1);
+            self.insts.push(MirInst::StackStore {
+                base_slot: tmp,
+                index_reg: 0,
+                has_index: false,
+                src: vr,
+            });
+            tmp
         }
     }
 
-    fn lower_dyn_pop(&mut self, vslot: u16, dst_opt_slot: u16, stride: u16) {
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
+    fn lower_hashmap_call(
+        &mut self,
+        cname: &str,
+        exprs: &[ExprId],
+        dest_base: Option<u16>,
+    ) -> Option<u16> {
+        if matches!(cname, "HashMap::new" | "HashMap::with_capacity") {
+            for &arg in exprs {
+                let _ = self.lower_expr(arg);
+            }
+            if let Some(db) = dest_base {
+                self.map_builder().emit_init(db);
+            }
+            return Some(0);
         }
-        .emit_dyn_pop(vslot, dst_opt_slot, stride);
-    }
-
-    fn resolve_vec_slot(&self, expr_id: ExprId) -> u16 {
-        self.resolve_vec_slot_and_elem(expr_id).0
-    }
-
-    fn extract_str_arg(&mut self, expr_id: ExprId) -> Option<u16> {
-        match self.table.pod.expr_node(expr_id).map(|(v, _)| v) {
-            Some(ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)) => {
-                Some(self.intern_str(self.table.symbols.resolve(sym)))
+        let recv = *exprs.first()?;
+        let layout = self.resolve_map_layout(recv)?;
+        match cname {
+            "HashMap::len" => {
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::StackLoad {
+                    dst: d,
+                    base_slot: layout.base_slot + 4,
+                    index_reg: 0,
+                    has_index: false,
+                });
+                Some(d)
+            }
+            "HashMap::clear" => {
+                super::vec_str::emit_drop_resource(
+                    &mut self.insts,
+                    &mut self.next_reg,
+                    &mut self.next_lbl,
+                    &mut self.next_agg,
+                    &mut self.peak_agg,
+                    DropResource::HashMap {
+                        base_slot: layout.base_slot,
+                        key_is_string: layout.key_is_string,
+                        bucket_stride: layout.bucket_stride,
+                    },
+                );
+                Some(0)
+            }
+            "HashMap::contains_key" if exprs.len() >= 2 => {
+                let key = self.prepare_map_key(layout, exprs[1], false);
+                Some(self.map_builder().emit_contains_key(layout, key))
+            }
+            "HashMap::insert" if exprs.len() >= 3 => {
+                let key = self.prepare_map_key(layout, exprs[1], true);
+                let val_slot = self.prepare_map_val_slot(layout, exprs[2]);
+                self.map_builder()
+                    .emit_insert_option(layout, key, val_slot, dest_base);
+                Some(0)
+            }
+            "HashMap::get" if exprs.len() >= 2 => {
+                let key = self.prepare_map_key(layout, exprs[1], false);
+                let opt_slot = dest_base.unwrap_or_else(|| self.alloc_agg(1 + layout.val_stride));
+                self.map_builder().emit_get_option(layout, key, opt_slot);
+                Some(0)
+            }
+            "HashMap::remove" if exprs.len() >= 2 => {
+                let key = self.prepare_map_key(layout, exprs[1], false);
+                let opt_slot = dest_base.unwrap_or_else(|| self.alloc_agg(1 + layout.val_stride));
+                self.map_builder().emit_remove_option(layout, key, opt_slot);
+                Some(0)
+            }
+            "HashMap::index" if exprs.len() >= 2 => {
+                let key = self.prepare_map_key(layout, exprs[1], false);
+                Some(self.map_builder().emit_index_val(layout, key, dest_base))
             }
             _ => None,
         }
@@ -522,46 +304,6 @@ impl<'a> FnLowerer<'a> {
         let dst = self.alloc_reg();
         self.insts.push(MirInst::SysCall { dst, op });
         Some(dst)
-    }
-
-    fn resolve_enum_discriminant(&self, enum_name: SymbolId, variant: SymbolId) -> i32 {
-        if let Some((_, edef)) = self.find_enum_by_name(enum_name) {
-            if let Some(v) = edef.variants.iter().find(|v| v.name == variant) {
-                return v.discriminant;
-            }
-        }
-        match self.table.symbols.resolve(variant) {
-            "None" | "Err" => 0,
-            "Some" | "Ok" => 1,
-            _ => 0,
-        }
-    }
-
-    fn resolve_arm_discriminant(&self, enum_idx: Option<usize>, arm: &MatchArm) -> i32 {
-        if arm.enum_name != SymbolId::NONE {
-            if let Some((_, edef)) = self.find_enum_by_name(arm.enum_name) {
-                if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
-                    return v.discriminant;
-                }
-            }
-            match self.table.symbols.resolve(arm.variant_name) {
-                "None" | "Err" => return 0,
-                "Some" | "Ok" => return 1,
-                _ => {}
-            }
-        }
-        if let Some(eidx) = enum_idx {
-            if let Some(edef) = self.table.enums.get(eidx) {
-                if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
-                    return v.discriminant;
-                }
-            }
-        }
-        self.table
-            .symbols
-            .resolve(arm.variant_name)
-            .parse::<i32>()
-            .unwrap_or(0)
     }
 
     fn lower_match(&mut self, scrutinee: ExprId, arm_start: u32, arm_count: u16) -> u16 {
@@ -646,7 +388,7 @@ impl<'a> FnLowerer<'a> {
             }
 
             let next_arm_lbl = self.alloc_label();
-            let expected = self.resolve_arm_discriminant(enum_idx, arm);
+            let expected = help_resolve_arm_disc(self.table, enum_idx, arm);
             let exp_r = self.alloc_reg();
             self.insts.push(MirInst::LoadImm {
                 dst: exp_r,
@@ -678,12 +420,22 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            let mut shadowed: Vec<(SymbolId, Option<u16>)> = Vec::new();
+            let payload_agg_ty = self.infer_scrutinee_payload_agg_ty(scrutinee);
+            let mut shadowed: Vec<(SymbolId, Option<u16>, Option<(u16, TypeId)>)> = Vec::new();
             if let Some(bslot) = payload_base {
                 for bi in 0..(arm.binding_count as usize).min(2) {
                     let bsym = arm.bindings[bi];
                     if bsym != SymbolId::NONE {
                         let prev = self.var_regs.get(&bsym).copied();
+                        let prev_agg = if bi == 0 {
+                            if let Some(pty) = payload_agg_ty {
+                                self.agg_vars.insert(bsym, (bslot + 1, pty))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let pr = self.alloc_reg();
                         self.insts.push(MirInst::StackLoad {
                             dst: pr,
@@ -692,7 +444,7 @@ impl<'a> FnLowerer<'a> {
                             has_index: false,
                         });
                         self.var_regs.insert(bsym, pr);
-                        shadowed.push((bsym, prev));
+                        shadowed.push((bsym, prev, prev_agg));
                     }
                 }
             }
@@ -707,11 +459,16 @@ impl<'a> FnLowerer<'a> {
                 });
             }
 
-            for (bsym, prev) in shadowed {
+            for (bsym, prev, prev_agg) in shadowed {
                 if let Some(old_r) = prev {
                     self.var_regs.insert(bsym, old_r);
                 } else {
                     self.var_regs.remove(&bsym);
+                }
+                if let Some(old_agg) = prev_agg {
+                    self.agg_vars.insert(bsym, old_agg);
+                } else if payload_agg_ty.is_some() {
+                    self.agg_vars.remove(&bsym);
                 }
             }
 
@@ -721,53 +478,6 @@ impl<'a> FnLowerer<'a> {
 
         self.insts.push(MirInst::Label(done_lbl));
         result_reg
-    }
-
-    fn agg_type_slots(&self, ty: TypeId) -> u16 {
-        if matches!(ty.classify(), TypeKind::Vec(_)) || ty == TypeId::STRING {
-            return 4;
-        }
-        match ty.classify() {
-            TypeKind::Struct(sidx) => self
-                .table
-                .structs
-                .get(sidx)
-                .map(|s| s.total_slots as u16)
-                .unwrap_or(2),
-            TypeKind::Enum(eidx) => self
-                .table
-                .enums
-                .get(eidx)
-                .map(|e| e.total_slots as u16)
-                .unwrap_or(2),
-            TypeKind::ArrayI32(n) => n.max(1) as u16,
-            TypeKind::Vec(_) => 4,
-            _ => 2,
-        }
-    }
-
-    fn copy_agg_slots(&mut self, src_base: u16, dst_base: u16, count: u16) -> u16 {
-        if src_base == dst_base {
-            return 0;
-        }
-        let mut tmp = 0u16;
-        for off in 0..count {
-            let r = self.alloc_reg();
-            self.insts.push(MirInst::StackLoad {
-                dst: r,
-                base_slot: src_base + off,
-                index_reg: 0,
-                has_index: false,
-            });
-            self.insts.push(MirInst::StackStore {
-                base_slot: dst_base + off,
-                index_reg: 0,
-                has_index: false,
-                src: r,
-            });
-            tmp = r;
-        }
-        tmp
     }
 
     fn lower_agg_into_slots(&mut self, expr_id: ExprId, dest_base: u16, dest_ty: TypeId) -> u16 {
@@ -894,6 +604,11 @@ impl<'a> FnLowerer<'a> {
                         .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
                     return 0;
                 }
+                if cname.starts_with("HashMap::") {
+                    if self.lower_hashmap_call(cname, &exprs, Some(dest_base)).is_some() {
+                        return 0;
+                    }
+                }
                 if matches!(cname, "String::from" | "to_string") {
                     self.insts
                         .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
@@ -996,6 +711,7 @@ impl<'a> FnLowerer<'a> {
                         let slots = self.agg_type_slots(src_ty);
                         let copy_slot = self.alloc_agg(slots);
                         self.copy_agg_slots(src_slot, copy_slot, slots);
+                        self.drop_tracker.move_out(sym);
                         bound_params.push(BoundParam::Agg(copy_slot, pty, false));
                     }
                     continue;
@@ -1045,6 +761,8 @@ impl<'a> FnLowerer<'a> {
         let saved_ref_aggs = std::mem::take(&mut self.ref_agg_vars);
         let saved_ptrs = std::mem::take(&mut self.ptr_origins);
         let saved_loops = std::mem::take(&mut self.loop_stack);
+        let saved_drops = std::mem::take(&mut self.drop_tracker);
+        self.drop_tracker.push_frame();
 
         for (i, &(psym, _)) in func.params.iter().enumerate() {
             if let Some(bp) = bound_params.get(i) {
@@ -1053,6 +771,8 @@ impl<'a> FnLowerer<'a> {
                         self.agg_vars.insert(psym, (bslot, bty));
                         if is_ref {
                             self.ref_agg_vars.insert(psym);
+                        } else if let Some(res) = self.drop_resource_for_ty(bslot, bty) {
+                            self.drop_tracker.register(psym, res);
                         }
                     }
                     BoundParam::Scalar(areg, orig) => {
@@ -1074,7 +794,7 @@ impl<'a> FnLowerer<'a> {
             dest_agg,
         });
 
-        let tail_r = self.lower_stmts(func.stmt_start as usize, func.stmt_len as usize);
+        let tail_r = self.lower_stmts_inner(func.stmt_start as usize, func.stmt_len as usize, false);
         if dest_agg.is_none()
             && func.return_ty != TypeId::UNIT
             && !matches!(self.insts.last(), Some(MirInst::Jump(lbl)) if *lbl == exit_label)
@@ -1084,9 +804,9 @@ impl<'a> FnLowerer<'a> {
                 src: tail_r,
             });
         }
-
         self.inline_ret_stack.pop();
         self.insts.push(MirInst::Label(exit_label));
+        self.pop_drops();
 
         self.peak_agg = self.peak_agg.max(self.next_agg as usize);
         self.next_agg = agg_watermark;
@@ -1100,6 +820,7 @@ impl<'a> FnLowerer<'a> {
         self.ref_agg_vars = saved_ref_aggs;
         self.ptr_origins = saved_ptrs;
         self.loop_stack = saved_loops;
+        self.drop_tracker = saved_drops;
 
         ret_reg
     }
@@ -1139,6 +860,7 @@ impl<'a> FnLowerer<'a> {
 
         self.insts.push(MirInst::Label(err_lbl));
         if let Some(&inline_target) = self.inline_ret_stack.last() {
+            self.emit_drops_from(1);
             if let Some((dest_base, _)) = inline_target.dest_agg {
                 self.copy_agg_slots(slot, dest_base, 2);
             } else {
@@ -1149,6 +871,7 @@ impl<'a> FnLowerer<'a> {
             }
             self.insts.push(MirInst::Jump(inline_target.exit_label));
         } else if self.is_main_fn {
+            self.emit_drops_from(0);
             let err_v = self.alloc_reg();
             self.insts.push(MirInst::StackLoad {
                 dst: err_v,
@@ -1174,6 +897,7 @@ impl<'a> FnLowerer<'a> {
             });
             self.insts.push(MirInst::Ret { src: exit_r });
         } else {
+            self.emit_drops_from(0);
             self.insts.push(MirInst::Ret { src: tag_r });
         }
 
@@ -1194,6 +918,13 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmts(&mut self, start: usize, len: usize) -> u16 {
+        self.lower_stmts_inner(start, len, true)
+    }
+
+    fn lower_stmts_inner(&mut self, start: usize, len: usize, push_frame: bool) -> u16 {
+        if push_frame {
+            self.drop_tracker.push_frame();
+        }
         let mut last = 0u16;
         for idx in start..(start + len) {
             let Some((stmt, _)) = self.table.pod.stmt_node(StmtId(idx as u32)) else {
@@ -1253,7 +984,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         _ => {
                             let explicit_agg = match ty.classify() {
-                                TypeKind::Vec(_) | TypeKind::Struct(_) => {
+                                TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => {
                                     Some((ty, self.agg_type_slots(ty)))
                                 }
                                 TypeKind::Enum(eidx)
@@ -1274,8 +1005,15 @@ impl<'a> FnLowerer<'a> {
                             {
                                 let base = self.alloc_agg(slots);
                                 self.agg_vars.insert(name, (base, agg_ty));
+                                self.ref_agg_vars.remove(&name);
                                 self.var_regs.remove(&name);
                                 last = self.lower_agg_into_slots(init, base, agg_ty);
+                                if let ExprView::Var(src_sym) = init_view {
+                                    self.drop_tracker.move_out(src_sym);
+                                }
+                                if let Some(res) = self.drop_resource_for_ty(base, agg_ty) {
+                                    self.drop_tracker.register(name, res);
+                                }
                             } else {
                                 self.agg_vars.remove(&name);
                                 let ir = self.lower_expr(init);
@@ -1290,7 +1028,27 @@ impl<'a> FnLowerer<'a> {
                 }
                 StmtView::Assign { target, value } => {
                     if let Some(&(bslot, sty)) = self.agg_vars.get(&target) {
-                        last = self.lower_agg_into_slots(value, bslot, sty);
+                        let is_owned = !self.ref_agg_vars.contains(&target)
+                            && self.drop_resource_for_ty(bslot, sty).is_some();
+                        if is_owned {
+                            let val_view = self.table.pod.expr_node(value).map(|(v, _)| v);
+                            if matches!(val_view, Some(ExprView::Var(vs)) if vs == target) {
+                                continue;
+                            }
+                            let slots = self.agg_type_slots(sty);
+                            let tmp = self.alloc_agg(slots);
+                            last = self.lower_agg_into_slots(value, tmp, sty);
+                            if let Some(ExprView::Var(src_sym)) = val_view {
+                                self.drop_tracker.move_out(src_sym);
+                            }
+                            self.drop_sym_now(target);
+                            let _ = self.copy_agg_slots(tmp, bslot, slots);
+                            if let Some(res) = self.drop_resource_for_ty(bslot, sty) {
+                                self.drop_tracker.register(target, res);
+                            }
+                        } else {
+                            last = self.lower_agg_into_slots(value, bslot, sty);
+                        }
                         continue;
                     }
                     let vr = self.lower_expr(value);
@@ -1355,7 +1113,11 @@ impl<'a> FnLowerer<'a> {
                         let slots = self.agg_type_slots(sty);
                         let dst_base = self.alloc_agg(slots);
                         last = self.copy_agg_slots(src_base, dst_base, slots);
+                        self.drop_tracker.move_out(source);
                         self.agg_vars.insert(dest, (dst_base, sty));
+                        if let Some(res) = self.drop_resource_for_ty(dst_base, sty) {
+                            self.drop_tracker.register(dest, res);
+                        }
                     } else {
                         let sr = self.var_regs.get(&source).copied().unwrap_or(0);
                         let dr = self.alloc_reg();
@@ -1429,19 +1191,22 @@ impl<'a> FnLowerer<'a> {
                         cond_reg: cr,
                         target_label: lx,
                     });
-                    self.loop_stack.push((lh, lx));
+                    let loop_drop_depth = self.drop_tracker.depth();
+                    self.loop_stack.push((lh, lx, loop_drop_depth));
                     last = self.lower_stmts(body_start as usize, body_len as usize);
                     self.loop_stack.pop();
                     self.insts.push(MirInst::Jump(lh));
                     self.insts.push(MirInst::Label(lx));
                 }
                 StmtView::Break => {
-                    if let Some(&(_, lx)) = self.loop_stack.last() {
+                    if let Some(&(_, lx, ldepth)) = self.loop_stack.last() {
+                        self.emit_drops_from(ldepth);
                         self.insts.push(MirInst::Jump(lx));
                     }
                 }
                 StmtView::Continue => {
-                    if let Some(&(lh, _)) = self.loop_stack.last() {
+                    if let Some(&(lh, _, ldepth)) = self.loop_stack.last() {
+                        self.emit_drops_from(ldepth);
                         self.insts.push(MirInst::Jump(lh));
                     }
                 }
@@ -1470,9 +1235,22 @@ impl<'a> FnLowerer<'a> {
                     self.insts.push(MirInst::Label(ld));
                 }
                 StmtView::Return(e) => {
+                    let ret_var_sym = match self.table.pod.expr_node(e).map(|(v, _)| v) {
+                        Some(ExprView::Var(s)) => Some(s),
+                        _ => None,
+                    };
                     if let Some(&inline_target) = self.inline_ret_stack.last() {
                         if let Some((dest_base, dest_ty)) = inline_target.dest_agg {
                             last = self.lower_agg_into_slots(e, dest_base, dest_ty);
+                            if let Some(rsym) = ret_var_sym {
+                                if let Some(&(rslot, rty)) = self.agg_vars.get(&rsym) {
+                                    if self.drop_resource_for_ty(rslot, rty).is_some() {
+                                        self.insts.push(MirInst::VecOp(MirVecOp::Init {
+                                            base_slot: rslot,
+                                        }));
+                                    }
+                                }
+                            }
                         } else {
                             let r = self.lower_expr(e);
                             self.insts.push(MirInst::MoveReg {
@@ -1481,6 +1259,7 @@ impl<'a> FnLowerer<'a> {
                             });
                             last = inline_target.ret_reg;
                         }
+                        self.emit_drops_from(1);
                         self.insts.push(MirInst::Jump(inline_target.exit_label));
                     } else if self.is_main_fn && self.infer_expr_agg_info(e).is_some() {
                         let tmp = self.alloc_agg(2);
@@ -1492,15 +1271,6 @@ impl<'a> FnLowerer<'a> {
                             index_reg: 0,
                             has_index: false,
                         });
-                        let err_l = self.alloc_label();
-                        self.insts.push(MirInst::JumpIfZero {
-                            cond_reg: tag_r,
-                            target_label: err_l,
-                        });
-                        let z = self.alloc_reg();
-                        self.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
-                        self.insts.push(MirInst::Ret { src: z });
-                        self.insts.push(MirInst::Label(err_l));
                         let err_v = self.alloc_reg();
                         self.insts.push(MirInst::StackLoad {
                             dst: err_v,
@@ -1508,26 +1278,16 @@ impl<'a> FnLowerer<'a> {
                             index_reg: 0,
                             has_index: false,
                         });
-                        let z2 = self.alloc_reg();
-                        self.insts.push(MirInst::LoadImm { dst: z2, imm: 0 });
-                        let is_z = self.alloc_reg();
-                        self.insts.push(MirInst::BinOp {
-                            op: BinaryOp::Eq,
-                            dst: is_z,
-                            lhs: err_v,
-                            rhs: z2,
-                        });
-                        let exit_r = self.alloc_reg();
-                        self.insts.push(MirInst::BinOp {
-                            op: BinaryOp::BitOr,
-                            dst: exit_r,
-                            lhs: err_v,
-                            rhs: is_z,
-                        });
-                        self.insts.push(MirInst::Ret { src: exit_r });
-                        last = exit_r;
+                        self.emit_drops_from(0);
+                        last = MirEmitView {
+                            insts: &mut self.insts,
+                            next_reg: &mut self.next_reg,
+                            next_lbl: &mut self.next_lbl,
+                        }
+                        .emit_main_result_branch(tag_r, err_v);
                     } else {
                         let r = self.lower_expr(e);
+                        self.emit_drops_from(0);
                         self.insts.push(MirInst::Ret { src: r });
                         last = r;
                     }
@@ -1537,6 +1297,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             self.recycle_dead_temp_regs(last);
+        }
+        if push_frame {
+            self.pop_drops();
         }
         last
     }
@@ -1669,6 +1432,37 @@ impl<'a> FnLowerer<'a> {
                                 stride_slots: stride,
                             }));
                             let fslot = self.resolve_field_slot(elem_ty, field);
+                            let d = self.alloc_reg();
+                            self.insts.push(MirInst::StackLoad {
+                                dst: d,
+                                base_slot: tmp + fslot,
+                                index_reg: 0,
+                                has_index: false,
+                            });
+                            return d;
+                        }
+                    }
+                }
+                if let Some(ExprView::Call {
+                    callee,
+                    list_start,
+                    arg_count,
+                }) = self.table.pod.expr_node(base).map(|(v, _)| v)
+                {
+                    if self.table.symbols.resolve(callee) == "HashMap::index" && arg_count >= 2 {
+                        let cargs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                        if let Some(layout) = self.resolve_map_layout(cargs[0]) {
+                            let key = self.prepare_map_key(layout, cargs[1], false);
+                            let tmp = self.alloc_agg(layout.val_stride);
+                            let _ = HashMapBuilder {
+                                insts: &mut self.insts,
+                                next_reg: &mut self.next_reg,
+                                next_lbl: &mut self.next_lbl,
+                                next_agg: &mut self.next_agg,
+                                peak_agg: &mut self.peak_agg,
+                            }
+                            .emit_index_val(layout, key, Some(tmp));
+                            let fslot = self.resolve_field_slot(layout.val_ty, field);
                             let d = self.alloc_reg();
                             self.insts.push(MirInst::StackLoad {
                                 dst: d,
@@ -1816,6 +1610,11 @@ impl<'a> FnLowerer<'a> {
                     self.lower_dyn_pop(bslot, tmp, stride);
                     return 0;
                 }
+                if callee_name.starts_with("HashMap::") {
+                    if let Some(r) = self.lower_hashmap_call(callee_name, &exprs, None) {
+                        return r;
+                    }
+                }
                 if let Some(sys_dst) = self.try_lower_sys_intrinsic(callee_name, &exprs) {
                     return sys_dst;
                 }
@@ -1825,7 +1624,10 @@ impl<'a> FnLowerer<'a> {
                             || f.params.iter().any(|&(_, pty)| {
                                 matches!(
                                     pty.classify(),
-                                    TypeKind::Vec(_) | TypeKind::Struct(_) | TypeKind::Enum(_)
+                                    TypeKind::Vec(_)
+                                        | TypeKind::Map(_, _)
+                                        | TypeKind::Struct(_)
+                                        | TypeKind::Enum(_)
                                 ) || pty == TypeId::STRING
                                     || pty == TypeId::MUT_REF_I32
                             })
@@ -1877,102 +1679,5 @@ impl<'a> FnLowerer<'a> {
             }
             _ => 0,
         }
-    }
-}
-
-pub struct MirLowerer;
-
-impl MirLowerer {
-    /// Lowers a single `AstTable` module at the requested `OptLevel`.
-    pub fn lower_module(table: &AstTable, opt: OptLevel) -> MirModule {
-        Self::lower_module_with_prefix(table, None, opt)
-    }
-
-    /// Lowers a module with an optional namespace prefix (used for separate per-module compilation in DAG builds).
-    pub fn lower_module_with_prefix(
-        table: &AstTable,
-        module_prefix: Option<&str>,
-        opt: OptLevel,
-    ) -> MirModule {
-        let mut functions = Vec::with_capacity(table.functions.len());
-        let mut sym_to_fn = HashMap::new();
-        let mut name_to_fn = HashMap::new();
-        let mut entry_index = 0usize;
-
-        for (idx, func) in table.functions.iter().enumerate() {
-            let raw_name = table.symbols.resolve(func.name);
-            if raw_name == "main" {
-                entry_index = idx;
-            }
-            let mf = FnLowerer::compile(table, &[], module_prefix, func, TypeId::I32, opt);
-            sym_to_fn.insert(func.name, idx);
-            name_to_fn.insert(mf.symbol_name.clone(), idx);
-            functions.push(mf);
-        }
-
-        let mut module = MirModule {
-            functions,
-            entry_index,
-            sym_to_fn,
-            name_to_fn,
-        };
-        if opt == OptLevel::O2 {
-            ctfe_inline::optimize_mir_module(&mut module);
-        }
-        module
-    }
-
-    /// Lowers a multi-module DAG program into a unified `MirModule`.
-    pub fn lower_program(
-        entry_module: &str,
-        modules: &[(String, AstTable)],
-        opt: OptLevel,
-    ) -> MirModule {
-        let mut functions = Vec::new();
-        let mut sym_to_fn = HashMap::new();
-        let mut name_to_fn = HashMap::new();
-        let mut entry_index = 0usize;
-
-        for (mod_name, table) in modules {
-            let is_entry = mod_name == entry_module;
-            let prefix = if is_entry {
-                None
-            } else {
-                Some(mod_name.as_str())
-            };
-            for func in &table.functions {
-                let raw_name = table.symbols.resolve(func.name);
-                let idx = functions.len();
-                if is_entry && raw_name == "main" {
-                    entry_index = idx;
-                }
-                let mf = FnLowerer::compile(table, modules, prefix, func, TypeId::I32, opt);
-                if is_entry {
-                    sym_to_fn.insert(func.name, idx);
-                }
-                name_to_fn.insert(mf.symbol_name.clone(), idx);
-                functions.push(mf);
-            }
-        }
-
-        let mut module = MirModule {
-            functions,
-            entry_index,
-            sym_to_fn,
-            name_to_fn,
-        };
-        if opt == OptLevel::O2 {
-            ctfe_inline::optimize_mir_module(&mut module);
-        }
-        module
-    }
-
-    pub fn lower_function(
-        table: &AstTable,
-        func: &FunctionDef,
-        concrete_ty: TypeId,
-        opt: OptLevel,
-    ) -> MirFunction {
-        FnLowerer::compile(table, &[], None, func, concrete_ty, opt)
     }
 }

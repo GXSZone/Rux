@@ -23,6 +23,7 @@ struct Arm64Cpu<'a> {
     stack: Vec<u8>,
     mmap_arena: Vec<u8>,
     mmap_cursor: usize,
+    mmap_free_blocks: Vec<(usize, usize)>,
     stdout: String,
 }
 
@@ -44,6 +45,7 @@ impl<'a> Arm64Cpu<'a> {
             stack: vec![0u8; VM_STACK_SIZE],
             mmap_arena: vec![0u8; VM_MMAP_INIT_SIZE],
             mmap_cursor: 0,
+            mmap_free_blocks: Vec::new(),
             stdout: String::new(),
         }
     }
@@ -224,12 +226,31 @@ impl<'a> Arm64Cpu<'a> {
         // Anonymous `mmap` (`222` on Linux AArch64, `197` / `0x20000C5` on macOS ARM64).
         if x8 == 222 || x16 == 197 || x16 == 0x2000_0C5 {
             let req = ((self.x[1] as usize).max(4096) + 4095) & !4095;
-            let offset = self.mmap_cursor;
-            let end = offset.saturating_add(req).min(VM_MMAP_MAX_SIZE);
-            if end > self.mmap_arena.len() {
-                self.mmap_arena.resize(end, 0);
+            let mut offset = None;
+            for i in 0..self.mmap_free_blocks.len() {
+                let (b_off, b_len) = self.mmap_free_blocks[i];
+                if b_len >= req {
+                    self.mmap_free_blocks.swap_remove(i);
+                    if b_len > req {
+                        self.mmap_free_blocks.push((b_off + req, b_len - req));
+                    }
+                    self.mmap_arena[b_off..b_off + req].fill(0);
+                    offset = Some(b_off);
+                    break;
+                }
             }
-            self.mmap_cursor = end;
+            let offset = match offset {
+                Some(off) => off,
+                None => {
+                    let off = self.mmap_cursor;
+                    let end = off.saturating_add(req).min(VM_MMAP_MAX_SIZE);
+                    if end > self.mmap_arena.len() {
+                        self.mmap_arena.resize(end, 0);
+                    }
+                    self.mmap_cursor = end;
+                    off
+                }
+            };
             self.x[0] = VM_MMAP_BASE + offset as u64;
             self.c = false;
             self.pc += 4;
@@ -237,6 +258,20 @@ impl<'a> Arm64Cpu<'a> {
         }
         // `munmap` (`215` on Linux AArch64, `73` / `0x2000049` on macOS ARM64).
         if x8 == 215 || x16 == 73 || x16 == 0x2000_049 {
+            let addr = self.x[0];
+            let len = ((self.x[1] as usize).max(4096) + 4095) & !4095;
+            if addr >= VM_MMAP_BASE {
+                let off = (addr - VM_MMAP_BASE) as usize;
+                let end = off.saturating_add(len).min(self.mmap_arena.len());
+                if end > off {
+                    self.mmap_arena[off..end].fill(0);
+                    if end == self.mmap_cursor {
+                        self.mmap_cursor = off;
+                    } else {
+                        self.mmap_free_blocks.push((off, end - off));
+                    }
+                }
+            }
             self.x[0] = 0;
             self.c = false;
             self.pc += 4;

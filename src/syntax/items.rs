@@ -524,6 +524,7 @@ impl<'a> PodParser<'a> {
     fn parse_function(&mut self) {
         self.slice_vars.clear();
         self.vec_vars.clear();
+        self.map_vars.clear();
         self.string_vars.clear();
         self.bytes_alias_str.clear();
         self.result_vars.clear();
@@ -596,6 +597,8 @@ impl<'a> PodParser<'a> {
                 self.slice_vars.insert(p_sym);
             } else if let TypeKind::Vec(elem_ty) = p_ty.classify() {
                 self.vec_vars.insert(p_sym, elem_ty);
+            } else if let TypeKind::Map(k_ty, v_ty) = p_ty.classify() {
+                self.map_vars.insert(p_sym, (k_ty, v_ty));
             } else if p_ty == TypeId::STRING {
                 self.string_vars.insert(p_sym);
             } else if let TypeKind::Enum(eidx) = p_ty.classify() {

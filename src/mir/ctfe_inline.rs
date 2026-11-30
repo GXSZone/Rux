@@ -178,7 +178,9 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 MirVecOp::Init { .. }
                 | MirVecOp::PopOption { .. }
                 | MirVecOp::PushSlots { .. }
-                | MirVecOp::PrintDynStr { .. } => {}
+                | MirVecOp::PrintDynStr { .. }
+                | MirVecOp::AllocZero { .. }
+                | MirVecOp::Free { .. } => {}
             },
             MirInst::PrintInt { src, .. } | MirInst::Ret { src } => max_r = max_r.max(src),
             MirInst::JumpIfZero {

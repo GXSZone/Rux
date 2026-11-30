@@ -45,6 +45,7 @@ pub enum TypeKind {
     ArrayI32(usize),
     Enum(usize),
     Vec(TypeId),
+    Map(TypeId, TypeId),
 }
 
 impl TypeId {
@@ -65,6 +66,7 @@ impl TypeId {
     const ARRAY_I32_BASE: u32 = 2000;
     const ENUM_BASE: u32 = 10_000;
     const VEC_BASE: u32 = 30_000;
+    const MAP_FLAG: u32 = 0x4000_0000;
 
     #[inline(always)]
     pub const fn struct_type(idx: u32) -> TypeId {
@@ -87,8 +89,18 @@ impl TypeId {
     }
 
     #[inline(always)]
+    pub const fn map_of(key: TypeId, val: TypeId) -> TypeId {
+        TypeId(Self::MAP_FLAG | ((key.0 & 0x3FFF) << 16) | (val.0 & 0xFFFF))
+    }
+
+    #[inline(always)]
     pub const fn classify(self) -> TypeKind {
-        if self.0 >= Self::VEC_BASE {
+        if (self.0 & Self::MAP_FLAG) != 0 {
+            TypeKind::Map(
+                TypeId((self.0 >> 16) & 0x3FFF),
+                TypeId(self.0 & 0xFFFF),
+            )
+        } else if self.0 >= Self::VEC_BASE {
             TypeKind::Vec(TypeId(self.0 - Self::VEC_BASE))
         } else if self.0 >= Self::ENUM_BASE {
             TypeKind::Enum((self.0 - Self::ENUM_BASE) as usize)

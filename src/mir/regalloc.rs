@@ -56,6 +56,8 @@ impl LinearScanRegAlloc {
                             | MirVecOp::PushSlots { .. }
                             | MirVecOp::PushByte { .. }
                             | MirVecOp::PrintDynStr { .. }
+                            | MirVecOp::AllocZero { .. }
+                            | MirVecOp::Free { .. }
                     )
                     | MirInst::PrintInt { .. }
                     | MirInst::PrintStr { .. }
@@ -226,7 +228,9 @@ impl LinearScanRegAlloc {
                     MirVecOp::Init { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. } => {}
+                    | MirVecOp::PrintDynStr { .. }
+                    | MirVecOp::AllocZero { .. }
+                    | MirVecOp::Free { .. } => {}
                     MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
                         touch(val_reg, i);
                     }

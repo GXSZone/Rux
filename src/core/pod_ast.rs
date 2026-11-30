@@ -994,18 +994,46 @@ impl AstTable {
                 .unwrap_or_else(|| "Enum".to_string()),
             TypeKind::ArrayI32(len) => format!("[i32; {}]", len),
             TypeKind::Vec(elem) => format!("Vec<{}>", self.format_type(elem)),
+            TypeKind::Map(k, v) => format!("HashMap<{}, {}>", self.format_type(k), self.format_type(v)),
             TypeKind::Primitive(label) => label.to_string(),
         }
+    }
+
+    #[inline]
+    fn write_sym_bytes(&self, buf: &mut Vec<u8>, sym: SymbolId) {
+        buf.extend_from_slice(self.symbols.resolve(sym).as_bytes());
+    }
+
+    fn write_import_bytes(&self, buf: &mut Vec<u8>, imp: &ImportDecl) {
+        self.write_sym_bytes(buf, imp.module_name);
+        if let Some(item) = imp.item_name {
+            self.write_sym_bytes(buf, item);
+        }
+    }
+
+    fn write_trait_bytes(&self, buf: &mut Vec<u8>, tdef: &TraitDef) {
+        self.write_sym_bytes(buf, tdef.name);
+        for &m in &tdef.required_methods {
+            self.write_sym_bytes(buf, m);
+        }
+    }
+
+    fn mix_interface_hash(&self, sig: &mut FunctionSignature, scope_name: Option<&str>) {
+        let mut buf = Vec::with_capacity(128);
+        if let Some(scope) = scope_name {
+            buf.extend_from_slice(scope.as_bytes());
+        } else {
+            buf.extend_from_slice(&sig.semantic_hash.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.interface_hash().to_le_bytes());
+        sig.semantic_hash = fnv1a_64(&buf);
     }
 
     /// Computes a 64-bit fingerprint of exported declarations (excluding function bodies) for cross-module Salsa early cutoff.
     pub fn interface_hash(&self) -> u64 {
         let mut buf = Vec::with_capacity(256);
         for imp in &self.imports {
-            buf.extend_from_slice(self.symbols.resolve(imp.module_name).as_bytes());
-            if let Some(item) = imp.item_name {
-                buf.extend_from_slice(self.symbols.resolve(item).as_bytes());
-            }
+            self.write_import_bytes(&mut buf, imp);
         }
         for sdef in &self.structs {
             self.write_struct_bytes(&mut buf, sdef);
@@ -1014,10 +1042,7 @@ impl AstTable {
             self.write_enum_bytes(&mut buf, edef);
         }
         for tdef in &self.traits {
-            buf.extend_from_slice(self.symbols.resolve(tdef.name).as_bytes());
-            for &m in &tdef.required_methods {
-                buf.extend_from_slice(self.symbols.resolve(m).as_bytes());
-            }
+            self.write_trait_bytes(&mut buf, tdef);
         }
         for func in &self.functions {
             self.write_fn_header_bytes(&mut buf, func);
@@ -1025,7 +1050,7 @@ impl AstTable {
         fnv1a_64(&buf)
     }
 
-    /// Computes a position-independent 56B `FunctionSignature` for single-function or whole-module early cutoff.
+    /// Computes a position-independent 64B cache-line `FunctionSignature` for single-function or whole-module early cutoff.
     pub fn signature(&self, scope_name: &str, target_fn: Option<&FunctionDef>) -> FunctionSignature {
         if let Some(func) = target_fn {
             return self.compute_single_fn_signature(func);
@@ -1037,41 +1062,47 @@ impl AstTable {
                 || !self.enums.is_empty()
                 || !self.imports.is_empty()
             {
-                let mut buf = Vec::with_capacity(256);
-                buf.extend_from_slice(&sig.semantic_hash.to_le_bytes());
-                buf.extend_from_slice(&self.interface_hash().to_le_bytes());
-                sig.semantic_hash = fnv1a_64(&buf);
+                self.mix_interface_hash(&mut sig, None);
             }
             sig
         } else {
-            let mut buf = Vec::with_capacity(256);
-            buf.extend_from_slice(scope_name.as_bytes());
-            buf.extend_from_slice(&self.interface_hash().to_le_bytes());
-            self.pod.append_semantic_stream(&mut buf);
-            let (expr_cnt, stmt_cnt, _) = self.pod.footprint();
-            let span_end = self
-                .structs
-                .last()
-                .map(|s| s.span.end)
-                .or_else(|| self.enums.last().map(|e| e.span.end))
-                .unwrap_or(0);
-            FunctionSignature {
-                name_hash: fnv1a_64(scope_name.as_bytes()),
-                semantic_hash: fnv1a_64(&buf),
-                return_ty: 0,
-                param_types: [0; 4],
-                expr_count: expr_cnt as u32,
-                stmt_count: stmt_cnt as u32,
-                span_start: 0,
-                span_end,
-                param_count: 0,
-                is_generic: 0,
-                self_read_mask: 0,
-                self_write_mask: 0,
-                extra_param_digest: 0,
-                _reserved: 0,
-            }
+            self.compute_scope_signature(scope_name)
         }
+    }
+
+    fn compute_scope_signature(&self, scope_name: &str) -> FunctionSignature {
+        let mut sig = FunctionSignature {
+            name_hash: fnv1a_64(scope_name.as_bytes()),
+            semantic_hash: 0,
+            return_ty: 0,
+            param_types: [0; 4],
+            expr_count: 0,
+            stmt_count: 0,
+            span_start: 0,
+            span_end: 0,
+            param_count: 0,
+            is_generic: 0,
+            self_read_mask: 0,
+            self_write_mask: 0,
+            extra_param_digest: 0,
+            _reserved: 0,
+        };
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(scope_name.as_bytes());
+        buf.extend_from_slice(&self.interface_hash().to_le_bytes());
+        self.pod.append_semantic_stream(&mut buf);
+        let (expr_cnt, stmt_cnt, _) = self.pod.footprint();
+        let span_end = self
+            .structs
+            .last()
+            .map(|s| s.span.end)
+            .or_else(|| self.enums.last().map(|e| e.span.end))
+            .unwrap_or(0);
+        sig.semantic_hash = fnv1a_64(&buf);
+        sig.expr_count = expr_cnt as u32;
+        sig.stmt_count = stmt_cnt as u32;
+        sig.span_end = span_end;
+        sig
     }
 
     fn compute_single_fn_signature(&self, func: &FunctionDef) -> FunctionSignature {

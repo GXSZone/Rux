@@ -131,7 +131,9 @@ impl MirOptimizer {
                     MirVecOp::Init { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. } => {}
+                    | MirVecOp::PrintDynStr { .. }
+                    | MirVecOp::AllocZero { .. }
+                    | MirVecOp::Free { .. } => {}
                 },
                 _ => {}
             }
@@ -430,7 +432,9 @@ impl MirOptimizer {
                     MirVecOp::Init { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. } => out.push(inst),
+                    | MirVecOp::PrintDynStr { .. }
+                    | MirVecOp::AllocZero { .. }
+                    | MirVecOp::Free { .. } => out.push(inst),
                     MirVecOp::Push { base_slot, val_reg } => {
                         out.push(MirInst::VecOp(MirVecOp::Push {
                             base_slot,
@@ -818,7 +822,9 @@ impl MirOptimizer {
                         MirVecOp::Init { .. }
                         | MirVecOp::PopOption { .. }
                         | MirVecOp::PushSlots { .. }
-                        | MirVecOp::PrintDynStr { .. } => {}
+                        | MirVecOp::PrintDynStr { .. }
+                        | MirVecOp::AllocZero { .. }
+                        | MirVecOp::Free { .. } => {}
                         MirVecOp::Push { val_reg, .. }
                         | MirVecOp::PushByte { byte_reg: val_reg, .. } => im.insert(val_reg),
                         MirVecOp::Get { dst, index_reg, .. }

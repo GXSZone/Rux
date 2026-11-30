@@ -54,10 +54,11 @@ flowchart LR
 核心 `MirInst` / `MirVecOp` 指令：
 - 值与寄存器：`LoadImm`、`LoadParam`、`MoveReg`、`BinOp`
 - 紧凑字节切片：`LoadByteSlice`、`SliceLen`、`SliceLoadByte`（子切片 `&bs[a..b]` 通过纯 ALU 位打包降级，无分支无堆分配）
-- 原生页倍增动态向量与零 CRT 字符串（`VecOp(MirVecOp)`）：
-  - `Vec<i32>`：`Init`、`Push`、`PopOption`、`Get`、`Set`
+- 原生页倍增动态向量、零 CRT 字符串、开放寻址哈希表与 RAII 回收（`MirVecOp`、`HashMapBuilder`、`DropScopeTracker`）：
+  - `Vec<i32>`：`Init`、`Push`、`PopOption`、`Get`、`Set`、`Free`
   - 通用多槽 `Vec<Struct>` / `Vec<Enum>`：`PushSlots`、`GetSlots`、`SetSlots`
-  - 零 CRT `String`：`PushByte`、`GetByte`、`PrintDynStr`
+  - 零 CRT `String` 与 `HashMap<K, V>`：`PushByte`、`GetByte`、`PrintDynStr`、`AllocZero`（Split-FNV 开放寻址桶、墓碑探测与 `String` 键级联销毁）
+  - 作用域确定性逆序 `DropScopeTracker`：在块退出、`break`/`continue`/`return`/`?` 早退、变量覆写及内联函数共享单点出口时自动释放局部匿名页。
 - 聚合栈槽：`StackLoad`、`StackStore`（支持嵌套结构体字段偏移、动态数组索引、多槽聚合 `match` 返回值、`Option`/`Result` + `?` 早退与跨函数 `&mut` 重借传递）
 - 调用与系统 I/O：`Call`（最多 8 个实参）、`SysCall(SysIntrinsic)`、`PrintInt`、`PrintStr`
 - 控制流：`Label`、`Jump`、`JumpIfZero`、`Ret`
@@ -95,9 +96,9 @@ flowchart LR
 
 双架构编码器彼此完全独立，均输出自包含的 `ObjectCode`（机器码字节、`Vec<CodeReloc>`、局部字符串表与 `RegAllocPlan`）：
 
-- **`src/isa/x86_64.rs`**：同时支持 **Win64**（`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` 栈传递第 4..7 参数）与 **SysV AMD64**（`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` 栈参数）双 ABI；对小栈槽采用紧凑 `disp8` `[rbp+disp]` 编码，并在 `-O2` 下将单次使用比较 `BinOp` + `JumpIfZero` 窥孔融合为紧凑的 `cmp` + `jcc`。
+- **`src/isa/x86_64.rs`**：同时支持 **Win64**（`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` 栈传递第 4..7 参数）与 **SysV AMD64**（`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` 栈参数）双 ABI；集成紧凑 `disp8` `[rbp+disp]` 编码、`push imm8; pop` 小常量紧缩、两遍短分支 `rel8` 收缩、共享结尾尾合并，以及 `-O2` 下单次使用比较 `BinOp` + `JumpIfZero` 窥孔融合。
 - **`src/isa/aarch64/mod.rs`**：按 **AAPCS64**（`w0`–`w7` / `x0`–`x7` 最多 8 个寄存器传参）编码 ARMv8-A A64 机器码，同样在 `-O2` 下执行 `cmp` + `b.cond` 条件分支融合。
-- **`src/isa/aarch64/verifier.rs`（`Arm64VerifierVm`）**：可在任意宿主机（包括 Windows/Linux x86_64）上直接解码执行已链接的 AArch64 机器码，内置 64 KiB 隔离栈、可增长匿名内存映射区（64 KiB → 16 MiB）、`svc #0` 标准输出/系统调用仿真以及 5,000,000 步上限保护。
+- **`src/isa/aarch64/verifier.rs`（`Arm64VerifierVm`）**：可在任意宿主机（包括 Windows/Linux x86_64）上直接解码执行已链接的 AArch64 机器码，内置 64 KiB 隔离栈、支持 `munmap` 空闲页块复用与清零防野指针的匿名内存映射区（64 KiB → 16 MiB）、`svc #0` 标准输出/系统调用仿真以及 5,000,000 步上限保护。
 
 ---
 
@@ -109,10 +110,10 @@ flowchart LR
 2. **精确同构代码折叠（ICF）**：对每个保留函数的机器码、重定位表与字符串表计算 64 位 FNV-1a 指纹，将完全同构的函数折叠复用同一份代码体并登记符号别名（产出 `IcfReport`）。
 3. **只读数据池布局**：将 NUL 结尾字符串与字节切片载荷紧凑拼接在 `LinkedImage::code` 尾部，统一回填 `ByteSliceHandle` 立即数与 `ImageBaseAddr` PC 相对 `lea`/`adr` 指令。
 4. **按需零 CRT 原生运行时合成（`src/link/runtime.rs`）**：
-   - 仅合成程序实际用到的运行时子程序（`print_str`、`print_i32`、`fs_write`、`fs_size`、`fs_read_byte`、`os_alloc_page`、`vec_grow`），所有临时缓冲区均分配在栈帧（`rsp`/`sp`）上以维持 `.text` 严格只读可执行（`RX`）：
-     - **Windows x86_64**：通过 11 个固定 `KERNEL32.dll` IAT 槽位调用系统 API（含用于 `vec_grow` 页倍增分配与旧页回收的 `VirtualAlloc`/`VirtualFree`）。
-     - **Linux x86_64 / Linux AArch64 / macOS AArch64**：分别直接发射 `syscall`、`svc #0` 与 Darwin `svc #0x80`（含 `mmap`/`munmap` 原生页倍增）。
-     - **宿主机 JIT**：合成跳转至 `HostRuntimeCallbacks` Rust 函数指针及线程局部 `JIT_VEC_ARENA` 托管池的内存跳板。
+   - 仅合成程序实际用到的运行时子程序（`print_str`、`print_i32`、`fs_write`、`fs_size`、`fs_read_byte`、`os_alloc_page`、`vec_grow`、`vec_free`），所有临时缓冲区均分配在栈帧（`rsp`/`sp`）上以维持 `.text` 严格只读可执行（`RX`）：
+     - **Windows x86_64**：通过 11 个固定 `KERNEL32.dll` IAT 槽位调用系统 API（含用于 `vec_grow` 页倍增分配与 RAII `vec_free` 页释放的 `VirtualAlloc`/`VirtualFree`）。
+     - **Linux x86_64 / Linux AArch64 / macOS AArch64**：分别直接发射 `syscall`、`svc #0` 与 Darwin `svc #0x80`（含 `mmap`/`munmap` 原生页扩容与回收）。
+     - **宿主机 JIT**：合成跳转至 `HostRuntimeCallbacks` Rust 函数指针及带实时活跃页计数的 `JIT_VEC_ARENA` 托管池跳板。
 5. **重定位统一回填**：单遍修正全部 `UserFn`、运行时桩与数据重定位，产出完整自包含的 `LinkedImage`。
 
 ---

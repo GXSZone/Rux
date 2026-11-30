@@ -23,6 +23,7 @@ pub(super) struct RuntimeNeeds {
     fs_read_byte: bool,
     os_alloc_page: bool,
     vec_grow: bool,
+    vec_free: bool,
 }
 
 impl RuntimeNeeds {
@@ -34,6 +35,7 @@ impl RuntimeNeeds {
         fs_read_byte: bool,
         os_alloc_page: bool,
         vec_grow: bool,
+        vec_free: bool,
     ) -> Self {
         Self {
             console_io,
@@ -42,6 +44,7 @@ impl RuntimeNeeds {
             fs_read_byte,
             os_alloc_page,
             vec_grow,
+            vec_free,
         }
     }
 
@@ -57,6 +60,7 @@ impl RuntimeNeeds {
             || self.fs_read_byte
             || self.os_alloc_page
             || self.vec_grow
+            || self.vec_free
     }
 }
 
@@ -76,6 +80,7 @@ pub(super) struct SynthesizedRuntime {
     fs_read_byte: Option<usize>,
     os_alloc_page: Option<usize>,
     vec_grow: Option<usize>,
+    vec_free: Option<usize>,
 }
 
 impl SynthesizedRuntime {
@@ -209,6 +214,24 @@ impl SynthesizedRuntime {
             rt.vec_grow = Some(off);
         }
 
+        if needs.vec_free {
+            align_buf(code, fn_align);
+            let off = match kind {
+                RuntimeKind::Standalone => match target {
+                    TargetTriple::X86_64Windows => emit_win64_vec_free(code, win64_iat_patches),
+                    TargetTriple::X86_64Linux => emit_linux_x64_vec_free(code),
+                    TargetTriple::AArch64Linux => emit_aarch64_vec_free(code, false),
+                    TargetTriple::AArch64MacOS => emit_aarch64_vec_free(code, true),
+                },
+                RuntimeKind::HostJit(cb) => {
+                    require_jit_fn(cb.vec_free_fn, "vec_free_fn")?;
+                    emit_jit_direct_bridge(code, target, cb.vec_free_fn as u64)
+                }
+            };
+            symbol_offsets.insert("__rux_rt_vec_free".to_string(), off);
+            rt.vec_free = Some(off);
+        }
+
         Ok(rt)
     }
 
@@ -250,6 +273,11 @@ impl SynthesizedRuntime {
     pub(super) fn vec_grow(&self) -> Result<usize, String> {
         self.vec_grow
             .ok_or_else(|| "Missing runtime vec_grow stub".to_string())
+    }
+
+    pub(super) fn vec_free(&self) -> Result<usize, String> {
+        self.vec_free
+            .ok_or_else(|| "Missing runtime vec_free stub".to_string())
     }
 }
 
@@ -1468,6 +1496,78 @@ fn emit_aarch64_vec_grow(code: &mut Vec<u8>, is_macos: bool) -> usize {
     s.emit(a64_ldr_x_sp(24, 5));
     s.emit(a64_ldr_x_sp(30, 6));
     s.emit(a64_add_imm_x(31, 31, 64));
+    s.emit(a64_ret());
+    s.append_to(code)
+}
+
+/// Win64 `__rux_rt_vec_free(rcx = desc_ptr, rdx = elem_bytes)`: releases anonymous page via `VirtualFree` and clears descriptor.
+fn emit_win64_vec_free(code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> usize {
+    const L_DONE: u8 = 0;
+    let mut s = X64Stub::new();
+    s.emit(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
+    s.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    s.jcc8(0x74, L_DONE); // jz .done
+    s.emit(&[
+        0x31, 0xD2, // xor edx, edx (also serves as VirtualFree dwSize = 0)
+        0x48, 0x89, 0x11, // mov [rcx], rdx
+        0x48, 0x89, 0x51, 0x08, // mov [rcx + 8], rdx
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+        0x48, 0x89, 0xC1, // mov rcx, rax
+        0x41, 0xB8, 0x00, 0x80, 0x00, 0x00, // mov r8d, MEM_RELEASE
+    ]);
+    s.call_iat(Win64Import::VirtualFree);
+    s.emit(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    s.bind(L_DONE);
+    s.emit(&[0xC3]); // ret
+    s.append_to(code, iat_patches)
+}
+
+/// Linux x86_64 `__rux_rt_vec_free(rdi = desc_ptr, rsi = elem_bytes)`: releases anonymous page via `SYS_munmap` and clears descriptor.
+fn emit_linux_x64_vec_free(code: &mut Vec<u8>) -> usize {
+    const L_DONE: u8 = 0;
+    let mut dummy = Vec::new();
+    let mut s = X64Stub::new();
+    s.emit(&[
+        0x48, 0x8B, 0x0F, // mov rcx, [rdi] (old_ptr)
+        0x44, 0x8B, 0x47, 0x0C, // mov r8d, [rdi + 12] (old_cap, zero-ext)
+        0x45, 0x31, 0xC9, // xor r9d, r9d
+        0x4C, 0x89, 0x0F, // mov [rdi], r9
+        0x4C, 0x89, 0x4F, 0x08, // mov [rdi + 8], r9
+        0x48, 0x85, 0xC9, // test rcx, rcx
+    ]);
+    s.jcc8(0x74, L_DONE);
+    s.emit(&[0x45, 0x85, 0xC0]); // test r8d, r8d
+    s.jcc8(0x74, L_DONE);
+    s.emit(&[
+        0x48, 0x89, 0xCF, // mov rdi, rcx (addr)
+        0x89, 0xF6, // mov esi, esi (zero-extend elem_bytes)
+        0x49, 0x0F, 0xAF, 0xF0, // imul rsi, r8 (cap * elem_bytes)
+        0xB8, 0x0B, 0x00, 0x00, 0x00, // mov eax, 11 (SYS_munmap)
+        0x0F, 0x05, // syscall
+    ]);
+    s.bind(L_DONE);
+    s.emit(&[0xC3]); // ret
+    s.append_to(code, &mut dummy)
+}
+
+/// AArch64 `__rux_rt_vec_free(x0 = desc_ptr, x1 = elem_bytes)`: releases anonymous page via `munmap` and clears descriptor.
+fn emit_aarch64_vec_free(code: &mut Vec<u8>, is_macos: bool) -> usize {
+    const L_DONE: u8 = 0;
+    let mut s = A64Stub::new();
+    s.emit(a64_ldr_w_uoff(9, 0, 0));
+    s.emit(a64_ldr_w_uoff(10, 0, 1));
+    s.emit(a64_orr_x_lsl32(9, 9, 10)); // x9 = old_ptr
+    s.emit(a64_ldr_w_uoff(11, 0, 3)); // x11 = old_cap
+    s.emit(a64_str_w_uoff(31, 0, 0));
+    s.emit(a64_str_w_uoff(31, 0, 1));
+    s.emit(a64_str_w_uoff(31, 0, 2));
+    s.emit(a64_str_w_uoff(31, 0, 3));
+    s.cbz_x(9, L_DONE);
+    s.cbz_x(11, L_DONE);
+    s.emit(a64_mov_x(0, 9));
+    s.emit(a64_mul_x(1, 1, 11));
+    emit_a64_syscall(&mut s, is_macos, 215, 73);
+    s.bind(L_DONE);
     s.emit(a64_ret());
     s.append_to(code)
 }

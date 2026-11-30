@@ -1448,3 +1448,374 @@ fn test_11_telemetry_engine_full_stack_golden_parity() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn test_12_raii_drop_loop_reclamation_and_zero_leak() {
+    use rux::mir::MirVecOp;
+
+    let src = r#"
+use std::collections::HashMap;
+
+fn build_and_return_vec(seed: i32) -> Vec<i32> {
+    let mut scratch: Vec<i32> = Vec::new();
+    scratch.push(seed);
+    scratch.push(seed + 1);
+    let mut out: Vec<i32> = Vec::new();
+    out.push(seed + 10);
+    out.push(scratch[1] + 20);
+    return out;
+}
+
+fn maybe_num(flag: i32) -> Option<i32> {
+    if flag == 0 {
+        return None;
+    }
+    Some(flag * 3)
+}
+
+fn check_try_early_drop(flag: i32) -> Option<i32> {
+    let mut local_s = String::from("early_");
+    local_s.push('!');
+    let mut local_map: HashMap<i32, i32> = HashMap::new();
+    local_map.insert(7, local_s.len() as i32);
+    let v = maybe_num(flag)?;
+    Some(v + local_map[&7])
+}
+
+fn main() {
+    let mut acc: i32 = 0;
+    let mut ret_len_sum: i32 = 0;
+    let mut err_cnt: i32 = 0;
+
+    for iter in 0..1000 {
+        {
+            let mut inner: Vec<i32> = Vec::new();
+            inner.push(iter);
+            inner.push(iter + 1);
+            acc += inner[0] + inner[1];
+        }
+
+        let mut ov = String::from("first_short");
+        ov = String::from("second_longer_str");
+        acc += ov.len() as i32;
+
+        if iter % 5 == 0 {
+            let mut c_vec: Vec<i32> = Vec::new();
+            c_vec.push(9);
+            acc += c_vec[0];
+            continue;
+        }
+
+        let got = build_and_return_vec(iter);
+        ret_len_sum += got.len() as i32;
+        acc += got[0] + got[1];
+
+        let mut lm: HashMap<i32, i32> = HashMap::new();
+        lm.insert(iter, iter * 2 + 1);
+        acc += lm.get(&iter).copied().unwrap_or(0);
+
+        if let Some(q) = check_try_early_drop(iter % 2) {
+            acc += q;
+        } else {
+            err_cnt += 1;
+        }
+
+        if iter == 998 {
+            let mut b_map: HashMap<String, i32> = HashMap::new();
+            b_map.insert(String::from("stop"), 42);
+            acc += b_map.get("stop").copied().unwrap_or(0);
+            break;
+        }
+    }
+
+    println!("raii_acc={} ret_len={} err_cnt={}", acc, ret_len_sum, err_cnt);
+}
+"#;
+
+    let ast = PodParser::parse_module(src).expect("Parse RAII Drop stress test");
+    let sema = SemaAnalyzer::analyze(&ast);
+    assert!(
+        sema.diagnostics.is_empty(),
+        "Unexpected sema diagnostics in test_12: {:?}",
+        sema.diagnostics
+    );
+
+    let mir_o0 = MirLowerer::lower_module(&ast, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let free_count: usize = mir_o2
+        .functions
+        .iter()
+        .map(|f| {
+            f.insts
+                .iter()
+                .filter(|i| matches!(i, MirInst::VecOp(MirVecOp::Free { .. })))
+                .count()
+        })
+        .sum();
+    assert!(
+        free_count >= 5,
+        "Expected RAII lowering to emit MirVecOp::Free drops, got {}",
+        free_count
+    );
+
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+    assert!(out_o2.contains("raii_acc="), "Unexpected output:\n{}", out_o2);
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (jit_ret, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_ret, 0);
+    assert_eq!(jit_out, out_o2);
+
+    // 1,000 loop iterations create 6,000+ anonymous OS page allocations; RAII Drop must reclaim them.
+    let live_after_jit = rux::emit::jit::host_jit_live_alloc_count();
+    assert!(
+        live_after_jit < 32,
+        "RAII Drop page leak detected after JIT loop: live_alloc_count = {}",
+        live_after_jit
+    );
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    let (arm_ret, arm_out) =
+        Arm64VerifierVm::execute_with_stdout(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap();
+    assert_eq!(arm_ret, 0);
+    assert_eq!(arm_out, out_o2);
+
+    if cfg!(windows) {
+        let pe_img =
+            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        let pe = emit_binary(&pe_img, 0, 0).unwrap();
+        let tmp_dir = std::env::temp_dir().join("rux_test_12_raii_parity");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let src_path = tmp_dir.join("main.rs");
+        let rux_exe = tmp_dir.join("rux_raii.exe");
+        let rc_exe = tmp_dir.join("rustc_raii.exe");
+        fs::write(&src_path, src).unwrap();
+        write_binary_to_file(&pe, &rux_exe).unwrap();
+
+        let rc = std::process::Command::new("rustc")
+            .args([
+                "-O",
+                src_path.to_str().unwrap(),
+                "-o",
+                rc_exe.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed on test_12:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
+        assert_eq!(z_run.status.code(), Some(0));
+        assert_eq!(r_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[test]
+fn test_13_zero_crt_hashmap_all_types_and_borrow_checks() {
+    // 13a. Active borrow of `map.get(&k)` across `map.insert` must trigger Polonius E0502.
+    let bad_borrow_src = r#"
+use std::collections::HashMap;
+fn main() {
+    let mut m: HashMap<i32, i32> = HashMap::new();
+    m.insert(1, 10);
+    let r = m.get(&1);
+    m.insert(2, 20);
+    if let Some(&v) = r {
+        println!("{}", v);
+    }
+}
+"#;
+    let bad_ast = PodParser::parse_module(bad_borrow_src).expect("Parse E0502 HashMap borrow test");
+    let bad_sema = SemaAnalyzer::analyze(&bad_ast);
+    assert!(
+        bad_sema.diagnostics.iter().any(|d| d.code == "E0502"),
+        "Expected Polonius E0502 on mutating HashMap while shared borrow active, got {:?}",
+        bad_sema.diagnostics
+    );
+
+    // 13b. Full zero-CRT HashMap parity across scalar, struct, String keys, tombstones & cross-page rehash.
+    let src = r#"
+use std::collections::HashMap;
+
+struct Item {
+    id: i32,
+    score: i32,
+}
+
+fn main() {
+    let mut m: HashMap<i32, i32> = HashMap::with_capacity(8);
+    let empty0 = if m.is_empty() { 1 } else { 0 };
+    let ins_new = match m.insert(10, 100) {
+        Some(x) => x,
+        None => -1,
+    };
+    let ins_rep = match m.insert(10, 250) {
+        Some(x) => x,
+        None => -1,
+    };
+    m.insert(26, 260);
+    m.insert(42, 420);
+    let has26 = if m.contains_key(&26) { 1 } else { 0 };
+    let rem26 = m.remove(&26).unwrap_or(-1);
+    let has26_after = if m.contains_key(&26) { 1 } else { 0 };
+    let still42 = if let Some(&v) = m.get(&42) { v } else { -1 };
+    let got10 = m.get(&10).copied().unwrap_or(-1);
+    let miss99 = m.get(&99).copied().unwrap_or(-7);
+    println!(
+        "scalar empty0={} new={} rep={} has26={}/{} rem={} v42={} v10={} miss={}",
+        empty0, ins_new, ins_rep, has26, has26_after, rem26, still42, got10, miss99
+    );
+
+    let mut big: HashMap<i32, i32> = HashMap::new();
+    for i in 0..560 {
+        big.insert(i * 17 + 3, i * 3 + 1);
+    }
+    for j in 0..40 {
+        big.remove(&(j * 3 * 17 + 3));
+    }
+    for k in 560..620 {
+        big.insert(k * 17 + 3, k * 3 + 1);
+    }
+    let big_len = big.len() as i32;
+    let big_chk = big[&(400 * 17 + 3)] + big.get(&(615 * 17 + 3)).copied().unwrap_or(0);
+    let big_del = big.get(&(6 * 17 + 3)).copied().unwrap_or(-9);
+    big.clear();
+    let big_cleared = if big.is_empty() && big.len() == 0 { 1 } else { 0 };
+    println!("rehash len={} chk={} del={} clr={}", big_len, big_chk, big_del, big_cleared);
+
+    let mut items: HashMap<i32, Item> = HashMap::new();
+    items.insert(1, Item { id: 1, score: 88 });
+    items.insert(2, Item { id: 2, score: 95 });
+    let s1 = items[&1].score;
+    let s2 = if let Some(it) = items.get(&2) { it.score } else { 0 };
+
+    let mut smap: HashMap<String, i32> = HashMap::new();
+    smap.insert(String::from("alpha"), 11);
+    smap.insert(String::from("beta"), 22);
+    let k_alpha = String::from("alpha");
+    let va = smap.get(&k_alpha).copied().unwrap_or(0);
+    let vb = smap.get("beta").copied().unwrap_or(0);
+    let rem_a = smap.remove("alpha").unwrap_or(0);
+    let has_a = if smap.contains_key(&k_alpha) { 1 } else { 0 };
+    println!(
+        "items=({},{}) str=({},{},{},{},len={})",
+        s1,
+        s2,
+        va,
+        vb,
+        rem_a,
+        has_a,
+        smap.len()
+    );
+}
+"#;
+
+    let ast = PodParser::parse_module(src).expect("Parse HashMap comprehensive suite");
+    let sema = SemaAnalyzer::analyze(&ast);
+    assert!(
+        sema.diagnostics.is_empty(),
+        "Unexpected sema diagnostics in test_13: {:?}",
+        sema.diagnostics
+    );
+
+    let mir_o0 = MirLowerer::lower_module(&ast, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+    assert!(
+        out_o2.contains("scalar empty0=1 new=-1 rep=100 has26=1/0 rem=260 v42=420 v10=250 miss=-7"),
+        "Unexpected scalar map output:\n{}",
+        out_o2
+    );
+    assert!(
+        out_o2.contains("rehash len=580 chk=3047 del=-9 clr=1"),
+        "Unexpected rehash map output:\n{}",
+        out_o2
+    );
+    assert!(
+        out_o2.contains("items=(88,95) str=(11,22,11,0,len=1)"),
+        "Unexpected struct/string map output:\n{}",
+        out_o2
+    );
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (jit_ret, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_ret, 0);
+    assert_eq!(jit_out, out_o2);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    let (arm_ret, arm_out) =
+        Arm64VerifierVm::execute_with_stdout(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap();
+    assert_eq!(arm_ret, 0);
+    assert_eq!(arm_out, out_o2);
+
+    if cfg!(windows) {
+        let pe_img =
+            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        let pe = emit_binary(&pe_img, 0, 0).unwrap();
+        let tmp_dir = std::env::temp_dir().join("rux_test_13_hashmap_parity");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let src_path = tmp_dir.join("main.rs");
+        let rux_exe = tmp_dir.join("rux_map.exe");
+        let rc_exe = tmp_dir.join("rustc_map.exe");
+        fs::write(&src_path, src).unwrap();
+        write_binary_to_file(&pe, &rux_exe).unwrap();
+
+        let rc = std::process::Command::new("rustc")
+            .args([
+                "-O",
+                src_path.to_str().unwrap(),
+                "-o",
+                rc_exe.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed on test_13:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
+        assert_eq!(z_run.status.code(), Some(0));
+        assert_eq!(r_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

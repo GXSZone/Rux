@@ -68,6 +68,7 @@ pub struct HostRuntimeCallbacks {
     pub fs_read_byte_fn: usize,
     pub os_alloc_page_fn: usize,
     pub vec_grow_fn: usize,
+    pub vec_free_fn: usize,
 }
 
 #[derive(Debug, Clone, Default)]

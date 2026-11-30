@@ -118,6 +118,7 @@ impl StaticLinker {
             fs_read_byte_fn: 0,
             os_alloc_page_fn: 0,
             vec_grow_fn: 0,
+            vec_free_fn: 0,
         };
         Self::link_host_jit(mir_mod, opt, callbacks)
     }
@@ -402,6 +403,15 @@ impl StaticLinker {
                         )?;
                     }
 
+                    RelocTarget::RuntimeVecFree => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.vec_free()?,
+                        )?;
+                    }
+
                     RelocTarget::RuntimePrintDynStr => {
                         Self::patch_call_reloc(
                             &mut code,
@@ -434,6 +444,7 @@ impl StaticLinker {
         let mut fs_read_byte = false;
         let mut os_alloc_page = false;
         let mut vec_grow = false;
+        let mut vec_free = false;
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() {
@@ -450,6 +461,7 @@ impl StaticLinker {
                     RelocTarget::RuntimeFsReadByte { .. } => fs_read_byte = true,
                     RelocTarget::RuntimeOsAllocPage => os_alloc_page = true,
                     RelocTarget::RuntimeVecGrow => vec_grow = true,
+                    RelocTarget::RuntimeVecFree => vec_free = true,
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::ImageBaseAddr => {}
@@ -464,6 +476,7 @@ impl StaticLinker {
             fs_read_byte,
             os_alloc_page,
             vec_grow,
+            vec_free,
         )
     }
 

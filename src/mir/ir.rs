@@ -93,6 +93,11 @@ pub enum MirVecOp {
     },
     /// Prints a dynamic zero-CRT `String` slice `(ptr, len)` via `__rux_rt_print_str`.
     PrintDynStr { base_slot: u16 },
+    /// Allocates a zero-initialized anonymous page table preserving any requested `cap` hint
+    /// in `stack[base_slot + 3]` and sets `len = cap` so `0..cap` is indexable via `GetSlots`/`SetSlots`.
+    AllocZero { base_slot: u16, stride_slots: u16 },
+    /// Releases the OS anonymous page backing `stack[base_slot..base_slot+4]` and zeroes the descriptor.
+    Free { base_slot: u16, elem_bytes: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

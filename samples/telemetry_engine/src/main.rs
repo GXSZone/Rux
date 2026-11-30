@@ -60,7 +60,7 @@ fn main() {
     ];
     let mut pop_total: i32 = 0;
     while let Some(top) = stack.pop() {
-        pop_total += calibrate(top.payload);
+        pop_total += calibrate(top.payload) + top.channel;
     }
 
     let mut env_nested: Envelope<PacketRecord> = Envelope::wrap(
@@ -108,8 +108,9 @@ fn main() {
         r_bytes[9]
     );
     println!(
-        "recs={} r7={} pop={} env=({},{}) iter={} status={} hash={} h8={}",
+        "recs={} r7=({},{}) pop={} env=({},{}) iter={} status={} hash={} h8={}",
         records.len(),
+        records[7].channel,
         records[7].payload,
         pop_total,
         env_nested.tag,

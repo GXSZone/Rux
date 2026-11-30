@@ -208,7 +208,9 @@ impl MirVm {
                     MirVecOp::Init { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. } => m,
+                    | MirVecOp::PrintDynStr { .. }
+                    | MirVecOp::AllocZero { .. }
+                    | MirVecOp::Free { .. } => m,
                 },
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
@@ -553,6 +555,34 @@ impl MirVm {
                                 stdout.push_str(&String::from_utf8_lossy(slice));
                             }
                         }
+                    }
+                    MirVecOp::AllocZero {
+                        base_slot,
+                        stride_slots,
+                    } => {
+                        let b = base_slot as usize;
+                        let stride = stride_slots.max(1) as usize;
+                        let prev_cap = stack[b + 3].max(0) as usize;
+                        let new_cap = if prev_cap < 1024 { 1024 } else { prev_cap * 2 };
+                        heap_vecs.push(vec![0u8; new_cap * stride * 4]);
+                        stack[b] = heap_vecs.len() as i32;
+                        stack[b + 1] = 0;
+                        stack[b + 2] = new_cap as i32;
+                        stack[b + 3] = new_cap as i32;
+                    }
+                    MirVecOp::Free { base_slot, .. } => {
+                        let b = base_slot as usize;
+                        let vid = stack[b];
+                        if vid > 0 {
+                            if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                                hv.clear();
+                                hv.shrink_to_fit();
+                            }
+                        }
+                        stack[b] = 0;
+                        stack[b + 1] = 0;
+                        stack[b + 2] = 0;
+                        stack[b + 3] = 0;
                     }
                 },
                 MirInst::PrintInt { src, newline } => {

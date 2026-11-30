@@ -1852,7 +1852,34 @@ impl SemaAnalyzer {
                     }
                     return;
                 }
-                if matches!(cname, "Vec::push" | "Vec::pop" | "Vec::clear") {
+                if matches!(cname, "HashMap::get") {
+                    if let Some(&first_arg) = call_args.first() {
+                        if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
+                            for &item in &call_args[1..] {
+                                Self::check_expr(table, view_masks, item, None, checker, report);
+                            }
+                            checker.acquire_var_loan(
+                                table,
+                                BorrowKind::Shared,
+                                base_sym,
+                                assigned_to,
+                                sp,
+                                report,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if matches!(cname, "Option::copied" | "Option::cloned") {
+                    for &item in call_args {
+                        Self::check_expr(table, view_masks, item, None, checker, report);
+                    }
+                    return;
+                }
+                if matches!(
+                    cname,
+                    "Vec::push" | "Vec::pop" | "Vec::clear" | "HashMap::insert" | "HashMap::remove" | "HashMap::clear"
+                ) {
                     if let Some(&first_arg) = call_args.first() {
                         if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
                             for &item in &call_args[1..] {

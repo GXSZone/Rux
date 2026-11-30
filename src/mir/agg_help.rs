@@ -2,7 +2,7 @@
 //!
 //! Boundary invariant: depends solely on `crate::core` (never referencing `super::FnLowerer`).
 
-use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, MatchArm};
 use crate::core::{ExprId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
 
@@ -163,6 +163,11 @@ pub(super) fn map_callee_agg_type(
                 .unwrap_or(elem);
             Some((TypeId::vec_of(local_elem), 4))
         }
+        TypeKind::Map(k, v) => {
+            let lk = map_callee_agg_type(local_table, ctable, k).map(|(t, _)| t).unwrap_or(k);
+            let lv = map_callee_agg_type(local_table, ctable, v).map(|(t, _)| t).unwrap_or(v);
+            Some((TypeId::map_of(lk, lv), 6))
+        }
         TypeKind::Struct(csidx) => {
             let cdef = ctable.structs.get(csidx)?;
             let cname = ctable.symbols.resolve(cdef.name);
@@ -201,4 +206,104 @@ pub(super) fn call_exprs_pass_agg(
             Some(ExprView::Var(s) | ExprView::Borrow { target: s, .. }) if agg_vars.contains_key(&s)
         )
     })
+}
+
+pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
+    if matches!(ty.classify(), TypeKind::Vec(_)) || ty == TypeId::STRING {
+        return 4;
+    }
+    if matches!(ty.classify(), TypeKind::Map(_, _)) {
+        return 6;
+    }
+    match ty.classify() {
+        TypeKind::Struct(sidx) => table
+            .structs
+            .get(sidx)
+            .map(|s| s.total_slots as u16)
+            .unwrap_or(2),
+        TypeKind::Enum(eidx) => table
+            .enums
+            .get(eidx)
+            .map(|e| e.total_slots as u16)
+            .unwrap_or(2),
+        TypeKind::ArrayI32(n) => n.max(1) as u16,
+        _ => 2,
+    }
+}
+
+pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
+    match elem_ty.classify() {
+        TypeKind::Struct(_) | TypeKind::Enum(_) => agg_type_slots(table, elem_ty),
+        TypeKind::ArrayI32(n) => (n as u16).max(1),
+        TypeKind::Vec(_) => 4,
+        TypeKind::Map(_, _) => 6,
+        TypeKind::Primitive(_) if elem_ty == TypeId::STRING => 4,
+        TypeKind::Primitive(_) => 1,
+    }
+}
+
+pub(super) fn resolve_vec_slot_and_elem(
+    table: &AstTable,
+    agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
+    expr_id: ExprId,
+) -> (u16, TypeId) {
+    match table.pod.expr_node(expr_id).map(|(v, _)| v) {
+        Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => agg_vars
+            .get(&sym)
+            .map(|&(s, ty)| match ty.classify() {
+                TypeKind::Vec(elem) => (s, elem),
+                _ => (s, TypeId::I32),
+            })
+            .unwrap_or((0, TypeId::I32)),
+        Some(ExprView::Deref(inner)) => resolve_vec_slot_and_elem(table, agg_vars, inner),
+        _ => (0, TypeId::I32),
+    }
+}
+
+pub(super) fn resolve_enum_discriminant(
+    table: &AstTable,
+    enum_name: SymbolId,
+    variant: SymbolId,
+) -> i32 {
+    if let Some(edef) = table.enums.iter().find(|d| d.name == enum_name) {
+        if let Some(v) = edef.variants.iter().find(|v| v.name == variant) {
+            return v.discriminant;
+        }
+    }
+    match table.symbols.resolve(variant) {
+        "None" | "Err" => 0,
+        "Some" | "Ok" => 1,
+        _ => 0,
+    }
+}
+
+pub(super) fn resolve_arm_discriminant(
+    table: &AstTable,
+    enum_idx: Option<usize>,
+    arm: &MatchArm,
+) -> i32 {
+    if arm.enum_name != SymbolId::NONE {
+        if let Some(edef) = table.enums.iter().find(|d| d.name == arm.enum_name) {
+            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
+                return v.discriminant;
+            }
+        }
+        match table.symbols.resolve(arm.variant_name) {
+            "None" | "Err" => return 0,
+            "Some" | "Ok" => return 1,
+            _ => {}
+        }
+    }
+    if let Some(eidx) = enum_idx {
+        if let Some(edef) = table.enums.get(eidx) {
+            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
+                return v.discriminant;
+            }
+        }
+    }
+    table
+        .symbols
+        .resolve(arm.variant_name)
+        .parse::<i32>()
+        .unwrap_or(0)
 }

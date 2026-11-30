@@ -8,7 +8,7 @@ Rux 将语义正确性与架构公理约束落实为可执行测试契约，而�
 
 ## 1. 自动化测试矩阵
 
-运行 `cargo test` 将在四个测试目标中执行 **21 项自动化测试**：
+运行 `cargo test` 将在四个测试目标中执行 **23 项自动化测试**：
 
 ### 1.1 单元测试（`src/lib.rs` — `verify::tests`，2 项）
 
@@ -29,7 +29,7 @@ Rux 将语义正确性与架构公理约束落实为可执行测试契约，而�
 - `test_icf_folding_and_nist_sha256_vector`
 - `test_full_pipeline_4_targets_native_exe_stdout_jit_arm64_and_lsp`
 
-### 1.4 系统级与 `rustc` 黄金对拍测试（`tests/e2e_v2_systems_test.rs`，11 项）
+### 1.4 系统级与 `rustc` 黄金对拍测试（`tests/e2e_v2_systems_test.rs`，13 项）
 
 - `test_1_four_way_differential_fuzzing_engine`
 - `test_2_algebraic_enums_exhaustive_match_and_self_hosting_lexer`
@@ -42,6 +42,8 @@ Rux 将语义正确性与架构公理约束落实为可执行测试契约，而�
 - `test_9_generic_vec_struct_and_zero_crt_string_parity`：验证多槽 `Vec<Struct>` / `Vec<Enum>` 存储（`PushSlots`/`GetSlots`/`SetSlots` 与泛型 `pop()`）及零 CRT 匿名页倍增 `String`（`String::from`、`push_str`、`push`、`as_bytes`、`println!("{}", s)`）与 `rustc -O` 逐字节对拍。
 - `test_10_user_generics_monomorphization_and_closures_parity`：验证用户泛型 `struct`/`enum`/`impl<T>` 单态化（`Box<T>`、`Pair<A, B>`、`Outcome<T>`）、`::<T>` turbofish、多层嵌套字段（`p.second.x`）与零开销局部标量捕获闭包与 `rustc -O` 黄金对拍。
 - `test_11_telemetry_engine_full_stack_golden_parity`：对全栈多模块 Cargo 工程 [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml)（`crate::codec::{...}`、泛型、闭包、`Vec<PacketRecord>`、零 CRT `String`、`Option`/`Result` + `?`、静态 `trait` 与 16 位 View-Mask 分离借用）执行六路全链路验证，包括 `rux build --opt`（`6,144 B`）与 `rustc -O`（`128,000 B`）真机对拍。
+- `test_12_raii_drop_loop_reclamation_and_zero_leak`：执行 1,000 次循环创建 6,000+ 次匿名页局部 `Vec<i32>`、`String` 与 `HashMap`，覆盖独立 `{ ... }` 块作用域、`continue`、`break`、`?` 早退、`return` 所有权移出及同名覆写；断言产生 `MirVecOp::Free`、JIT 执行后活跃匿名分配 `host_jit_live_alloc_count() < 32`（零页泄漏）、`Arm64VerifierVm` 页复用稳定且与 `rustc -O` 逐字节一致。
+- `test_13_zero_crt_hashmap_all_types_and_borrow_checks`：验证活跃 `HashMap::get(&k)` 借用期间调用 `insert` 触发 Polonius `E0502`，并完整对拍 `with_capacity`、`insert` 返回旧值、`get(&k).copied()`、`Some(&v)`、`contains_key`、`remove` 墓碑不断链、600+ 条目跨页 rehash、`HashMap<i32, Struct>`（含 `items[&1].score` 与 `if let Some(it) = ...`）、`HashMap<String, i32>` 与 `clear()` 的六方 `rustc -O` 逐字节等价。
 
 ---
 
@@ -71,42 +73,42 @@ cargo run --release -- fuzz --cases 200 --seed 0x5255585F46555A5A
 
 ### 3.2 独立可执行文件体积与编译耗时对比
 
-| 工程 / 编译器与模式 | Win64 `.exe` 体积 | 进程内构建耗时 | 端到端进程壁钟耗时 |
+| 工程 / 编译器与模式 | Win64 `.exe` 体积 | 进程内构建 / 编译耗时 | 对比优势 |
 | :--- | :---: | :---: | :---: |
-| `rustc -O samples/showcase.rs` | `125,440 B` | — | `224.27 ms` |
-| `rux build samples/showcase.rs --opt` | `2,048 B` | `1.35 ms` | `13.90 ms` |
-| `rustc -O samples/telemetry_engine/src/main.rs`（全栈 Cargo 工程） | `128,000 B` | — | `321.25 ms` |
-| `rux build samples/telemetry_engine --opt`（全栈 Cargo 工程） | `6,144 B` | `3.01 ms` | `16.37 ms` |
-| `rustc -O samples/rpn_calc/src/main.rs`（多模块 Cargo 工程） | `129,024 B` | — | `409.19 ms` |
-| `rux build samples/rpn_calc --opt`（多模块 Cargo 工程） | `12,800 B` | `7.73 ms` | `19.45 ms` |
+| `rustc -O samples/showcase.rs` | `125,440 B` | `197.5 ms` | 基准 |
+| `rux build samples/showcase.rs --opt` | `2,048 B` | `1.02 ms` | 体积缩小 **61.3 倍** / 编译快 **193.4 倍** |
+| `rustc -O samples/telemetry_engine/src/main.rs`（全栈 Cargo 工程） | `128,000 B` | `237.5 ms` | 基准 |
+| `rux build samples/telemetry_engine --opt`（全栈 Cargo 工程） | `6,144 B` | `2.69 ms` | 体积缩小 **20.8 倍** / 编译快 **88.4 倍** |
+| `rustc -O samples/rpn_calc/src/main.rs`（多模块 Cargo 工程） | `129,024 B` | `432.1 ms` | 基准 |
+| `rux build samples/rpn_calc --opt`（多模块 Cargo 工程） | `12,800 B` | `6.78 ms` | 体积缩小 **10.1 倍** / 编译快 **63.7 倍** |
 
 其他内置示例的独立 Win64 `.exe` 体积与 JIT 实测耗时（`--opt`）：
 
 | 示例 | Win64 `.exe` 体积 | 宿主机 JIT（`rux run --opt`）编译 / 执行 |
 | :--- | :---: | :---: |
-| `samples/demo.rs` | `2,048 B` | `482.5 µs` / `1.4 µs` |
-| `samples/showcase.rs` | `2,048 B` | `823.9 µs` / `1.9 µs` |
-| `samples/self_lexer.rs` | `4,096 B` | `1.64 ms` / `8.6 µs` |
-| `samples/telemetry_engine`（全栈 Cargo 工程） | `6,144 B` | `3.73 ms` / `32.1 µs` |
-| `samples/rpn_calc`（多模块 Cargo 工程） | `12,800 B` | `8.88 ms` / `34.1 µs` |
-| `samples/view_borrow_killer.rs` | `2,048 B` | `453.4 µs` / `5.6 µs` |
+| `samples/demo.rs` | `2,048 B` | `627.6 µs` / `3.3 µs` |
+| `samples/showcase.rs` | `2,048 B` | `1.16 ms` / `4.6 µs` |
+| `samples/self_lexer.rs` | `4,096 B` | `2.82 ms` / `14.0 µs` |
+| `samples/telemetry_engine`（全栈 Cargo 工程） | `6,144 B` | `5.08 ms` / `66.9 µs` |
+| `samples/rpn_calc`（多模块 Cargo 工程） | `12,800 B` | `15.31 ms` / `57.8 µs` |
+| `samples/view_borrow_killer.rs` | `2,048 B` | `823.9 µs` / `10.2 µs` |
 
 ### 3.3 四大目标平台产物体积（`rux inspect`）
 
 | 目标三元组 | `samples/showcase.rs`（体积 / 代码+数据） | `samples/telemetry_engine`（体积 / 代码+数据） | `samples/rpn_calc`（体积 / 代码+数据） | 说明 |
 | :--- | :---: | :---: | :---: | :--- |
-| `x86_64-windows` | `2,048 B` / `671 B` | `6,144 B` / `4,485 B` | `12,800 B` / `11,506 B` | PE32+ `.text` + `.idata`（`-O2` 可达函数裁剪） |
-| `x86_64-linux` | `964 B` / `650 B` | `4,785 B` / `4,471 B` | `11,806 B` / `11,492 B` | 静态 ELF64 |
-| `aarch64-linux` | `997 B` / `649 B` | `4,432 B` / `4,084 B` | `10,214 B` / `9,866 B` | 静态 ELF64（经 `Arm64VerifierVm` 验证） |
-| `aarch64-macos` | `16,640 B` / `649 B` | `16,640 B` / `4,084 B` | `16,640 B` / `9,866 B` | Apple Silicon 16 KiB 页对齐 + SHA-256 ad-hoc 签名 |
+| `x86_64-windows` | `2,048 B` / `644 B` | `6,144 B` / `4,537 B` | `12,800 B` / `11,115 B` | PE32+ `.text` + `.idata`（`-O2` 可达函数裁剪） |
+| `x86_64-linux` | `937 B` / `623 B` | `4,856 B` / `4,542 B` | `11,431 B` / `11,117 B` | 静态 ELF64 |
+| `aarch64-linux` | `997 B` / `649 B` | `4,670 B` / `4,322 B` | `10,310 B` / `9,962 B` | 静态 ELF64（经 `Arm64VerifierVm` 验证） |
+| `aarch64-macos` | `16,640 B` / `649 B` | `16,640 B` / `4,322 B` | `16,640 B` / `9,962 B` | Apple Silicon 16 KiB 页对齐 + SHA-256 ad-hoc 签名 |
 
 ### 3.4 模糊测试、无锁 Slab 与增量水位线压测
 
 | 测试负载 | 命令 | 实测结果 |
 | :--- | :--- | :--- |
-| 200 组四路差分模糊测试（含 `Vec<T>`、子切片、`Result` `?`、`trait`） | `rux fuzz --cases 200` | `408.21 ms` 全部通过（`MIR O0=134,565 → O2=119,963`，`x86_64=947,979 B`，`AArch64=764,826 B`，触发 `250` 个寄存器溢出压力函数） |
-| 8 线程无锁 `ConcurrentPodArena` | `rux bench --max-memory 48K` | `321.8 µs` 分配 `204,800` 个 16 B `PodExpr` 节点（`1.57 ns/node`，`SLAB_BATCH_SIZE=64`） |
-| `48 KiB` 预算下 120 模块增量编译 | `rux bench --max-memory 48K` | `4.32 ms` 编译 120 个模块；常驻 `48,120 B / 49,152 B`（`signatures=7,680 B`（`120 × 64 B`）、`active_asts=1`、`images=120`）；`.ruxast` `mmap` 映射 `448 B` |
+| 200 组四路差分模糊测试（含 `Vec<T>`、子切片、`Result` `?`、`trait`） | `rux fuzz --cases 200` | `361.38 ms` 全部通过（`MIR O0=135,165 → O2=120,163`，`x86_64=904,023 B`，`AArch64=779,226 B`，触发 `250` 个寄存器溢出压力用例） |
+| 8 线程无锁 `ConcurrentPodArena` | `rux bench --max-memory 48K` | `326 µs` 分配 `204,800` 个 16 B `PodExpr` 节点（`1.59 ns/node`，`SLAB_BATCH_SIZE=64`） |
+| `48 KiB` 预算下 120 模块增量编译 | `rux bench --max-memory 48K` | `3.15 ms` 编译 120 个模块；常驻 `46,700 B / 49,152 B`（`signatures=7,680 B`（`120 × 64 B`）、`active_asts=1`、`images=120`）；`.ruxast` `mmap` 映射 `448 B` |
 
 ### 3.5 对比前提与客观说明
 

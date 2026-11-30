@@ -26,6 +26,7 @@ pub enum RelocTarget {
     RuntimeFsReadByte { path_str: u16 },
     RuntimeOsAllocPage,
     RuntimeVecGrow,
+    RuntimeVecFree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -54,10 +54,11 @@ flowchart LR
 Core `MirInst` / `MirVecOp` operations:
 - Values & registers: `LoadImm`, `LoadParam`, `MoveReg`, `BinOp`
 - Packed byte slices: `LoadByteSlice`, `SliceLen`, `SliceLoadByte` (sub-slices `&bs[a..b]` lower via pure ALU bit-packing with zero branches or heap allocation)
-- OS-paged dynamic vectors & zero-CRT strings (`MirVecOp`):
-  - `Vec<i32>`: `Init`, `Push`, `PopOption`, `Get`, `Set`
+- OS-paged dynamic vectors, zero-CRT strings, open-addressed hash maps & RAII reclamation (`MirVecOp`, `HashMapBuilder`, `DropScopeTracker`):
+  - `Vec<i32>`: `Init`, `Push`, `PopOption`, `Get`, `Set`, `Free`
   - Generic multi-slot `Vec<Struct>` / `Vec<Enum>`: `PushSlots`, `GetSlots`, `SetSlots`
-  - Zero-CRT `String`: `PushByte`, `GetByte`, `PrintDynStr`
+  - Zero-CRT `String` & `HashMap<K, V>`: `PushByte`, `GetByte`, `PrintDynStr`, `AllocZero` (open-addressed Split-FNV buckets with tombstones and cascading key reclamation)
+  - Scope-accurate LIFO RAII `DropScopeTracker`: emits `MirVecOp::Free` on block exit, `break`/`continue`/`return`/`?` early exit, variable overwrite, and shared single-point inline exit cleanup.
 - Aggregate stack slots: `StackLoad`, `StackStore` (supporting nested struct field offsets, dynamic array indexing, multi-slot aggregate `match` arms, `Option`/`Result` + `?` early returns, and cross-function `&mut` reborrowing)
 - Calls & I/O: `Call` (up to 8 arguments), `SysCall(SysIntrinsic)`, `PrintInt`, `PrintStr`
 - Control flow: `Label`, `Jump`, `JumpIfZero`, `Ret`
@@ -95,9 +96,9 @@ When `--opt` / `--release` / `-O2` is enabled:
 
 Both backends implement `emit_function_object` independently and produce a self-contained `ObjectCode` containing machine bytes, `Vec<CodeReloc>`, local strings, and the `RegAllocPlan`:
 
-- **`src/isa/x86_64.rs`**: Supports both **Win64** (`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` stack slots for params 4..7) and **SysV AMD64** (`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` stack slots) calling conventions, compact `disp8` `[rbp+disp]` encoding for small stack slots, and `-O2` single-use `cmp` + `jcc` branch fusion.
+- **`src/isa/x86_64.rs`**: Supports both **Win64** (`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` stack slots for params 4..7) and **SysV AMD64** (`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` stack slots) calling conventions, compact `disp8` `[rbp+disp]` encoding, `push imm8; pop` constant tightening, 2-pass `rel8` short-branch relaxation, shared epilogue tail merging, and `-O2` single-use `cmp` + `jcc` branch fusion.
 - **`src/isa/aarch64/mod.rs`**: Emits ARMv8-A A64 encodings under **AAPCS64** (`w0`–`w7` / `x0`–`x7` register arguments up to 8 params), including single-use `cmp` + `b.cond` branch fusion at `-O2`.
-- **`src/isa/aarch64/verifier.rs` (`Arm64VerifierVm`)**: Decodes and executes linked AArch64 machine code directly on any host (e.g., Windows/Linux x86_64) with a 64 KiB isolated stack, dynamic anonymous mmap arena (64 KiB → 16 MiB), `svc #0` stdout/syscall emulation, and a 5,000,000-instruction step budget.
+- **`src/isa/aarch64/verifier.rs` (`Arm64VerifierVm`)**: Decodes and executes linked AArch64 machine code directly on any host (e.g., Windows/Linux x86_64) with a 64 KiB isolated stack, page-recycling anonymous mmap arena (64 KiB → 16 MiB with `munmap` free-block reuse), `svc #0` stdout/syscall emulation, and a 5,000,000-instruction step budget.
 
 ---
 
@@ -109,10 +110,10 @@ Both backends implement `emit_function_object` independently and produce a self-
 2. **Exact Identical Code Folding (ICF)**: Computes a 64-bit FNV-1a fingerprint over each retained function's machine bytes, relocations, and referenced strings; identical functions share a single code body and alias their symbol offsets (`IcfReport`).
 3. **Read-Only Data Pool**: Packs NUL-terminated strings and byte-slice payloads into the tail of `LinkedImage::code` and patches `ByteSliceHandle` immediates and `ImageBaseAddr` PC-relative `lea`/`adr` instructions.
 4. **On-Demand Zero-CRT Runtime Synthesis (`src/link/runtime.rs`)**:
-   - Synthesizes only the runtime helpers actually referenced (`print_str`, `print_i32`, `fs_write`, `fs_size`, `fs_read_byte`, `os_alloc_page`, `vec_grow`) in pure machine code, keeping all scratch buffers on `rsp`/`sp` so `.text` remains strictly read-execute (`RX`):
-     - **Windows x86_64**: Calls 11 fixed `KERNEL32.dll` IAT slots (including `VirtualAlloc` / `VirtualFree` for `vec_grow` OS-page doubling and old-page reclamation).
-     - **Linux x86_64 / Linux AArch64 / macOS AArch64**: Emits direct `syscall`, `svc #0`, and Darwin `svc #0x80` instructions respectively (with native `mmap`/`munmap` growth).
-     - **Host JIT**: In-memory trampolines targeting `HostRuntimeCallbacks` Rust function pointers and the thread-local `JIT_VEC_ARENA`.
+   - Synthesizes only the runtime helpers actually referenced (`print_str`, `print_i32`, `fs_write`, `fs_size`, `fs_read_byte`, `os_alloc_page`, `vec_grow`, `vec_free`) in pure machine code, keeping all scratch buffers on `rsp`/`sp` so `.text` remains strictly read-execute (`RX`):
+     - **Windows x86_64**: Calls 11 fixed `KERNEL32.dll` IAT slots (including `VirtualAlloc` / `VirtualFree` for `vec_grow` OS-page doubling and RAII `vec_free` page reclamation).
+     - **Linux x86_64 / Linux AArch64 / macOS AArch64**: Emits direct `syscall`, `svc #0`, and Darwin `svc #0x80` instructions respectively (with native `mmap`/`munmap` growth and reclamation).
+     - **Host JIT**: In-memory trampolines targeting `HostRuntimeCallbacks` Rust function pointers and the `JIT_VEC_ARENA` with live-allocation zero-leak tracking.
 5. **Relocation Patching**: Resolves all `UserFn`, runtime helper, and data relocations in one pass, producing a self-contained `LinkedImage`.
 
 ---

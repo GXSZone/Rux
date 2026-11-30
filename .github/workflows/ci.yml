@@ -77,3 +77,8 @@ jobs:
           $RUX build samples/rpn_calc --opt --target ${{ matrix.target }} --out target/ci_verify/rpn_rux${{ matrix.exe_ext }}
           rustc -O -A warnings samples/rpn_calc/src/main.rs -o target/ci_verify/rpn_rustc${{ matrix.exe_ext }}
           diff -u <(./target/ci_verify/rpn_rux${{ matrix.exe_ext }} | tr -d '\r') <(./target/ci_verify/rpn_rustc${{ matrix.exe_ext }} | tr -d '\r')
+
+          # 3. Full-stack Cargo crate telemetry_engine parity
+          $RUX build samples/telemetry_engine --opt --target ${{ matrix.target }} --out target/ci_verify/telemetry_rux${{ matrix.exe_ext }}
+          rustc -O -A warnings samples/telemetry_engine/src/main.rs -o target/ci_verify/telemetry_rustc${{ matrix.exe_ext }}
+          diff -u <(./target/ci_verify/telemetry_rux${{ matrix.exe_ext }} | tr -d '\r') <(./target/ci_verify/telemetry_rustc${{ matrix.exe_ext }} | tr -d '\r')

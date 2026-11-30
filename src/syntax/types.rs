@@ -25,6 +25,7 @@ impl<'a> PodParser<'a> {
                 .unwrap_or(1),
             TypeKind::ArrayI32(alen) => (alen as u32).max(1),
             TypeKind::Vec(_) => 4,
+            TypeKind::Map(_, _) => 6,
             TypeKind::Primitive(_) if ty == TypeId::STRING => 4,
             TypeKind::Primitive(_) => 1,
         }
@@ -179,7 +180,7 @@ impl<'a> PodParser<'a> {
                 let inner = self.parse_type();
                 if matches!(
                     inner.classify(),
-                    TypeKind::Vec(_) | TypeKind::Struct(_) | TypeKind::Enum(_)
+                    TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) | TypeKind::Enum(_)
                 ) || inner == TypeId::STRING
                 {
                     return inner;
@@ -203,7 +204,7 @@ impl<'a> PodParser<'a> {
             let inner = self.parse_type();
             if matches!(
                 inner.classify(),
-                TypeKind::Vec(_) | TypeKind::Struct(_) | TypeKind::Enum(_)
+                TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) | TypeKind::Enum(_)
             ) || inner == TypeId::STRING
             {
                 return inner;
@@ -238,6 +239,21 @@ impl<'a> PodParser<'a> {
                 TypeId::I32
             };
             return TypeId::vec_of(elem_ty);
+        }
+        if raw_ty == "HashMap" {
+            let (k_ty, v_ty) = if self.peek().kind == TokenKind::Lt {
+                self.advance();
+                let k = self.parse_type();
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                }
+                let v = self.parse_type();
+                self.consume_gt_token();
+                (k, v)
+            } else {
+                (TypeId::I32, TypeId::I32)
+            };
+            return TypeId::map_of(k_ty, v_ty);
         }
         if self.generic_templates.contains_key(raw_ty) && self.peek().kind == TokenKind::Lt {
             let targs = self.parse_angle_type_args();
@@ -318,7 +334,7 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::LParen {
             self.advance();
             while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                if self.peek().kind == TokenKind::KwMut {
+                if matches!(self.peek().kind, TokenKind::KwMut | TokenKind::Amp) {
                     self.advance();
                 }
                 let b_tok = self.expect(TokenKind::Ident, "pattern binding");
