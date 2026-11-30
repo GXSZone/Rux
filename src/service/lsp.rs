@@ -262,7 +262,7 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         ExprView::IntLit(_) => TypeId::I32,
         ExprView::BoolLit(_) => TypeId::BOOL,
         ExprView::StrLit(_) => TypeId::STR,
-        ExprView::ByteStrLit(_) => TypeId::BYTES,
+        ExprView::ByteStrLit(_) | ExprView::SubSlice { .. } => TypeId::BYTES,
         ExprView::Var(sym) => sym_types.get(&sym).copied().unwrap_or(TypeId::I32),
         ExprView::Binary { op, lhs, .. } => match op {
             BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => TypeId::BOOL,
@@ -276,7 +276,8 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         | ExprView::FieldAccess { .. }
         | ExprView::ArrayIndex { .. }
         | ExprView::SliceLen(_)
-        | ExprView::SliceIndex { .. } => TypeId::I32,
+        | ExprView::SliceIndex { .. }
+        | ExprView::Try(_) => TypeId::I32,
         ExprView::StructInit { struct_name, .. } => {
             ast.structs.iter().position(|d| d.name == struct_name).map(|i| TypeId::struct_type(i as u32)).unwrap_or(TypeId::UNIT)
         }
@@ -285,6 +286,10 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         }
         ExprView::ArrayLit { list_len, .. } => TypeId::array_i32(list_len as u32),
         ExprView::Call { callee, .. } => {
+            let cname = ast.symbols.resolve(callee);
+            if cname == "Vec::new" || cname == "Vec::with_capacity" {
+                return TypeId::VEC_I32;
+            }
             ast.functions.iter().find(|f| f.name == callee).map(|f| f.return_ty).unwrap_or(TypeId::I32)
         }
         ExprView::If { then_expr, .. } => infer_expr_type(ast, then_expr, sym_types),

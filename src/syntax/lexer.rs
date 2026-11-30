@@ -11,6 +11,7 @@ pub enum TokenKind {
     KwFn,
     KwPub,
     KwImpl,
+    KwTrait,
     KwConst,
     KwStruct,
     KwEnum,
@@ -78,6 +79,7 @@ pub enum TokenKind {
     Gt,
     GtEq,
     Bang,
+    Question,
     Hash,
     Eof,
 }
@@ -281,6 +283,7 @@ impl<'a> SwarLexer<'a> {
                 }
             }
             b'^' => TokenKind::Caret,
+            b'?' => TokenKind::Question,
             b'#' => TokenKind::Hash,
             b'"' => {
                 self.scan_quoted_string();
@@ -367,6 +370,7 @@ impl<'a> SwarLexer<'a> {
                     b"fn" => TokenKind::KwFn,
                     b"pub" => TokenKind::KwPub,
                     b"impl" => TokenKind::KwImpl,
+                    b"trait" => TokenKind::KwTrait,
                     b"const" => TokenKind::KwConst,
                     b"struct" => TokenKind::KwStruct,
                     b"enum" => TokenKind::KwEnum,

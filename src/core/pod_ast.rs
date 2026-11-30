@@ -136,6 +136,12 @@ pub enum ExprView {
         arm_start: u32,
         arm_count: u16,
     },
+    SubSlice {
+        base: ExprId,
+        start: ExprId,
+        end: ExprId,
+    },
+    Try(ExprId),
 }
 
 impl PodExpr {
@@ -256,6 +262,22 @@ impl PodExpr {
                 b: arm_start,
                 c: 0,
             },
+            ExprView::SubSlice { base, start, end } => Self {
+                tag: 20,
+                sub: 0,
+                aux: 0,
+                a: base.0,
+                b: start.0,
+                c: end.0,
+            },
+            ExprView::Try(inner) => Self {
+                tag: 21,
+                sub: 0,
+                aux: 0,
+                a: inner.0,
+                b: 0,
+                c: 0,
+            },
         }
     }
 
@@ -326,6 +348,12 @@ impl PodExpr {
                 arm_start: self.b,
                 arm_count: self.aux,
             },
+            20 => ExprView::SubSlice {
+                base: ExprId(self.a),
+                start: ExprId(self.a.wrapping_sub(self.a).wrapping_add(self.b)),
+                end: ExprId(self.c),
+            },
+            21 => ExprView::Try(ExprId(self.a)),
             _ => ExprView::Tombstone,
         }
     }
@@ -647,6 +675,22 @@ pub struct EnumDef {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDef {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub required_methods: Vec<SymbolId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitImplDef {
+    pub trait_name: SymbolId,
+    pub struct_name: SymbolId,
+    pub implemented_methods: Vec<SymbolId>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchArm {
     pub enum_name: SymbolId,
@@ -926,6 +970,8 @@ pub struct AstTable {
     pub constants: Vec<ConstDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub traits: Vec<TraitDef>,
+    pub trait_impls: Vec<TraitImplDef>,
     pub functions: Vec<FunctionDef>,
     pub symbols: SymbolInterner,
     pub pod: PodPool,
@@ -963,6 +1009,12 @@ impl AstTable {
         }
         for edef in &self.enums {
             self.write_enum_bytes(&mut buf, edef);
+        }
+        for tdef in &self.traits {
+            buf.extend_from_slice(self.symbols.resolve(tdef.name).as_bytes());
+            for &m in &tdef.required_methods {
+                buf.extend_from_slice(self.symbols.resolve(m).as_bytes());
+            }
         }
         for func in &self.functions {
             self.write_fn_header_bytes(&mut buf, func);

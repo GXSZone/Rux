@@ -57,6 +57,7 @@ impl TypeId {
     pub const GENERIC_T: TypeId = TypeId(7);
     pub const STR: TypeId = TypeId(8);
     pub const BYTES: TypeId = TypeId(9);
+    pub const VEC_I32: TypeId = TypeId(10);
 
     const STRUCT_BASE: u32 = 1000;
     const ARRAY_I32_BASE: u32 = 2000;
@@ -97,6 +98,7 @@ impl TypeId {
                 7 => "T",
                 8 => "&str",
                 9 => "&[u8]",
+                10 => "Vec<i32>",
                 _ => "Custom",
             };
             TypeKind::Primitive(label)

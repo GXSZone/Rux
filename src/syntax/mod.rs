@@ -6,6 +6,7 @@
 pub mod lexer;
 mod macros;
 pub mod parser;
+mod sugar;
 
 pub use lexer::{SwarLexer, Token, TokenKind};
 pub use parser::{ParseError, PodParser};

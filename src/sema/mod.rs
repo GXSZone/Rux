@@ -16,7 +16,7 @@ pub use view_mask::populate_ast_view_masks;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
-use view_mask::{compute_method_view_masks, MethodViewSummary};
+use view_mask::{compute_method_view_masks, verify_trait_impls, MethodViewSummary};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BitSet256 {
@@ -428,6 +428,65 @@ impl BorrowChecker {
 
         if !had_conflict && self.any_field_loaned(base, true, true).is_some() {
             report.interproc_view_borrows += 1;
+        }
+    }
+
+    fn check_vec_mutate(
+        &mut self,
+        table: &AstTable,
+        method: &str,
+        base: SymbolId,
+        span: Span,
+        report: &mut SemaReport,
+    ) {
+        let bbit = Self::var_bit(base);
+        let bname = table.symbols.resolve(base);
+        if !self.mutable_vars.contains(bbit) {
+            let (labels, help) = self.build_immutable_causal_hint(
+                base,
+                bname,
+                span,
+                "cannot mutate immutable `Vec`",
+            );
+            report.push_rich(
+                "E0596",
+                format!("Cannot borrow immutable `{}` as mutable for `{}`", bname, method),
+                span,
+                labels,
+                help,
+                None,
+            );
+        }
+        if self.mutable_loans.contains(bbit) {
+            let (labels, help) = self.build_loan_causal_chain(
+                table,
+                bbit,
+                span,
+                &format!("`{}` mutates/reallocates `{}` while already mutably borrowed", method, bname),
+            );
+            report.push_rich(
+                "E0499",
+                format!("Cannot borrow `{}` as mutable more than once at a time (`{}`)", bname, method),
+                span,
+                labels,
+                help,
+                None,
+            );
+        } else if self.shared_loans.contains(bbit) {
+            let (labels, help) = self.build_loan_causal_chain(
+                table,
+                bbit,
+                span,
+                &format!("`{}` may reallocate `{}` while an element reference is still live", method, bname),
+            );
+            report.push_rich(
+                "E0502",
+                format!("Cannot borrow `{}` as mutable (`{}`) because it is also borrowed as immutable", bname, method),
+                span,
+                labels,
+                help,
+                None,
+            );
         }
     }
 
@@ -1297,6 +1356,7 @@ impl SemaAnalyzer {
             checked_functions: table.functions.len(),
             ..Default::default()
         };
+        report.diagnostics.extend(verify_trait_impls(table));
         let view_masks = compute_method_view_masks(table);
 
         for func in &table.functions {
@@ -1421,8 +1481,13 @@ impl SemaAnalyzer {
             ExprView::BorrowField { base, .. } => {
                 checker.record_use(base, stmt_idx, loop_anchor);
             }
-            ExprView::Deref(t) | ExprView::FieldAccess { base: t, .. } | ExprView::SliceLen(t) => {
+            ExprView::Deref(t) | ExprView::FieldAccess { base: t, .. } | ExprView::SliceLen(t) | ExprView::Try(t) => {
                 Self::scan_expr(table, t, stmt_idx, loop_anchor, checker);
+            }
+            ExprView::SubSlice { base, start, end } => {
+                Self::scan_expr(table, base, stmt_idx, loop_anchor, checker);
+                Self::scan_expr(table, start, stmt_idx, loop_anchor, checker);
+                Self::scan_expr(table, end, stmt_idx, loop_anchor, checker);
             }
             ExprView::ArrayIndex { base, index } => {
                 checker.record_use(base, stmt_idx, loop_anchor);
@@ -1499,6 +1564,10 @@ impl SemaAnalyzer {
                 table.structs.iter().position(|s| s.name == struct_name),
             ),
             Some(ExprView::Call { callee, .. }) => {
+                if table.symbols.resolve(callee) == "Vec::pop" {
+                    let opt_idx = table.enums.iter().position(|e| table.symbols.resolve(e.name) == "Option");
+                    return (opt_idx, None);
+                }
                 if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
                     match f.return_ty.classify() {
                         TypeKind::Enum(idx) => return (Some(idx), None),
@@ -1517,7 +1586,7 @@ impl SemaAnalyzer {
         if cname.contains("::")
             || matches!(
                 cname,
-                "fs_write" | "fs_size" | "fs_read_byte" | "os_alloc_page" | "process_exit"
+                "fs_write" | "fs_size" | "fs_read_byte" | "os_alloc_page" | "process_exit" | "__elem_borrow"
             )
             || table.functions.iter().any(|f| f.name == callee)
             || table
@@ -1707,8 +1776,13 @@ impl SemaAnalyzer {
                 checker.check_index_read(table, base, sp, report);
                 Self::check_expr(table, view_masks, index, None, checker, report);
             }
-            ExprView::SliceLen(inner) => {
+            ExprView::SliceLen(inner) | ExprView::Try(inner) => {
                 Self::check_expr(table, view_masks, inner, None, checker, report);
+            }
+            ExprView::SubSlice { base, start, end } => {
+                Self::check_expr(table, view_masks, base, None, checker, report);
+                Self::check_expr(table, view_masks, start, None, checker, report);
+                Self::check_expr(table, view_masks, end, None, checker, report);
             }
             ExprView::SliceIndex { base, index } => {
                 Self::check_expr(table, view_masks, base, None, checker, report);
@@ -1745,6 +1819,25 @@ impl SemaAnalyzer {
             } => {
                 Self::verify_call_target(table, callee, sp, report);
                 let call_args = table.pod.expr_list(list_start, arg_count);
+                let cname = table.symbols.resolve(callee);
+                if cname == "__elem_borrow" && call_args.len() == 2 {
+                    Self::check_expr(table, view_masks, call_args[0], assigned_to, checker, report);
+                    if let Some((ExprView::ArrayIndex { index, .. }, _)) = table.pod.expr_node(call_args[1]) {
+                        Self::check_expr(table, view_masks, index, None, checker, report);
+                    }
+                    return;
+                }
+                if matches!(cname, "Vec::push" | "Vec::pop" | "Vec::clear") {
+                    if let Some(&first_arg) = call_args.first() {
+                        if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
+                            for &item in &call_args[1..] {
+                                Self::check_expr(table, view_masks, item, None, checker, report);
+                            }
+                            checker.check_vec_mutate(table, cname, base_sym, sp, report);
+                            return;
+                        }
+                    }
+                }
                 if let (Some(&summary), Some(&first_arg)) = (view_masks.get(&callee), call_args.first())
                 {
                     if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {

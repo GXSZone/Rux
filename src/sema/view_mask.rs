@@ -5,6 +5,7 @@
 //! so callers holding `&mut obj.field_a` can safely invoke `&self` or `&mut self` methods
 //! whose transitive field footprint is disjoint from `field_a`.
 
+use super::diagnostic::{DiagnosticLabel, SemaDiagnostic};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId};
 use std::collections::HashMap;
@@ -277,8 +278,13 @@ fn scan_expr_for_self(
                 }
             }
         }
-        ExprView::Deref(t) | ExprView::SliceLen(t) => {
+        ExprView::Deref(t) | ExprView::SliceLen(t) | ExprView::Try(t) => {
             scan_expr_for_self(table, sidx, self_sym, t, r_mask, w_mask, edges);
+        }
+        ExprView::SubSlice { base, start, end } => {
+            scan_expr_for_self(table, sidx, self_sym, base, r_mask, w_mask, edges);
+            scan_expr_for_self(table, sidx, self_sym, start, r_mask, w_mask, edges);
+            scan_expr_for_self(table, sidx, self_sym, end, r_mask, w_mask, edges);
         }
         ExprView::ArrayIndex { index, .. } => {
             scan_expr_for_self(table, sidx, self_sym, index, r_mask, w_mask, edges);
@@ -333,4 +339,46 @@ fn scan_expr_for_self(
         }
         _ => {}
     }
+}
+
+/// Verifies that every `impl Trait for Struct` block implements all required methods declared by `Trait` (`E0046`).
+pub(super) fn verify_trait_impls(table: &AstTable) -> Vec<SemaDiagnostic> {
+    let mut diags = Vec::new();
+    for imp in &table.trait_impls {
+        let Some(tdef) = table.traits.iter().find(|t| t.name == imp.trait_name) else {
+            continue;
+        };
+        let missing: Vec<&str> = tdef
+            .required_methods
+            .iter()
+            .filter(|&&req| !imp.implemented_methods.contains(&req))
+            .map(|&req| table.symbols.resolve(req))
+            .collect();
+        if !missing.is_empty() {
+            let tname = table.symbols.resolve(imp.trait_name);
+            let sname = table.symbols.resolve(imp.struct_name);
+            diags.push(SemaDiagnostic {
+                code: "E0046",
+                message: format!(
+                    "Not all trait items implemented in `impl {} for {}`, missing: `{}`",
+                    tname,
+                    sname,
+                    missing.join("`, `")
+                ),
+                span: imp.span,
+                labels: vec![DiagnosticLabel {
+                    span: tdef.name_span,
+                    message: format!("trait `{}` requires `{}`", tname, missing.join("`, `")),
+                }],
+                help: Some(format!(
+                    "implement missing method(s) `{}` inside `impl {} for {}`",
+                    missing.join("`, `"),
+                    tname,
+                    sname
+                )),
+                fix: None,
+            });
+        }
+    }
+    diags
 }
