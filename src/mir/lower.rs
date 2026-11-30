@@ -4,7 +4,7 @@ use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, MatchArm, S
 use crate::core::{BinaryOp, ExprId, OptLevel, StmtId, SymbolId, TypeId, TypeKind};
 use super::agg_help::{
     build_import_aliases, call_exprs_pass_agg, map_callee_agg_type, resolve_ast_callee,
-    resolve_struct_field_slot,
+    resolve_nested_agg_slot, resolve_struct_field_slot,
 };
 use super::ctfe_inline;
 use super::ir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic};
@@ -753,18 +753,26 @@ impl<'a> FnLowerer<'a> {
                 let items = self.table.pod.expr_list(list_start, list_len).to_vec();
                 let mut last_r = 0u16;
                 for (fi, eid) in items.into_iter().enumerate() {
-                    let vr = self.lower_expr(eid);
-                    let off = sdef_opt
+                    let (off, fty) = sdef_opt
+                        .as_ref()
                         .and_then(|sdef| sdef.fields.get(fi))
-                        .map(|f| f.slot_index as u16)
-                        .unwrap_or(fi as u16);
-                    self.insts.push(MirInst::StackStore {
-                        base_slot: dest_base + off,
-                        index_reg: 0,
-                        has_index: false,
-                        src: vr,
-                    });
-                    last_r = vr;
+                        .map(|f| (f.slot_index as u16, f.ty))
+                        .unwrap_or((fi as u16, TypeId::I32));
+                    if self.vec_elem_stride(fty) > 1
+                        || matches!(fty.classify(), TypeKind::Struct(_) | TypeKind::Vec(_))
+                        || fty == TypeId::STRING
+                    {
+                        last_r = self.lower_agg_into_slots(eid, dest_base + off, fty);
+                    } else {
+                        let vr = self.lower_expr(eid);
+                        self.insts.push(MirInst::StackStore {
+                            base_slot: dest_base + off,
+                            index_reg: 0,
+                            has_index: false,
+                            src: vr,
+                        });
+                        last_r = vr;
+                    }
                 }
                 last_r
             }
@@ -1648,23 +1656,23 @@ impl<'a> FnLowerer<'a> {
                 self.lower_expr(t)
             }
             ExprView::FieldAccess { base, field } => {
-                match self.table.pod.expr_node(base).map(|(v, _)| v) {
-                    Some(ExprView::Var(bsym)) if self.agg_vars.contains_key(&bsym) => {
-                        let (bslot, sty) = self.agg_vars[&bsym];
-                        let fslot = self.resolve_field_slot(sty, field);
-                        let d = self.alloc_reg();
-                        self.insts.push(MirInst::StackLoad {
-                            dst: d,
-                            base_slot: bslot + fslot,
-                            index_reg: 0,
-                            has_index: false,
-                        });
-                        return d;
-                    }
-                    Some(ExprView::ArrayIndex { base: vsym, index })
-                        if self.agg_vars.contains_key(&vsym) =>
-                    {
-                        let (vslot, vty) = self.agg_vars[&vsym];
+                if let Some((bslot, sty)) =
+                    resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, base)
+                {
+                    let fslot = self.resolve_field_slot(sty, field);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot + fslot,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    return d;
+                }
+                if let Some(ExprView::ArrayIndex { base: vsym, index }) =
+                    self.table.pod.expr_node(base).map(|(v, _)| v)
+                {
+                    if let Some(&(vslot, vty)) = self.agg_vars.get(&vsym) {
                         if let TypeKind::Vec(elem_ty) = vty.classify() {
                             let stride = self.vec_elem_stride(elem_ty);
                             let ir = self.lower_expr(index);
@@ -1686,7 +1694,6 @@ impl<'a> FnLowerer<'a> {
                             return d;
                         }
                     }
-                    _ => {}
                 }
                 self.lower_expr(base)
             }

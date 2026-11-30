@@ -1176,3 +1176,175 @@ fn main() {
         bad_sema.diagnostics
     );
 }
+
+#[test]
+fn test_10_user_generics_monomorphization_and_closures_parity() {
+    let src = r#"
+#[derive(Copy, Clone)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Copy, Clone)]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+#[derive(Copy, Clone)]
+struct CellBox<T> {
+    val: T,
+}
+
+impl<T> CellBox<T> {
+    fn new(v: T) -> Self {
+        CellBox { val: v }
+    }
+}
+
+impl CellBox<i32> {
+    fn doubled(&self) -> i32 {
+        self.val * 2
+    }
+}
+
+enum Outcome<T> {
+    Empty,
+    Ready(T),
+}
+
+fn eval_with_param(offset: i32) -> i32 {
+    let shift = |x| x + offset * 2;
+    shift(15)
+}
+
+fn main() {
+    let b1 = CellBox::<i32>::new(21);
+    let b2: CellBox<i32> = CellBox { val: 7 };
+    let p_auto = Pair { first: 11, second: 31 };
+    let p_nested: Pair<i32, Point> = Pair {
+        first: 9,
+        second: Point { x: 14, y: 26 },
+    };
+
+    let mut boxes: Vec<CellBox<i32>> = Vec::new();
+    boxes.push(b1);
+    boxes.push(b2);
+    let box_sum = boxes[0].val + boxes[1].val + b1.doubled();
+
+    let o_ok: Outcome<i32> = Outcome::Ready(55);
+    let o_no = Outcome::<i32>::Empty;
+    let v_ok = match o_ok {
+        Outcome::Ready(v) => v + 5,
+        Outcome::Empty => 0,
+    };
+    let v_no = match o_no {
+        Outcome::Ready(v) => v,
+        Outcome::Empty => -3,
+    };
+
+    let free_fn = |a: i32, b: i32| a * 3 + b;
+    let block_fn = |x| {
+        let t = x + 4;
+        t * t
+    };
+    let immediate = (|z| z + 100)(23);
+
+    let scale = 7;
+    let bias = 13;
+    let affine = |k| k * scale + bias;
+    let moved_closure = move |m| m + scale;
+
+    println!(
+        "pair=({}, {}, {}) boxes={} outcome=({}, {}) closures=({}, {}, {}, {}, {}, {})",
+        p_auto.first + p_auto.second,
+        p_nested.first,
+        p_nested.second.x + p_nested.second.y,
+        box_sum,
+        v_ok,
+        v_no,
+        free_fn(4, 5),
+        block_fn(3),
+        immediate,
+        affine(6),
+        moved_closure(8),
+        eval_with_param(12)
+    );
+}
+"#;
+
+    let ast = PodParser::parse_module(src).expect("Parse generics + closures sample");
+    let sema = SemaAnalyzer::analyze(&ast);
+    assert!(
+        sema.diagnostics.is_empty(),
+        "Unexpected sema diagnostics: {:?}",
+        sema.diagnostics
+    );
+
+    let mir_o0 = MirLowerer::lower_module(&ast, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+    assert!(
+        out_o2.contains(
+            "pair=(42, 9, 40) boxes=70 outcome=(60, -3) closures=(17, 49, 123, 55, 15, 39)"
+        ),
+        "Unexpected output:\n{}",
+        out_o2
+    );
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (_, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_out, out_o2);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    assert_eq!(
+        Arm64VerifierVm::execute_at(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap(),
+        0
+    );
+
+    #[cfg(windows)]
+    {
+        let tmp_dir = std::env::temp_dir().join("rux_stage_c_generics_closures");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let rs_file = tmp_dir.join("gc.rs");
+        let rux_exe = tmp_dir.join("gc_rux.exe");
+        let rc_exe = tmp_dir.join("gc_rustc.exe");
+        fs::write(&rs_file, src).unwrap();
+
+        let win_img =
+            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
+                .unwrap();
+        write_binary_to_file(&emit_binary(&win_img, 0, 0).unwrap(), &rux_exe).unwrap();
+
+        let rc = std::process::Command::new("rustc")
+            .args(["-O", "-A", "warnings"])
+            .arg(&rs_file)
+            .arg("-o")
+            .arg(&rc_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

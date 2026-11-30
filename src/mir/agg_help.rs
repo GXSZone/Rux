@@ -18,20 +18,19 @@ pub(super) fn build_import_aliases(table: &AstTable) -> HashMap<String, String> 
     import_aliases
 }
 
-pub(super) fn resolve_struct_field_slot(
+pub(super) fn resolve_struct_field_layout(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     sty: TypeId,
     field: SymbolId,
-) -> u16 {
+) -> (u16, TypeId) {
     if let TypeKind::Struct(i) = sty.classify() {
-        if let Some(slot) = table
+        if let Some(fd) = table
             .structs
             .get(i)
             .and_then(|d| d.fields.iter().find(|f| f.name == field))
-            .map(|f| f.slot_index as u16)
         {
-            return slot;
+            return (fd.slot_index as u16, fd.ty);
         }
         let fname = table.symbols.resolve(field);
         for (_, mtable) in all_modules {
@@ -41,12 +40,38 @@ pub(super) fn resolve_struct_field_slot(
                     .iter()
                     .find(|f| mtable.symbols.resolve(f.name) == fname)
                 {
-                    return fd.slot_index as u16;
+                    return (fd.slot_index as u16, fd.ty);
                 }
             }
         }
     }
-    0
+    (0, TypeId::I32)
+}
+
+pub(super) fn resolve_nested_agg_slot(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
+    expr_id: ExprId,
+) -> Option<(u16, TypeId)> {
+    match table.pod.expr_node(expr_id).map(|(v, _)| v)? {
+        ExprView::Var(sym) => agg_vars.get(&sym).copied(),
+        ExprView::FieldAccess { base, field } => {
+            let (bslot, sty) = resolve_nested_agg_slot(table, all_modules, agg_vars, base)?;
+            let (fslot, fty) = resolve_struct_field_layout(table, all_modules, sty, field);
+            Some((bslot + fslot, fty))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn resolve_struct_field_slot(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    sty: TypeId,
+    field: SymbolId,
+) -> u16 {
+    resolve_struct_field_layout(table, all_modules, sty, field).0
 }
 
 pub(super) fn resolve_ast_callee<'a>(
