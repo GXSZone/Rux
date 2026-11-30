@@ -14,7 +14,7 @@ use crate::isa::aarch64::Arm64VerifierVm;
 use crate::link::StaticLinker;
 use crate::mir::regalloc::LinearScanRegAlloc;
 use crate::mir::{MirLowerer, MirModule, MirVm};
-use crate::sema::{SemaAnalyzer, SemaDiagnostic};
+use crate::sema::{populate_ast_view_masks, SemaAnalyzer, SemaDiagnostic};
 use crate::syntax::{ParseError, PodParser};
 use std::fmt::Write as _;
 
@@ -219,7 +219,23 @@ impl DifferentialFuzzer {
         );
         let _ = writeln!(
             out,
+            "trait FoldMetric {{\n    fn weighted(&self, k: i32) -> i32;\n}}\n"
+        );
+        let _ = writeln!(
+            out,
             "impl Pair {{\n    fn sum(&self) -> i32 {{\n        self.x + self.y\n    }}\n    fn bump_y(&mut self, delta: i32) {{\n        self.y += delta;\n    }}\n}}\n"
+        );
+        let _ = writeln!(
+            out,
+            "impl FoldMetric for Pair {{\n    fn weighted(&self, k: i32) -> i32 {{\n        (self.x * k) + self.y\n    }}\n}}\n"
+        );
+        let _ = writeln!(
+            out,
+            "fn checked_step(x: i32, limit: i32) -> Result<i32, i32> {{\n    if x > limit {{\n        return Err(limit - x);\n    }}\n    Ok((x * 3) + 5)\n}}\n"
+        );
+        let _ = writeln!(
+            out,
+            "fn try_pair_step(a: i32, b: i32) -> Result<i32, i32> {{\n    let p0: i32 = checked_step(a & 31, 22)?;\n    let p1: i32 = checked_step(b & 15, 11)?;\n    Ok(p0 - p1)\n}}\n"
         );
         let _ = writeln!(
             out,
@@ -415,7 +431,25 @@ impl DifferentialFuzzer {
             let _ = writeln!(out, "    let rx1: &mut i32 = &mut st.x;");
             let _ = writeln!(out, "    *rx1 = *rx1 + 3;");
         }
-        let _ = writeln!(out, "    acc = acc + st.sum();");
+        let _ = writeln!(out, "    acc = acc + st.sum() + st.weighted(2);");
+        let _ = writeln!(out, "    if let Ok(tp) = try_pair_step(v0, v1) {{");
+        let _ = writeln!(out, "        acc += tp;");
+        let _ = writeln!(out, "    }} else {{");
+        let _ = writeln!(out, "        acc -= 9;");
+        let _ = writeln!(out, "    }}");
+
+        // 3b. Zero-CRT `Vec<i32>`, `for` over `&Vec`, and `while let Some` pop reduction.
+        let v_init_a = self.next_const_expr();
+        let v_init_b = self.next_const_expr();
+        let _ = writeln!(out, "    let mut dyn_v: Vec<i32> = vec![{}, {}];", v_init_a, v_init_b);
+        let _ = writeln!(out, "    dyn_v.push(st.x & 63);");
+        let _ = writeln!(out, "    dyn_v[0] = dyn_v[0] + (dyn_v.len() as i32);");
+        let _ = writeln!(out, "    for elem in &dyn_v {{");
+        let _ = writeln!(out, "        acc += elem;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    while let Some(popped) = dyn_v.pop() {{");
+        let _ = writeln!(out, "        acc = acc ^ (popped & 127);");
+        let _ = writeln!(out, "    }}");
 
         // 4. Tagged `enum OpKind` construction and exhaustive payload `match`.
         self.emit_enum_match_section(out, profile, &VARS);
@@ -491,7 +525,11 @@ impl DifferentialFuzzer {
         let idx2 = self.next_usize(len);
 
         let _ = writeln!(out, "    let bs: &[u8] = b\"{}\";", raw_bytes);
-        let _ = writeln!(out, "    let blen: i32 = bs.len() as i32;");
+        let _ = writeln!(out, "    let sub_bs: &[u8] = &bs[1..4];");
+        let _ = writeln!(
+            out,
+            "    let blen: i32 = (bs.len() as i32) + (sub_bs.len() as i32) + (sub_bs[0] as i32);"
+        );
         let _ = writeln!(
             out,
             "    let bsum: i32 = blen + (bs[{}] as i32) + (bs[{}] as i32) - (bs[{}] as i32);",
@@ -515,8 +553,9 @@ impl DifferentialFuzzer {
         arg1: i32,
         report: &mut FuzzReport,
     ) -> Result<(), String> {
-        let ast = PodParser::parse_module(src)
+        let mut ast = PodParser::parse_module(src)
             .map_err(|errs| Self::format_parse_failure(seed, case_idx, &errs, src))?;
+        populate_ast_view_masks(&mut ast);
 
         let sema = SemaAnalyzer::analyze(&ast);
         if !sema.is_ok() {

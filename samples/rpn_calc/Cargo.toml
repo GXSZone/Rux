@@ -1,0 +1,5 @@
+[package]
+name = "rpn_calc"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-CRT multi-module Reverse Polish Notation bytecode compiler & stack VM showcase for Rux and rustc"

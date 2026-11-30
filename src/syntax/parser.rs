@@ -1744,14 +1744,14 @@ impl<'a> PodParser<'a> {
                 )
             }
             TokenKind::Bang => {
-                let rhs = self.parse_prefix();
+                let rhs = self.parse_postfix();
                 let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok.span);
                 let sp = Span::new(tok.span.start, self.span_of(rhs).end);
                 self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: rhs, rhs: zero }, sp)
             }
             TokenKind::Minus => {
                 let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok.span);
-                let rhs = self.parse_prefix();
+                let rhs = self.parse_postfix();
                 let sp = Span::new(tok.span.start, self.span_of(rhs).end);
                 self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Sub, lhs: zero, rhs }, sp)
             }
@@ -1813,7 +1813,7 @@ impl<'a> PodParser<'a> {
                 }
             }
             TokenKind::Star => {
-                let inner = self.parse_prefix();
+                let inner = self.parse_postfix();
                 let sp = Span::new(tok.span.start, self.span_of(inner).end);
                 self.table.pod.push_expr(ExprView::Deref(inner), sp)
             }

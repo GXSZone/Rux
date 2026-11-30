@@ -19,7 +19,7 @@ use agg_help::{
     resolve_struct_field_slot,
 };
 use opt::{MirOptStats, MirOptimizer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Built-in zero-libc operating system intrinsics lowered directly to native syscalls / Win64 IAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,13 +177,16 @@ struct FnLowerer<'a> {
     import_aliases: HashMap<String, String>,
     var_regs: HashMap<SymbolId, u8>,
     agg_vars: HashMap<SymbolId, (u8, TypeId)>,
+    ref_agg_vars: HashSet<SymbolId>,
     ptr_origins: HashMap<SymbolId, PtrOrigin>,
     strings: Vec<String>,
     callees: Vec<String>,
     loop_stack: Vec<(u16, u16)>,
     inline_ret_stack: Vec<InlineRetTarget>,
     next_reg: u8,
+    reg_floor: u8,
     next_agg: u8,
+    peak_agg: usize,
     next_lbl: u16,
     insts: Vec<MirInst>,
 }
@@ -223,13 +226,16 @@ impl<'a> FnLowerer<'a> {
             import_aliases: build_import_aliases(table),
             var_regs: HashMap::new(),
             agg_vars: HashMap::new(),
+            ref_agg_vars: HashSet::new(),
             ptr_origins: HashMap::new(),
             strings: Vec::new(),
             callees: Vec::new(),
             loop_stack: Vec::new(),
             inline_ret_stack: Vec::new(),
             next_reg: 0,
+            reg_floor: 0,
             next_agg: 0,
+            peak_agg: 0,
             next_lbl: 0,
             insts: Vec::with_capacity(func.stmt_len as usize * 4 + 8),
         };
@@ -314,7 +320,7 @@ impl<'a> FnLowerer<'a> {
         MirFunction {
             name_sym: func.name,
             symbol_name,
-            agg_slots: low.next_agg as usize,
+            agg_slots: low.peak_agg.max(low.next_agg as usize),
             strings: low.strings,
             callees: low.callees,
             insts,
@@ -330,6 +336,35 @@ impl<'a> FnLowerer<'a> {
     }
 
     #[inline(always)]
+    fn alloc_agg(&mut self, slots: u8) -> u8 {
+        let b = self.next_agg;
+        self.next_agg = self.next_agg.saturating_add(slots.max(1));
+        self.peak_agg = self.peak_agg.max(self.next_agg as usize);
+        b
+    }
+
+    fn recycle_dead_temp_regs(&mut self, keep_last: u8) {
+        if self.next_reg < 140 {
+            return;
+        }
+        let mut floor = self.reg_floor.max(keep_last.saturating_add(1));
+        for &r in self.var_regs.values() {
+            floor = floor.max(r.saturating_add(1));
+        }
+        for po in self.ptr_origins.values() {
+            if let PtrOrigin::VReg(r) = *po {
+                floor = floor.max(r.saturating_add(1));
+            }
+        }
+        for it in &self.inline_ret_stack {
+            floor = floor.max(it.ret_reg.saturating_add(1));
+        }
+        if floor < self.next_reg {
+            self.next_reg = floor;
+        }
+    }
+
+    #[inline(always)]
     fn get_or_alloc_var(&mut self, sym: SymbolId) -> u8 {
         if let Some(&r) = self.var_regs.get(&sym) {
             r
@@ -338,13 +373,6 @@ impl<'a> FnLowerer<'a> {
             self.var_regs.insert(sym, r);
             r
         }
-    }
-
-    #[inline(always)]
-    fn alloc_agg(&mut self, slots: u8) -> u8 {
-        let b = self.next_agg;
-        self.next_agg = self.next_agg.saturating_add(slots.max(1));
-        b
     }
 
     #[inline(always)]
@@ -910,7 +938,7 @@ impl<'a> FnLowerer<'a> {
         dest_agg: Option<(u8, TypeId)>,
     ) -> u8 {
         enum BoundParam {
-            Agg(u8, TypeId),
+            Agg(u8, TypeId, bool),
             Scalar(u8, Option<PtrOrigin>),
         }
 
@@ -926,28 +954,29 @@ impl<'a> FnLowerer<'a> {
             match arg_view {
                 Some(ExprView::Borrow { target, .. }) if self.agg_vars.contains_key(&target) => {
                     let (bslot, _) = self.agg_vars[&target];
-                    bound_params.push(BoundParam::Agg(bslot, pty));
+                    bound_params.push(BoundParam::Agg(bslot, pty, true));
                     continue;
                 }
                 Some(ExprView::Var(sym)) if self.agg_vars.contains_key(&sym) => {
                     let (src_slot, src_ty) = self.agg_vars[&sym];
-                    let is_ref_self = i == 0 && func.receiver_struct.is_some();
-                    if is_ref_self {
-                        bound_params.push(BoundParam::Agg(src_slot, pty));
+                    let is_ref = (i == 0 && func.receiver_struct.is_some())
+                        || self.ref_agg_vars.contains(&sym);
+                    if is_ref {
+                        bound_params.push(BoundParam::Agg(src_slot, pty, true));
                     } else {
                         let slots = self.agg_type_slots(src_ty);
                         let copy_slot = self.alloc_agg(slots);
                         self.copy_agg_slots(src_slot, copy_slot, slots);
-                        bound_params.push(BoundParam::Agg(copy_slot, pty));
+                        bound_params.push(BoundParam::Agg(copy_slot, pty, false));
                     }
                     continue;
                 }
                 _ => {}
             }
-            if let Some(( _, slots)) = self.map_callee_agg_type(callee_table, pty) {
+            if let Some((_, slots)) = self.map_callee_agg_type(callee_table, pty) {
                 let copy_slot = self.alloc_agg(slots);
                 let _ = self.lower_agg_into_slots(arg_eid, copy_slot, pty);
-                bound_params.push(BoundParam::Agg(copy_slot, pty));
+                bound_params.push(BoundParam::Agg(copy_slot, pty, false));
                 continue;
             }
             let ptr_orig = match arg_view {
@@ -967,6 +996,15 @@ impl<'a> FnLowerer<'a> {
             bound_params.push(BoundParam::Scalar(areg, ptr_orig));
         }
 
+        let ret_reg = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm {
+            dst: ret_reg,
+            imm: 0,
+        });
+        let reg_watermark = self.next_reg;
+        let agg_watermark = self.next_agg;
+        let old_floor = std::mem::replace(&mut self.reg_floor, reg_watermark);
+
         let old_table = std::mem::replace(&mut self.table, callee_table);
         let old_prefix = std::mem::replace(&mut self.module_prefix, callee_prefix);
         let old_aliases = std::mem::replace(
@@ -975,14 +1013,18 @@ impl<'a> FnLowerer<'a> {
         );
         let saved_vars = std::mem::take(&mut self.var_regs);
         let saved_aggs = std::mem::take(&mut self.agg_vars);
+        let saved_ref_aggs = std::mem::take(&mut self.ref_agg_vars);
         let saved_ptrs = std::mem::take(&mut self.ptr_origins);
         let saved_loops = std::mem::take(&mut self.loop_stack);
 
         for (i, &(psym, _)) in func.params.iter().enumerate() {
             if let Some(bp) = bound_params.get(i) {
                 match *bp {
-                    BoundParam::Agg(bslot, bty) => {
+                    BoundParam::Agg(bslot, bty, is_ref) => {
                         self.agg_vars.insert(psym, (bslot, bty));
+                        if is_ref {
+                            self.ref_agg_vars.insert(psym);
+                        }
                     }
                     BoundParam::Scalar(areg, orig) => {
                         let pr = self.alloc_reg();
@@ -996,11 +1038,6 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let ret_reg = self.alloc_reg();
-        self.insts.push(MirInst::LoadImm {
-            dst: ret_reg,
-            imm: 0,
-        });
         let exit_label = self.alloc_label();
         self.inline_ret_stack.push(InlineRetTarget {
             ret_reg,
@@ -1022,11 +1059,16 @@ impl<'a> FnLowerer<'a> {
         self.inline_ret_stack.pop();
         self.insts.push(MirInst::Label(exit_label));
 
+        self.peak_agg = self.peak_agg.max(self.next_agg as usize);
+        self.next_agg = agg_watermark;
+        self.next_reg = reg_watermark;
+        self.reg_floor = old_floor;
         self.table = old_table;
         self.module_prefix = old_prefix;
         self.import_aliases = old_aliases;
         self.var_regs = saved_vars;
         self.agg_vars = saved_aggs;
+        self.ref_agg_vars = saved_ref_aggs;
         self.ptr_origins = saved_ptrs;
         self.loop_stack = saved_loops;
 
@@ -1250,6 +1292,7 @@ impl<'a> FnLowerer<'a> {
                         ExprView::Borrow { target, .. } => {
                             if let Some(&(bslot, bty)) = self.agg_vars.get(&target) {
                                 self.agg_vars.insert(name, (bslot, bty));
+                                self.ref_agg_vars.insert(name);
                             } else {
                                 let tr = self.var_regs.get(&target).copied().unwrap_or(0);
                                 self.ptr_origins.insert(name, PtrOrigin::VReg(tr));
@@ -1503,6 +1546,7 @@ impl<'a> FnLowerer<'a> {
                     last = self.lower_expr(e);
                 }
             }
+            self.recycle_dead_temp_regs(last);
         }
         last
     }

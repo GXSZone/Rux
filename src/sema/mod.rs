@@ -127,6 +127,7 @@ struct BorrowChecker {
     loan_origins: HashMap<u32, ActiveLoanOrigin>,
     ref_kinds: HashMap<SymbolId, BorrowKind>,
     holder_loans: HashMap<SymbolId, (u32, BorrowKind)>,
+    stmt_temp_loans: Vec<(u32, BorrowKind)>,
     last_use_stmt: HashMap<SymbolId, usize>,
     field_bits: HashMap<(SymbolId, SymbolId), u32>,
     base_field_masks: HashMap<SymbolId, BitSet256>,
@@ -148,6 +149,7 @@ impl BorrowChecker {
             loan_origins: HashMap::new(),
             ref_kinds: HashMap::new(),
             holder_loans: HashMap::new(),
+            stmt_temp_loans: Vec::new(),
             last_use_stmt: HashMap::new(),
             field_bits: HashMap::new(),
             base_field_masks: HashMap::new(),
@@ -1183,6 +1185,8 @@ impl BorrowChecker {
         if let Some(h) = holder {
             self.ref_kinds.insert(h, kind);
             self.holder_loans.insert(h, (tbit, kind));
+        } else {
+            self.stmt_temp_loans.push((tbit, kind));
         }
     }
 
@@ -1320,10 +1324,27 @@ impl BorrowChecker {
         if let Some(h) = holder {
             self.ref_kinds.insert(h, kind);
             self.holder_loans.insert(h, (fbit, kind));
+        } else {
+            self.stmt_temp_loans.push((fbit, kind));
         }
     }
 
     fn release_expired_nll(&mut self, stmt_idx: usize) {
+        for (tbit, tkind) in std::mem::take(&mut self.stmt_temp_loans) {
+            let still_held = self
+                .holder_loans
+                .values()
+                .any(|&(b, k)| b == tbit && k == tkind);
+            if !still_held {
+                match tkind {
+                    BorrowKind::Shared => self.shared_loans.remove(tbit),
+                    BorrowKind::Mutable => self.mutable_loans.remove(tbit),
+                }
+                if !self.holder_loans.values().any(|&(b, _)| b == tbit) {
+                    self.loan_origins.remove(&tbit);
+                }
+            }
+        }
         let expired: Vec<SymbolId> = self
             .holder_loans
             .keys()

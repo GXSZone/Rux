@@ -129,8 +129,35 @@ impl StaticLinker {
         align: usize,
     ) -> (Vec<u8>, HashMap<String, usize>, IcfReport) {
         let (code, _emitted_offsets, symbol_offsets, report) =
-            Self::layout_objects(objects, align, true);
+            Self::layout_objects(objects, align, true, None);
         (code, symbol_offsets, report)
+    }
+
+    fn compute_reachable_objects(objects: &[ObjectCode], entry_index: usize) -> Vec<bool> {
+        let mut reachable = vec![false; objects.len()];
+        if entry_index >= objects.len() {
+            return reachable;
+        }
+        let mut worklist = vec![entry_index];
+        reachable[entry_index] = true;
+
+        while let Some(cur) = worklist.pop() {
+            for reloc in &objects[cur].relocs {
+                if let RelocTarget::UserFn(callee_name) = &reloc.target {
+                    let mono_prefix = format!("{}$mono_", callee_name);
+                    for (idx, cand) in objects.iter().enumerate() {
+                        if !reachable[idx]
+                            && (cand.symbol_name == *callee_name
+                                || cand.symbol_name.starts_with(&mono_prefix))
+                        {
+                            reachable[idx] = true;
+                            worklist.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        reachable
     }
 
     fn link_objects_impl(
@@ -156,8 +183,14 @@ impl StaticLinker {
             IsaKind::AArch64 => 4,
         };
 
+        let gc_mask = if opt == OptLevel::O2 {
+            Some(Self::compute_reachable_objects(objects, entry_index))
+        } else {
+            None
+        };
+
         let (mut code, emitted_offsets, mut symbol_offsets, icf) =
-            Self::layout_objects(objects, fn_align, opt == OptLevel::O2);
+            Self::layout_objects(objects, fn_align, opt == OptLevel::O2, gc_mask.as_deref());
 
         let entry_offset = *symbol_offsets
             .get(&objects[entry_index].symbol_name)
@@ -510,6 +543,7 @@ impl StaticLinker {
         objects: &[ObjectCode],
         align: usize,
         enable_icf: bool,
+        reachable: Option<&[bool]>,
     ) -> (Vec<u8>, Vec<Option<usize>>, HashMap<String, usize>, IcfReport) {
         let step = align.max(1);
         let mut code = Vec::new();
@@ -525,6 +559,13 @@ impl StaticLinker {
 
         for (idx, obj) in objects.iter().enumerate() {
             report.raw_code_bytes += obj.code.len();
+            if let Some(mask) = reachable {
+                if !mask.get(idx).copied().unwrap_or(true) {
+                    emitted_offsets.push(None);
+                    report.folded_functions += 1;
+                    continue;
+                }
+            }
             let eligible = enable_icf && obj.strings.is_empty() && obj.relocs.is_empty();
 
             if eligible {
