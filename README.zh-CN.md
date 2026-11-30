@@ -31,10 +31,10 @@
 ## 核心特性
 
 - **零外部依赖**：`Cargo.toml` 仅依赖 Rust 标准库（`std`），不引入任何第三方 crate、LLVM 或系统链接器。
-- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、静态 `trait` / `impl Trait for Struct`、带载荷 `enum`、穷尽性 `match`、`Option<T>` / `Result<T, E>` 与零栈展开 `?`、`if let`/`while let`、零 CRT 原生操作系统匿名页倍增 `Vec<i32>`、零开销字节子切片 `&bs[a..b]`、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
-- **跨方法 View-Mask 字段级借用**：在 56 字节常驻 `FunctionSignature` 中嵌入不动点传递闭包推导的 `(self_read_mask, self_write_mask)` 位掩码，允许在持有 `&mut obj.field_a` 期间安全调用仅访问无交集字段的 `&self` / `&mut self` 方法（官方 `rustc` 对此类模式会报 `E0499`/`E0502`），同时对真正重叠的字段写入仍精准拦截。
+- **标准 `.rs` 输入与 `rustc` 真机对拍**：直接解析标准 Rust 语法（`struct`、`impl`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、零开销局部标量捕获闭包、静态 `trait` / `impl Trait for Struct`、带载荷 `enum`、穷尽性 `match`、`Option<T>` / `Result<T, E>` 与零栈展开 `?`、`if let`/`while let`、零 CRT 原生匿名页倍增泛型 `Vec<T>` 与 `String`、零开销字节子切片 `&bs[a..b]`、循环与 `println!`），并在支持子集内与官方 `rustc -O` 做逐字节输出一致性验证。
+- **跨方法 View-Mask 字段级借用**：在 64 字节单缓存行常驻 `FunctionSignature` 中嵌入 16 位不动点传递闭包推导的 `(self_read_mask: u16, self_write_mask: u16)` 位掩码（独立追踪前 16 个字段），允许在持有 `&mut obj.field_a` 期间安全调用仅访问无交集字段的 `&self` / `&mut self` 方法（官方 `rustc` 对此类模式会报 `E0499`/`E0502`），同时对真正重叠的字段写入仍精准拦截。
 - **机器强制的公理化架构**：9 个物理域构成严格下三角依赖矩阵，且指令集后端（`x86_64` | `aarch64`）与二进制容器发射器（`pe` | `elf` | `macho` | `jit`）呈对角正交隔离，每次 `cargo test` 均由架构守卫静态扫描验证。
-- **高密度 16B POD 中间表示与内存治理**：`PodExpr`（16 B）、`PodStmt`（16 B）、`Span`（8 B）与 `FunctionSignature`（56 B）均采用固定 `#[repr(C)]` 布局，与零反序列化只读 OS `mmap` 快照（`.ruxast`）位级同构，配合 LRU 内存水位线淘汰与跨模块 `interface_hash` 提前截断（Early Cutoff）。
+- **高密度 16B POD 中间表示与内存治理**：`PodExpr`（16 B）、`PodStmt`（16 B）、`Span`（8 B）与 `FunctionSignature`（64 B）均采用固定 `#[repr(C)]` 布局，与零反序列化只读 OS `mmap` 快照（`.ruxast`）位级同构，配合 LRU 内存水位线淘汰与跨模块 `interface_hash` 提前截断（Early Cutoff）。
 - **四路差分验证 + 第五路黄金对拍**：通过 `MirVm(O0)`、`MirVm(O2)`、`Arm64VerifierVm(O2)` 与宿主机 `HostJit(O2)` 四路确定性差分验证，外加官方 `rustc -O` 独立二进制对拍，持续保障端到端语义正确性。
 
 ## 快速开始
@@ -52,8 +52,9 @@ cargo build --release
 
 # 使用宿主机 W^X JIT（-O2）编译并运行标准 Rust 示例（支持单文件或 Cargo 工程目录）
 cargo run --release -- run samples/showcase.rs --opt
-cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/telemetry_engine --opt
 cargo run --release -- run samples/rpn_calc --opt
+cargo run --release -- run samples/self_lexer.rs --opt
 cargo run --release -- run samples/demo.rs --opt
 
 # 验证跨方法 View-Mask 字段分离借用示例
@@ -61,7 +62,7 @@ cargo run --release -- check samples/view_borrow_killer.rs
 cargo run --release -- run samples/view_borrow_killer.rs --opt
 
 # 直接生成零 CRT 独立原生可执行文件（支持传入 .rs 文件、Cargo.toml 或工程目录）
-cargo run --release -- build samples/rpn_calc --opt --target x86_64-windows --out target/rpn_calc.exe
+cargo run --release -- build samples/telemetry_engine --opt --target x86_64-windows --out target/telemetry_engine.exe
 
 # 透视 POD 密度、MIR 优化、寄存器分配及四大平台二进制体积
 cargo run --release -- inspect samples/showcase.rs
@@ -82,13 +83,14 @@ cargo test
 | 指标维度 | `rustc -O` | `rux --opt` | 说明 |
 | :--- | :---: | :---: | :--- |
 | 单文件 [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | 零 CRT、`-O2` 可达函数裁剪、编译期 `println!` 拆解 |
+| 全栈工程 [`samples/telemetry_engine`](samples/telemetry_engine/Cargo.toml) Win64 `.exe` | `128,000 B` | `6,144 B` | 体积缩小 **20.8 倍**；含泛型、闭包、`Vec<Struct>`、`String`、`Option`/`Result` + `?`、`trait` 与 View-Mask |
 | 多模块 Cargo 工程 [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | 含零 CRT 页倍增 `Vec<i32>` 堆、子切片、`Option`/`Result` + `?` 与 `trait` |
-| 多模块工程 `rpn_calc` 进程内构建耗时 / 端到端壁钟耗时 | `—` / `378.04 ms` | `5.13 ms` / `25.66 ms` | 由 `rux build` 与 PowerShell 端到端实测报告 |
-| `showcase.rs` Linux x86_64 / AArch64 ELF64 | — | `983 B` / `997 B` | 静态单 `PT_LOAD` 段（`rpn_calc` 为 `11,783 B` / `10,154 B`） |
-| 独立 macOS ARM64 Mach-O（`showcase.rs` / `rpn_calc`） | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
+| `telemetry_engine` 进程内构建 / 端到端壁钟耗时 | `—` / `321.25 ms` | `3.01 ms` / `16.37 ms` | 壁钟加速 **19.6 倍**；`rpn_calc` 为 `7.73 ms` / `19.45 ms` 对比 `409.19 ms` |
+| Linux x86_64 / AArch64 静态 ELF64（`showcase.rs`） | — | `964 B` / `997 B` | 静态单 `PT_LOAD` 段（`telemetry_engine`：`4,785 B` / `4,432 B`；`rpn_calc`：`11,806 B` / `10,214 B`） |
+| 独立 macOS ARM64 Mach-O（`showcase` / `telemetry` / `rpn`） | — | `16,640 B` | 16 KB 页对齐段布局 + SHA-256 ad-hoc 代码签名 |
 | [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | 报错拒绝（`E0502`/`E0499`） | 编译并运行通过 | 自动证明 2 处跨方法 View-Mask 字段无交集借用 |
 
-> **支持范围说明**：Rux（`0.1.0`）处于早期开源演进阶段，面向一个边界清晰、可静态验证的标准 Rust 系统级子集（涵盖 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、原生匿名页倍增 `Vec<i32>`、子切片 `&bs[a..b]`、`Option<T>`/`Result<T, E>` + `?`、`if let`/`while let`、`struct`/`impl`/静态 `trait`、带载荷 `enum` 与零 CRT 系统原语），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
+> **支持范围说明**：Rux（`0.1.0`）面向一个边界清晰、可静态验证的标准 Rust 系统级子集（涵盖 `i32`/`i64`/`bool`/`&str`/`&[u8]`、定长 `[i32; N]` 数组、泛型原生匿名页倍增 `Vec<T>`、零 CRT `String`、子切片 `&bs[a..b]`、用户泛型 `struct`/`enum`/`impl<T>` 与 `::<T>`、无捕获及局部标量捕获闭包、`Option<T>`/`Result<T, E>` + `?`、`if let`/`while let`、`struct`/`impl`/静态 `trait`、带载荷 `enum`、最多 8 参数调用与零 CRT 系统原语），并非对完整 `rustc` 及全部 `std` 的替代。完整语法能力与已知限制请参见 [语言支持、View-Mask 借用与诊断](docs/zh-CN/language-support.md)。
 
 ## 架构概览
 
@@ -96,10 +98,10 @@ Rux 在 `src/` 下划分为 9 个物理域，所有依赖边界均由 [`tests/ax
 
 | 物理域 | 路径 | 职责边界 | 允许依赖 |
 | :--- | :--- | :--- | :--- |
-| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`、56 B `FunctionSignature`、`AstTable`、无锁 `ConcurrentPodArena`、OS `mmap`、SHA-256 / FNV-1a | 无 |
-| `syntax` | `src/syntax/` | 64-bit SWAR 词法扫描器、递归下降与 Pratt `.rs` 解析器、编译期 `println!` 拆解 | `core` |
-| `sema` | `src/sema/` | Polonius NLL `BitSet256` 借用检查、View-Mask 不动点推导、`match` 穷尽性、三点因果诊断与 `CodeFix` | `core` |
-| `mir` | `src/mir/` | 三地址 MIR 降级、叶函数内联、有界 CTFE、不动点优化器、线性扫描寄存器分配、`MirVm` | `core` |
+| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`、64 B 单缓存行 `FunctionSignature`、`AstTable`、无锁 `ConcurrentPodArena`、OS `mmap`、SHA-256 / FNV-1a | 无 |
+| `syntax` | `src/syntax/` | 64-bit SWAR 词法、无环 5 层 DAG `.rs` 解析器、用户泛型单态化、闭包脱糖、编译期 `println!` 拆解 | `core` |
+| `sema` | `src/sema/` | Polonius NLL `BitSet256` 借用检查、16 位 View-Mask 不动点推导、`match` 穷尽性、三点因果诊断与 `CodeFix` | `core` |
+| `mir` | `src/mir/` | `u16` 三地址 MIR（`ir`、`lower`、`vec_str`）、叶函数内联、有界 CTFE、`RegBitSet` 动态 DCE、线性扫描分配、`MirVm` | `core` |
 | `isa` | `src/isa/` | 对角隔离的 `x86_64`（Win64/SysV64）与 `aarch64`（AAPCS64 + `Arm64VerifierVm`）编码器与分支窥孔融合 | `core`, `mir` |
 | `link` | `src/link/` | 静态重定位链接、精确 ICF 折叠、只读切片池、四大平台及 JIT 零 CRT 原生运行时合成 | `core`, `mir`, `isa` |
 | `emit` | `src/emit/` | 对角隔离的 `pe`、`elf`、`macho` 容器发射器与宿主机 W^X `jit` 执行器 | `core`, `link` |

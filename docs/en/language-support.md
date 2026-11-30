@@ -10,22 +10,23 @@ Rux compiles a clearly defined, statically verified subset of standard Rust (`.r
 
 ### 1.1 Items & Module System
 
-- **Modules & imports**: `mod foo;`, `use foo::bar;`, `use foo::{a, b};`, `use foo::*;`, `crate::` / `self::` prefixes, `pub` and `pub(...)` visibility modifiers.
+- **Modules & imports**: `mod foo;`, `use foo::bar;`, `use foo::{a, b};`, `use crate::foo::{a, b};`, `use foo::*;`, `crate::` / `self::` prefixes, `pub` and `pub(...)` visibility modifiers.
   - Submodules are resolved in standard Rust order: `<dir>/<name>.rs`, `<dir>/<name>/mod.rs`, or `<dir>/<entry_stem>/<name>.rs`.
   - Standard library path aliases recognized directly by the parser: `std::fs::write` → `fs_write`, `std::process::exit` → `process_exit`.
 - **Attributes**: Outer `#[...]` and inner `#![...]` attributes are parsed; `#[derive(... Copy ...)]` marks structs with `is_copy = true` for ownership semantics.
 - **Constants**: Top-level `const NAME: i32 = <const_expr>;` evaluated at parse time with wrapping arithmetic, bitwise, and shift operators.
 - **Structs, Static `trait`s & `impl` blocks**:
-  - Named-field `struct` definitions (`StructDef`), struct literals, field access (`v.x`), and field assignment (`v.x = ...`).
+  - Named-field `struct` definitions (`StructDef`), struct literals, nested field access (`p.second.x`) and nested field assignment (`p.second.x = ...`).
   - `impl Type { ... }` blocks supporting associated constructors (`Self::new(...)`), `Self` return/init syntax, shared receiver (`&self`), and mutable receiver (`&mut self`).
+  - User-defined generic `struct`s (e.g., `struct Box<T>`, `struct Pair<A, B>`), generic `enum`s (`enum Outcome<T>`), and `impl<T>` methods monomorphized eagerly during parsing with full turbofish `::<T>` and nested `>>` splitting support.
   - Lightweight static `trait TraitName { fn method(&self, ...); }` declarations and `impl TraitName for StructName { ... }` $O(1)$ static dispatch (zero vtable pointers), inheriting inter-procedural View-Mask field summaries and enforcing missing-method checks (`E0046`).
 - **Built-in Algebraic Types (`Option<T>` / `Result<T, E>`) & `match`**:
   - Unit variants and tuple-payload variants (up to 2 pattern bindings per `MatchArm`: `bindings: [SymbolId; 2]`).
   - Built-in zero-dependency `Option<T>` (`Some(x)` / `None`) and `Result<T, E>` (`Ok(v)` / `Err(e)`) with combinators (`.is_some()`, `.is_none()`, `.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_or(fallback)`).
-  - Zero-unwinding `?` early-return operator, `if let` / `while let` destructuring sugar, and exhaustive `match` expressions over enums and scalar `i32` values (requiring a wildcard `_ => ...` arm for scalars or non-exhaustive enums).
-- **Functions & Generics**:
-  - Top-level `fn` definitions, up to 4 parameters in the native ABI (`args: [u8; 4]` in `MirInst::Call` / `param_types: [u32; 4]` in `FunctionSignature`).
-  - Single-parameter generic functions (`fn identity<T>(x: T) -> T`) monomorphized at lowering time (`$mono_<ty>`).
+  - Zero-unwinding `?` early-return operator, `if let` / `while let` destructuring sugar, and exhaustive `match` expressions over enums and scalar `i32` values (including multi-slot aggregate `match` arms and requiring `_ => ...` for scalars or non-exhaustive enums).
+- **Functions & Closures**:
+  - Top-level `fn` definitions, up to **8 arguments** in the native ABI (`args: [u16; 8]` in `MirInst::Call`; first 4 parameter types stored in `FunctionSignature::param_types` plus `extra_param_digest: u32` for slots 4..7; native stack arg passing on Win64/SysV64/AAPCS64).
+  - Multi-parameter generic functions (`fn swap<A, B>(...)`) and closures (`|x, y| ...`, `|| ...`, `move |x| ...`, `{ ... }` block closures, immediate IIFE `(|z| ...)(val)`), including local scalar capture desugared into `#[derive(Copy)] __ClosureEnv_N` structs + `&self` calls.
 
 ### 1.2 Types
 
@@ -33,12 +34,12 @@ Defined in `src/core/mod.rs` (`TypeId`):
 
 | Category | Supported Types | Representation Notes |
 | :--- | :--- | :--- |
-| Scalars | `i32`, `i64`, `bool`, `()` | Core arithmetic and MIR virtual registers operate on 32-bit signed values (`i32`); `usize` casts (`as usize` / `as i32`) are lowered for indexing and byte arithmetic |
+| Scalars | `i32`, `i64`, `bool`, `()` | Core arithmetic and `u16`-indexed MIR virtual registers operate on 32-bit signed values (`i32`); `usize` casts (`as usize` / `as i32`) are lowered for indexing and byte arithmetic |
 | References | `&i32`, `&mut i32`, `&self`, `&mut self` | Tracked by `sema` Polonius NLL borrow checker; dereference read (`*r`) and write (`*r = v`) supported |
-| Strings & Byte Slices | `&str`, `&[u8]` | `&[u8]` literals (`b"..."`) pack into a single 32-bit `(rodata_offset_u16 << 16) \| len_u16` handle supporting `.len()`, bounds-checked `[idx]`, and zero-overhead sub-slices `&bs[a..b]` / `&bs[a..]` / `&bs[..b]` |
-| Dynamic Heap Vector | `Vec<i32>` | Zero-CRT OS anonymous-page doubling heap vector (`VirtualAlloc`/`VirtualFree`, `mmap`/`munmap`) stored as `[ptr_lo, ptr_hi, len, cap]`, supporting `Vec::new()`, `Vec::with_capacity(n)`, `vec![...]`, `.push(x)`, `.pop() -> Option<i32>`, `.len()`, `.is_empty()`, `.clear()`, `v[i]`, `v[i] = x`, `&v[i]`, and `for x in &v` |
-| Aggregates | `struct`, `enum`, `[i32; N]`, `Option<T>`, `Result<T, E>` | Lowered to per-function aggregate stack slots (`agg_slots`) |
-| Generic placeholder | `T` | Monomorphized per call site |
+| Strings & Byte Slices | `&str`, `String`, `&[u8]` | `&[u8]` literals (`b"..."`) pack into a single 32-bit `(rodata_offset_u16 << 16) \| len_u16` handle with `.len()`, bounds-checked `[idx]`, and `&bs[a..b]` sub-slices; zero-CRT OS-paged **`String`** (`[ptr_lo, ptr_hi, len, cap]`) supports `String::new()`, `String::from("...")`, `.push_str(...)`, `.push('c')`, `.len()`, `.is_empty()`, `.clear()`, `.as_bytes()[i]`, and `println!("{}", s)` |
+| Dynamic Heap Vectors | `Vec<T>` (`Vec<i32>`, `Vec<Struct>`, `Vec<Enum>`) | Zero-CRT OS anonymous-page doubling heap vector (`VirtualAlloc`/`VirtualFree`, `mmap`/`munmap`) stored as `[ptr_lo, ptr_hi, len, cap]`, supporting `Vec::new()`, `Vec::with_capacity(n)`, `vec![...]`, multi-slot `.push(x)`, `.pop() -> Option<T>`, `.len()`, `.is_empty()`, `.clear()`, `v[i]`, `v[i] = x`, `&v[i]`, and `for x in &v` |
+| Aggregates | `struct`, `enum`, `[i32; N]`, `Option<T>`, `Result<T, E>` | Lowered to `u16`-indexed per-function aggregate stack slots (`agg_slots`) |
+| Generic placeholders | `T`, `A`, `B`, ... | Eagerly monomorphized across `struct`/`enum`/`impl<T>`/`fn` with mangled specialization symbols |
 
 ### 1.3 Expressions, Statements & Macros
 
@@ -81,11 +82,11 @@ See [`samples/view_borrow_killer.rs`](../../samples/view_borrow_killer.rs) for t
 
 Rux resolves this statically with zero runtime cost:
 
-1. **Per-method field scan**: For every `impl` method with a `self` receiver, `compute_method_view_masks` walks its statements and expressions, marking each direct field read in `read_mask: u8` and each field write (or `&mut self.field` borrow) in `write_mask: u8`.
-   - Any whole-`self` read sets `read_mask = 0xFF`; any whole-`self` write, `&mut self` reborrow, or move sets `write_mask = 0xFF` (conservative soundness fallback).
+1. **Per-method field scan**: For every `impl` method with a `self` receiver, `compute_method_view_masks` walks its statements and expressions, marking each direct field read in `read_mask: u16` and each field write (or `&mut self.field` borrow) in `write_mask: u16`.
+   - Any whole-`self` read sets `read_mask = 0xFFFF`; any whole-`self` write, `&mut self` reborrow, or move sets `write_mask = 0xFFFF` (conservative soundness fallback).
 2. **Transitive fixed-point closure**: Self-calls (`self.other_method(...)`) are recorded as edges and propagated iteratively until convergence:
    $$\text{read}(f) \leftarrow \text{read}(f) \cup \text{read}(g), \quad \text{write}(f) \leftarrow \text{write}(f) \cup \text{write}(g)$$
-3. **Zero-bloat signature embedding**: `populate_ast_view_masks` writes `(self_read_mask, self_write_mask)` directly into the 56-byte `FunctionSignature` (and into `AstTable::interface_hash()` so incremental builds invalidate callers whenever a callee's field footprint changes).
+3. **Zero-bloat signature embedding**: `populate_ast_view_masks` writes `(self_read_mask, self_write_mask)` directly into the 64-byte single-cache-line `FunctionSignature` (and into `AstTable::interface_hash()` so incremental builds invalidate callers whenever a callee's field footprint changes).
 4. **Call-site conflict check**: When `obj.method(...)` is invoked while field loans on `obj` are live, `BorrowChecker::check_method_view_call` checks each touched field bit in $O(1)$:
    - `writes && mutable_loan(field)` → `E0499`
    - `writes && shared_loan(field)` → `E0502`
@@ -94,7 +95,7 @@ Rux resolves this statically with zero runtime cost:
 
 ### 2.3 View-Mask Granularity & Bounds
 
-- Masks are 8-bit (`u8`): fields at ordinals `0..7` map to individual bits `1 << 0` through `1 << 7`; any field at ordinal `>= 7` conservatively shares bit 7 (`pos.min(7)`). This preserves soundness (never misses a conflict) while keeping `FunctionSignature` at exactly 56 bytes.
+- Masks are 16-bit (`u16`): fields at ordinals `0..15` map to individual bits `1 << 0` through `1 << 15`; any field at ordinal `>= 15` conservatively shares bit 15 (`pos.min(15)`). This preserves soundness (never misses a conflict) while filling one exact 64-byte cache line for `FunctionSignature`.
 
 ---
 
@@ -127,11 +128,11 @@ Rux resolves this statically with zero runtime cost:
 
 To keep Rux's scope transparent and predictable, the following limitations apply in `0.1.0`:
 
-- **No full `std`, `alloc`, dynamic trait objects (`dyn Trait`), closures, async/await, or procedural macros**: Lightweight static `trait` dispatch and built-in `Vec<i32>` / `Option<T>` / `Result<T, E>` are supported alongside the built-in zero-CRT intrinsics (`print!`, `println!`, `fs_*`, `os_alloc_page`) and documented `std::fs::write` / `std::process::exit` aliases.
-- **No floating-point (`f32`/`f64`) or generic `String`/`HashMap`**: Numeric computation is 32-bit signed integer (`i32`) based, paired with dynamically growing `Vec<i32>`, fixed-size `[i32; N]` arrays, and read-only `&[u8]` byte sub-slices.
-- **Parameter & register limits**:
-  - Functions take at most 4 register arguments (`[u8; 4]`).
-  - Per-function MIR virtual registers are indexed by `u8` (max 256); `BorrowChecker` tracks loans in `BitSet256` (128 variable bits + 128 dynamic field-loan bits).
+- **No full `std`, `alloc`, dynamic trait objects (`dyn Trait`), arbitrary heap-escaping mutable-capture closures, async/await, or procedural macros**: Lightweight static `trait` dispatch, built-in generic `Vec<T>` / zero-CRT `String` / `Option<T>` / `Result<T, E>`, user generics, and non-capturing or local-scalar-capturing closures are supported alongside the built-in zero-CRT intrinsics (`print!`, `println!`, `fs_*`, `os_alloc_page`) and documented `std::fs::write` / `std::process::exit` aliases.
+- **No floating-point (`f32`/`f64`) or generic `HashMap`**: Numeric computation is 32-bit signed integer (`i32`) based, paired with dynamically growing `Vec<T>` (`Vec<i32>`, `Vec<Struct>`, `Vec<Enum>`), zero-CRT `String`, fixed-size `[i32; N]` arrays, and read-only `&[u8]` byte sub-slices.
+- **Parameter, register & bitmask limits**:
+  - Functions accept up to 8 arguments in the native ABI (`[u16; 8]` in `MirInst::Call`; parameters 0..3 via registers and 4..7 via stack on Win64/SysV64/AAPCS64).
+  - Per-function MIR virtual registers and aggregate stack slots use **`u16`** indices (lifting the historical 256-slot cap); `BorrowChecker` tracks loans in `BitSet256` (128 variable bits + 128 dynamic field-loan bits).
   - Packed `&[u8]` handles address up to 64 KiB of read-only data per image (`u16` offset and `u16` length).
-  - Struct View-Mask bitmasks distinguish the first 8 fields individually; fields beyond index 7 conservatively share bit 7.
+  - Struct View-Mask bitmasks (`u16`) distinguish the first 16 fields individually; fields at index 15 and beyond conservatively share bit 15.
 - **No DWARF/PDB debug info or stack unwinding**: Emitted binaries intentionally omit CRT startup, panic unwinding tables, and debug symbol tables to minimize binary size.

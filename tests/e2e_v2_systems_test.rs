@@ -1348,3 +1348,103 @@ fn main() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn test_11_telemetry_engine_full_stack_golden_parity() {
+    let entry_path = std::path::Path::new("samples/telemetry_engine/src/main.rs");
+    let main_src = fs::read_to_string(entry_path).unwrap();
+    let codec_src = fs::read_to_string("samples/telemetry_engine/src/codec.rs").unwrap();
+
+    let ast_codec = PodParser::parse_module(&codec_src).expect("Parse codec.rs");
+    let ast_main = PodParser::parse_module(&main_src).expect("Parse main.rs");
+    let sm_c = SemaAnalyzer::analyze(&ast_codec);
+    let sm_m = SemaAnalyzer::analyze(&ast_main);
+    assert!(sm_c.diagnostics.is_empty(), "codec sema: {:?}", sm_c.diagnostics);
+    assert!(sm_m.diagnostics.is_empty(), "main sema: {:?}", sm_m.diagnostics);
+
+    let modules = vec![
+        ("codec".to_string(), ast_codec),
+        ("main".to_string(), ast_main),
+    ];
+    let mir_o0 = MirLowerer::lower_program("main", &modules, OptLevel::O0);
+    let mir_o2 = MirLowerer::lower_program("main", &modules, OptLevel::O2);
+
+    let (r_o0, out_o0) = MirVm::execute(&mir_o0, &[0, 0]);
+    let (r_o2, out_o2) = MirVm::execute(&mir_o2, &[0, 0]);
+    assert_eq!(r_o0, 0);
+    assert_eq!(r_o2, 0);
+    assert_eq!(out_o0, out_o2);
+    assert!(out_o2.contains("Telemetry[Rux]: OK (multi-page) len=31 b0=84 b9=91"));
+
+    let jit_img =
+        StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let (_, jit_out, _) = JitExecutor::execute(&jit_img, 0, 0).unwrap();
+    assert_eq!(jit_out, out_o2);
+
+    let arm_img =
+        StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    assert_eq!(
+        Arm64VerifierVm::execute_at(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap(),
+        0
+    );
+
+    #[cfg(windows)]
+    {
+        let tmp_dir = std::env::temp_dir().join("rux_stage_d_telemetry_engine");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let rux_exe = tmp_dir.join("telemetry_rux.exe");
+        let rc_exe = tmp_dir.join("telemetry_rustc.exe");
+
+        let rux_build = std::process::Command::new(env!("CARGO_BIN_EXE_rux"))
+            .args([
+                "build",
+                "samples/telemetry_engine",
+                "--opt",
+                "--out",
+                rux_exe.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Build telemetry_engine with rux");
+        assert!(
+            rux_build.status.success(),
+            "rux build failed:\n{}",
+            String::from_utf8_lossy(&rux_build.stderr)
+        );
+
+        let rc = std::process::Command::new("rustc")
+            .args(["-O", "-A", "warnings"])
+            .arg(entry_path)
+            .arg("-o")
+            .arg(&rc_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rc.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&rc.stderr)
+        );
+
+        let z_run = std::process::Command::new(&rux_exe).output().unwrap();
+        let r_run = std::process::Command::new(&rc_exe).output().unwrap();
+        assert_eq!(z_run.status.code(), Some(0));
+        assert_eq!(r_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&z_run.stdout).replace("\r\n", "\n"),
+            out_o2
+        );
+
+        let rux_bytes = fs::metadata(&rux_exe).unwrap().len();
+        let rustc_bytes = fs::metadata(&rc_exe).unwrap().len();
+        assert!(
+            rux_bytes <= 24576 && rustc_bytes >= rux_bytes * 6,
+            "Expected KB-class telemetry_engine binary (`rux`={}B vs `rustc`={}B)",
+            rux_bytes,
+            rustc_bytes
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

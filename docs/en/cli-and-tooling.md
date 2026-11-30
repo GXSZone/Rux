@@ -53,7 +53,7 @@ Invoking `rux` with no arguments defaults to `rux inspect samples/showcase.rs`.
 `IncrementalDatabase` orchestrates multi-module compilation under a strict optional memory budget:
 
 - **Parallel DAG Parsing**: `set_module_sources_parallel` parses batches of modules concurrently with `std::thread::scope` (`DbMetrics::parallel_parses`).
-- **Always-Resident 56 B Summaries**: Even when hot AST bodies are evicted under memory pressure, each module retains its 56-byte `FunctionSignature`, 64-bit `interface_hash`, and dependency edge list.
+- **Always-Resident 64 B Summaries**: Even when hot AST bodies are evicted under memory pressure, each module retains its 64-byte single-cache-line `FunctionSignature`, 64-bit `interface_hash`, and dependency edge list.
 - **Intra-Module & Cross-Module Salsa Early Cutoff**:
   - **Intra-module (`early_cutoffs`)**: Updating a module source whose `semantic_hash` is unchanged (e.g., whitespace or comment edits) skips downstream invalidation.
   - **Cross-module (`cross_module_cutoffs`)**: Per-module compiled `Vec<ObjectCode>` caches are keyed by `(module_semantic_hash, deps_interface_hash)`. Editing an upstream function body without changing its signature, struct/enum layout, or `(self_read_mask, self_write_mask)` preserves downstream object caches and triggers only a fast static relink.
@@ -78,7 +78,7 @@ Start the server with `rux lsp` (communicates over `stdin`/`stdout` using standa
 | `textDocument/didChange` | Notification | Re-analyzes updated buffer and publishes updated diagnostics |
 | `textDocument/didClose` | Notification | Closes document state |
 | `textDocument/publishDiagnostics` | Server → Client | Real-time syntax (`E0001`), Polonius NLL borrow (`E0382`–`E0596`), and `match` (`E0004`/`E0599`) diagnostics |
-| `textDocument/hover` | Request | Shows struct/enum layouts, 56 B `FunctionSignature`, `(self_read_mask, self_write_mask)` View-Mask summaries, MIR & RegAlloc metrics, and cross-module symbol info |
+| `textDocument/hover` | Request | Shows struct/enum layouts, 64 B `FunctionSignature`, decoded `(self_read_mask, self_write_mask)` View-Mask field names, MIR & RegAlloc metrics, and cross-module symbol info |
 | `textDocument/definition` | Request | Jumps to local bindings, parameters, structs, enums, functions, and cross-document targets across `mod` / `use` edges |
 | `textDocument/codeAction` | Request | Exposes machine-applicable `CodeFix` QuickFixes (missing `match` arms, wildcard insertion, typo replacements for fields/variants/identifiers) |
 

@@ -7,12 +7,12 @@ This document traces a `.rs` source file (or multi-module Cargo project) from ra
 ```mermaid
 flowchart LR
     Src[".rs / Cargo dir"] --> Lex["syntax::SwarLexer\n(64-bit SWAR)"]
-    Lex --> Parse["syntax::PodParser\n(16B PodPool + println! split)"]
-    Parse --> Sema["sema\n(View-Mask + Polonius BitSet256)"]
-    Sema --> Mir["mir::MirLowerer\n(3-addr MIR)"]
-    Mir --> Opt["mir::{ctfe_inline, opt}\n(Inline -> CTFE -> Fold -> Thread -> DCE)"]
-    Opt --> Reg["mir::LinearScanRegAlloc\n(Poletto-Sarkar)"]
-    Reg --> Isa["isa::{x86_64, aarch64}\n(ObjectCode + Branch Fusion)"]
+    Lex --> Parse["syntax::PodParser\n(Acyclic DAG + Generics + Closures)"]
+    Parse --> Sema["sema\n(16b View-Mask + Polonius BitSet256)"]
+    Sema --> Mir["mir::{ir, lower, vec_str}\n(u16 3-addr MIR)"]
+    Mir --> Opt["mir::{ctfe_inline, opt}\n(Inline -> CTFE -> Fold -> Thread -> RegBitSet DCE)"]
+    Opt --> Reg["mir::LinearScanRegAlloc\n(Poletto-Sarkar u16)"]
+    Reg --> Isa["isa::{x86_64, aarch64}\n(8-Param ABI + Branch Fusion)"]
     Isa --> Link["link::StaticLinker\n(Relocs + ICF + Zero-CRT Runtime)"]
     Link --> Emit["emit::{pe, elf, macho, jit}\n(Executable / W^X JIT)"]
 ```
@@ -25,9 +25,10 @@ flowchart LR
   - `SwarLexer::tokenize` scans UTF-8 input in a single pass with zero heap string allocations per token—each `Token` stores `(TokenKind, Span)` referencing byte offsets into the source slice.
   - Whitespace skipping fast-paths 8 consecutive ASCII spaces (`0x2020_2020_2020_2020u64`) using a single `u64` word compare before falling back to per-byte whitespace and `//` line-comment skipping.
   - Recognizes `b"..."` byte-string literals and `b'c'` single-byte integer literals ahead of identifiers.
-- **Recursive-Descent & Pratt Parser (`src/syntax/parser.rs`, `src/syntax/sugar.rs`)**:
-  - Parses standard Rust top-level items (`mod`, `use`, `const`, `struct`, `enum`, `trait`, `impl`, `fn`) and operator precedence directly into `AstTable` and `PodPool`.
-  - Short-circuit `&&` / `||`, unary `!`, `for i in a..b` / `a..=b`, `for x in &vec`, `if let`, `while let`, `vec![...]`, `loop`, and compound assignments (`+=`, `-=`, `*=`) are desugared into the existing 16 B `PodExpr` / `PodStmt` variants (including `SubSlice` and `Try`) with zero node expansion.
+- **Acyclic 5-Layer DAG Parser, Generics & Closures (`items.rs` → `parser.rs` → `types.rs` → `state.rs` → `{generics, sugar, macros, lexer}.rs`)**:
+  - Parses standard Rust top-level items (`mod`, `use`, `use crate::mod::{...}`, `const`, `struct`, `enum`, `trait`, `impl`, `fn`) and operator precedence directly into `AstTable` and `PodPool`.
+  - `generics.rs` eagerly monomorphizes user generic `struct`/`enum`/`impl<T>`/`fn` items (supporting turbofish `::<T>` and nested `>>` splitting), while `state.rs` bridges nested monomorphization via a cycle-free function-pointer hook (`parse_mono_items`) to preserve strict acyclic module layering.
+  - Short-circuit `&&` / `||`, unary `!`, `for i in a..b` / `a..=b`, `for x in &vec`, `if let`, `while let`, `vec![...]`, `loop`, compound assignments (`+=`, `-=`, `*=`), and closures (`|x| ...`, `move |x| ...` desugared into `#[derive(Copy)] __ClosureEnv_N` + `&self` calls) lower into 16 B `PodExpr` / `PodStmt` variants without expanding POD size.
 - **Zero-Vtable `print!` / `println!` Lowering (`src/syntax/macros.rs`)**:
   - `split_format_string` partitions format strings into literal runs and `{}` / `{:?}` placeholders (preserving `{{` / `}}` escapes), emitting a flat sequence of `StmtView::Print` statements where only the final element carries `newline = true`.
 
@@ -35,7 +36,7 @@ flowchart LR
 
 ## Stage 2: Semantic Analysis — View-Mask & Polonius NLL (`src/sema/`)
 
-1. **`populate_ast_view_masks` (`src/sema/view_mask.rs`)**: Computes transitive `(self_read_mask, self_write_mask)` bitmasks for every `impl` method and writes them into `FunctionDef` / `FunctionSignature`.
+1. **`populate_ast_view_masks` (`src/sema/view_mask.rs`)**: Computes transitive 16-bit `(self_read_mask, self_write_mask)` bitmasks (`u16`) for every `impl` method and writes them into `FunctionDef` / 64 B `FunctionSignature`.
 2. **`SemaAnalyzer::analyze` (`src/sema/mod.rs`)**:
    - Precomputes per-variable `last_use_stmt` (extending lifetimes to enclosing loop anchors) so Polonius Non-Lexical Lifetimes (NLL) release loans immediately after a reference holder's final use.
    - Tracks mutability, shared loans, mutable loans, and moves in 256-bit `BitSet256` masks (`words: [u64; 4]`)—bits `0..127` for variables (`sym.0 & 127`) and bits `128..255` dynamically allocated for `(base, field)` pairs (with statement-end release of anonymous temporary loans via `stmt_temp_loans`).
@@ -46,16 +47,19 @@ flowchart LR
 
 ## Stage 3: MIR Lowering & Five-Stage Optimization (`src/mir/`)
 
-### 3.1 Three-Address MIR (`src/mir/mod.rs`)
+### 3.1 Three-Address MIR (`src/mir/ir.rs`, `lower.rs`, `vec_str.rs`, `agg_help.rs`)
 
-`MirLowerer` (assisted by `src/mir/agg_help.rs`) lowers single modules (`lower_module`) or multi-module programs (`lower_program`) into self-contained `MirFunction` units carrying their own `callees: Vec<String>` and `strings: Vec<String>` tables, using inline call-stack dual-watermark reclamation (`reg_watermark` / `agg_watermark`) and statement-boundary dead temporary register recycling so large functions stay safely within 256 registers/slots.
+`MirLowerer` lowers single modules (`lower_module`) or multi-module programs (`lower_program`) into self-contained `MirFunction` units carrying their own `callees: Vec<String>` and `strings: Vec<String>` tables, using **`u16`** virtual register and stack slot indices, inline call-stack dual-watermark reclamation (`reg_watermark` / `agg_watermark`), and statement-boundary dead temporary register recycling.
 
-Core `MirInst` set (18 instructions):
+Core `MirInst` / `MirVecOp` operations:
 - Values & registers: `LoadImm`, `LoadParam`, `MoveReg`, `BinOp`
 - Packed byte slices: `LoadByteSlice`, `SliceLen`, `SliceLoadByte` (sub-slices `&bs[a..b]` lower via pure ALU bit-packing with zero branches or heap allocation)
-- OS-paged dynamic vectors: `VecOp(MirVecOp)` (`Init`, `Push`, `PopOption`, `Get`, `Set`)
-- Aggregate stack slots: `StackLoad`, `StackStore` (supporting static field offsets, dynamic array indexing, `Option`/`Result` + `?` early returns, and cross-function `&mut` reborrowing)
-- Calls & I/O: `Call` (up to 4 register args), `SysCall(SysIntrinsic)`, `PrintInt`, `PrintStr`
+- OS-paged dynamic vectors & zero-CRT strings (`MirVecOp`):
+  - `Vec<i32>`: `Init`, `Push`, `PopOption`, `Get`, `Set`
+  - Generic multi-slot `Vec<Struct>` / `Vec<Enum>`: `PushSlots`, `GetSlots`, `SetSlots`
+  - Zero-CRT `String`: `PushByte`, `GetByte`, `PrintDynStr`
+- Aggregate stack slots: `StackLoad`, `StackStore` (supporting nested struct field offsets, dynamic array indexing, multi-slot aggregate `match` arms, `Option`/`Result` + `?` early returns, and cross-function `&mut` reborrowing)
+- Calls & I/O: `Call` (up to 8 arguments), `SysCall(SysIntrinsic)`, `PrintInt`, `PrintStr`
 - Control flow: `Label`, `Jump`, `JumpIfZero`, `Ret`
 
 ### 3.2 Five-Stage Optimization Pipeline (`OptLevel::O2`)
@@ -63,7 +67,7 @@ Core `MirInst` set (18 instructions):
 When `--opt` / `--release` / `-O2` is enabled:
 
 1. **Leaf-Function Inlining (`src/mir/ctfe_inline.rs`)**:
-   - Inlines eligible non-recursive leaf functions (`<= 36` instructions, `agg_slots == 0`, no strings/calls/syscalls/stack accesses) provided the merged virtual register count stays within `MAX_SAFE_VREG = 236`, then re-runs intraprocedural optimization.
+   - Inlines eligible non-recursive leaf functions (`<= 36` instructions, `agg_slots == 0`, no strings/calls/syscalls/stack accesses) across `u16` virtual registers, then re-runs intraprocedural optimization.
 2. **Bounded Compile-Time Function Evaluation — CTFE (`src/mir/ctfe_inline.rs`)**:
    - Discovers pure functions via fixed-point analysis (no `Print*`, `SysCall`, or byte-slice memory reads, and all callees pure).
    - Evaluates constant-argument call sites (including recursive pure functions such as `fib_rec(10)`) using `MirVm` under deterministic limits (`CTFE_STEP_BUDGET = 20_000`, `CTFE_MAX_DEPTH = 64`), replacing the call with a single `LoadImm`.
@@ -71,8 +75,8 @@ When `--opt` / `--release` / `-O2` is enabled:
    - Intraprocedural fixed-point loop (up to 8 iterations) performing constant propagation, copy resolution, constant `BinOp` folding via `MirVm::eval_binop`, algebraic identities, and power-of-two multiplication strength reduction (`x * 2^k` → `x << k`).
 4. **Jump Threading & Unreachable Block Pruning (`src/mir/opt.rs`)**:
    - Collapses short-circuit boolean join blocks and removes unreachable code and unreferenced labels.
-5. **256-Register Backward-Liveness DCE (`src/mir/opt.rs`)**:
-   - Computes exact register liveness using `RegSet256([u64; 4])` and removes dead pure definitions.
+5. **Dynamic `u16` Backward-Liveness DCE (`src/mir/opt.rs`)**:
+   - Computes exact register liveness using `RegBitSet` (dynamically sized `Vec<u64>` words covering arbitrary `u16` virtual registers) and removes dead pure definitions.
 
 *(A 6th backend peephole stage—single-use compare-and-branch fusion—runs during ISA code generation below.)*
 
@@ -91,8 +95,8 @@ When `--opt` / `--release` / `-O2` is enabled:
 
 Both backends implement `emit_function_object` independently and produce a self-contained `ObjectCode` containing machine bytes, `Vec<CodeReloc>`, local strings, and the `RegAllocPlan`:
 
-- **`src/isa/x86_64.rs`**: Supports both **Win64** (`rcx, rdx, r8, r9` + 32 B shadow space) and **SysV AMD64** (`rdi, rsi, rdx, rcx`) calling conventions. At `-O2`, fuses single-use comparison `BinOp` + `JumpIfZero` pairs into direct `cmp` + `jcc` instructions.
-- **`src/isa/aarch64/mod.rs`**: Emits ARMv8-A A64 encodings under **AAPCS64** (`w0`–`w3` / `x0`–`x3`), including single-use `cmp` + `b.cond` branch fusion at `-O2`.
+- **`src/isa/x86_64.rs`**: Supports both **Win64** (`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` stack slots for params 4..7) and **SysV AMD64** (`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` stack slots) calling conventions, compact `disp8` `[rbp+disp]` encoding for small stack slots, and `-O2` single-use `cmp` + `jcc` branch fusion.
+- **`src/isa/aarch64/mod.rs`**: Emits ARMv8-A A64 encodings under **AAPCS64** (`w0`–`w7` / `x0`–`x7` register arguments up to 8 params), including single-use `cmp` + `b.cond` branch fusion at `-O2`.
 - **`src/isa/aarch64/verifier.rs` (`Arm64VerifierVm`)**: Decodes and executes linked AArch64 machine code directly on any host (e.g., Windows/Linux x86_64) with a 64 KiB isolated stack, dynamic anonymous mmap arena (64 KiB → 16 MiB), `svc #0` stdout/syscall emulation, and a 5,000,000-instruction step budget.
 
 ---

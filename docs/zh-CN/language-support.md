@@ -10,22 +10,23 @@ Rux 编译一个边界明确、可静态验证的标准 Rust（`.rs`）系统级
 
 ### 1.1 顶层项与模块系统
 
-- **模块与导入**：支持 `mod foo;`、`use foo::bar;`、`use foo::{a, b};`、`use foo::*;`、`crate::` / `self::` 路径前缀，以及 `pub` / `pub(...)` 可见性修饰符。
+- **模块与导入**：支持 `mod foo;`、`use foo::bar;`、`use foo::{a, b};`、`use crate::foo::{a, b};`、`use foo::*;`、`crate::` / `self::` 路径前缀，以及 `pub` / `pub(...)` 可见性修饰符。
   - 子模块按标准 Rust 目录约定依次查找：`<dir>/<name>.rs`、`<dir>/<name>/mod.rs`、`<dir>/<entry_stem>/<name>.rs`。
   - 解析器直接识别并映射的标准库路径别名：`std::fs::write` → `fs_write`、`std::process::exit` → `process_exit`。
 - **属性注解**：解析外部 `#[...]` 与内部 `#![...]` 属性；其中 `#[derive(... Copy ...)]` 会将结构体标记为 `is_copy = true` 供所有权检查使用。
 - **常量声明**：支持顶层 `const NAME: i32 = <const_expr>;`，在解析期使用回绕算术、位运算与移位求值。
 - **结构体、静态 `trait` 与 `impl` 块**：
-  - 具名字段 `struct` 定义（`StructDef`）、结构体字面量初始化、字段读取（`v.x`）与字段赋值（`v.x = ...`）。
+  - 具名字段 `struct` 定义（`StructDef`）、结构体字面量初始化、多层嵌套字段读取（`p.second.x`）与嵌套字段赋值（`p.second.x = ...`）。
   - `impl Type { ... }` 块支持关联构造函数（`Self::new(...)`）、`Self` 返回类型/字面量、共享接收者（`&self`）与可变接收者（`&mut self`）。
+  - 支持用户自定义泛型结构体（如 `struct Box<T>`、`struct Pair<A, B>`）、泛型枚举（`enum Outcome<T>`）与 `impl<T>` 块，在前端按调用点与类型实参急切单态化（支持 `::<T>` turbofish 与嵌套 `>>` 分裂）。
   - 轻量级静态 `trait TraitName { fn method(&self, ...); }` 声明与 `impl TraitName for StructName { ... }` $O(1)$ 静态分发（无虚表指针），自动纳入跨方法 View-Mask 字段借用传播并执行缺失特质方法检查（`E0046`）。
 - **内置代数库（`Option<T>` / `Result<T, E>`）与枚举模式匹配**：
   - 支持标准 `enum` 定义及无载荷/元组载荷变体（每个 `MatchArm` 支持最多 2 个模式绑定：`bindings: [SymbolId; 2]`）。
   - 编译期直接内置零依赖 `Option<T>`（`Some(x)` / `None`）与 `Result<T, E>`（`Ok(v)` / `Err(e)`），支持组合子 `.is_some()`、`.is_none()`、`.is_ok()`、`.is_err()`、`.unwrap()`、`.unwrap_or(fallback)`。
-  - 支持零栈展开表 `?` 早退运算符、`if let` / `while let` 模式解构语法糖，以及枚举与标量 `i32` 的穷尽性 `match` 表达式（标量或未覆盖全部变体的枚举必须提供 `_ => ...` 通配分支）。
-- **函数与单态化泛型**：
-  - 顶层 `fn` 函数定义，原生调用约定支持最多 4 个参数（`MirInst::Call` 中 `args: [u8; 4]`，`FunctionSignature` 中 `param_types: [u32; 4]`）。
-  - 支持单类型参数泛型函数（如 `fn identity<T>(x: T) -> T`），在 MIR 降级期按调用点单态化为 `$mono_<ty>`。
+  - 支持零栈展开表 `?` 早退运算符、`if let` / `while let` 模式解构语法糖，以及枚举与标量 `i32` 的穷尽性 `match` 表达式（支持多槽聚合变体返回值 `match`，标量或未覆盖全部变体的枚举必须提供 `_ => ...` 通配分支）。
+- **函数、泛型与零开销闭包**：
+  - 顶层 `fn` 函数定义，原生调用约定支持最多 **8 个参数**（`MirInst::Call` 中 `args: [u16; 8]`；`FunctionSignature` 对前 4 参数存 `param_types: [u32; 4]` 并以 `extra_param_digest: u32` 覆盖第 5..8 参数类型；Win64/SysV64/AAPCS64 支持标准栈传参 ABI）。
+  - 支持多类型参数泛型函数（`fn swap<A, B>(...)`）与零开销闭包（`|x, y| ...`、`|| ...`、`move |x| ...`、`{ ... }` 语句块闭包与立即调用 `(|z| ...)(val)`），无捕获或捕获局部标量的闭包自动脱糖为 `#[derive(Copy)] __ClosureEnv_N` + `&self` 方法调用。
 
 ### 1.2 类型系统
 
@@ -33,12 +34,12 @@ Rux 编译一个边界明确、可静态验证的标准 Rust（`.rs`）系统级
 
 | 分类 | 支持类型 | 表示说明 |
 | :--- | :--- | :--- |
-| 标量类型 | `i32`、`i64`、`bool`、`()` | 核心算术与 MIR 虚拟寄存器基于 32 位有符号整数（`i32`）；支持 `as usize` / `as i32` 转型用于数组索引与字节计算 |
+| 标量类型 | `i32`、`i64`、`bool`、`()` | 核心算术与 `u16` 索引的 MIR 虚拟寄存器基于 32 位有符号整数（`i32`）；支持 `as usize` / `as i32` 转型用于数组索引与字节计算 |
 | 引用类型 | `&i32`、`&mut i32`、`&self`、`&mut self` | 由 `sema` Polonius NLL 借用检查器静态跟踪，支持解引用读取（`*r`）与写入（`*r = v`） |
-| 字符串与字节切片 | `&str`、`&[u8]` | 字节串字面量（`b"..."`）编码为单 32 位句柄 `(rodata_offset_u16 << 16) \| len_u16`，支持 `.len()`、带边界检查的 `[idx]` 与零开销子切片 `&bs[a..b]` / `&bs[a..]` / `&bs[..b]` |
-| 动态堆向量 | `Vec<i32>` | 基于操作系统原生匿名页倍增（`VirtualAlloc`/`VirtualFree`、`mmap`/`munmap`）的零 CRT 堆向量，以 `[ptr_lo, ptr_hi, len, cap]` 布局支持 `Vec::new()`、`Vec::with_capacity(n)`、`vec![...]`、`.push(x)`、`.pop() -> Option<i32>`、`.len()`、`.is_empty()`、`.clear()`、`v[i]`、`v[i] = x`、`&v[i]` 与 `for x in &v` |
-| 聚合类型 | `struct`、`enum`、`[i32; N]`、`Option<T>`、`Result<T, E>` | 降级为函数局部聚合栈槽（`agg_slots`） |
-| 泛型占位 | `T` | 按具体实参类型单态化 |
+| 字符串与字节切片 | `&str`、`String`、`&[u8]` | 字节串字面量（`b"..."`）编码为单 32 位句柄 `(rodata_offset_u16 << 16) \| len_u16`，支持 `.len()`、`[idx]` 与 `&bs[a..b]` 子切片；零 CRT 原生页倍增 **`String`**（`[ptr_lo, ptr_hi, len, cap]`）支持 `String::new()`、`String::from("...")`、`.push_str(...)`、`.push('c')`、`.len()`、`.is_empty()`、`.clear()`、`.as_bytes()[i]` 与 `println!("{}", s)` |
+| 动态堆向量 | `Vec<T>`（`Vec<i32>`、`Vec<Struct>`、`Vec<Enum>`） | 基于操作系统原生匿名页倍增（`VirtualAlloc`/`VirtualFree`、`mmap`/`munmap`）的零 CRT 堆向量，以 `[ptr_lo, ptr_hi, len, cap]` 布局支持 `Vec::new()`、`Vec::with_capacity(n)`、`vec![...]`、多槽元素 `.push(x)`、`.pop() -> Option<T>`、`.len()`、`.is_empty()`、`.clear()`、`v[i]`、`v[i] = x`、`&v[i]` 与 `for x in &v` |
+| 聚合类型 | `struct`、`enum`、`[i32; N]`、`Option<T>`、`Result<T, E>` | 降级为 `u16` 索引的函数局部聚合栈槽（`agg_slots`） |
+| 泛型占位 | `T`、`A`、`B`... | 按具体类型实参跨 `struct`/`enum`/`impl<T>`/`fn` 急切单态化 |
 
 ### 1.3 表达式、语句与内置原语
 
@@ -81,11 +82,11 @@ engine.record_hit(3);                    // 仅写入 self.telemetry_hits -> rus
 
 Rux 在编译期静态完成零开销证明：
 
-1. **单方法字段扫描**：`compute_method_view_masks` 遍历每个带 `self` 接收者的 `impl` 方法体，将直接读取的字段位记入 `read_mask: u8`，将写入或 `&mut self.field` 借用的字段位记入 `write_mask: u8`。
-   - 若方法读取了整个 `self`，保守将 `read_mask` 置为 `0xFF`；若对整个 `self` 赋值、可变借用或移动，保守将 `write_mask` 置为 `0xFF`，确保健全性。
+1. **单方法字段扫描**：`compute_method_view_masks` 遍历每个带 `self` 接收者的 `impl` 方法体，将直接读取的字段位记入 `read_mask: u16`，将写入或 `&mut self.field` 借用的字段位记入 `write_mask: u16`。
+   - 若方法读取了整个 `self`，保守将 `read_mask` 置为 `0xFFFF`；若对整个 `self` 赋值、可变借用或移动，保守将 `write_mask` 置为 `0xFFFF`，确保健全性。
 2. **传递闭包不动点传播**：记录 `self.other_method(...)` 调用边并迭代传播直至不动点收敛：
    $$\text{read}(f) \leftarrow \text{read}(f) \cup \text{read}(g), \quad \text{write}(f) \leftarrow \text{write}(f) \cup \text{write}(g)$$
-3. **零膨胀写入签名**：`populate_ast_view_masks` 将 `(self_read_mask, self_write_mask)` 写入 56 字节常驻 `FunctionSignature`（同时纳入 `AstTable::interface_hash()`，确保被调方法字段访问面改变时正确失效下游增量缓存）。
+3. **零膨胀写入签名**：`populate_ast_view_masks` 将 `(self_read_mask, self_write_mask)` 写入 64 字节单缓存行常驻 `FunctionSignature`（同时纳入 `AstTable::interface_hash()`，确保被调方法字段访问面改变时正确失效下游增量缓存）。
 4. **调用点 $O(1)$ 冲突判定**：当 `obj` 存在活跃字段借用期间调用 `obj.method(...)` 时，`BorrowChecker::check_method_view_call` 逐位比对访问掩码：
    - `writes && mutable_loan(field)` → 报 `E0499`
    - `writes && shared_loan(field)` → 报 `E0502`
@@ -94,7 +95,7 @@ Rux 在编译期静态完成零开销证明：
 
 ### 2.3 位掩码粒度与已知边界
 
-- 掩码采用 8 位 `u8`：结构体第 `0..7` 个字段各自对应独立比特位 `1 << 0` 至 `1 << 7`；第 8 个及之后的字段保守归并到 bit 7（`pos.min(7)`）。该设计在维持 `FunctionSignature` 严格 56 字节的同时保证绝对健全（绝不漏报冲突，仅在第 8 个以上字段上退化为保守合并）。
+- 掩码采用 16 位 `u16`：结构体第 `0..15` 个字段各自对应独立比特位 `1 << 0` 至 `1 << 15`；第 16 个及之后的字段保守归并到 bit 15（`pos.min(15)`）。该设计在恰占一条 64 字节缓存行 `FunctionSignature` 的同时保证绝对健全（绝不漏报冲突，仅在第 16 个以上字段上退化为保守合并）。
 
 ---
 
@@ -127,11 +128,11 @@ Rux 在编译期静态完成零开销证明：
 
 为保持项目能力边界透明清晰，`0.1.0` 版本明确包含以下已知限制：
 
-- **不包含完整 `std`/`alloc`、动态特质对象（`dyn Trait`）、闭包、异步（`async`/`await`）或过程宏**：支持轻量级静态 `trait` 分发与内置 `Vec<i32>` / `Option<T>` / `Result<T, E>`，其余运行时功能依托零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）与文档列出的 `std::fs::write` / `std::process::exit` 映射。
-- **暂不支持浮点类型（`f32`/`f64`）与动态泛型哈希表/字符串（`String`、`HashMap`）**：数值运算以 32 位有符号整数（`i32`）为核心，配合动态扩容 `Vec<i32>`、定长 `[i32; N]` 数组与只读 `&[u8]` 字节子切片。
+- **不包含完整 `std`/`alloc`、动态特质对象（`dyn Trait`）、堆逃逸可变引用闭包、异步（`async`/`await`）或过程宏**：支持轻量级静态 `trait` 分发、内置泛型 `Vec<T>` / 零 CRT `String` / `Option<T>` / `Result<T, E>`、用户泛型与无捕获或局部标量捕获闭包，其余运行时功能依托零 CRT 原语（`print!`、`println!`、`fs_*`、`os_alloc_page`）与文档列出的 `std::fs::write` / `std::process::exit` 映射。
+- **暂不支持浮点类型（`f32`/`f64`）与动态泛型哈希表（`HashMap`）**：数值运算以 32 位有符号整数（`i32`）为核心，配合动态扩容 `Vec<T>`（`Vec<i32>`、`Vec<Struct>`、`Vec<Enum>`）、零 CRT `String`、定长 `[i32; N]` 数组与只读 `&[u8]` 字节子切片。
 - **参数与位宽容量约束**：
-  - 函数参数最多 4 个（`[u8; 4]`）。
-  - 单函数 MIR 虚拟寄存器索引为 `u8`（上限 256）；`BorrowChecker` 使用 `BitSet256`（128 个变量位 + 128 个动态字段借用位）。
+  - 函数参数最多 8 个（`[u16; 8]`，第 0..3 参数走寄存器、第 4..7 参数走 Win64/SysV64/AAPCS64 原生栈传递）。
+  - 单函数 MIR 虚拟寄存器与聚合栈槽索引已全面升级为 **`u16`**（解除原 256 上限）；`BorrowChecker` 使用 `BitSet256`（128 个变量位 + 128 个动态字段借用位）。
   - 紧凑 `&[u8]` 句柄单个镜像最多寻址 64 KiB 只读数据区（`u16` 偏移 + `u16` 长度）。
-  - 结构体 View-Mask 精确区分前 8 个字段，第 8 个之后字段保守共享 bit 7。
+  - 结构体 View-Mask（`u16`）精确区分前 16 个字段，第 16 个及之后字段保守共享 bit 15。
 - **不生成 DWARF/PDB 调试信息与栈展开表**：生成的可执行文件刻意省略 CRT 启动代码、panic unwinding 与调试符号表以保持极小体积。

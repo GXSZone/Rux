@@ -565,6 +565,16 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_match(&mut self, scrutinee: ExprId, arm_start: u32, arm_count: u16) -> u16 {
+        self.lower_match_impl(scrutinee, arm_start, arm_count, None)
+    }
+
+    fn lower_match_impl(
+        &mut self,
+        scrutinee: ExprId,
+        arm_start: u32,
+        arm_count: u16,
+        dest_agg: Option<(u16, TypeId)>,
+    ) -> u16 {
         let arms = self.table.pod.match_arms(arm_start, arm_count).to_vec();
         let result_reg = self.alloc_reg();
         self.insts.push(MirInst::LoadImm {
@@ -622,11 +632,15 @@ impl<'a> FnLowerer<'a> {
         let done_lbl = self.alloc_label();
         for arm in &arms {
             if arm.is_wildcard {
-                let body_r = self.lower_expr(arm.body);
-                self.insts.push(MirInst::MoveReg {
-                    dst: result_reg,
-                    src: body_r,
-                });
+                if let Some((dbase, dty)) = dest_agg {
+                    let _ = self.lower_agg_into_slots(arm.body, dbase, dty);
+                } else {
+                    let body_r = self.lower_expr(arm.body);
+                    self.insts.push(MirInst::MoveReg {
+                        dst: result_reg,
+                        src: body_r,
+                    });
+                }
                 self.insts.push(MirInst::Jump(done_lbl));
                 break;
             }
@@ -650,7 +664,20 @@ impl<'a> FnLowerer<'a> {
                 target_label: next_arm_lbl,
             });
 
-            // Bind variant payload variables inside the arm scope (restoring shadowed locals afterward).
+            if let (Some((dbase, dty)), Some(bslot)) = (dest_agg, payload_base) {
+                if arm.bindings[0] != SymbolId::NONE {
+                    if let Some((ExprView::Var(bsym), _)) = self.table.pod.expr_node(arm.body) {
+                        if bsym == arm.bindings[0] {
+                            let slots = self.agg_type_slots(dty);
+                            self.copy_agg_slots(bslot + 1, dbase, slots);
+                            self.insts.push(MirInst::Jump(done_lbl));
+                            self.insts.push(MirInst::Label(next_arm_lbl));
+                            continue;
+                        }
+                    }
+                }
+            }
+
             let mut shadowed: Vec<(SymbolId, Option<u16>)> = Vec::new();
             if let Some(bslot) = payload_base {
                 for bi in 0..(arm.binding_count as usize).min(2) {
@@ -670,11 +697,15 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            let body_r = self.lower_expr(arm.body);
-            self.insts.push(MirInst::MoveReg {
-                dst: result_reg,
-                src: body_r,
-            });
+            if let Some((dbase, dty)) = dest_agg {
+                let _ = self.lower_agg_into_slots(arm.body, dbase, dty);
+            } else {
+                let body_r = self.lower_expr(arm.body);
+                self.insts.push(MirInst::MoveReg {
+                    dst: result_reg,
+                    src: body_r,
+                });
+            }
 
             for (bsym, prev) in shadowed {
                 if let Some(old_r) = prev {
@@ -850,53 +881,7 @@ impl<'a> FnLowerer<'a> {
                 scrutinee,
                 arm_start,
                 arm_count,
-            } => {
-                let arms = self.table.pod.match_arms(arm_start, arm_count).to_vec();
-                let scrut_base = match self.table.pod.expr_node(scrutinee).map(|(v, _)| v) {
-                    Some(ExprView::Var(sym)) => self.agg_vars.get(&sym).map(|&(s, _)| s),
-                    _ => None,
-                };
-                if let Some(sbase) = scrut_base {
-                    let slots = self.agg_type_slots(dest_ty);
-                    let tag_r = self.alloc_reg();
-                    self.insts.push(MirInst::StackLoad {
-                        dst: tag_r,
-                        base_slot: sbase,
-                        index_reg: 0,
-                        has_index: false,
-                    });
-                    for arm in &arms {
-                        if !arm.is_wildcard && arm.bindings[0] != SymbolId::NONE {
-                            if let Some((ExprView::Var(bsym), _)) =
-                                self.table.pod.expr_node(arm.body)
-                            {
-                                if bsym == arm.bindings[0] {
-                                    let done_lbl = self.alloc_label();
-                                    let exp = self.resolve_arm_discriminant(None, arm);
-                                    let exp_r = self.alloc_reg();
-                                    let cmp_r = self.alloc_reg();
-                                    self.insts
-                                        .push(MirInst::LoadImm { dst: exp_r, imm: exp });
-                                    self.insts.push(MirInst::BinOp {
-                                        op: BinaryOp::Eq,
-                                        dst: cmp_r,
-                                        lhs: tag_r,
-                                        rhs: exp_r,
-                                    });
-                                    self.insts.push(MirInst::JumpIfZero {
-                                        cond_reg: cmp_r,
-                                        target_label: done_lbl,
-                                    });
-                                    self.copy_agg_slots(sbase + 1, dest_base, slots);
-                                    self.insts.push(MirInst::Label(done_lbl));
-                                    return 0;
-                                }
-                            }
-                        }
-                    }
-                }
-                0
-            }
+            } => self.lower_match_impl(scrutinee, arm_start, arm_count, Some((dest_base, dest_ty))),
             ExprView::Call {
                 callee,
                 list_start,

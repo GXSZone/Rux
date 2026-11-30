@@ -15,7 +15,7 @@
    - `src/emit/{pe,elf,macho,jit}.rs` 四个后端模块之间必须严格正交，严禁互相引用。
    - 完整依赖矩阵见 [架构设计与 MIT 公理化设计](architecture.md)。
 3. **信息公理（POD 内存密度与唯一事实源）**：
-   - 严格保持数据结构字节大小：`PodExpr == 16 B`、`PodStmt == 16 B`、`Span == 8 B`、`FunctionSignature <= 64 B`（当前为 56 B）。
+   - 严格保持数据结构字节大小：`PodExpr == 16 B`、`PodStmt == 16 B`、`Span == 8 B`、`FunctionSignature <= 64 B`（当前为 64 B，单缓存行）。
    - `pub fn sha256` 在全库仅允许存在于 `src/core/hash.rs` 一处。
    - 禁止引入双轨表示胶水类型或遗留伪代码生成路径。
 4. **深模块审计（`deslop-please`）**：

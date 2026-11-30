@@ -90,6 +90,9 @@ impl<'a> PodParser<'a> {
                 segments.push(seg.lexeme(self.source).to_string());
             } else if tok.kind == TokenKind::LBrace {
                 self.advance();
+                if matches!(segments.first().map(|s| s.as_str()), Some("crate" | "self")) {
+                    segments.remove(0);
+                }
                 let prefix = segments.first().cloned().unwrap_or_default();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
                     if self.peek().kind == TokenKind::Ident {

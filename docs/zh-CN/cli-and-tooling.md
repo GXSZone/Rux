@@ -53,7 +53,7 @@ Rux 同时提供独立命令行工具（`rux`，`src/main.rs`）与零依赖 Rus
 `IncrementalDatabase` 负责在可选严格内存预算下编排多模块增量编译：
 
 - **多线程 DAG 并发解析**：`set_module_sources_parallel` 利用 `std::thread::scope` 并发解析多模块源码（记入 `DbMetrics::parallel_parses`）。
-- **常驻 56 B 轻量摘要**：即便在内存紧张触发热 AST 淘汰时，每个模块仍仅需保留 56 字节 `FunctionSignature`、64 位 `interface_hash` 与依赖边列表。
+- **常驻 64 B 单缓存行摘要**：即便在内存紧张触发热 AST 淘汰时，每个模块仍仅需保留 64 字节 `FunctionSignature`、64 位 `interface_hash` 与依赖边列表。
 - **模块内与跨模块 Salsa Early Cutoff**：
   - **模块内截断（`early_cutoffs`）**：源码改动但 `semantic_hash` 不变（如注释或空白调整）时跳过下游失效。
   - **跨模块截断（`cross_module_cutoffs`）**：各模块编译产物 `Vec<ObjectCode>` 以 `(module_semantic_hash, deps_interface_hash)` 为键缓存。当上游仅修改函数体而不改变签名、结构体/枚举布局及 `(self_read_mask, self_write_mask)` 时，下游模块零重编直接复用对象代码并执行快速静态重链。
@@ -78,7 +78,7 @@ Rux 同时提供独立命令行工具（`rux`，`src/main.rs`）与零依赖 Rus
 | `textDocument/didChange` | 通知 | 重分析更新后的缓冲区并刷新诊断 |
 | `textDocument/didClose` | 通知 | 关闭并清理打开文档状态 |
 | `textDocument/publishDiagnostics` | 服务端 → 客户端 | 实时推送语法（`E0001`）、Polonius NLL 借用（`E0382`–`E0596`）与 `match`（`E0004`/`E0599`）诊断 |
-| `textDocument/hover` | 请求 | 展示结构体/枚举布局、56 B `FunctionSignature`、`(self_read_mask, self_write_mask)` View-Mask 摘要、MIR 与寄存器分配指标以及跨模块符号信息 |
+| `textDocument/hover` | 请求 | 展示结构体/枚举布局、64 B `FunctionSignature`、解码为字段名的 `(self_read_mask, self_write_mask)` View-Mask 摘要、MIR 与寄存器分配指标以及跨模块符号信息 |
 | `textDocument/definition` | 请求 | 支持局部变量、形参、结构体、枚举、函数以及跨 `mod`/`use` 边的跨文件定义跳转 |
 | `textDocument/codeAction` | 请求 | 提供机器可应用 `CodeFix` 一键修复（补全缺失 `match` 分支、添加 `_` 通配、字段/变体/标识符拼写替换） |
 

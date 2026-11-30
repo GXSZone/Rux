@@ -18,10 +18,10 @@ Rux is partitioned into nine physical domains under `src/`:
 
 | ID | Functional Requirement ($FR_i$) | Physical Domain ($DP_i$) | Allowed `crate::` Dependencies | Forbidden Dependencies |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | 16 B `#[repr(C)]` `PodExpr`/`PodStmt`, 56 B `FunctionSignature`, `AstTable::interface_hash()`, lock-free `ConcurrentPodArena`, read-only OS `mmap`, SHA-256 & FNV-1a | `crate::core` | None (pure leaf) | All upper domains |
-| **2** | 64-bit SWAR zero-copy lexing and standard `.rs` recursive-descent / Pratt parsing with compile-time `println!` lowering | `crate::syntax` | `core` | `sema`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
-| **3** | Polonius NLL `BitSet256` split-field borrow checking, inter-procedural View-Mask summary engine, exhaustive `match`, causal diagnostics & `CodeFix` | `crate::sema` | `core` | `syntax`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
-| **4** | Cross-module three-address MIR lowering, leaf inlining, bounded CTFE, fixed-point optimizer, linear-scan regalloc, `MirVm` | `crate::mir` | `core` | `syntax`, `sema`, `isa`, `link`, `emit`, `service`, `verify` |
+| **1** | 16 B `#[repr(C)]` `PodExpr`/`PodStmt`, 64 B `FunctionSignature`, `AstTable::interface_hash()`, lock-free `ConcurrentPodArena`, read-only OS `mmap`, SHA-256 & FNV-1a | `crate::core` | None (pure leaf) | All upper domains |
+| **2** | 64-bit SWAR zero-copy lexing and standard `.rs` acyclic DAG parser (`generics`, closures, compile-time `println!` lowering) | `crate::syntax` | `core` | `sema`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
+| **3** | Polonius NLL `BitSet256` split-field borrow checking, 16-bit inter-procedural View-Mask summary engine, exhaustive `match`, causal diagnostics & `CodeFix` | `crate::sema` | `core` | `syntax`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
+| **4** | Cross-module `u16` three-address MIR lowering (`ir`, `lower`, `vec_str`), leaf inlining, bounded CTFE, `RegBitSet` DCE optimizer, linear-scan regalloc, `MirVm` | `crate::mir` | `core` | `syntax`, `sema`, `isa`, `link`, `emit`, `service`, `verify` |
 | **5** | Pure-function ISA encoders (`x86_64` \| `aarch64` diagonally isolated) and in-memory `Arm64VerifierVm` | `crate::isa` | `core`, `mir` | `syntax`, `sema`, `link`, `emit`, `service`, `verify` (and zero cross-ISA imports) |
 | **6** | Unified static relocation, multi-module object linking, exact ICF, read-only byte-slice pool, and zero-CRT runtime synthesis | `crate::link` | `core`, `mir`, `isa` | `syntax`, `sema`, `emit`, `service`, `verify` |
 | **7a** | Dynamic CLI startup stubs, executable container packaging (`pe` \| `elf` \| `macho`), and host W^X `jit` (all four diagonally isolated) | `crate::emit` | `core`, `link` | `syntax`, `sema`, `mir`, `isa`, `service`, `verify` (and zero sibling emitter imports) |
@@ -56,7 +56,7 @@ Where:
 
 ```mermaid
 flowchart TD
-    core["DP1: core\n(16B POD, 56B Signature, Arena, mmap, Hash)"]
+    core["DP1: core\n(16B POD, 64B Signature, Arena, mmap, Hash)"]
     syntax["DP2: syntax\n(SWAR Lexer, .rs Parser)"]
     sema["DP3: sema\n(Polonius NLL, View-Mask, Diagnostics)"]
     mir["DP4: mir\n(Lowering, CTFE/Inline, Opt, RegAlloc, MirVm)"]
@@ -97,7 +97,7 @@ All AST expressions and statements are stored in contiguous Structure-of-Arrays 
 | `Span` | `8 B` | `{ start: u32, end: u32 }` | Byte-offset source range stored in parallel arrays |
 | `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 22 `ExprView` variants (including `SubSlice` and `Try`) with zero padding |
 | `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 13 `StmtView` variants (`if`/`else` blocks stored contiguously) |
-| `FunctionSignature` | `56 B` | `#[repr(C)]` digest (`<= 64 B`, fits one cache line) | Always-resident module summary embedding `name_hash`, `semantic_hash`, `return_ty`, `param_types: [u32; 4]`, counts, span, `param_count`, `is_generic`, `self_read_mask: u8`, `self_write_mask: u8` |
+| `FunctionSignature` | `64 B` | `#[repr(C)]` digest (exact 64 B CPU cache line) | Always-resident module summary embedding `name_hash`, `semantic_hash`, `return_ty`, `param_types: [u32; 4]`, counts, span, `extra_param_digest: u32`, `self_read_mask: u16`, `self_write_mask: u16`, `param_count: u8`, `is_generic: u8`, `_reserved: u16` |
 
 `AstTable` holds the module-level declaration contract (`imports`, `consts`, `structs`, `enums`, `traits`, `trait_impls`, `functions`, `symbols`, and `pod: PodPool`) and computes:
 - **`AstTable::interface_hash()`**: 64-bit FNV-1a digest over exported signatures, struct/enum layouts, and method `(self_read_mask, self_write_mask)`—deliberately excluding function bodies so downstream modules skip recompilation when an upstream body changes without changing its interface.

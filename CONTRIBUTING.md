@@ -15,7 +15,7 @@ All code changes under `src/`, `tests/`, and `samples/` are mechanically checked
    - Keep `src/emit/{pe,elf,macho,jit}.rs` strictly isolated from each other.
    - See [Architecture & MIT Axiomatic Design](docs/en/architecture.md) for the exact dependency matrix.
 3. **Information Axiom (POD Density & Single Source of Truth)**:
-   - Preserve exact struct sizes: `PodExpr == 16 B`, `PodStmt == 16 B`, `Span == 8 B`, and `FunctionSignature <= 64 B` (currently 56 B).
+   - Preserve exact struct sizes: `PodExpr == 16 B`, `PodStmt == 16 B`, `Span == 8 B`, and `FunctionSignature <= 64 B` (currently 64 B, one cache line).
    - Maintain `src/core/hash.rs` as the sole `pub fn sha256` implementation.
    - Avoid dual-representation glue types or dead compatibility layers.
 4. **Deep Modules (`deslop-please`)**:

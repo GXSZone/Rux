@@ -1,0 +1,5 @@
+[package]
+name = "telemetry_engine"
+version = "0.1.0"
+edition = "2021"
+description = "Full-stack Rux & rustc telemetry codec showcase (Vec<Struct>, zero-CRT String, generics, closures, 16-bit View-Mask, 8-param ABI)"

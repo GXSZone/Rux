@@ -31,10 +31,10 @@
 ## Key Characteristics
 
 - **Zero External Dependencies**: `Cargo.toml` depends solely on the Rust standard library (`std`)—no LLVM, no system linker, no third-party crates.
-- **Standard `.rs` Input & Verified `rustc` Parity**: Compiles standard Rust syntax (`struct`, `impl`, static `trait` / `impl Trait for Struct`, tagged `enum`, exhaustive `match`, built-in `Option<T>` / `Result<T, E>` with zero-unwinding `?`, `if let` / `while let`, zero-CRT OS-paged `Vec<i32>`, zero-overhead `&bs[a..b]` byte sub-slices, loops, and `println!`) and verifies bit-exact output against official `rustc -O` on supported programs.
-- **Inter-Procedural View-Mask Field Borrowing**: Embeds fixed-point `(self_read_mask, self_write_mask)` bitmasks into each 56-byte `FunctionSignature`, allowing callers holding `&mut obj.field_a` to invoke `&self` or `&mut self` methods that only touch disjoint fields—patterns that `rustc` rejects with `E0499`/`E0502`—while still catching real overlapping field mutations.
+- **Standard `.rs` Input & Verified `rustc` Parity**: Compiles standard Rust syntax (`struct`, `impl`, user generics `struct`/`enum`/`impl<T>` with `::<T>` turbofish, closures with local scalar capture, static `trait` / `impl Trait for Struct`, tagged `enum`, exhaustive `match`, built-in `Option<T>` / `Result<T, E>` with zero-unwinding `?`, `if let` / `while let`, zero-CRT OS-paged `Vec<T>` & `String`, zero-overhead `&bs[a..b]` byte sub-slices, loops, and `println!`) and verifies bit-exact output against official `rustc -O` on supported programs.
+- **Inter-Procedural View-Mask Field Borrowing**: Embeds 16-bit fixed-point `(self_read_mask, self_write_mask)` bitmasks (tracking up to 16 fields independently) into each 64-byte single-cache-line `FunctionSignature`, allowing callers holding `&mut obj.field_a` to invoke `&self` or `&mut self` methods that only touch disjoint fields—patterns that `rustc` rejects with `E0499`/`E0502`—while still catching real overlapping field mutations.
 - **Enforced Axiomatic Architecture**: Nine physical domains form a strictly lower-triangular dependency matrix with orthogonal diagonal submatrices for ISA backends (`x86_64` | `aarch64`) and binary emitters (`pe` | `elf` | `macho` | `jit`), mechanically verified on every `cargo test` run.
-- **Cache-Dense 16-Byte POD IR & Memory Governance**: `PodExpr` (16 B), `PodStmt` (16 B), `Span` (8 B), and `FunctionSignature` (56 B) use fixed `#[repr(C)]` layouts isomorphic to zero-deserialization read-only OS `mmap` snapshots (`.ruxast`), paired with LRU memory-budget eviction and cross-module `interface_hash` early cutoff.
+- **Cache-Dense 16-Byte POD IR & Memory Governance**: `PodExpr` (16 B), `PodStmt` (16 B), `Span` (8 B), and `FunctionSignature` (64 B) use fixed `#[repr(C)]` layouts isomorphic to zero-deserialization read-only OS `mmap` snapshots (`.ruxast`), paired with LRU memory-budget eviction and cross-module `interface_hash` early cutoff.
 - **Four-Way Differential Verification**: Every compiler change can be cross-checked across `MirVm(O0)`, `MirVm(O2)`, `Arm64VerifierVm(O2)`, and `HostJit(O2)`, plus official `rustc -O` golden parity tests.
 
 ## Quick Start
@@ -52,8 +52,9 @@ cargo build --release
 
 # Compile and run a standard Rust sample or Cargo crate via host W^X JIT (-O2)
 cargo run --release -- run samples/showcase.rs --opt
-cargo run --release -- run samples/self_lexer.rs --opt
+cargo run --release -- run samples/telemetry_engine --opt
 cargo run --release -- run samples/rpn_calc --opt
+cargo run --release -- run samples/self_lexer.rs --opt
 cargo run --release -- run samples/demo.rs --opt
 
 # Demonstrate inter-procedural View-Mask disjoint method borrowing
@@ -61,7 +62,7 @@ cargo run --release -- check samples/view_borrow_killer.rs
 cargo run --release -- run samples/view_borrow_killer.rs --opt
 
 # Emit a standalone zero-CRT executable (accepts a .rs file, Cargo.toml, or crate directory)
-cargo run --release -- build samples/rpn_calc --opt --target x86_64-windows --out target/rpn_calc.exe
+cargo run --release -- build samples/telemetry_engine --opt --target x86_64-windows --out target/telemetry_engine.exe
 
 # Inspect POD density, MIR optimization, register allocation, and 4-OS binary sizes
 cargo run --release -- inspect samples/showcase.rs
@@ -82,13 +83,14 @@ Measured on **Windows x86_64** with `rustc 1.95.0` and `rux 0.1.0` (`--release`)
 | Metric | `rustc -O` | `rux --opt` | Notes |
 | :--- | :---: | :---: | :--- |
 | Single-file [`samples/showcase.rs`](samples/showcase.rs) Win64 `.exe` | `125,440 B` | `2,048 B` | Zero CRT, `-O2` reachable-fn GC, compile-time `println!` lowering |
+| Full-stack crate [`samples/telemetry_engine`](samples/telemetry_engine/Cargo.toml) Win64 `.exe` | `128,000 B` | `6,144 B` | **20.8x** smaller; user generics, closures, `Vec<Struct>`, `String`, `Option`/`Result` + `?`, `trait` & View-Mask |
 | Multi-module crate [`samples/rpn_calc`](samples/rpn_calc/Cargo.toml) Win64 `.exe` | `129,024 B` | `12,800 B` | Includes zero-CRT page-doubling `Vec<i32>`, sub-slices, `Option`/`Result` + `?`, and `trait` |
-| `rpn_calc` in-process build / end-to-end wall time | `—` / `378.04 ms` | `5.13 ms` / `25.66 ms` | Reported by `rux build` and PowerShell measurement |
-| `showcase.rs` Linux x86_64 / AArch64 ELF64 | — | `983 B` / `997 B` | Single static `PT_LOAD` segment (`rpn_calc`: `11,783 B` / `10,154 B`) |
-| Standalone macOS ARM64 Mach-O (`showcase` / `rpn_calc`) | — | `16,640 B` | Page-aligned 16 KB segment + ad-hoc SHA-256 signature |
+| `telemetry_engine` in-process build / wall time | `—` / `321.25 ms` | `3.01 ms` / `16.37 ms` | **19.6x** faster wall build; `rpn_calc`: `7.73 ms` / `19.45 ms` vs `409.19 ms` |
+| Linux x86_64 / AArch64 static ELF64 (`showcase`) | — | `964 B` / `997 B` | Single `PT_LOAD` segment (`telemetry_engine`: `4,785 B` / `4,432 B`; `rpn_calc`: `11,806 B` / `10,214 B`) |
+| Standalone macOS ARM64 Mach-O (`showcase` / `telemetry` / `rpn`) | — | `16,640 B` | Page-aligned 16 KB segment + ad-hoc SHA-256 signature |
 | [`samples/view_borrow_killer.rs`](samples/view_borrow_killer.rs) | Rejected (`E0502`/`E0499`) | Compiled & executed | 2 inter-procedural View-Mask borrows proven disjoint |
 
-> **Scope note**: Rux (`0.1.0`) is under active early development and targets a well-defined, statically verified subset of Rust (covering `i32`/`i64`/`bool`/`&str`/`&[u8]`, fixed `[i32; N]` arrays, OS-paged `Vec<i32>`, `&bs[a..b]` sub-slices, `Option<T>`/`Result<T, E>` + `?`, `if let`/`while let`, structs with `impl` and static `trait`s, tagged enums, and zero-CRT OS intrinsics) rather than full `rustc` + `std` coverage. See [Language Support & Compatibility](docs/en/language-support.md) for the exact specification and known limitations.
+> **Scope note**: Rux (`0.1.0`) targets a well-defined, statically verified subset of Rust (covering `i32`/`i64`/`bool`/`&str`/`&[u8]`, fixed `[i32; N]` arrays, generic OS-paged `Vec<T>`, zero-CRT `String`, `&bs[a..b]` sub-slices, user generic `struct`/`enum`/`impl<T>` + turbofish, non-capturing & scalar-capturing closures, `Option<T>`/`Result<T, E>` + `?`, `if let`/`while let`, structs with `impl` and static `trait`s, tagged enums, up to 8-parameter calls, and zero-CRT OS intrinsics) rather than full `rustc` + `std` coverage. See [Language Support & Compatibility](docs/en/language-support.md) for the exact specification and known limitations.
 
 ## Architecture Overview
 
@@ -96,10 +98,10 @@ Rux is partitioned into nine physical domains (`src/`), enforced by [`tests/axio
 
 | Domain | Path | Responsibility | Allowed Dependencies |
 | :--- | :--- | :--- | :--- |
-| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`, 56 B `FunctionSignature`, `AstTable`, lock-free `ConcurrentPodArena`, OS `mmap`, SHA-256 / FNV-1a | None |
-| `syntax` | `src/syntax/` | 64-bit SWAR lexer, recursive-descent/Pratt `.rs` parser, compile-time `println!` lowering | `core` |
-| `sema` | `src/sema/` | Polonius NLL `BitSet256` borrow checker, View-Mask fixed-point analyzer, match exhaustiveness, causal diagnostics & `CodeFix` | `core` |
-| `mir` | `src/mir/` | Three-address MIR lowering, leaf inlining, bounded CTFE, fixed-point optimizer, linear-scan regalloc, `MirVm` | `core` |
+| `core` | `src/core/` | 16 B `PodExpr`/`PodStmt`, 64 B `FunctionSignature`, `AstTable`, lock-free `ConcurrentPodArena`, OS `mmap`, SHA-256 / FNV-1a | None |
+| `syntax` | `src/syntax/` | 64-bit SWAR lexer, acyclic DAG `.rs` parser, user generics, closure desugaring, compile-time `println!` lowering | `core` |
+| `sema` | `src/sema/` | Polonius NLL `BitSet256` borrow checker, 16-bit View-Mask fixed-point analyzer, match exhaustiveness, causal diagnostics & `CodeFix` | `core` |
+| `mir` | `src/mir/` | `u16` three-address MIR (`ir`, `lower`, `vec_str`), leaf inlining, bounded CTFE, `RegBitSet` DCE optimizer, linear-scan regalloc, `MirVm` | `core` |
 | `isa` | `src/isa/` | Orthogonal `x86_64` (Win64/SysV64) and `aarch64` (AAPCS64 + `Arm64VerifierVm`) encoders with branch fusion | `core`, `mir` |
 | `link` | `src/link/` | Static relocation linker, exact ICF, read-only slice pool, zero-CRT runtime synthesis for 4 OSes + JIT | `core`, `mir`, `isa` |
 | `emit` | `src/emit/` | Orthogonal `pe`, `elf`, `macho`, and host W^X `jit` backends | `core`, `link` |

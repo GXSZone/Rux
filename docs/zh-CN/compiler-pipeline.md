@@ -7,12 +7,12 @@
 ```mermaid
 flowchart LR
     Src[".rs / Cargo 目录"] --> Lex["syntax::SwarLexer\n(64-bit SWAR)"]
-    Lex --> Parse["syntax::PodParser\n(16B PodPool + println! 拆解)"]
-    Parse --> Sema["sema\n(View-Mask + Polonius BitSet256)"]
-    Sema --> Mir["mir::MirLowerer\n(三地址 MIR)"]
-    Mir --> Opt["mir::{ctfe_inline, opt}\n(内联 -> CTFE -> 折叠 -> 穿透 -> DCE)"]
-    Opt --> Reg["mir::LinearScanRegAlloc\n(Poletto-Sarkar)"]
-    Reg --> Isa["isa::{x86_64, aarch64}\n(ObjectCode + 分支融合)"]
+    Lex --> Parse["syntax::PodParser\n(无环 DAG + 泛型 + 闭包)"]
+    Parse --> Sema["sema\n(16b View-Mask + Polonius BitSet256)"]
+    Sema --> Mir["mir::{ir, lower, vec_str}\n(u16 三地址 MIR)"]
+    Mir --> Opt["mir::{ctfe_inline, opt}\n(内联 -> CTFE -> 折叠 -> 穿透 -> RegBitSet DCE)"]
+    Opt --> Reg["mir::LinearScanRegAlloc\n(Poletto-Sarkar u16)"]
+    Reg --> Isa["isa::{x86_64, aarch64}\n(8 参数 ABI + 分支融合)"]
     Isa --> Link["link::StaticLinker\n(重定位 + ICF + 零 CRT 运行时)"]
     Link --> Emit["emit::{pe, elf, macho, jit}\n(独立二进制 / W^X JIT)"]
 ```
@@ -25,9 +25,10 @@ flowchart LR
   - `SwarLexer::tokenize` 单遍扫描源码字节，每个 `Token` 仅存 `(TokenKind, Span)` 偏移，不按词元堆分配字符串。
   - 空白跳过优先通过单次 `u64` 字比较（`0x2020_2020_2020_2020u64`）一次跨过 8 个连续空格，再回落到单字节空白与 `//` 行注释跳过。
   - 优先识别 `b"..."` 字节串字面量与 `b'c'` 单字节整数字面量。
-- **递归下降与 Pratt 解析器（`src/syntax/parser.rs`、`src/syntax/sugar.rs`）**：
-  - 将标准 Rust 顶层项（`mod`、`use`、`const`、`struct`、`enum`、`trait`、`impl`、`fn`）及运算符优先级直接解析入 `AstTable` 与 `PodPool`。
-  - 短路逻辑 `&&` / `||`、逻辑非 `!`、`for i in a..b` / `a..=b`、`for x in &vec`、`if let`、`while let`、`vec![...]`、`loop` 以及复合赋值（`+=`、`-=`、`*=`）在解析期直接降糖为既有 16 B `PodExpr` / `PodStmt` 节点（含 `SubSlice` 与 `Try` 变体），实现零内存膨胀。
+- **无环 5 层 DAG 解析、泛型单态化与闭包脱糖（`items.rs` → `parser.rs` → `types.rs` → `state.rs` → `{generics, sugar, macros, lexer}.rs`）**：
+  - 将标准 Rust 顶层项（`mod`、`use`、`use crate::mod::{...}`、`const`、`struct`、`enum`、`trait`、`impl`、`fn`）及运算符优先级直接解析入 `AstTable` 与 `PodPool`。
+  - `generics.rs` 对用户泛型 `struct`/`enum`/`impl<T>`/`fn` 执行急切单态化（支持 `::<T>` 与嵌套 `>>` 分裂），并通过 `state.rs` 的无环函数指针钩子（`parse_mono_items`）在严格消除模块循环依赖的同时完成递归实例化解析。
+  - 短路逻辑 `&&` / `||`、逻辑非 `!`、`for i in a..b` / `a..=b`、`for x in &vec`、`if let`、`while let`、`vec![...]`、`loop`、复合赋值（`+=`、`-=`、`*=`）以及闭包（`|x| ...`、`move |x| ...` 脱糖为 `#[derive(Copy)] __ClosureEnv_N` + `&self` 方法调用）在解析期直接降至既有 16 B `PodExpr` / `PodStmt` 节点，零节点体积膨胀。
 - **编译期零虚表 `print!` / `println!` 拆解（`src/syntax/macros.rs`）**：
   - `split_format_string` 将格式化串拆分为字面量片段与 `{}` / `{:?}` 占位符（正确处理 `{{` / `}}` 转义），展平为连续 `StmtView::Print` 语句序列，仅最后一项置 `newline = true`，彻底消除 `core::fmt::Formatter` 虚表。
 
@@ -35,7 +36,7 @@ flowchart LR
 
 ## 阶段 2：语义分析 — View-Mask 与 Polonius NLL（`src/sema/`）
 
-1. **`populate_ast_view_masks`（`src/sema/view_mask.rs`）**：通过不动点传递闭包计算全部 `impl` 方法的 `(self_read_mask, self_write_mask)`，并回写到 `FunctionDef` 与 56 B `FunctionSignature`。
+1. **`populate_ast_view_masks`（`src/sema/view_mask.rs`）**：通过不动点传递闭包计算全部 `impl` 方法的 16 位 `(self_read_mask, self_write_mask)`（`u16`），并回写到 `FunctionDef` 与 64 B 单缓存行 `FunctionSignature`。
 2. **`SemaAnalyzer::analyze`（`src/sema/mod.rs`）**：
    - 预计算每个变量的末次使用语句索引 `last_use_stmt`（并将循环体内的使用延展至外层循环锚点），使 Polonius 非词法生命周期（NLL）在引用持有者末次使用后即刻释放借用。
    - 使用 256 位 `BitSet256`（`words: [u64; 4]`）分别跟踪可变性、共享借用、可变借用与移动状态——低 128 位（`sym.0 & 127`）表示变量，高 128 位（`128..255`）按需分配给 `(base, field)` 字段对（并在语句末尾自动释放匿名临时实参借用 `stmt_temp_loans`）。
@@ -46,16 +47,19 @@ flowchart LR
 
 ## 阶段 3：MIR 降级与五级优化流水线（`src/mir/`）
 
-### 3.1 三地址 MIR（`src/mir/mod.rs`）
+### 3.1 三地址 MIR（`src/mir/ir.rs`、`lower.rs`、`vec_str.rs`、`agg_help.rs`）
 
-`MirLowerer`（配合 `src/mir/agg_help.rs`）将单模块（`lower_module`）或多模块程序（`lower_program`）降级为自包含的 `MirFunction`，每个函数自带符号化的 `callees: Vec<String>` 与 `strings: Vec<String>` 表，并通过内联调用栈双水位回退（`reg_watermark` / `agg_watermark`）与语句级死临时寄存器回收防止复杂函数触及 256 寄存器/栈槽上限。
+`MirLowerer` 将单模块（`lower_module`）或多模块程序（`lower_program`）降级为自包含的 `MirFunction`，每个函数自带符号化的 `callees: Vec<String>` 与 `strings: Vec<String>` 表，采用 **`u16`** 虚拟寄存器与栈槽索引，并配合内联调用栈双水位回退（`reg_watermark` / `agg_watermark`）与语句级死临时寄存器回收控住栈帧规模。
 
-核心 `MirInst` 指令集共 18 条：
+核心 `MirInst` / `MirVecOp` 指令：
 - 值与寄存器：`LoadImm`、`LoadParam`、`MoveReg`、`BinOp`
 - 紧凑字节切片：`LoadByteSlice`、`SliceLen`、`SliceLoadByte`（子切片 `&bs[a..b]` 通过纯 ALU 位打包降级，无分支无堆分配）
-- 原生页倍增动态向量：`VecOp(MirVecOp)`（`Init`、`Push`、`PopOption`、`Get`、`Set`）
-- 聚合栈槽：`StackLoad`、`StackStore`（支持静态字段偏移、动态数组索引、`Option`/`Result` + `?` 早退与跨函数 `&mut` 重借传递）
-- 调用与系统 I/O：`Call`（最多 4 个寄存器实参）、`SysCall(SysIntrinsic)`、`PrintInt`、`PrintStr`
+- 原生页倍增动态向量与零 CRT 字符串（`VecOp(MirVecOp)`）：
+  - `Vec<i32>`：`Init`、`Push`、`PopOption`、`Get`、`Set`
+  - 通用多槽 `Vec<Struct>` / `Vec<Enum>`：`PushSlots`、`GetSlots`、`SetSlots`
+  - 零 CRT `String`：`PushByte`、`GetByte`、`PrintDynStr`
+- 聚合栈槽：`StackLoad`、`StackStore`（支持嵌套结构体字段偏移、动态数组索引、多槽聚合 `match` 返回值、`Option`/`Result` + `?` 早退与跨函数 `&mut` 重借传递）
+- 调用与系统 I/O：`Call`（最多 8 个实参）、`SysCall(SysIntrinsic)`、`PrintInt`、`PrintStr`
 - 控制流：`Label`、`Jump`、`JumpIfZero`、`Ret`
 
 ### 3.2 五级优化流水线（`OptLevel::O2`）
@@ -63,7 +67,7 @@ flowchart LR
 启用 `--opt` / `--release` / `-O2` 时依次执行：
 
 1. **叶函数内联（`src/mir/ctfe_inline.rs`）**：
-   - 将满足条件的非递归叶函数（指令数 `<= 36`、`agg_slots == 0`、无字符串/调用/系统调用/栈槽读写）且合并后虚拟寄存器不超过 `MAX_SAFE_VREG = 236` 的调用点直接内联，并立即重跑过程内优化。
+   - 将满足条件的非递归叶函数（指令数 `<= 36`、`agg_slots == 0`、无字符串/调用/系统调用/栈槽读写）跨 `u16` 虚拟寄存器直接内联，并立即重跑过程内优化。
 2. **有界编译期纯函数求值 CTFE（`src/mir/ctfe_inline.rs`）**：
    - 通过不动点分析发现纯函数（无 `Print*`、`SysCall` 或字节切片读取，且所有被调函数均为纯函数）。
    - 在确定性上限（`CTFE_STEP_BUDGET = 20_000`、`CTFE_MAX_DEPTH = 64`）内通过 `MirVm` 对全常量实参调用（包括 `fib_rec(10)` 等纯递归函数）直接求值，折叠为单条 `LoadImm`。
@@ -71,8 +75,8 @@ flowchart LR
    - 最多 8 轮过程内不动点循环，完成常量传播、拷贝链穿透、`MirVm::eval_binop` 常量折叠、代数化简以及 2 的幂乘法强度折减（`x * 2^k` → `x << k`）。
 4. **跳转穿透与不可达块裁剪（`src/mir/opt.rs`）**：
    - 穿透短路布尔合流块，移除不可达指令与无引用标签。
-5. **256 寄存器逆向活跃性死代码消除（`src/mir/opt.rs`）**：
-   - 基于 `RegSet256([u64; 4])` 计算精确活跃寄存器集合，移除无副作用的死定义。
+5. **动态 `u16` 逆向活跃性死代码消除（`src/mir/opt.rs`）**：
+   - 基于 `RegBitSet`（按函数寄存器上限动态分配 `Vec<u64>` 位字覆盖任意 `u16` 寄存器）计算精确活跃寄存器集合，移除无副作用的死定义。
 
 *（第 6 项后端窥孔优化——单次使用比较与条件跳转融合——在下方 ISA 编码阶段执行。）*
 
@@ -91,8 +95,8 @@ flowchart LR
 
 双架构编码器彼此完全独立，均输出自包含的 `ObjectCode`（机器码字节、`Vec<CodeReloc>`、局部字符串表与 `RegAllocPlan`）：
 
-- **`src/isa/x86_64.rs`**：同时支持 **Win64**（`rcx, rdx, r8, r9` + 32 B shadow space）与 **SysV AMD64**（`rdi, rsi, rdx, rcx`）双 ABI；在 `-O2` 下将单次使用比较 `BinOp` + `JumpIfZero` 窥孔融合为紧凑的 `cmp` + `jcc`。
-- **`src/isa/aarch64/mod.rs`**：按 **AAPCS64**（`w0`–`w3` / `x0`–`x3`）编码 ARMv8-A A64 机器码，同样在 `-O2` 下执行 `cmp` + `b.cond` 条件分支融合。
+- **`src/isa/x86_64.rs`**：同时支持 **Win64**（`rcx, rdx, r8, r9` + 32 B shadow space + `[rbp+48..72]` 栈传递第 4..7 参数）与 **SysV AMD64**（`rdi, rsi, rdx, rcx, r8, r9` + `[rbp+16..]` 栈参数）双 ABI；对小栈槽采用紧凑 `disp8` `[rbp+disp]` 编码，并在 `-O2` 下将单次使用比较 `BinOp` + `JumpIfZero` 窥孔融合为紧凑的 `cmp` + `jcc`。
+- **`src/isa/aarch64/mod.rs`**：按 **AAPCS64**（`w0`–`w7` / `x0`–`x7` 最多 8 个寄存器传参）编码 ARMv8-A A64 机器码，同样在 `-O2` 下执行 `cmp` + `b.cond` 条件分支融合。
 - **`src/isa/aarch64/verifier.rs`（`Arm64VerifierVm`）**：可在任意宿主机（包括 Windows/Linux x86_64）上直接解码执行已链接的 AArch64 机器码，内置 64 KiB 隔离栈、可增长匿名内存映射区（64 KiB → 16 MiB）、`svc #0` 标准输出/系统调用仿真以及 5,000,000 步上限保护。
 
 ---
