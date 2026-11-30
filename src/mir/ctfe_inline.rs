@@ -6,7 +6,7 @@
 
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
-use crate::mir::{MirFunction, MirInst, MirModule};
+use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp};
 use std::collections::{HashMap, HashSet};
 
 const CTFE_STEP_BUDGET: usize = 20_000;
@@ -86,6 +86,7 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 MirInst::PrintInt { .. }
                 | MirInst::PrintStr { .. }
                 | MirInst::SysCall { .. }
+                | MirInst::VecOp(_)
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::SliceLoadByte { .. } => false,
                 MirInst::Call { callee_idx, .. } => mf
@@ -117,6 +118,7 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
             inst,
             MirInst::Call { .. }
                 | MirInst::SysCall { .. }
+                | MirInst::VecOp(_)
                 | MirInst::PrintStr { .. }
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::StackLoad { .. }
@@ -160,6 +162,14 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u8, u16) {
                 }
             }
             MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
+            MirInst::VecOp(vop) => match vop {
+                MirVecOp::Push { val_reg, .. } => max_r = max_r.max(val_reg),
+                MirVecOp::Get { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+                MirVecOp::Set {
+                    index_reg, val_reg, ..
+                } => max_r = max_r.max(index_reg).max(val_reg),
+                MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+            },
             MirInst::PrintInt { src, .. } | MirInst::Ret { src } => max_r = max_r.max(src),
             MirInst::JumpIfZero {
                 cond_reg,
@@ -380,6 +390,7 @@ fn fold_ctfe_calls(
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }
             | MirInst::StackLoad { dst, .. }
+            | MirInst::VecOp(MirVecOp::Get { dst, .. })
             | MirInst::SysCall { dst, .. } => {
                 consts.remove(&dst);
                 out.push(inst);

@@ -568,7 +568,12 @@ impl<'a> PodParser<'a> {
             self.advance();
             if self.peek().kind == TokenKind::KwMut {
                 self.advance();
-                let _ = self.parse_type();
+                let inner = self.parse_type();
+                if inner == TypeId::VEC_I32
+                    || matches!(inner.classify(), TypeKind::Struct(_) | TypeKind::Enum(_))
+                {
+                    return inner;
+                }
                 return TypeId::MUT_REF_I32;
             }
             if self.peek().kind == TokenKind::LBracket {
@@ -581,9 +586,15 @@ impl<'a> PodParser<'a> {
                 }
                 return TypeId::REF_I32;
             }
-            let inner_tok = self.advance();
-            if inner_tok.lexeme(self.source) == "str" {
+            if self.peek().kind == TokenKind::Ident && self.peek().lexeme(self.source) == "str" {
+                self.advance();
                 return TypeId::STR;
+            }
+            let inner = self.parse_type();
+            if inner == TypeId::VEC_I32
+                || matches!(inner.classify(), TypeKind::Struct(_) | TypeKind::Enum(_))
+            {
+                return inner;
             }
             return TypeId::REF_I32;
         }

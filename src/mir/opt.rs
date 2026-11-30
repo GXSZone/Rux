@@ -6,7 +6,7 @@
 
 use crate::core::BinaryOp;
 use crate::mir::vm::MirVm;
-use crate::mir::{MirInst, SysIntrinsic};
+use crate::mir::{MirInst, MirVecOp, SysIntrinsic};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -129,6 +129,14 @@ impl MirOptimizer {
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => max_r = max_r.max(src),
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Push { val_reg, .. } => max_r = max_r.max(val_reg),
+                    MirVecOp::Get { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+                    MirVecOp::Set {
+                        index_reg, val_reg, ..
+                    } => max_r = max_r.max(index_reg).max(val_reg),
+                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+                },
                 _ => {}
             }
         }
@@ -422,6 +430,39 @@ impl MirOptimizer {
                     invalidate(dst, &mut consts, &mut copies);
                     out.push(MirInst::SysCall { dst, op });
                 }
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => out.push(inst),
+                    MirVecOp::Push { base_slot, val_reg } => {
+                        out.push(MirInst::VecOp(MirVecOp::Push {
+                            base_slot,
+                            val_reg: resolve(val_reg, &copies),
+                        }));
+                    }
+                    MirVecOp::Get {
+                        dst,
+                        base_slot,
+                        index_reg,
+                    } => {
+                        let ir = resolve(index_reg, &copies);
+                        invalidate(dst, &mut consts, &mut copies);
+                        out.push(MirInst::VecOp(MirVecOp::Get {
+                            dst,
+                            base_slot,
+                            index_reg: ir,
+                        }));
+                    }
+                    MirVecOp::Set {
+                        base_slot,
+                        index_reg,
+                        val_reg,
+                    } => {
+                        out.push(MirInst::VecOp(MirVecOp::Set {
+                            base_slot,
+                            index_reg: resolve(index_reg, &copies),
+                            val_reg: resolve(val_reg, &copies),
+                        }));
+                    }
+                },
                 MirInst::PrintInt { src, newline } => {
                     out.push(MirInst::PrintInt {
                         src: resolve(src, &copies),
@@ -729,6 +770,19 @@ impl MirOptimizer {
                         };
                         (u, RegSet256::single(dst))
                     }
+                    MirInst::VecOp(vop) => match vop {
+                        MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => (empty, empty),
+                        MirVecOp::Push { val_reg, .. } => (RegSet256::single(val_reg), empty),
+                        MirVecOp::Get { dst, index_reg, .. } => {
+                            (RegSet256::single(index_reg), RegSet256::single(dst))
+                        }
+                        MirVecOp::Set {
+                            index_reg, val_reg, ..
+                        } => (
+                            RegSet256::single(index_reg).bitor(RegSet256::single(val_reg)),
+                            empty,
+                        ),
+                    },
                     MirInst::PrintInt { src, .. } => (RegSet256::single(src), empty),
                     MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {
                         (empty, empty)
@@ -758,6 +812,7 @@ impl MirOptimizer {
                 | MirInst::SliceLoadByte { dst, .. }
                 | MirInst::MoveReg { dst, .. }
                 | MirInst::BinOp { dst, .. }
+                | MirInst::VecOp(MirVecOp::Get { dst, .. })
                 | MirInst::StackLoad { dst, .. } => !live_out[i].contains(dst),
                 _ => false,
             };

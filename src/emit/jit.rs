@@ -15,6 +15,7 @@ use std::time::Duration;
 
 thread_local! {
     static JIT_STDOUT_BUFFER: RefCell<String> = const { RefCell::new(String::new()) };
+    static JIT_VEC_ARENA: RefCell<Vec<Box<[i32]>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Host callback for printing a 32-bit signed integer (`newline != 0` appends `\n`).
@@ -109,6 +110,37 @@ pub extern "C" fn host_jit_os_alloc_page(size: i32) -> i32 {
     }
 }
 
+/// Host callback for `__rux_rt_vec_grow(desc_ptr)` doubling `Vec<i32>` capacity inside `JIT_VEC_ARENA`.
+pub extern "C" fn host_jit_vec_grow(desc_ptr: *mut u32) {
+    if desc_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `desc_ptr` points to a 4-slot `[ptr_lo, ptr_hi, len, cap]` stack descriptor in the active JIT frame.
+    unsafe {
+        let ptr_lo = *desc_ptr as u64;
+        let ptr_hi = *desc_ptr.add(1) as u64;
+        let old_ptr = ((ptr_hi << 32) | ptr_lo) as *const i32;
+        let len = (*desc_ptr.add(2)) as usize;
+        let old_cap = (*desc_ptr.add(3)) as usize;
+        let new_cap = if old_cap < 1024 {
+            1024
+        } else {
+            old_cap.saturating_mul(2)
+        };
+        let mut buf = vec![0i32; new_cap].into_boxed_slice();
+        if !old_ptr.is_null() && len > 0 {
+            let copy_cnt = len.min(old_cap).min(new_cap);
+            let src = slice::from_raw_parts(old_ptr, copy_cnt);
+            buf[..copy_cnt].copy_from_slice(src);
+        }
+        let new_addr = buf.as_mut_ptr() as usize as u64;
+        JIT_VEC_ARENA.with(|arena| arena.borrow_mut().push(buf));
+        *desc_ptr = (new_addr & 0xFFFF_FFFF) as u32;
+        *desc_ptr.add(1) = (new_addr >> 32) as u32;
+        *desc_ptr.add(3) = new_cap as u32;
+    }
+}
+
 /// Decodes a NUL-terminated UTF-8 file path pointer from the linked image pool.
 #[inline]
 unsafe fn decode_nul_utf8_path<'a>(ptr: *const u8) -> Option<&'a str> {
@@ -170,6 +202,7 @@ impl JitExecutor {
         let fs_sz: extern "C" fn(*const u8) -> i32 = host_jit_fs_size;
         let fs_rb: extern "C" fn(*const u8, i32) -> i32 = host_jit_fs_read_byte;
         let os_pg: extern "C" fn(i32) -> i32 = host_jit_os_alloc_page;
+        let vg: extern "C" fn(*mut u32) = host_jit_vec_grow;
         HostRuntimeCallbacks {
             print_i32_fn: p_i32 as usize,
             print_str_fn: p_str as usize,
@@ -177,6 +210,7 @@ impl JitExecutor {
             fs_size_fn: fs_sz as usize,
             fs_read_byte_fn: fs_rb as usize,
             os_alloc_page_fn: os_pg as usize,
+            vec_grow_fn: vg as usize,
         }
     }
 
@@ -227,11 +261,14 @@ impl JitExecutor {
         }
 
         JIT_STDOUT_BUFFER.with(|buf| buf.borrow_mut().clear());
+        JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
 
         // Allocate 16KB-aligned pages compatible with both 4KB (x86_64/Linux) and 16KB (Apple Silicon) hosts.
         let alloc_size = align_up(image.code.len(), 0x4000);
-        let (exit_code, elapsed) =
-            platform::run_machine_code(&image.code, alloc_size, image.entry_offset, arg0, arg1)?;
+        let run_res =
+            platform::run_machine_code(&image.code, alloc_size, image.entry_offset, arg0, arg1);
+        JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
+        let (exit_code, elapsed) = run_res?;
 
         let captured = JIT_STDOUT_BUFFER.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
         Ok((exit_code, captured, elapsed))

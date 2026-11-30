@@ -22,6 +22,7 @@ struct Arm64Cpu<'a> {
     v: bool,
     stack: Vec<u8>,
     mmap_arena: Vec<u8>,
+    mmap_cursor: usize,
     stdout: String,
 }
 
@@ -42,6 +43,7 @@ impl<'a> Arm64Cpu<'a> {
             v: false,
             stack: vec![0u8; VM_STACK_SIZE],
             mmap_arena: vec![0u8; VM_MMAP_INIT_SIZE],
+            mmap_cursor: 0,
             stdout: String::new(),
         }
     }
@@ -221,11 +223,14 @@ impl<'a> Arm64Cpu<'a> {
         }
         // Anonymous `mmap` (`222` on Linux AArch64, `197` / `0x20000C5` on macOS ARM64).
         if x8 == 222 || x16 == 197 || x16 == 0x2000_0C5 {
-            let req = (self.x[1] as usize).min(VM_MMAP_MAX_SIZE);
-            if req > self.mmap_arena.len() {
-                self.mmap_arena.resize(req, 0);
+            let req = ((self.x[1] as usize).max(4096) + 4095) & !4095;
+            let offset = self.mmap_cursor;
+            let end = offset.saturating_add(req).min(VM_MMAP_MAX_SIZE);
+            if end > self.mmap_arena.len() {
+                self.mmap_arena.resize(end, 0);
             }
-            self.x[0] = VM_MMAP_BASE;
+            self.mmap_cursor = end;
+            self.x[0] = VM_MMAP_BASE + offset as u64;
             self.c = false;
             self.pc += 4;
             return Ok(None);

@@ -3,7 +3,7 @@
 //! Parameterized solely by `(IsaKind, has_calls)` with loop back-edge live-range extension.
 
 use crate::core::IsaKind;
-use crate::mir::{MirInst, SysIntrinsic};
+use crate::mir::{MirInst, MirVecOp, SysIntrinsic};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,7 @@ impl LinearScanRegAlloc {
                 i,
                 MirInst::Call { .. }
                     | MirInst::SysCall { .. }
+                    | MirInst::VecOp(MirVecOp::Push { .. })
                     | MirInst::PrintInt { .. }
                     | MirInst::PrintStr { .. }
             )
@@ -216,6 +217,20 @@ impl LinearScanRegAlloc {
                     }
                     touch(dst, i);
                 }
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+                    MirVecOp::Push { val_reg, .. } => touch(val_reg, i),
+                    MirVecOp::Get { dst, index_reg, .. } => {
+                        touch(index_reg, i);
+                        touch(dst, i);
+                    }
+                    MirVecOp::Set {
+                        index_reg, val_reg, ..
+                    } => {
+                        touch(index_reg, i);
+                        touch(val_reg, i);
+                    }
+                },
                 MirInst::PrintInt { src, .. } | MirInst::Ret { src } => touch(src, i),
                 MirInst::Jump(l) => {
                     if let Some(&t) = lbl_pos.get(&l) {

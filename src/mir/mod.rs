@@ -4,6 +4,7 @@
 //! `FnLowerer` encapsulates per-function virtual registers, aggregate slots, enum/match lowering,
 //! packed 32-bit byte-slice handles, and zero-libc OS system intrinsics.
 
+mod agg_help;
 mod ctfe_inline;
 pub mod opt;
 pub mod regalloc;
@@ -13,6 +14,10 @@ pub use vm::MirVm;
 
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, MatchArm, StmtView, StructDef};
 use crate::core::{BinaryOp, ExprId, OptLevel, StmtId, SymbolId, TypeId, TypeKind};
+use agg_help::{
+    build_import_aliases, call_exprs_pass_agg, map_callee_agg_type, resolve_ast_callee,
+    resolve_struct_field_slot,
+};
 use opt::{MirOptStats, MirOptimizer};
 use std::collections::HashMap;
 
@@ -27,6 +32,30 @@ pub enum SysIntrinsic {
     FsReadByte { path_str: u16, index_reg: u8 },
     /// `os_alloc_page(bytes) -> i32` (allocates, probes, and releases anonymous OS pages; returns aligned size or `-1`)
     OsAllocPage { size_reg: u8 },
+}
+
+/// Zero-CRT OS page-backed `Vec<i32>` operations over a 4-slot (16-byte) stack descriptor:
+/// `[slot+0: ptr_lo, slot+1: ptr_hi, slot+2: len, slot+3: cap]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirVecOp {
+    /// Zero-initializes the 16-byte stack descriptor (`ptr = 0, len = 0, cap = 0`).
+    Init { base_slot: u8 },
+    /// Appends `val_reg` to `Vec<i32>`, calling `__rux_rt_vec_grow` when `len == cap`.
+    Push { base_slot: u8, val_reg: u8 },
+    /// Pops into an `Option<i32>` 2-slot stack aggregate (`[0, 0]` if empty, `[1, val]` otherwise).
+    PopOption { base_slot: u8, dst_opt_slot: u8 },
+    /// Bounds-checked element read: `dst = (index < len) ? ptr[index] : 0`.
+    Get {
+        dst: u8,
+        base_slot: u8,
+        index_reg: u8,
+    },
+    /// Bounds-checked element write: `if index < len { ptr[index] = val_reg }`.
+    Set {
+        base_slot: u8,
+        index_reg: u8,
+        val_reg: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +116,7 @@ pub enum MirInst {
         dst: u8,
         op: SysIntrinsic,
     },
+    VecOp(MirVecOp),
     PrintInt {
         src: u8,
         newline: bool,
@@ -135,13 +165,15 @@ enum PtrOrigin {
 struct InlineRetTarget {
     ret_reg: u8,
     exit_label: u16,
-    dest_struct: Option<(u8, usize)>,
+    dest_agg: Option<(u8, TypeId)>,
 }
 
 /// Cohesive per-function MIR builder (eliminating split procedural lowering state).
 struct FnLowerer<'a> {
     table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
     module_prefix: Option<&'a str>,
+    is_main_fn: bool,
     import_aliases: HashMap<String, String>,
     var_regs: HashMap<SymbolId, u8>,
     agg_vars: HashMap<SymbolId, (u8, TypeId)>,
@@ -159,12 +191,14 @@ struct FnLowerer<'a> {
 impl<'a> FnLowerer<'a> {
     fn compile(
         table: &'a AstTable,
+        all_modules: &'a [(String, AstTable)],
         module_prefix: Option<&'a str>,
         func: &FunctionDef,
         concrete_ty: TypeId,
         opt: OptLevel,
     ) -> MirFunction {
         let base_name = table.symbols.resolve(func.name);
+        let is_main_fn = module_prefix.is_none() && base_name == "main";
         let prefixed = match module_prefix {
             Some(pfx) if !pfx.is_empty() => format!("{}::{}", pfx, base_name),
             _ => base_name.to_string(),
@@ -181,19 +215,12 @@ impl<'a> FnLowerer<'a> {
             prefixed
         };
 
-        let mut import_aliases = HashMap::new();
-        for imp in &table.imports {
-            if let Some(item_sym) = imp.item_name {
-                let mod_str = table.symbols.resolve(imp.module_name);
-                let item_str = table.symbols.resolve(item_sym);
-                import_aliases.insert(item_str.to_string(), format!("{}::{}", mod_str, item_str));
-            }
-        }
-
         let mut low = Self {
             table,
+            all_modules,
             module_prefix,
-            import_aliases,
+            is_main_fn,
+            import_aliases: build_import_aliases(table),
             var_regs: HashMap::new(),
             agg_vars: HashMap::new(),
             ptr_origins: HashMap::new(),
@@ -220,31 +247,37 @@ impl<'a> FnLowerer<'a> {
                         .insert(psym, (base, TypeId::struct_type(sidx as u32)));
                     continue;
                 }
-                match pty.classify() {
-                    TypeKind::Struct(sidx) => {
-                        let slots = table
-                            .structs
-                            .get(sidx)
-                            .map(|s| s.total_slots as u8)
-                            .unwrap_or(1);
-                        let base = low.alloc_agg(slots);
-                        low.agg_vars.insert(psym, (base, pty));
-                        continue;
-                    }
-                    TypeKind::Enum(eidx)
-                        if table
-                            .enums
-                            .get(eidx)
-                            .map(|e| e.max_payload_slots > 0)
-                            .unwrap_or(false) =>
-                    {
-                        let slots = table.enums[eidx].total_slots as u8;
-                        let base = low.alloc_agg(slots);
-                        low.agg_vars.insert(psym, (base, pty));
-                        continue;
-                    }
-                    _ => {}
+            }
+            if pty == TypeId::VEC_I32 {
+                let base = low.alloc_agg(4);
+                low.insts.push(MirInst::VecOp(MirVecOp::Init { base_slot: base }));
+                low.agg_vars.insert(psym, (base, TypeId::VEC_I32));
+                continue;
+            }
+            match pty.classify() {
+                TypeKind::Struct(sidx) => {
+                    let slots = table
+                        .structs
+                        .get(sidx)
+                        .map(|s| s.total_slots as u8)
+                        .unwrap_or(1);
+                    let base = low.alloc_agg(slots);
+                    low.agg_vars.insert(psym, (base, pty));
+                    continue;
                 }
+                TypeKind::Enum(eidx)
+                    if table
+                        .enums
+                        .get(eidx)
+                        .map(|e| e.max_payload_slots > 0)
+                        .unwrap_or(false) =>
+                {
+                    let slots = table.enums[eidx].total_slots as u8;
+                    let base = low.alloc_agg(slots);
+                    low.agg_vars.insert(psym, (base, pty));
+                    continue;
+                }
+                _ => {}
             }
             let r = low.alloc_reg();
             low.var_regs.insert(psym, r);
@@ -376,14 +409,89 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u8 {
-        match sty.classify() {
-            TypeKind::Struct(i) => self
-                .table
-                .structs
-                .get(i)
-                .and_then(|d| d.fields.iter().find(|f| f.name == field))
-                .map(|f| f.slot_index as u8)
-                .unwrap_or(0),
+        resolve_struct_field_slot(self.table, self.all_modules, sty, field)
+    }
+
+    fn resolve_ast_callee(
+        &self,
+        callee_sym: SymbolId,
+    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+        resolve_ast_callee(
+            self.table,
+            self.module_prefix,
+            self.all_modules,
+            &self.import_aliases,
+            callee_sym,
+        )
+    }
+
+    fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u8)> {
+        map_callee_agg_type(self.table, ctable, cty)
+    }
+
+    fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u8)> {
+        let (view, _) = self.table.pod.expr_node(expr_id)?;
+        match view {
+            ExprView::Var(sym) => {
+                let &(_, ty) = self.agg_vars.get(&sym)?;
+                Some((ty, self.agg_type_slots(ty)))
+            }
+            ExprView::StructInit { struct_name, .. } => {
+                let (sidx, sdef) = self.find_struct_by_name(struct_name)?;
+                Some((TypeId::struct_type(sidx as u32), sdef.total_slots as u8))
+            }
+            ExprView::EnumInit { enum_name, .. } => {
+                if let Some((eidx, edef)) = self.find_enum_by_name(enum_name) {
+                    if edef.max_payload_slots == 0 {
+                        return None;
+                    }
+                    return Some((TypeId::enum_type(eidx as u32), edef.total_slots as u8));
+                }
+                let ename = self.table.symbols.resolve(enum_name);
+                if matches!(ename, "Option" | "Result") {
+                    return Some((TypeId::enum_type(0), 2));
+                }
+                None
+            }
+            ExprView::Call { callee, .. } => {
+                let cname = self.table.symbols.resolve(callee);
+                if matches!(cname, "Vec::new" | "Vec::with_capacity") {
+                    return Some((TypeId::VEC_I32, 4));
+                }
+                if cname == "Vec::pop" {
+                    let eidx = self
+                        .table
+                        .enums
+                        .iter()
+                        .position(|e| self.table.symbols.resolve(e.name) == "Option")
+                        .unwrap_or(0);
+                    return Some((TypeId::enum_type(eidx as u32), 2));
+                }
+                let (ctable, _, func) = self.resolve_ast_callee(callee)?;
+                self.map_callee_agg_type(ctable, func.return_ty)
+            }
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => self.infer_expr_agg_info(then_expr).or_else(|| {
+                if has_else && else_expr != ExprId::NONE {
+                    self.infer_expr_agg_info(else_expr)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    fn resolve_vec_slot(&mut self, expr_id: ExprId) -> u8 {
+        match self.table.pod.expr_node(expr_id).map(|(v, _)| v) {
+            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
+                self.agg_vars.get(&sym).map(|&(s, _)| s).unwrap_or(0)
+            }
+            Some(ExprView::Deref(inner)) => self.resolve_vec_slot(inner),
             _ => 0,
         }
     }
@@ -430,51 +538,16 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    fn lower_enum_let(&mut self, var_name: SymbolId, enum_name: SymbolId, variant: SymbolId, list_start: u32, payload_len: u8) -> u8 {
-        if let Some((eidx, edef)) = self.find_enum_by_name(enum_name) {
-            let discr = edef
-                .variants
-                .iter()
-                .find(|v| v.name == variant)
-                .map(|v| v.discriminant)
-                .unwrap_or(0);
-
-            if edef.max_payload_slots == 0 {
-                let dr = self.get_or_alloc_var(var_name);
-                self.insts.push(MirInst::LoadImm { dst: dr, imm: discr });
-                self.agg_vars.remove(&var_name);
-                return dr;
+    fn resolve_enum_discriminant(&self, enum_name: SymbolId, variant: SymbolId) -> i32 {
+        if let Some((_, edef)) = self.find_enum_by_name(enum_name) {
+            if let Some(v) = edef.variants.iter().find(|v| v.name == variant) {
+                return v.discriminant;
             }
-
-            let base = self.alloc_agg(edef.total_slots as u8);
-            self.agg_vars
-                .insert(var_name, (base, TypeId::enum_type(eidx as u32)));
-
-            let tag_reg = self.alloc_reg();
-            self.insts.push(MirInst::LoadImm {
-                dst: tag_reg,
-                imm: discr,
-            });
-            self.insts.push(MirInst::StackStore {
-                base_slot: base,
-                index_reg: 0,
-                has_index: false,
-                src: tag_reg,
-            });
-
-            let items = self.table.pod.expr_list(list_start, payload_len as u16).to_vec();
-            for (pi, eid) in items.into_iter().enumerate() {
-                let vr = self.lower_expr(eid);
-                self.insts.push(MirInst::StackStore {
-                    base_slot: base + 1 + (pi as u8),
-                    index_reg: 0,
-                    has_index: false,
-                    src: vr,
-                });
-            }
-            tag_reg
-        } else {
-            0
+        }
+        match self.table.symbols.resolve(variant) {
+            "None" | "Err" => 0,
+            "Some" | "Ok" => 1,
+            _ => 0,
         }
     }
 
@@ -484,6 +557,11 @@ impl<'a> FnLowerer<'a> {
                 if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
                     return v.discriminant;
                 }
+            }
+            match self.table.symbols.resolve(arm.variant_name) {
+                "None" | "Err" => return 0,
+                "Some" | "Ok" => return 1,
+                _ => {}
             }
         }
         if let Some(eidx) = enum_idx {
@@ -511,87 +589,48 @@ impl<'a> FnLowerer<'a> {
             return result_reg;
         }
 
-        // Determine whether scrutinee refers to a stack-allocated payload enum or a scalar discriminant.
-        let mut agg_enum: Option<(u8, usize)> = None;
-        let mut inline_enum_expr: Option<(usize, i32, Vec<ExprId>)> = None;
-
-        match self.table.pod.expr_node(scrutinee).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) => {
-                if let Some(&(bslot, ty)) = self.agg_vars.get(&sym) {
-                    if let TypeKind::Enum(eidx) = ty.classify() {
-                        agg_enum = Some((bslot, eidx));
-                    }
-                }
-            }
-            Some(ExprView::EnumInit {
-                enum_name,
-                variant,
-                list_start,
-                payload_len,
-            }) => {
-                if let Some((eidx, edef)) = self.find_enum_by_name(enum_name) {
-                    let discr = edef
-                        .variants
-                        .iter()
-                        .find(|v| v.name == variant)
-                        .map(|v| v.discriminant)
-                        .unwrap_or(0);
-                    let payloads = self
-                        .table
-                        .pod
-                        .expr_list(list_start, payload_len as u16)
-                        .to_vec();
-                    inline_enum_expr = Some((eidx, discr, payloads));
-                }
-            }
-            _ => {}
-        }
-
-        let (tag_reg, payload_base, enum_idx) = if let Some((bslot, eidx)) = agg_enum {
-            let tr = self.alloc_reg();
-            self.insts.push(MirInst::StackLoad {
-                dst: tr,
-                base_slot: bslot,
-                index_reg: 0,
-                has_index: false,
-            });
-            (tr, Some(bslot), Some(eidx))
-        } else if let Some((eidx, discr, payloads)) = inline_enum_expr {
-            if payloads.is_empty() {
+        let (tag_reg, payload_base, enum_idx) = match self
+            .table
+            .pod
+            .expr_node(scrutinee)
+            .map(|(v, _)| v)
+        {
+            Some(ExprView::Var(sym)) if self.agg_vars.contains_key(&sym) => {
+                let (bslot, ty) = self.agg_vars[&sym];
+                let eidx = match ty.classify() {
+                    TypeKind::Enum(i) => Some(i),
+                    _ => None,
+                };
                 let tr = self.alloc_reg();
-                self.insts.push(MirInst::LoadImm {
+                self.insts.push(MirInst::StackLoad {
                     dst: tr,
-                    imm: discr,
-                });
-                (tr, None, Some(eidx))
-            } else {
-                let total_slots = self.table.enums[eidx].total_slots as u8;
-                let bslot = self.alloc_agg(total_slots);
-                let tr = self.alloc_reg();
-                self.insts.push(MirInst::LoadImm {
-                    dst: tr,
-                    imm: discr,
-                });
-                self.insts.push(MirInst::StackStore {
                     base_slot: bslot,
                     index_reg: 0,
                     has_index: false,
-                    src: tr,
                 });
-                for (pi, eid) in payloads.into_iter().enumerate() {
-                    let pr = self.lower_expr(eid);
-                    self.insts.push(MirInst::StackStore {
-                        base_slot: bslot + 1 + (pi as u8),
+                (tr, Some(bslot), eidx)
+            }
+            _ => {
+                if let Some((agg_ty, slots)) = self.infer_expr_agg_info(scrutinee) {
+                    let bslot = self.alloc_agg(slots.max(2));
+                    let _ = self.lower_agg_into_slots(scrutinee, bslot, agg_ty);
+                    let eidx = match agg_ty.classify() {
+                        TypeKind::Enum(i) => Some(i),
+                        _ => None,
+                    };
+                    let tr = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: tr,
+                        base_slot: bslot,
                         index_reg: 0,
                         has_index: false,
-                        src: pr,
                     });
+                    (tr, Some(bslot), eidx)
+                } else {
+                    let tr = self.lower_expr(scrutinee);
+                    (tr, None, None)
                 }
-                (tr, Some(bslot), Some(eidx))
             }
-        } else {
-            let tr = self.lower_expr(scrutinee);
-            (tr, None, None)
         };
 
         let done_lbl = self.alloc_label();
@@ -668,25 +707,31 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn agg_type_slots(&self, ty: TypeId) -> u8 {
+        if ty == TypeId::VEC_I32 {
+            return 4;
+        }
         match ty.classify() {
             TypeKind::Struct(sidx) => self
                 .table
                 .structs
                 .get(sidx)
                 .map(|s| s.total_slots as u8)
-                .unwrap_or(1),
+                .unwrap_or(2),
             TypeKind::Enum(eidx) => self
                 .table
                 .enums
                 .get(eidx)
                 .map(|e| e.total_slots as u8)
-                .unwrap_or(1),
+                .unwrap_or(2),
             TypeKind::ArrayI32(n) => n.max(1) as u8,
-            _ => 1,
+            _ => 2,
         }
     }
 
     fn copy_agg_slots(&mut self, src_base: u8, dst_base: u8, count: u8) -> u8 {
+        if src_base == dst_base {
+            return 0;
+        }
         let mut tmp = 0u8;
         for off in 0..count {
             let r = self.alloc_reg();
@@ -707,24 +752,23 @@ impl<'a> FnLowerer<'a> {
         tmp
     }
 
-    fn lower_struct_into_slots(&mut self, expr_id: ExprId, dest_base: u8, sidx: usize) -> u8 {
+    fn lower_agg_into_slots(&mut self, expr_id: ExprId, dest_base: u8, dest_ty: TypeId) -> u8 {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
         };
         match view {
             ExprView::StructInit {
+                struct_name,
                 list_start,
                 list_len,
-                ..
             } => {
-                let sdef = &self.table.structs[sidx];
+                let sdef_opt = self.find_struct_by_name(struct_name).map(|(_, d)| d);
                 let items = self.table.pod.expr_list(list_start, list_len).to_vec();
                 let mut last_r = 0u8;
                 for (fi, eid) in items.into_iter().enumerate() {
                     let vr = self.lower_expr(eid);
-                    let off = sdef
-                        .fields
-                        .get(fi)
+                    let off = sdef_opt
+                        .and_then(|sdef| sdef.fields.get(fi))
                         .map(|f| f.slot_index as u8)
                         .unwrap_or(fi as u8);
                     self.insts.push(MirInst::StackStore {
@@ -736,6 +780,51 @@ impl<'a> FnLowerer<'a> {
                     last_r = vr;
                 }
                 last_r
+            }
+            ExprView::EnumInit {
+                enum_name,
+                variant,
+                list_start,
+                payload_len,
+            } => {
+                let discr = self.resolve_enum_discriminant(enum_name, variant);
+                let tr = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst: tr,
+                    imm: discr,
+                });
+                self.insts.push(MirInst::StackStore {
+                    base_slot: dest_base,
+                    index_reg: 0,
+                    has_index: false,
+                    src: tr,
+                });
+                let items = self
+                    .table
+                    .pod
+                    .expr_list(list_start, payload_len as u16)
+                    .to_vec();
+                if items.is_empty() {
+                    let zr = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+                    self.insts.push(MirInst::StackStore {
+                        base_slot: dest_base + 1,
+                        index_reg: 0,
+                        has_index: false,
+                        src: zr,
+                    });
+                } else {
+                    for (pi, eid) in items.into_iter().enumerate() {
+                        let pr = self.lower_expr(eid);
+                        self.insts.push(MirInst::StackStore {
+                            base_slot: dest_base + 1 + (pi as u8),
+                            index_reg: 0,
+                            has_index: false,
+                            src: pr,
+                        });
+                    }
+                }
+                tr
             }
             ExprView::Var(sym) => {
                 if let Some(&(src_base, sty)) = self.agg_vars.get(&sym) {
@@ -751,29 +840,37 @@ impl<'a> FnLowerer<'a> {
                 arg_count,
             } => {
                 let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
-                if let Some(f) = self.table.functions.iter().find(|f| f.name == callee) {
-                    if self.inline_ret_stack.len() < 8 {
-                        if f.receiver_struct.is_some() && !exprs.is_empty() {
-                            if let Some((ExprView::Var(bsym), _)) =
-                                self.table.pod.expr_node(exprs[0])
-                            {
-                                if let Some(&(bslot, bty)) = self.agg_vars.get(&bsym) {
-                                    return self.lower_inline_fn_call(
-                                        f,
-                                        Some((bslot, bty)),
-                                        &exprs[1..],
-                                        Some((dest_base, sidx)),
-                                    );
-                                }
-                            }
-                        } else {
-                            return self.lower_inline_fn_call(
-                                f,
-                                None,
-                                &exprs,
-                                Some((dest_base, sidx)),
-                            );
-                        }
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "Vec::new" {
+                    self.insts
+                        .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
+                    return 0;
+                }
+                if cname == "Vec::with_capacity" {
+                    for &arg in &exprs {
+                        let _ = self.lower_expr(arg);
+                    }
+                    self.insts
+                        .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
+                    return 0;
+                }
+                if cname == "Vec::pop" {
+                    let vslot = exprs.first().map(|&e| self.resolve_vec_slot(e)).unwrap_or(0);
+                    self.insts.push(MirInst::VecOp(MirVecOp::PopOption {
+                        base_slot: vslot,
+                        dst_opt_slot: dest_base,
+                    }));
+                    return 0;
+                }
+                if self.inline_ret_stack.len() < 8 {
+                    if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
+                        return self.lower_inline_fn_call(
+                            ctable,
+                            cprefix,
+                            func,
+                            &exprs,
+                            Some((dest_base, dest_ty)),
+                        );
                     }
                 }
                 0
@@ -791,11 +888,11 @@ impl<'a> FnLowerer<'a> {
                     cond_reg: cr,
                     target_label: if has_else { le } else { ld },
                 });
-                let last_r = self.lower_struct_into_slots(then_expr, dest_base, sidx);
+                let last_r = self.lower_agg_into_slots(then_expr, dest_base, dest_ty);
                 if has_else && else_expr != ExprId::NONE {
                     self.insts.push(MirInst::Jump(ld));
                     self.insts.push(MirInst::Label(le));
-                    self.lower_struct_into_slots(else_expr, dest_base, sidx);
+                    self.lower_agg_into_slots(else_expr, dest_base, dest_ty);
                 }
                 self.insts.push(MirInst::Label(ld));
                 last_r
@@ -806,35 +903,96 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_inline_fn_call(
         &mut self,
+        callee_table: &'a AstTable,
+        callee_prefix: Option<&'a str>,
         func: &'a FunctionDef,
-        receiver: Option<(u8, TypeId)>,
-        scalar_args: &[ExprId],
-        dest_struct: Option<(u8, usize)>,
+        call_exprs: &[ExprId],
+        dest_agg: Option<(u8, TypeId)>,
     ) -> u8 {
-        let mut arg_regs = Vec::with_capacity(scalar_args.len());
-        for &eid in scalar_args {
-            arg_regs.push(self.lower_expr(eid));
+        enum BoundParam {
+            Agg(u8, TypeId),
+            Scalar(u8, Option<PtrOrigin>),
         }
 
+        let mut bound_params = Vec::with_capacity(func.params.len());
+        for (i, &(_, pty)) in func.params.iter().enumerate() {
+            let Some(&arg_eid) = call_exprs.get(i) else {
+                let zr = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+                bound_params.push(BoundParam::Scalar(zr, None));
+                continue;
+            };
+            let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
+            match arg_view {
+                Some(ExprView::Borrow { target, .. }) if self.agg_vars.contains_key(&target) => {
+                    let (bslot, _) = self.agg_vars[&target];
+                    bound_params.push(BoundParam::Agg(bslot, pty));
+                    continue;
+                }
+                Some(ExprView::Var(sym)) if self.agg_vars.contains_key(&sym) => {
+                    let (src_slot, src_ty) = self.agg_vars[&sym];
+                    let is_ref_self = i == 0 && func.receiver_struct.is_some();
+                    if is_ref_self {
+                        bound_params.push(BoundParam::Agg(src_slot, pty));
+                    } else {
+                        let slots = self.agg_type_slots(src_ty);
+                        let copy_slot = self.alloc_agg(slots);
+                        self.copy_agg_slots(src_slot, copy_slot, slots);
+                        bound_params.push(BoundParam::Agg(copy_slot, pty));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(( _, slots)) = self.map_callee_agg_type(callee_table, pty) {
+                let copy_slot = self.alloc_agg(slots);
+                let _ = self.lower_agg_into_slots(arg_eid, copy_slot, pty);
+                bound_params.push(BoundParam::Agg(copy_slot, pty));
+                continue;
+            }
+            let ptr_orig = match arg_view {
+                Some(ExprView::Borrow { target, .. }) => self
+                    .ptr_origins
+                    .get(&target)
+                    .copied()
+                    .or_else(|| self.var_regs.get(&target).copied().map(PtrOrigin::VReg)),
+                Some(ExprView::BorrowField { base, field, .. }) => {
+                    self.agg_vars.get(&base).map(|&(bslot, sty)| {
+                        PtrOrigin::AggSlot(bslot + self.resolve_field_slot(sty, field))
+                    })
+                }
+                _ => None,
+            };
+            let areg = self.lower_expr(arg_eid);
+            bound_params.push(BoundParam::Scalar(areg, ptr_orig));
+        }
+
+        let old_table = std::mem::replace(&mut self.table, callee_table);
+        let old_prefix = std::mem::replace(&mut self.module_prefix, callee_prefix);
+        let old_aliases = std::mem::replace(
+            &mut self.import_aliases,
+            build_import_aliases(callee_table),
+        );
         let saved_vars = std::mem::take(&mut self.var_regs);
         let saved_aggs = std::mem::take(&mut self.agg_vars);
         let saved_ptrs = std::mem::take(&mut self.ptr_origins);
         let saved_loops = std::mem::take(&mut self.loop_stack);
 
-        let param_offset = if let Some((bslot, bty)) = receiver {
-            if let Some(&(self_sym, _)) = func.params.first() {
-                self.agg_vars.insert(self_sym, (bslot, bty));
-            }
-            1usize
-        } else {
-            0usize
-        };
-
-        for (i, &areg) in arg_regs.iter().enumerate() {
-            if let Some(&(psym, _)) = func.params.get(param_offset + i) {
-                let pr = self.alloc_reg();
-                self.insts.push(MirInst::MoveReg { dst: pr, src: areg });
-                self.var_regs.insert(psym, pr);
+        for (i, &(psym, _)) in func.params.iter().enumerate() {
+            if let Some(bp) = bound_params.get(i) {
+                match *bp {
+                    BoundParam::Agg(bslot, bty) => {
+                        self.agg_vars.insert(psym, (bslot, bty));
+                    }
+                    BoundParam::Scalar(areg, orig) => {
+                        let pr = self.alloc_reg();
+                        self.insts.push(MirInst::MoveReg { dst: pr, src: areg });
+                        self.var_regs.insert(psym, pr);
+                        if let Some(po) = orig {
+                            self.ptr_origins.insert(psym, po);
+                        }
+                    }
+                }
             }
         }
 
@@ -847,11 +1005,11 @@ impl<'a> FnLowerer<'a> {
         self.inline_ret_stack.push(InlineRetTarget {
             ret_reg,
             exit_label,
-            dest_struct,
+            dest_agg,
         });
 
         let tail_r = self.lower_stmts(func.stmt_start as usize, func.stmt_len as usize);
-        if dest_struct.is_none()
+        if dest_agg.is_none()
             && func.return_ty != TypeId::UNIT
             && !matches!(self.insts.last(), Some(MirInst::Jump(lbl)) if *lbl == exit_label)
         {
@@ -864,12 +1022,189 @@ impl<'a> FnLowerer<'a> {
         self.inline_ret_stack.pop();
         self.insts.push(MirInst::Label(exit_label));
 
+        self.table = old_table;
+        self.module_prefix = old_prefix;
+        self.import_aliases = old_aliases;
         self.var_regs = saved_vars;
         self.agg_vars = saved_aggs;
         self.ptr_origins = saved_ptrs;
         self.loop_stack = saved_loops;
 
         ret_reg
+    }
+
+    fn lower_try_expr(&mut self, inner: ExprId) -> u8 {
+        let slot = match self.table.pod.expr_node(inner).map(|(v, _)| v) {
+            Some(ExprView::Var(sym)) if self.agg_vars.contains_key(&sym) => self.agg_vars[&sym].0,
+            _ => {
+                let s = self.alloc_agg(2);
+                let _ = self.lower_agg_into_slots(inner, s, TypeId::I32);
+                s
+            }
+        };
+
+        let tag_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: tag_r,
+            base_slot: slot,
+            index_reg: 0,
+            has_index: false,
+        });
+        let err_lbl = self.alloc_label();
+        let ok_lbl = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: tag_r,
+            target_label: err_lbl,
+        });
+
+        let ok_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: ok_r,
+            base_slot: slot + 1,
+            index_reg: 0,
+            has_index: false,
+        });
+        self.insts.push(MirInst::Jump(ok_lbl));
+
+        self.insts.push(MirInst::Label(err_lbl));
+        if let Some(&inline_target) = self.inline_ret_stack.last() {
+            if let Some((dest_base, _)) = inline_target.dest_agg {
+                self.copy_agg_slots(slot, dest_base, 2);
+            } else {
+                self.insts.push(MirInst::LoadImm {
+                    dst: inline_target.ret_reg,
+                    imm: 0,
+                });
+            }
+            self.insts.push(MirInst::Jump(inline_target.exit_label));
+        } else if self.is_main_fn {
+            let err_v = self.alloc_reg();
+            self.insts.push(MirInst::StackLoad {
+                dst: err_v,
+                base_slot: slot + 1,
+                index_reg: 0,
+                has_index: false,
+            });
+            let z = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
+            let is_z = self.alloc_reg();
+            self.insts.push(MirInst::BinOp {
+                op: BinaryOp::Eq,
+                dst: is_z,
+                lhs: err_v,
+                rhs: z,
+            });
+            let exit_r = self.alloc_reg();
+            self.insts.push(MirInst::BinOp {
+                op: BinaryOp::BitOr,
+                dst: exit_r,
+                lhs: err_v,
+                rhs: is_z,
+            });
+            self.insts.push(MirInst::Ret { src: exit_r });
+        } else {
+            self.insts.push(MirInst::Ret { src: tag_r });
+        }
+
+        self.insts.push(MirInst::Label(ok_lbl));
+        ok_r
+    }
+
+    fn lower_subslice_expr(&mut self, base: ExprId, start: ExprId, end: ExprId) -> u8 {
+        let br = self.lower_expr(base);
+        let sr = self.lower_expr(start);
+        let er = self.lower_expr(end);
+
+        let c16 = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: c16, imm: 16 });
+        let mask = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm {
+            dst: mask,
+            imm: 0xFFFF,
+        });
+        let zero = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zero, imm: 0 });
+
+        let shr_off = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Shr,
+            dst: shr_off,
+            lhs: br,
+            rhs: c16,
+        });
+        let old_off = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitAnd,
+            dst: old_off,
+            lhs: shr_off,
+            rhs: mask,
+        });
+        let sum_off = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Add,
+            dst: sum_off,
+            lhs: old_off,
+            rhs: sr,
+        });
+        let clamp_off = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitAnd,
+            dst: clamp_off,
+            lhs: sum_off,
+            rhs: mask,
+        });
+        let hi_off = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Shl,
+            dst: hi_off,
+            lhs: clamp_off,
+            rhs: c16,
+        });
+
+        let raw_len = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Sub,
+            dst: raw_len,
+            lhs: er,
+            rhs: sr,
+        });
+        let is_pos = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Gt,
+            dst: is_pos,
+            lhs: raw_len,
+            rhs: zero,
+        });
+        let pos_mask = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Sub,
+            dst: pos_mask,
+            lhs: zero,
+            rhs: is_pos,
+        });
+        let pos_len = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitAnd,
+            dst: pos_len,
+            lhs: raw_len,
+            rhs: pos_mask,
+        });
+        let lo_len = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitAnd,
+            dst: lo_len,
+            lhs: pos_len,
+            rhs: mask,
+        });
+
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitOr,
+            dst: dst,
+            lhs: hi_off,
+            rhs: lo_len,
+        });
+        dst
     }
 
     fn lower_stmts(&mut self, start: usize, len: usize) -> u8 {
@@ -889,46 +1224,6 @@ impl<'a> FnLowerer<'a> {
                         .map(|(v, _)| v)
                         .unwrap_or(ExprView::Tombstone);
                     match init_view {
-                        ExprView::StructInit {
-                            struct_name,
-                            list_start,
-                            list_len,
-                        } => {
-                            if let Some((sidx, sdef)) = self.find_struct_by_name(struct_name) {
-                                let base = self.alloc_agg(sdef.total_slots as u8);
-                                self.agg_vars
-                                    .insert(name, (base, TypeId::struct_type(sidx as u32)));
-                                let items = self.table.pod.expr_list(list_start, list_len).to_vec();
-                                for (fi, eid) in items.into_iter().enumerate() {
-                                    let vr = self.lower_expr(eid);
-                                    let off = sdef
-                                        .fields
-                                        .get(fi)
-                                        .map(|f| f.slot_index as u8)
-                                        .unwrap_or(fi as u8);
-                                    self.insts.push(MirInst::StackStore {
-                                        base_slot: base + off,
-                                        index_reg: 0,
-                                        has_index: false,
-                                        src: vr,
-                                    });
-                                }
-                            }
-                        }
-                        ExprView::EnumInit {
-                            enum_name,
-                            variant,
-                            list_start,
-                            payload_len,
-                        } => {
-                            last = self.lower_enum_let(
-                                name,
-                                enum_name,
-                                variant,
-                                list_start,
-                                payload_len,
-                            );
-                        }
                         ExprView::ArrayLit {
                             list_start,
                             list_len,
@@ -953,10 +1248,14 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                         ExprView::Borrow { target, .. } => {
-                            let tr = self.var_regs.get(&target).copied().unwrap_or(0);
-                            self.ptr_origins.insert(name, PtrOrigin::VReg(tr));
-                            self.var_regs.insert(name, tr);
-                            last = tr;
+                            if let Some(&(bslot, bty)) = self.agg_vars.get(&target) {
+                                self.agg_vars.insert(name, (bslot, bty));
+                            } else {
+                                let tr = self.var_regs.get(&target).copied().unwrap_or(0);
+                                self.ptr_origins.insert(name, PtrOrigin::VReg(tr));
+                                self.var_regs.insert(name, tr);
+                                last = tr;
+                            }
                         }
                         ExprView::BorrowField { base, field, .. } => {
                             if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
@@ -965,102 +1264,35 @@ impl<'a> FnLowerer<'a> {
                                     .insert(name, PtrOrigin::AggSlot(bslot + fslot));
                             }
                         }
-                        ExprView::Var(src_sym) if self.agg_vars.contains_key(&src_sym) => {
-                            if let Some(&(src_base, sty)) = self.agg_vars.get(&src_sym) {
-                                let slots = self.agg_type_slots(sty);
-                                let dst_base = self.alloc_agg(slots);
-                                last = self.copy_agg_slots(src_base, dst_base, slots);
-                                self.agg_vars.insert(name, (dst_base, sty));
-                            }
-                        }
-                        ExprView::Call { callee, .. } => {
-                            if let Some(f) = self.table.functions.iter().find(|f| f.name == callee)
-                            {
-                                if let TypeKind::Struct(sidx) = f.return_ty.classify() {
-                                    let slots = self
-                                        .table
-                                        .structs
-                                        .get(sidx)
-                                        .map(|s| s.total_slots as u8)
-                                        .unwrap_or(1);
-                                    let base = self.alloc_agg(slots);
-                                    self.agg_vars
-                                        .insert(name, (base, TypeId::struct_type(sidx as u32)));
-                                    last = self.lower_struct_into_slots(init, base, sidx);
-                                    continue;
-                                }
-                            }
-                            let ir = self.lower_expr(init);
-                            let vr = self.get_or_alloc_var(name);
-                            if vr != ir {
-                                self.insts.push(MirInst::MoveReg { dst: vr, src: ir });
-                            }
-                            last = vr;
-                        }
                         _ => {
-                            let ir = self.lower_expr(init);
-                            let vr = self.get_or_alloc_var(name);
-                            if vr != ir {
-                                self.insts.push(MirInst::MoveReg { dst: vr, src: ir });
+                            let explicit_vec = if ty == TypeId::VEC_I32 {
+                                Some((TypeId::VEC_I32, 4u8))
+                            } else {
+                                None
+                            };
+                            if let Some((agg_ty, slots)) =
+                                explicit_vec.or_else(|| self.infer_expr_agg_info(init))
+                            {
+                                let base = self.alloc_agg(slots);
+                                self.agg_vars.insert(name, (base, agg_ty));
+                                self.var_regs.remove(&name);
+                                last = self.lower_agg_into_slots(init, base, agg_ty);
+                            } else {
+                                self.agg_vars.remove(&name);
+                                let ir = self.lower_expr(init);
+                                let vr = self.get_or_alloc_var(name);
+                                if vr != ir {
+                                    self.insts.push(MirInst::MoveReg { dst: vr, src: ir });
+                                }
+                                last = vr;
                             }
-                            last = vr;
                         }
                     }
                 }
                 StmtView::Assign { target, value } => {
                     if let Some(&(bslot, sty)) = self.agg_vars.get(&target) {
-                        if let TypeKind::Struct(sidx) = sty.classify() {
-                            last = self.lower_struct_into_slots(value, bslot, sidx);
-                            continue;
-                        }
-                    }
-                    if let Some((
-                        ExprView::EnumInit {
-                            enum_name,
-                            variant,
-                            list_start,
-                            payload_len,
-                        },
-                        _,
-                    )) = self.table.pod.expr_node(value)
-                    {
-                        if let Some(&(bslot, _)) = self.agg_vars.get(&target) {
-                            if let Some((_, edef)) = self.find_enum_by_name(enum_name) {
-                                let discr = edef
-                                    .variants
-                                    .iter()
-                                    .find(|v| v.name == variant)
-                                    .map(|v| v.discriminant)
-                                    .unwrap_or(0);
-                                let tr = self.alloc_reg();
-                                self.insts.push(MirInst::LoadImm {
-                                    dst: tr,
-                                    imm: discr,
-                                });
-                                self.insts.push(MirInst::StackStore {
-                                    base_slot: bslot,
-                                    index_reg: 0,
-                                    has_index: false,
-                                    src: tr,
-                                });
-                                let items = self
-                                    .table
-                                    .pod
-                                    .expr_list(list_start, payload_len as u16)
-                                    .to_vec();
-                                for (pi, eid) in items.into_iter().enumerate() {
-                                    let pr = self.lower_expr(eid);
-                                    self.insts.push(MirInst::StackStore {
-                                        base_slot: bslot + 1 + (pi as u8),
-                                        index_reg: 0,
-                                        has_index: false,
-                                        src: pr,
-                                    });
-                                }
-                                last = tr;
-                                continue;
-                            }
-                        }
+                        last = self.lower_agg_into_slots(value, bslot, sty);
+                        continue;
                     }
                     let vr = self.lower_expr(value);
                     let dr = self.get_or_alloc_var(target);
@@ -1085,13 +1317,21 @@ impl<'a> FnLowerer<'a> {
                 StmtView::IndexAssign { base, index, value } => {
                     let ir = self.lower_expr(index);
                     let vr = self.lower_expr(value);
-                    if let Some(&(bslot, _)) = self.agg_vars.get(&base) {
-                        self.insts.push(MirInst::StackStore {
-                            base_slot: bslot,
-                            index_reg: ir,
-                            has_index: true,
-                            src: vr,
-                        });
+                    if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
+                        if sty == TypeId::VEC_I32 {
+                            self.insts.push(MirInst::VecOp(MirVecOp::Set {
+                                base_slot: bslot,
+                                index_reg: ir,
+                                val_reg: vr,
+                            }));
+                        } else {
+                            self.insts.push(MirInst::StackStore {
+                                base_slot: bslot,
+                                index_reg: ir,
+                                has_index: true,
+                                src: vr,
+                            });
+                        }
                     }
                     last = vr;
                 }
@@ -1198,8 +1438,8 @@ impl<'a> FnLowerer<'a> {
                 }
                 StmtView::Return(e) => {
                     if let Some(&inline_target) = self.inline_ret_stack.last() {
-                        if let Some((dest_base, sidx)) = inline_target.dest_struct {
-                            last = self.lower_struct_into_slots(e, dest_base, sidx);
+                        if let Some((dest_base, dest_ty)) = inline_target.dest_agg {
+                            last = self.lower_agg_into_slots(e, dest_base, dest_ty);
                         } else {
                             let r = self.lower_expr(e);
                             self.insts.push(MirInst::MoveReg {
@@ -1209,6 +1449,50 @@ impl<'a> FnLowerer<'a> {
                             last = inline_target.ret_reg;
                         }
                         self.insts.push(MirInst::Jump(inline_target.exit_label));
+                    } else if self.is_main_fn && self.infer_expr_agg_info(e).is_some() {
+                        let tmp = self.alloc_agg(2);
+                        let _ = self.lower_agg_into_slots(e, tmp, TypeId::I32);
+                        let tag_r = self.alloc_reg();
+                        self.insts.push(MirInst::StackLoad {
+                            dst: tag_r,
+                            base_slot: tmp,
+                            index_reg: 0,
+                            has_index: false,
+                        });
+                        let err_l = self.alloc_label();
+                        self.insts.push(MirInst::JumpIfZero {
+                            cond_reg: tag_r,
+                            target_label: err_l,
+                        });
+                        let z = self.alloc_reg();
+                        self.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
+                        self.insts.push(MirInst::Ret { src: z });
+                        self.insts.push(MirInst::Label(err_l));
+                        let err_v = self.alloc_reg();
+                        self.insts.push(MirInst::StackLoad {
+                            dst: err_v,
+                            base_slot: tmp + 1,
+                            index_reg: 0,
+                            has_index: false,
+                        });
+                        let z2 = self.alloc_reg();
+                        self.insts.push(MirInst::LoadImm { dst: z2, imm: 0 });
+                        let is_z = self.alloc_reg();
+                        self.insts.push(MirInst::BinOp {
+                            op: BinaryOp::Eq,
+                            dst: is_z,
+                            lhs: err_v,
+                            rhs: z2,
+                        });
+                        let exit_r = self.alloc_reg();
+                        self.insts.push(MirInst::BinOp {
+                            op: BinaryOp::BitOr,
+                            dst: exit_r,
+                            lhs: err_v,
+                            rhs: is_z,
+                        });
+                        self.insts.push(MirInst::Ret { src: exit_r });
+                        last = exit_r;
                     } else {
                         let r = self.lower_expr(e);
                         self.insts.push(MirInst::Ret { src: r });
@@ -1267,14 +1551,12 @@ impl<'a> FnLowerer<'a> {
                 });
                 d
             }
+            ExprView::SubSlice { base, start, end } => self.lower_subslice_expr(base, start, end),
+            ExprView::Try(inner) => self.lower_try_expr(inner),
             ExprView::EnumInit {
                 enum_name, variant, ..
             } => {
-                let discr = self
-                    .find_enum_by_name(enum_name)
-                    .and_then(|(_, edef)| edef.variants.iter().find(|v| v.name == variant))
-                    .map(|v| v.discriminant)
-                    .unwrap_or(0);
+                let discr = self.resolve_enum_discriminant(enum_name, variant);
                 let d = self.alloc_reg();
                 self.insts.push(MirInst::LoadImm {
                     dst: d,
@@ -1342,14 +1624,26 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::ArrayIndex { base, index } => {
                 let ir = self.lower_expr(index);
-                let bslot = self.agg_vars.get(&base).map(|&(s, _)| s).unwrap_or(0);
+                let (bslot, is_vec) = self
+                    .agg_vars
+                    .get(&base)
+                    .map(|&(s, ty)| (s, ty == TypeId::VEC_I32))
+                    .unwrap_or((0, false));
                 let d = self.alloc_reg();
-                self.insts.push(MirInst::StackLoad {
-                    dst: d,
-                    base_slot: bslot,
-                    index_reg: ir,
-                    has_index: true,
-                });
+                if is_vec {
+                    self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                        dst: d,
+                        base_slot: bslot,
+                        index_reg: ir,
+                    }));
+                } else {
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot,
+                        index_reg: ir,
+                        has_index: true,
+                    });
+                }
                 d
             }
             ExprView::Binary { op, lhs, rhs } => {
@@ -1371,28 +1665,67 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
                 let callee_name = self.table.symbols.resolve(callee);
+                if callee_name == "__elem_borrow" && exprs.len() >= 2 {
+                    return self.lower_expr(exprs[1]);
+                }
+                if callee_name == "Vec::push" && exprs.len() >= 2 {
+                    let bslot = self.resolve_vec_slot(exprs[0]);
+                    let vr = self.lower_expr(exprs[1]);
+                    self.insts.push(MirInst::VecOp(MirVecOp::Push {
+                        base_slot: bslot,
+                        val_reg: vr,
+                    }));
+                    return 0;
+                }
+                if callee_name == "Vec::len" && !exprs.is_empty() {
+                    let bslot = self.resolve_vec_slot(exprs[0]);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot + 2,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    return d;
+                }
+                if callee_name == "Vec::clear" && !exprs.is_empty() {
+                    let bslot = self.resolve_vec_slot(exprs[0]);
+                    let z = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
+                    self.insts.push(MirInst::StackStore {
+                        base_slot: bslot + 2,
+                        index_reg: 0,
+                        has_index: false,
+                        src: z,
+                    });
+                    return z;
+                }
+                if callee_name == "Vec::pop" && !exprs.is_empty() {
+                    let bslot = self.resolve_vec_slot(exprs[0]);
+                    let tmp = self.alloc_agg(2);
+                    self.insts.push(MirInst::VecOp(MirVecOp::PopOption {
+                        base_slot: bslot,
+                        dst_opt_slot: tmp,
+                    }));
+                    return 0;
+                }
                 if let Some(sys_dst) = self.try_lower_sys_intrinsic(callee_name, &exprs) {
                     return sys_dst;
                 }
-                if let Some(f) = self.table.functions.iter().find(|f| f.name == callee) {
-                    let takes_first_agg = f.receiver_struct.is_some()
-                        || f.params
-                            .first()
-                            .map(|&(_, pty)| {
-                                matches!(pty.classify(), TypeKind::Struct(_) | TypeKind::Enum(_))
+                if self.inline_ret_stack.len() < 8 {
+                    if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
+                        let needs_agg_inline = f.receiver_struct.is_some()
+                            || f.params.iter().any(|&(_, pty)| {
+                                pty == TypeId::VEC_I32
+                                    || pty == TypeId::MUT_REF_I32
+                                    || matches!(
+                                        pty.classify(),
+                                        TypeKind::Struct(_) | TypeKind::Enum(_)
+                                    )
                             })
-                            .unwrap_or(false);
-                    if takes_first_agg && !exprs.is_empty() && self.inline_ret_stack.len() < 8 {
-                        if let Some((ExprView::Var(bsym), _)) = self.table.pod.expr_node(exprs[0])
-                        {
-                            if let Some(&(bslot, bty)) = self.agg_vars.get(&bsym) {
-                                return self.lower_inline_fn_call(
-                                    f,
-                                    Some((bslot, bty)),
-                                    &exprs[1..],
-                                    None,
-                                );
-                            }
+                            || call_exprs_pass_agg(self.table, &self.agg_vars, &exprs);
+                        if needs_agg_inline {
+                            return self.lower_inline_fn_call(ctable, cprefix, f, &exprs, None);
                         }
                     }
                 }
@@ -1465,7 +1798,7 @@ impl MirLowerer {
             if raw_name == "main" {
                 entry_index = idx;
             }
-            let mf = FnLowerer::compile(table, module_prefix, func, TypeId::I32, opt);
+            let mf = FnLowerer::compile(table, &[], module_prefix, func, TypeId::I32, opt);
             sym_to_fn.insert(func.name, idx);
             name_to_fn.insert(mf.symbol_name.clone(), idx);
             functions.push(mf);
@@ -1507,7 +1840,7 @@ impl MirLowerer {
                 if is_entry && raw_name == "main" {
                     entry_index = idx;
                 }
-                let mf = FnLowerer::compile(table, prefix, func, TypeId::I32, opt);
+                let mf = FnLowerer::compile(table, modules, prefix, func, TypeId::I32, opt);
                 if is_entry {
                     sym_to_fn.insert(func.name, idx);
                 }
@@ -1534,6 +1867,6 @@ impl MirLowerer {
         concrete_ty: TypeId,
         opt: OptLevel,
     ) -> MirFunction {
-        FnLowerer::compile(table, None, func, concrete_ty, opt)
+        FnLowerer::compile(table, &[], None, func, concrete_ty, opt)
     }
 }

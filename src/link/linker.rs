@@ -117,6 +117,7 @@ impl StaticLinker {
             fs_size_fn: 0,
             fs_read_byte_fn: 0,
             os_alloc_page_fn: 0,
+            vec_grow_fn: 0,
         };
         Self::link_host_jit(mir_mod, opt, callbacks)
     }
@@ -358,6 +359,15 @@ impl StaticLinker {
                             rt.os_alloc_page()?,
                         )?;
                     }
+
+                    RelocTarget::RuntimeVecGrow => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.vec_grow()?,
+                        )?;
+                    }
                 }
             }
         }
@@ -381,6 +391,7 @@ impl StaticLinker {
         let mut fs_size = false;
         let mut fs_read_byte = false;
         let mut os_alloc_page = false;
+        let mut vec_grow = false;
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() {
@@ -395,6 +406,7 @@ impl StaticLinker {
                     RelocTarget::RuntimeFsSize { .. } => fs_size = true,
                     RelocTarget::RuntimeFsReadByte { .. } => fs_read_byte = true,
                     RelocTarget::RuntimeOsAllocPage => os_alloc_page = true,
+                    RelocTarget::RuntimeVecGrow => vec_grow = true,
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::ImageBaseAddr => {}
@@ -402,7 +414,14 @@ impl StaticLinker {
             }
         }
 
-        RuntimeNeeds::new(console_io, fs_write, fs_size, fs_read_byte, os_alloc_page)
+        RuntimeNeeds::new(
+            console_io,
+            fs_write,
+            fs_size,
+            fs_read_byte,
+            os_alloc_page,
+            vec_grow,
+        )
     }
 
     fn append_string_pool(

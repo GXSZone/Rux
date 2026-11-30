@@ -6,7 +6,7 @@
 use crate::core::{AbiKind, BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
-use crate::mir::{MirFunction, MirInst, SysIntrinsic};
+use crate::mir::{MirFunction, MirInst, MirVecOp, SysIntrinsic};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +126,20 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u8), mut on_def: impl
             }
             on_def(dst);
         }
+        MirInst::VecOp(vop) => match vop {
+            MirVecOp::Init { .. } | MirVecOp::PopOption { .. } => {}
+            MirVecOp::Push { val_reg, .. } => on_read(val_reg),
+            MirVecOp::Get { dst, index_reg, .. } => {
+                on_read(index_reg);
+                on_def(dst);
+            }
+            MirVecOp::Set {
+                index_reg, val_reg, ..
+            } => {
+                on_read(index_reg);
+                on_read(val_reg);
+            }
+        },
         MirInst::PrintInt { src, .. } | MirInst::Ret { src } => on_read(src),
         MirInst::JumpIfZero { cond_reg, .. } => on_read(cond_reg),
         MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
@@ -139,6 +153,7 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
             inst,
             MirInst::Call { .. }
                 | MirInst::SysCall { .. }
+                | MirInst::VecOp(MirVecOp::Push { .. })
                 | MirInst::PrintInt { .. }
                 | MirInst::PrintStr { .. }
         )
@@ -434,6 +449,16 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
             MirInst::StackLoad { base_slot, .. } | MirInst::StackStore { base_slot, .. } => {
                 Some(base_slot as usize + 1)
             }
+            MirInst::VecOp(MirVecOp::PopOption {
+                base_slot,
+                dst_opt_slot,
+            }) => Some((base_slot as usize + 4).max(dst_opt_slot as usize + 2)),
+            MirInst::VecOp(
+                MirVecOp::Init { base_slot }
+                | MirVecOp::Push { base_slot, .. }
+                | MirVecOp::Get { base_slot, .. }
+                | MirVecOp::Set { base_slot, .. },
+            ) => Some(base_slot as usize + 4),
             _ => None,
         })
         .max()
@@ -840,6 +865,119 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                 }
                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
             }
+
+            MirInst::VecOp(vop) => match vop {
+                MirVecOp::Init { base_slot } => {
+                    let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
+                    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                    code.extend_from_slice(&[0x48, 0x89, 0x85]); // mov [rbp + disp], rax
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x48, 0x89, 0x85]); // mov [rbp + disp + 8], rax
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                }
+                MirVecOp::Get {
+                    dst,
+                    base_slot,
+                    index_reg,
+                } => {
+                    let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
+                    load_vreg(&mut code, &plan, pool, cs_bytes, ECX, index_reg);
+                    code.extend_from_slice(&[0x8B, 0x95]); // mov edx, [rbp + disp + 8] (len)
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                    code.extend_from_slice(&[0x39, 0xD1]); // cmp ecx, edx
+                    code.extend_from_slice(&[0x73, 0x0A]); // jae .oob (+10)
+                    code.extend_from_slice(&[0x48, 0x8B, 0x95]); // mov rdx, [rbp + disp] (ptr)
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x8B, 0x04, 0x8A]); // mov eax, [rdx + rcx*4]
+                    store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                }
+                MirVecOp::Set {
+                    base_slot,
+                    index_reg,
+                    val_reg,
+                } => {
+                    let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
+                    load_vreg(&mut code, &plan, pool, cs_bytes, ECX, index_reg);
+                    load_vreg(&mut code, &plan, pool, cs_bytes, EAX, val_reg);
+                    code.extend_from_slice(&[0x8B, 0x95]); // mov edx, [rbp + disp + 8] (len)
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x39, 0xD1]); // cmp ecx, edx
+                    code.extend_from_slice(&[0x73, 0x0A]); // jae .oob (+10)
+                    code.extend_from_slice(&[0x48, 0x8B, 0x95]); // mov rdx, [rbp + disp] (ptr)
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x89, 0x04, 0x8A]); // mov [rdx + rcx*4], eax
+                }
+                MirVecOp::PopOption {
+                    base_slot,
+                    dst_opt_slot,
+                } => {
+                    let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
+                    let opt_disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, dst_opt_slot);
+                    code.extend_from_slice(&[0x8B, 0x8D]); // mov ecx, [rbp + disp + 8] (len)
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x85, 0xC9]); // test ecx, ecx
+                    code.push(0x75); // jnz .non_empty
+                    let jnz_rel = code.len();
+                    code.push(0);
+
+                    // Empty branch: `[opt+0, opt+1] = [0, 0]`
+                    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                    code.extend_from_slice(&[0x48, 0x89, 0x85]); // mov [rbp + opt_disp], rax
+                    code.extend_from_slice(&opt_disp.to_le_bytes());
+                    code.push(0xEB); // jmp .done
+                    let jmp_done_rel = code.len();
+                    code.push(0);
+
+                    code[jnz_rel] = (code.len() - (jnz_rel + 1)) as u8;
+                    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+                    code.extend_from_slice(&[0x89, 0x8D]); // mov [rbp + disp + 8], ecx
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x48, 0x8B, 0x95]); // mov rdx, [rbp + disp]
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x8B, 0x04, 0x8A]); // mov eax, [rdx + rcx*4]
+                    code.extend_from_slice(&[0xC7, 0x85]); // mov dword ptr [rbp + opt_disp], 1
+                    code.extend_from_slice(&opt_disp.to_le_bytes());
+                    code.extend_from_slice(&1i32.to_le_bytes());
+                    code.extend_from_slice(&[0x89, 0x85]); // mov [rbp + opt_disp + 4], eax
+                    code.extend_from_slice(&(opt_disp + 4).to_le_bytes());
+                    code[jmp_done_rel] = (code.len() - (jmp_done_rel + 1)) as u8;
+                }
+                MirVecOp::Push { base_slot, val_reg } => {
+                    let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
+                    code.extend_from_slice(&[0x8B, 0x8D]); // mov ecx, [rbp + disp + 8] (len)
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x3B, 0x8D]); // cmp ecx, [rbp + disp + 12] (cap)
+                    code.extend_from_slice(&(disp + 12).to_le_bytes());
+                    code.push(0x72); // jb .has_cap
+                    let jb_rel = code.len();
+                    code.push(0);
+
+                    match abi {
+                        AbiKind::Win64 => code.extend_from_slice(&[0x48, 0x8D, 0x8D]), // lea rcx, [rbp + disp]
+                        _ => code.extend_from_slice(&[0x48, 0x8D, 0xBD]),              // lea rdi, [rbp + disp]
+                    }
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    let call_offset = emit_call_rel32(&mut code);
+                    relocs.push(CodeReloc {
+                        call_offset,
+                        target: RelocTarget::RuntimeVecGrow,
+                        addr_load_offset: None,
+                        aux_addr_load_offset: None,
+                    });
+
+                    code[jb_rel] = (code.len() - (jb_rel + 1)) as u8;
+                    load_vreg(&mut code, &plan, pool, cs_bytes, EAX, val_reg);
+                    code.extend_from_slice(&[0x8B, 0x8D]); // mov ecx, [rbp + disp + 8] (len)
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                    code.extend_from_slice(&[0x48, 0x8B, 0x95]); // mov rdx, [rbp + disp] (ptr)
+                    code.extend_from_slice(&disp.to_le_bytes());
+                    code.extend_from_slice(&[0x89, 0x04, 0x8A]); // mov [rdx + rcx*4], eax
+                    code.extend_from_slice(&[0xFF, 0xC1]); // inc ecx
+                    code.extend_from_slice(&[0x89, 0x8D]); // mov [rbp + disp + 8], ecx
+                    code.extend_from_slice(&(disp + 8).to_le_bytes());
+                }
+            },
 
             MirInst::PrintInt { src, newline } => {
                 load_vreg(&mut code, &plan, pool, cs_bytes, param_regs[0], src);

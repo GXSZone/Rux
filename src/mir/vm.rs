@@ -4,7 +4,7 @@
 //! arithmetic, packed 32-bit byte slices, and zero-libc OS intrinsics.
 
 use crate::core::BinaryOp;
-use crate::mir::{MirFunction, MirInst, MirModule, SysIntrinsic};
+use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic};
 use std::collections::HashMap;
 use std::fs;
 
@@ -37,12 +37,14 @@ impl MirVm {
         }
 
         let mut stdout = String::new();
+        let mut heap_vecs: Vec<Vec<i32>> = Vec::new();
         let ret = Self::eval_fn(
             module,
             module.entry_index,
             args,
             &rodata,
             &fn_slice_handles,
+            &mut heap_vecs,
             &mut stdout,
             0,
         );
@@ -152,6 +154,7 @@ impl MirVm {
         args: &[i32],
         rodata: &[u8],
         fn_slice_handles: &[Vec<i32>],
+        heap_vecs: &mut Vec<Vec<i32>>,
         stdout: &mut String,
         depth: usize,
     ) -> i32 {
@@ -251,6 +254,7 @@ impl MirVm {
                             &sub[..cnt],
                             rodata,
                             fn_slice_handles,
+                            heap_vecs,
                             stdout,
                             depth + 1,
                         );
@@ -261,6 +265,105 @@ impl MirVm {
                 MirInst::SysCall { dst, op } => {
                     regs[dst as usize] = Self::eval_sys_intrinsic(mf, op, &regs);
                 }
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Init { base_slot } => {
+                        let b = (base_slot as usize).min(508);
+                        stack[b] = 0;
+                        stack[b + 1] = 0;
+                        stack[b + 2] = 0;
+                        stack[b + 3] = 0;
+                    }
+                    MirVecOp::Push { base_slot, val_reg } => {
+                        let b = (base_slot as usize).min(508);
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let mut vid = stack[b];
+                        if vid <= 0 {
+                            heap_vecs.push(Vec::with_capacity(1024));
+                            vid = heap_vecs.len() as i32;
+                            stack[b] = vid;
+                            stack[b + 3] = 1024;
+                        }
+                        if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                            if hv.len() > cur_len {
+                                hv.truncate(cur_len);
+                            } else {
+                                while hv.len() < cur_len {
+                                    hv.push(0);
+                                }
+                            }
+                            hv.push(regs[val_reg as usize]);
+                            let new_len = hv.len() as i32;
+                            stack[b + 2] = new_len;
+                            if new_len > stack[b + 3] {
+                                stack[b + 3] = (stack[b + 3].max(512)).saturating_mul(2);
+                            }
+                        }
+                    }
+                    MirVecOp::PopOption {
+                        base_slot,
+                        dst_opt_slot,
+                    } => {
+                        let b = (base_slot as usize).min(508);
+                        let opt = (dst_opt_slot as usize).min(510);
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let vid = stack[b];
+                        if cur_len == 0 || vid <= 0 {
+                            stack[opt] = 0;
+                            stack[opt + 1] = 0;
+                        } else {
+                            let new_len = cur_len - 1;
+                            stack[b + 2] = new_len as i32;
+                            let val = heap_vecs
+                                .get_mut((vid - 1) as usize)
+                                .map(|hv| {
+                                    let v = hv.get(new_len).copied().unwrap_or(0);
+                                    if hv.len() > new_len {
+                                        hv.truncate(new_len);
+                                    }
+                                    v
+                                })
+                                .unwrap_or(0);
+                            stack[opt] = 1;
+                            stack[opt + 1] = val;
+                        }
+                    }
+                    MirVecOp::Get {
+                        dst,
+                        base_slot,
+                        index_reg,
+                    } => {
+                        let b = (base_slot as usize).min(508);
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let idx = regs[index_reg as usize];
+                        let vid = stack[b];
+                        if idx < 0 || (idx as usize) >= cur_len || vid <= 0 {
+                            regs[dst as usize] = 0;
+                        } else {
+                            regs[dst as usize] = heap_vecs
+                                .get((vid - 1) as usize)
+                                .and_then(|hv| hv.get(idx as usize))
+                                .copied()
+                                .unwrap_or(0);
+                        }
+                    }
+                    MirVecOp::Set {
+                        base_slot,
+                        index_reg,
+                        val_reg,
+                    } => {
+                        let b = (base_slot as usize).min(508);
+                        let cur_len = stack[b + 2].max(0) as usize;
+                        let idx = regs[index_reg as usize];
+                        let vid = stack[b];
+                        if idx >= 0 && (idx as usize) < cur_len && vid > 0 {
+                            if let Some(hv) = heap_vecs.get_mut((vid - 1) as usize) {
+                                if let Some(slot) = hv.get_mut(idx as usize) {
+                                    *slot = regs[val_reg as usize];
+                                }
+                            }
+                        }
+                    }
+                },
                 MirInst::PrintInt { src, newline } => {
                     stdout.push_str(&regs[src as usize].to_string());
                     if newline {

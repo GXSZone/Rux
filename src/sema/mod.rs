@@ -1362,10 +1362,12 @@ impl SemaAnalyzer {
         for func in &table.functions {
             let mut checker = BorrowChecker::new();
             for (p_idx, &(psym, pty)) in func.params.iter().enumerate() {
-                let is_mut_self = p_idx == 0
-                    && func.receiver_struct.is_some()
-                    && func.receiver_borrow != Some(BorrowKind::Shared);
-                checker.register_param(psym, pty, is_mut_self, func.name_span);
+                let is_mut_param = if p_idx == 0 && func.receiver_struct.is_some() {
+                    func.receiver_borrow != Some(BorrowKind::Shared)
+                } else {
+                    pty == TypeId::MUT_REF_I32 || pty == TypeId::VEC_I32
+                };
+                checker.register_param(psym, pty, is_mut_param, func.name_span);
             }
             Self::scan_last_uses(
                 table,
