@@ -5,6 +5,7 @@
 
 pub mod cold_meta;
 pub mod hash;
+pub mod layout;
 pub mod mmap;
 pub mod pod_ast;
 mod pod_hash;
