@@ -1,0 +1,606 @@
+//! Pratt expression driver and postfix operator loop for `rux::syntax`.
+//!
+//! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
+//! `sugar`, `state`, `parser`, `types`, `super::iter_chain`, and `super::primary`.
+
+use crate::core::pod_ast::ExprView;
+use crate::core::{BinaryOp, ExprId, Span, TypeId, TypeKind};
+use crate::syntax::lexer::TokenKind;
+use crate::syntax::state::PodParser;
+use crate::syntax::sugar::{build_short_circuit_expr, token_binop_prec};
+
+#[derive(Clone, Copy)]
+enum PrefixOpKind {
+    Bang,
+    Minus,
+    Star,
+}
+
+#[derive(Clone, Copy)]
+enum InfixOpKind {
+    ShortOr,
+    ShortAnd,
+    Bin(BinaryOp),
+}
+
+#[derive(Clone, Copy)]
+enum ExprFrame {
+    Prefix {
+        kind: PrefixOpKind,
+        tok_span: Span,
+    },
+    Paren {
+        open_span: Span,
+        outer_min_prec: u8,
+    },
+    TupleSecond {
+        open_span: Span,
+        first: ExprId,
+        outer_min_prec: u8,
+    },
+    Infix {
+        lhs: ExprId,
+        op: InfixOpKind,
+        op_span: Span,
+        outer_min_prec: u8,
+    },
+}
+
+enum ParseStep {
+    ParseOperand { min_prec: u8 },
+    AfterPostfix { expr: ExprId, min_prec: u8 },
+}
+
+impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn parse_expr(&mut self, initial_min_prec: u8) -> ExprId {
+        let mut stack: Vec<ExprFrame> = Vec::new();
+        let mut step = ParseStep::ParseOperand {
+            min_prec: initial_min_prec,
+        };
+
+        loop {
+            match step {
+                ParseStep::ParseOperand { min_prec } => {
+                    loop {
+                        match self.peek().kind {
+                            TokenKind::Bang => {
+                                let t = self.advance();
+                                stack.push(ExprFrame::Prefix {
+                                    kind: PrefixOpKind::Bang,
+                                    tok_span: t.span,
+                                });
+                            }
+                            TokenKind::Minus => {
+                                let t = self.advance();
+                                stack.push(ExprFrame::Prefix {
+                                    kind: PrefixOpKind::Minus,
+                                    tok_span: t.span,
+                                });
+                            }
+                            TokenKind::Star => {
+                                let t = self.advance();
+                                stack.push(ExprFrame::Prefix {
+                                    kind: PrefixOpKind::Star,
+                                    tok_span: t.span,
+                                });
+                            }
+                            TokenKind::Amp
+                                if self.peek_n(1).kind != TokenKind::KwMut
+                                    && (self.peek_n(1).kind != TokenKind::Ident
+                                        || matches!(
+                                            self.peek_n(2).kind,
+                                            TokenKind::ColonColon | TokenKind::LParen
+                                        )) =>
+                            {
+                                self.advance();
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    if self.peek().kind == TokenKind::LParen
+                        && self.peek_n(1).kind != TokenKind::RParen
+                    {
+                        let open_tok = self.advance();
+                        stack.push(ExprFrame::Paren {
+                            open_span: open_tok.span,
+                            outer_min_prec: min_prec,
+                        });
+                        step = ParseStep::ParseOperand { min_prec: 0 };
+                        continue;
+                    }
+
+                    let atom = self.parse_atom_no_prefix_no_paren();
+                    step = ParseStep::AfterPostfix {
+                        expr: atom,
+                        min_prec,
+                    };
+                }
+                ParseStep::AfterPostfix {
+                    mut expr,
+                    mut min_prec,
+                } => {
+                    expr = self.apply_postfix_loop(expr);
+                    while let Some(ExprFrame::Prefix { kind, tok_span }) = stack.last().copied() {
+                        stack.pop();
+                        expr = self.wrap_prefix_op(kind, tok_span, expr);
+                    }
+
+                    let next_step: ParseStep;
+                    loop {
+                        let cur = self.peek();
+                        if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
+                            self.advance();
+                            stack.push(ExprFrame::Infix {
+                                lhs: expr,
+                                op: InfixOpKind::ShortOr,
+                                op_span: cur.span,
+                                outer_min_prec: min_prec,
+                            });
+                            next_step = ParseStep::ParseOperand { min_prec: 2 };
+                            break;
+                        }
+                        if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
+                            self.advance();
+                            stack.push(ExprFrame::Infix {
+                                lhs: expr,
+                                op: InfixOpKind::ShortAnd,
+                                op_span: cur.span,
+                                outer_min_prec: min_prec,
+                            });
+                            next_step = ParseStep::ParseOperand { min_prec: 3 };
+                            break;
+                        }
+                        if let Some((op, prec)) = token_binop_prec(cur.kind) {
+                            if prec >= min_prec {
+                                self.advance();
+                                stack.push(ExprFrame::Infix {
+                                    lhs: expr,
+                                    op: InfixOpKind::Bin(op),
+                                    op_span: cur.span,
+                                    outer_min_prec: min_prec,
+                                });
+                                next_step = ParseStep::ParseOperand { min_prec: prec + 1 };
+                                break;
+                            }
+                        }
+
+                        match stack.pop() {
+                            None => return expr,
+                            Some(ExprFrame::Infix {
+                                lhs,
+                                op,
+                                op_span,
+                                outer_min_prec,
+                            }) => {
+                                let sp = Span::new(self.span_of(lhs).start, self.span_of(expr).end);
+                                expr = match op {
+                                    InfixOpKind::ShortOr => build_short_circuit_expr(
+                                        &mut self.table,
+                                        true,
+                                        lhs,
+                                        expr,
+                                        op_span,
+                                        sp,
+                                    ),
+                                    InfixOpKind::ShortAnd => build_short_circuit_expr(
+                                        &mut self.table,
+                                        false,
+                                        lhs,
+                                        expr,
+                                        op_span,
+                                        sp,
+                                    ),
+                                    InfixOpKind::Bin(bop) => {
+                                        let op = self.resolve_unsigned_binop(bop, lhs, expr);
+                                        self.table.pod.push_expr(
+                                            ExprView::Binary { op, lhs, rhs: expr },
+                                            sp,
+                                        )
+                                    }
+                                };
+                                min_prec = outer_min_prec;
+                            }
+                            Some(ExprFrame::Paren {
+                                open_span,
+                                outer_min_prec,
+                            }) => {
+                                if self.peek().kind == TokenKind::Comma {
+                                    self.advance();
+                                    if self.peek().kind == TokenKind::RParen {
+                                        self.advance();
+                                        next_step = ParseStep::AfterPostfix {
+                                            expr,
+                                            min_prec: outer_min_prec,
+                                        };
+                                        break;
+                                    }
+                                    stack.push(ExprFrame::TupleSecond {
+                                        open_span,
+                                        first: expr,
+                                        outer_min_prec,
+                                    });
+                                    next_step = ParseStep::ParseOperand { min_prec: 0 };
+                                    break;
+                                }
+                                self.expect(TokenKind::RParen, "`)`");
+                                next_step = ParseStep::AfterPostfix {
+                                    expr,
+                                    min_prec: outer_min_prec,
+                                };
+                                break;
+                            }
+                            Some(ExprFrame::TupleSecond {
+                                open_span,
+                                first,
+                                outer_min_prec,
+                            }) => {
+                                if self.peek().kind == TokenKind::Comma {
+                                    self.advance();
+                                }
+                                let rp = self.expect(TokenKind::RParen, "`)`");
+                                let tup_expr = self.build_tuple2_literal(
+                                    first,
+                                    expr,
+                                    Span::new(open_span.start, rp.span.end),
+                                );
+                                next_step = ParseStep::AfterPostfix {
+                                    expr: tup_expr,
+                                    min_prec: outer_min_prec,
+                                };
+                                break;
+                            }
+                            Some(ExprFrame::Prefix { kind, tok_span }) => {
+                                expr = self.wrap_prefix_op(kind, tok_span, expr);
+                            }
+                        }
+                    }
+
+                    step = next_step;
+                }
+            }
+        }
+    }
+
+    fn resolve_unsigned_binop(&self, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> BinaryOp {
+        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
+        if op == BinaryOp::Shr {
+            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
+        }
+        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
+        if !(lhs_u || rhs_u) {
+            return op;
+        }
+        match op {
+            BinaryOp::Div => BinaryOp::UDiv,
+            BinaryOp::Rem => BinaryOp::URem,
+            BinaryOp::Lt => BinaryOp::ULt,
+            BinaryOp::Le => BinaryOp::ULe,
+            BinaryOp::Gt => BinaryOp::UGt,
+            BinaryOp::Ge => BinaryOp::UGe,
+            _ => op,
+        }
+    }
+
+    fn wrap_prefix_op(&mut self, kind: PrefixOpKind, tok_span: Span, rhs: ExprId) -> ExprId {
+        let sp = Span::new(tok_span.start, self.span_of(rhs).end);
+        match kind {
+            PrefixOpKind::Bang => {
+                let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok_span);
+                self.table.pod.push_expr(
+                    ExprView::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: rhs,
+                        rhs: zero,
+                    },
+                    sp,
+                )
+            }
+            PrefixOpKind::Minus => {
+                let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok_span);
+                self.table.pod.push_expr(
+                    ExprView::Binary {
+                        op: BinaryOp::Sub,
+                        lhs: zero,
+                        rhs,
+                    },
+                    sp,
+                )
+            }
+            PrefixOpKind::Star => self.table.pod.push_expr(ExprView::Deref(rhs), sp),
+        }
+    }
+
+    fn build_tuple2_literal(&mut self, first: ExprId, second: ExprId, sp: Span) -> ExprId {
+        let mut ty_a = self.infer_expr_type_hint(first);
+        if let Some((ExprView::Borrow { target, .. }, _)) = self.table.pod.expr_node(first) {
+            if let Some(inner_bk) = self.ref_param_kinds.get(&target).copied() {
+                ty_a = TypeId::ref_of_elem(ty_a, inner_bk);
+            }
+        }
+        let bor_a = self.infer_expr_borrow_hint(first);
+        let mut ty_b = self.infer_expr_type_hint(second);
+        if let Some((ExprView::Borrow { target, .. }, _)) = self.table.pod.expr_node(second) {
+            if let Some(inner_bk) = self.ref_param_kinds.get(&target).copied() {
+                ty_b = TypeId::ref_of_elem(ty_b, inner_bk);
+            }
+        }
+        let bor_b = self.infer_expr_borrow_hint(second);
+        let sidx = self.ensure_tuple2_struct_with_borrows(ty_a, bor_a, ty_b, bor_b);
+        let struct_name = self.table.structs[sidx].name;
+        let (list_start, list_len) = self.table.pod.push_expr_list(&[first, second]);
+        self.table.pod.push_expr(
+            ExprView::StructInit {
+                struct_name,
+                list_start,
+                list_len,
+            },
+            sp,
+        )
+    }
+
+    pub(in crate::syntax) fn apply_postfix_loop(&mut self, mut expr: ExprId) -> ExprId {
+        loop {
+            match self.peek().kind {
+                TokenKind::Question => {
+                    let q_tok = self.advance();
+                    let sp = Span::new(self.span_of(expr).start, q_tok.span.end);
+                    expr = self.table.pod.push_expr(ExprView::Try(expr), sp);
+                }
+                TokenKind::KwAs => {
+                    let as_tok = self.advance();
+                    let sign_ext_shift = match self.peek().lexeme(self.source) {
+                        "i8" => Some(24),
+                        "i16" => Some(16),
+                        _ => None,
+                    };
+                    let target_ty = self.parse_type();
+                    let end = self
+                        .tokens
+                        .get(self.cursor.saturating_sub(1))
+                        .map_or(as_tok.span.end, |t| t.span.end);
+                    let sp = Span::new(self.span_of(expr).start, end);
+                    expr = self.table.pod.push_expr(
+                        ExprView::Cast {
+                            expr,
+                            ty: target_ty,
+                        },
+                        sp,
+                    );
+                    if let Some(shift) = sign_ext_shift {
+                        let sh = self.table.pod.push_expr(ExprView::IntLit(shift), sp);
+                        let shl = self.table.pod.push_expr(
+                            ExprView::Binary {
+                                op: BinaryOp::Shl,
+                                lhs: expr,
+                                rhs: sh,
+                            },
+                            sp,
+                        );
+                        expr = self.table.pod.push_expr(
+                            ExprView::Binary {
+                                op: BinaryOp::Shr,
+                                lhs: shl,
+                                rhs: sh,
+                            },
+                            sp,
+                        );
+                    }
+                }
+                TokenKind::Dot => {
+                    self.advance();
+                    if let TokenKind::IntLit(tup_idx) = self.peek().kind {
+                        let idx_tok = self.advance();
+                        let field = self.table.symbols.intern(&format!("_{}", tup_idx));
+                        let sp = Span::new(self.span_of(expr).start, idx_tok.span.end);
+                        expr = self
+                            .table
+                            .pod
+                            .push_expr(ExprView::FieldAccess { base: expr, field }, sp);
+                        continue;
+                    }
+                    let f_tok = self.expect(TokenKind::Ident, "field or method name");
+                    let mname = f_tok.lexeme(self.source).to_string();
+                    let method_targs = if self.peek().kind == TokenKind::ColonColon
+                        && self.peek_n(1).kind == TokenKind::Lt
+                    {
+                        self.advance();
+                        self.parse_angle_type_args()
+                    } else {
+                        Vec::new()
+                    };
+                    if self.peek().kind == TokenKind::LParen {
+                        if let Some((ExprView::Call { callee, .. }, _)) =
+                            self.table.pod.expr_node(expr)
+                        {
+                            if self.table.symbols.resolve(callee) == "__rux_env_args" {
+                                let (args, rp_end) = self.parse_paren_args();
+                                let sp = Span::new(self.span_of(expr).start, rp_end);
+                                if mname == "len" && args.is_empty() {
+                                    let argc_sym = self.table.symbols.intern("__rux_cli_argc");
+                                    expr = self.table.pod.push_expr(
+                                        ExprView::Call {
+                                            callee: argc_sym,
+                                            list_start: 0,
+                                            arg_count: 0,
+                                        },
+                                        sp,
+                                    );
+                                    continue;
+                                }
+                                if mname == "collect" && args.is_empty() {
+                                    expr = crate::syntax::sugar::emit_cli_args_collect(
+                                        &mut self.table,
+                                        &mut self.pending_stmts,
+                                        &mut self.vec_vars,
+                                        &mut self.synth_counter,
+                                        sp,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if self.allow_for_iter
+                            && mname == "iter"
+                            && method_targs.is_empty()
+                            && self.peek_n(1).kind == TokenKind::RParen
+                            && self.peek_n(2).kind == TokenKind::LBrace
+                            && self.is_map_expr(expr)
+                        {
+                            self.expect(TokenKind::LParen, "`(`");
+                            self.expect(TokenKind::RParen, "`)`");
+                            return expr;
+                        }
+
+                        if mname == "iter"
+                            && method_targs.is_empty()
+                            && self.peek_n(1).kind == TokenKind::RParen
+                            && (self.is_vec_expr(expr)
+                                || self.is_slice_expr(expr)
+                                || self.is_array_expr(expr).is_some())
+                        {
+                            if let Some(fused) = self.try_parse_fused_iter_chain(expr) {
+                                expr = fused;
+                                continue;
+                            }
+                            if self.allow_for_iter {
+                                if let Some(coll) = self.parse_for_iter_chain_pending(expr) {
+                                    return coll;
+                                }
+                            }
+                        }
+
+                        let (args, rp_end) = self.parse_paren_args();
+                        let sp = Span::new(self.span_of(expr).start, rp_end);
+
+                        if let Some(lowered) = self.try_lower_builtin_method_call(
+                            expr,
+                            &mname,
+                            &method_targs,
+                            &args,
+                            sp,
+                        ) {
+                            expr = lowered;
+                            continue;
+                        }
+
+                        let struct_prefix = self
+                            .infer_expr_struct_idx(expr)
+                            .and_then(|sidx| self.table.structs.get(sidx))
+                            .map(|sd| self.table.symbols.resolve(sd.name).to_string())
+                            .or_else(|| {
+                                if self.is_string_expr(expr) {
+                                    Some("String".to_string())
+                                } else if self.is_vec_expr(expr) {
+                                    Some("Vec".to_string())
+                                } else if self.is_map_expr(expr) {
+                                    Some("HashMap".to_string())
+                                } else if self.is_slice_expr(expr) {
+                                    Some("str".to_string())
+                                } else {
+                                    self.resolve_expr_type(expr).and_then(|ty| match ty.classify() {
+                                        TypeKind::Enum(eidx) => self
+                                            .table
+                                            .enums
+                                            .get(eidx)
+                                            .map(|ed| self.table.symbols.resolve(ed.name).to_string()),
+                                        TypeKind::Primitive(lbl)
+                                            if self.table.imports.is_empty()
+                                                && !matches!(
+                                                    lbl,
+                                                    "?" | "T" | "Custom" | "&i32" | "&mut i32"
+                                                ) =>
+                                        {
+                                            Some(lbl.to_string())
+                                        }
+                                        _ => None,
+                                    })
+                                }
+                            })
+                            .or_else(|| {
+                                let suffix = format!("::{}", mname);
+                                if let Some((_, _, ref cur_name)) = self.current_impl {
+                                    let candidate = format!("{}::{}", cur_name, mname);
+                                    if self.table.functions.iter().any(|f| {
+                                        self.table.symbols.resolve(f.name) == candidate
+                                    }) {
+                                        return Some(cur_name.clone());
+                                    }
+                                }
+                                let mut matches = self.table.functions.iter().filter_map(|f| {
+                                    self.table
+                                        .symbols
+                                        .resolve(f.name)
+                                        .strip_suffix(&suffix)
+                                        .map(|s| s.to_string())
+                                });
+                                let first = matches.next()?;
+                                if matches.next().is_none() {
+                                    Some(first)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| "Self".to_string());
+
+                        let method_key = format!("{}::{}", struct_prefix, mname);
+                        let call_name = self
+                            .try_monomorphize_fn_call(&method_key, &method_targs, &args)
+                            .unwrap_or(method_key);
+                        expr = self.push_recv_call(&call_name, expr, &args, sp);
+                    } else {
+                        let field = self.intern_tok(f_tok);
+                        let sp = Span::new(self.span_of(expr).start, f_tok.span.end);
+                        expr = self
+                            .table
+                            .pod
+                            .push_expr(ExprView::FieldAccess { base: expr, field }, sp);
+                    }
+                }
+                TokenKind::LBracket => {
+                    let lbr = self.advance();
+                    let base_start = self.span_of(expr).start;
+                    match self.parse_bracket_range_or_index(expr, base_start, lbr.span) {
+                        Ok(sub_expr) => {
+                            expr = sub_expr;
+                        }
+                        Err((index, rb)) => {
+                            let sp = Span::new(base_start, rb.span.end);
+                            expr = self.lower_index_postfix(expr, index, sp);
+                        }
+                    }
+                }
+                TokenKind::LParen => {
+                    if let Some((c_eid, c_bind)) = self.last_closure_expr.clone() {
+                        if c_eid == expr {
+                            self.last_closure_expr = None;
+                            let (args, rp_end) = self.parse_paren_args();
+                            let sp = Span::new(self.span_of(expr).start, rp_end);
+                            let mut full = Vec::with_capacity(1 + args.len());
+                            if c_bind.env_struct_idx.is_some() {
+                                full.push(expr);
+                            }
+                            full.extend_from_slice(&args);
+                            let callee_sym = self.table.symbols.intern(&c_bind.fn_name);
+                            let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
+                            expr = self.table.pod.push_expr(
+                                ExprView::Call {
+                                    callee: callee_sym,
+                                    list_start,
+                                    arg_count,
+                                },
+                                sp,
+                            );
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        expr
+    }
+
+}

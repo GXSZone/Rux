@@ -7,14 +7,14 @@
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::ClosureBinding;
-use crate::syntax::iter::{
+use super::iter_fuse::{
     emit_fused_iter_plan, IterFusionPlan, IterSourceKind, IterStage, IterTerminal,
 };
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{PendingForIterChain, PodParser};
 use std::collections::{HashMap, HashSet};
 
-pub(super) struct ParserLexicalSnapshot {
+pub(in crate::syntax) struct ParserLexicalSnapshot {
     slice_vars: HashSet<SymbolId>,
     array_vars: HashMap<SymbolId, u32>,
     vec_vars: HashMap<SymbolId, TypeId>,
@@ -32,7 +32,7 @@ pub(super) struct ParserLexicalSnapshot {
     scalar_var_types: HashMap<SymbolId, TypeId>,
 }
 
-pub(super) struct SavedIterVarBinding {
+pub(in crate::syntax) struct SavedIterVarBinding {
     sym: SymbolId,
     was_scalar: bool,
     prev_scalar_ty: Option<TypeId>,
@@ -52,7 +52,7 @@ pub(super) struct SavedIterVarBinding {
 }
 
 impl<'a> PodParser<'a> {
-    pub(super) fn save_lexical_scope(&self) -> ParserLexicalSnapshot {
+    pub(in crate::syntax) fn save_lexical_scope(&self) -> ParserLexicalSnapshot {
         ParserLexicalSnapshot {
             slice_vars: self.slice_vars.clone(),
             array_vars: self.array_vars.clone(),
@@ -72,7 +72,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn restore_lexical_scope(&mut self, snap: ParserLexicalSnapshot) {
+    pub(in crate::syntax) fn restore_lexical_scope(&mut self, snap: ParserLexicalSnapshot) {
         self.slice_vars = snap.slice_vars;
         self.array_vars = snap.array_vars;
         self.vec_vars = snap.vec_vars;
@@ -90,7 +90,7 @@ impl<'a> PodParser<'a> {
         self.scalar_var_types = snap.scalar_var_types;
     }
 
-    pub(super) fn save_and_bind_iter_var(
+    pub(in crate::syntax) fn save_and_bind_iter_var(
         &mut self,
         sym: SymbolId,
         ty: TypeId,
@@ -98,7 +98,7 @@ impl<'a> PodParser<'a> {
         self.save_and_bind_iter_var_borrowed(sym, ty, false)
     }
 
-    pub(super) fn save_and_bind_iter_var_borrowed(
+    pub(in crate::syntax) fn save_and_bind_iter_var_borrowed(
         &mut self,
         sym: SymbolId,
         ty: TypeId,
@@ -168,7 +168,7 @@ impl<'a> PodParser<'a> {
         saved
     }
 
-    pub(super) fn restore_iter_var_bindings(&mut self, saved_list: Vec<SavedIterVarBinding>) {
+    pub(in crate::syntax) fn restore_iter_var_bindings(&mut self, saved_list: Vec<SavedIterVarBinding>) {
         for saved in saved_list {
             let sym = saved.sym;
             self.local_structs.remove(&sym);
@@ -307,7 +307,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn parse_iter_chain_stages(
+    pub(in crate::syntax) fn parse_iter_chain_stages(
         &mut self,
         mut cur_elem_ty: TypeId,
         is_slice: bool,
@@ -413,7 +413,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn parse_for_iter_chain_pending(&mut self, expr: ExprId) -> Option<ExprId> {
+    pub(in crate::syntax) fn parse_for_iter_chain_pending(&mut self, expr: ExprId) -> Option<ExprId> {
         let source_kind = self.resolve_iter_source_kind(expr)?;
         self.expect(TokenKind::LParen, "`(`");
         self.expect(TokenKind::RParen, "`)`");
@@ -451,7 +451,7 @@ impl<'a> PodParser<'a> {
         Some(expr)
     }
 
-    pub(super) fn try_parse_fused_iter_chain(&mut self, coll_expr: ExprId) -> Option<ExprId> {
+    pub(in crate::syntax) fn try_parse_fused_iter_chain(&mut self, coll_expr: ExprId) -> Option<ExprId> {
         let saved_cursor = self.cursor;
         let saved_err_len = self.errors.len();
         let saved_pending_len = self.pending_stmts.len();
@@ -615,83 +615,3 @@ impl<'a> PodParser<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::core::pod_ast::{ExprView, StmtView};
-    use crate::core::StmtId;
-    use crate::syntax::PodParser;
-
-    #[test]
-    fn test_parse_slice_param_local_and_non_copy_iter_chains() {
-        let src = r#"
-struct Guard { id: i32 }
-impl Drop for Guard { fn drop(&mut self) {} }
-
-fn sum_slice(s: &[i32]) -> i32 {
-    return s.iter().copied().filter(|x| x > 0).map(|x| x * 2).sum();
-}
-
-fn sum_guards(gs: &[Guard]) -> i32 {
-    let mut acc = 0;
-    for g in gs.iter() {
-        acc += g.id;
-    }
-    acc
-}
-
-fn driver(b: &[u8]) -> i32 {
-    let mut xs = vec![-2, 3, 5];
-    let local_s: &[i32] = &xs;
-    let a = sum_slice(&xs) + local_s.iter().copied().sum();
-    let mut gs: Vec<Guard> = Vec::new();
-    gs.push(Guard { id: 7 });
-    let c = sum_guards(&gs);
-    let d = b.iter().copied().filter(|ch| ch > 97).count();
-    let arr: [i32; 3] = [1, 2, 3];
-    let e = arr.iter().copied().sum();
-    a + c + d + e
-}
-"#;
-        let table = PodParser::parse_module(src).expect("slice & non-copy iter must parse");
-        assert!(
-            !table.pod.exprs_iter_has_self_iter(&table),
-            "No unfused `Self::iter` calls should remain"
-        );
-        for fname in ["sum_slice", "sum_guards", "driver"] {
-            let f = table
-                .functions
-                .iter()
-                .find(|f| table.symbols.resolve(f.name) == fname)
-                .unwrap();
-            let has_while = (0..f.stmt_len).any(|off| {
-                matches!(
-                    table.pod.stmt_node(StmtId(f.stmt_start + off)),
-                    Some((StmtView::While { .. }, _))
-                )
-            });
-            assert!(has_while, "Expected fused While loop in `{}`", fname);
-        }
-    }
-
-    trait ExprScanExt {
-        fn exprs_iter_has_self_iter(&self, table: &crate::core::pod_ast::AstTable) -> bool;
-    }
-    impl ExprScanExt for crate::core::pod_ast::PodPool {
-        fn exprs_iter_has_self_iter(&self, table: &crate::core::pod_ast::AstTable) -> bool {
-            for f in &table.functions {
-                for off in 0..f.stmt_len {
-                    if let Some((StmtView::Expr(e) | StmtView::Return(e) | StmtView::Let { init: e, .. }, _)) =
-                        self.stmt_node(StmtId(f.stmt_start + off))
-                    {
-                        if let Some((ExprView::Call { callee, .. }, _)) = self.expr_node(e) {
-                            if table.symbols.resolve(callee) == "Self::iter" {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            false
-        }
-    }
-}

@@ -1,18 +1,16 @@
-//! Shared expression type-hint queries, builtin method lowering, `let` binding
-//! type inference, and builder utilities for `rux::syntax`.
+//! Pure expression type inference, type mangling, and pattern payload queries
+//! for `rux::syntax`.
 //!
-//! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, `sugar`, and `state`
-//! (never referencing `expr`, `stmt`, or `items` upward).
+//! Boundary invariant: depends strictly one-way on `crate::core`, `sugar`, and `state`.
 
 use crate::core::pod_ast::{EnumDef, EnumVariantDef, ExprView, MatchArm, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
-use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::PodParser;
-use crate::syntax::sugar::{ensure_builtin_enum, lower_adt_method_sugar};
+use crate::syntax::sugar::ensure_builtin_enum;
 use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
-    pub(super) fn format_type_mangle(&self, ty: TypeId) -> String {
+    pub(in crate::syntax) fn format_type_mangle(&self, ty: TypeId) -> String {
         let stripped = ty.strip_ref();
         if stripped != ty {
             let pfx = match ty.borrow_kind() {
@@ -90,7 +88,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn is_copy_type_syntax(&self, ty: TypeId) -> bool {
+    pub(in crate::syntax) fn is_copy_type_syntax(&self, ty: TypeId) -> bool {
         self.is_copy_type_syntax_depth(ty, 0)
     }
 
@@ -141,7 +139,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn type_slots(&self, ty: TypeId) -> u32 {
+    pub(in crate::syntax) fn type_slots(&self, ty: TypeId) -> u32 {
         if ty.borrow_kind() == Some(BorrowKind::Mutable) {
             return 2;
         }
@@ -171,7 +169,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn ensure_option_enum(&mut self, inner_ty: TypeId) -> usize {
+    pub(in crate::syntax) fn ensure_option_enum(&mut self, inner_ty: TypeId) -> usize {
         if inner_ty == TypeId::I32 || inner_ty == TypeId::UNKNOWN {
             return ensure_builtin_enum(&mut self.table, "Option");
         }
@@ -211,12 +209,12 @@ impl<'a> PodParser<'a> {
         idx
     }
 
-    pub(super) fn resolve_expr_type(&self, expr: ExprId) -> Option<TypeId> {
+    pub(in crate::syntax) fn resolve_expr_type(&self, expr: ExprId) -> Option<TypeId> {
         let overrides = HashMap::new();
         self.resolve_expr_type_inner(expr, &overrides, 0)
     }
 
-    pub(super) fn resolve_sym_type_with_overrides(
+    pub(in crate::syntax) fn resolve_sym_type_with_overrides(
         &self,
         sym: SymbolId,
         overrides: &HashMap<SymbolId, TypeId>,
@@ -656,7 +654,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn resolve_match_arm_binding_ty(
+    pub(in crate::syntax) fn resolve_match_arm_binding_ty(
         &self,
         scrutinee: ExprId,
         scrut_ty: Option<TypeId>,
@@ -700,7 +698,7 @@ impl<'a> PodParser<'a> {
         None
     }
 
-    pub(super) fn record_match_hint_from_arm_types(
+    pub(in crate::syntax) fn record_match_hint_from_arm_types(
         &mut self,
         match_expr: ExprId,
         arm_hints: &[(ExprId, Option<TypeId>)],
@@ -728,18 +726,18 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
+    pub(in crate::syntax) fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
         match self.resolve_expr_type(expr)?.classify() {
             TypeKind::Struct(sidx) => Some(sidx),
             _ => None,
         }
     }
 
-    pub(super) fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
+    pub(in crate::syntax) fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
         self.resolve_expr_type(expr).unwrap_or(TypeId::I32)
     }
 
-    pub(super) fn resolve_elem_expr_type_with_overrides(
+    pub(in crate::syntax) fn resolve_elem_expr_type_with_overrides(
         &self,
         expr: ExprId,
         overrides: &HashMap<SymbolId, TypeId>,
@@ -763,12 +761,12 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn resolve_elem_expr_type_preserving_borrow(&self, expr: ExprId) -> Option<TypeId> {
+    pub(in crate::syntax) fn resolve_elem_expr_type_preserving_borrow(&self, expr: ExprId) -> Option<TypeId> {
         let overrides = HashMap::new();
         self.resolve_elem_expr_type_with_overrides(expr, &overrides, 0)
     }
 
-    pub(super) fn infer_expr_borrow_hint(&self, expr: ExprId) -> Option<BorrowKind> {
+    pub(in crate::syntax) fn infer_expr_borrow_hint(&self, expr: ExprId) -> Option<BorrowKind> {
         self.infer_expr_borrow_hint_depth(expr, 0)
     }
 
@@ -844,11 +842,11 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn is_string_expr(&self, expr: ExprId) -> bool {
+    pub(in crate::syntax) fn is_string_expr(&self, expr: ExprId) -> bool {
         self.resolve_expr_type(expr).map(|t| t.strip_ref()) == Some(TypeId::STRING)
     }
 
-    pub(super) fn infer_pattern_payload_info(&self, expr: ExprId) -> Option<(TypeId, bool)> {
+    pub(in crate::syntax) fn infer_pattern_payload_info(&self, expr: ExprId) -> Option<(TypeId, bool)> {
         let (view, _) = self.table.pod.expr_node(expr)?;
         match view {
             ExprView::EnumInit {
@@ -930,7 +928,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn expr_is_borrowed_scrutinee(&self, expr: ExprId) -> bool {
+    pub(super) fn expr_is_borrowed_scrutinee(&self, expr: ExprId) -> bool {
         match self.table.pod.expr_node(expr).map(|(v, _)| v) {
             Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. }) => true,
             Some(ExprView::Var(s)) => self.ref_params.contains(&s),
@@ -944,7 +942,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn resolve_scrutinee_concrete_enum(
+    pub(in crate::syntax) fn resolve_scrutinee_concrete_enum(
         &self,
         scrutinee: ExprId,
         parsed_enum: SymbolId,
@@ -972,953 +970,5 @@ impl<'a> PodParser<'a> {
             return scrut_sym;
         }
         parsed_enum
-    }
-
-    pub(super) fn infer_arm_binding_types(
-        &self,
-        scrutinee: ExprId,
-        enum_name: SymbolId,
-        variant_name: SymbolId,
-        binding_count: usize,
-    ) -> Vec<(TypeId, bool)> {
-        if binding_count == 0 {
-            return Vec::new();
-        }
-        let is_borrowed = self.expr_is_borrowed_scrutinee(scrutinee);
-        let edef_opt = self
-            .resolve_expr_type(scrutinee)
-            .and_then(|t| match t.classify() {
-                TypeKind::Enum(eidx) => self.table.enums.get(eidx),
-                _ => None,
-            })
-            .or_else(|| self.lookup_enum(enum_name).map(|(_, d)| d));
-
-        if let Some(edef) = edef_opt {
-            let ename = self.table.symbols.resolve(edef.name);
-            let is_generic_adt = ename == "Option" || ename == "Result";
-            if is_generic_adt {
-                if let Some((dyn_ty, dyn_bor)) = self.infer_pattern_payload_info(scrutinee) {
-                    if dyn_ty != TypeId::I32 || dyn_bor {
-                        let mut out = Vec::with_capacity(binding_count);
-                        for bi in 0..binding_count {
-                            if bi == 0 {
-                                out.push((dyn_ty, dyn_bor || is_borrowed));
-                            } else {
-                                out.push((TypeId::I32, is_borrowed));
-                            }
-                        }
-                        return out;
-                    }
-                }
-            }
-            if let Some(vdef) = edef.variants.iter().find(|v| v.name == variant_name) {
-                return (0..binding_count)
-                    .map(|bi| {
-                        let pty = vdef
-                            .payload_types
-                            .get(bi)
-                            .copied()
-                            .filter(|&t| t != TypeId::UNKNOWN)
-                            .unwrap_or(TypeId::I32);
-                        (pty, is_borrowed)
-                    })
-                    .collect();
-            }
-        }
-
-        if let Some((pty, bor)) = self.infer_pattern_payload_info(scrutinee) {
-            return (0..binding_count)
-                .map(|bi| {
-                    if bi == 0 {
-                        (pty, bor || is_borrowed)
-                    } else {
-                        (TypeId::I32, is_borrowed)
-                    }
-                })
-                .collect();
-        }
-        Vec::new()
-    }
-
-    pub(super) fn is_map_expr(&self, expr: ExprId) -> bool {
-        matches!(
-            self.resolve_expr_type(expr).map(|t| t.classify()),
-            Some(TypeKind::Map(_, _))
-        )
-    }
-
-    pub(super) fn is_vec_expr(&self, expr: ExprId) -> bool {
-        matches!(
-            self.resolve_expr_type(expr).map(|t| t.classify()),
-            Some(TypeKind::Vec(_))
-        )
-    }
-
-    pub(super) fn is_array_expr(&self, expr: ExprId) -> Option<(TypeId, u32)> {
-        match self.resolve_expr_type(expr).map(|t| t.classify()) {
-            Some(TypeKind::ArrayI32(n)) => Some((TypeId::I32, n as u32)),
-            Some(TypeKind::Array(elem, n)) => Some((elem, n as u32)),
-            _ => None,
-        }
-    }
-
-    pub(super) fn is_result_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) if self.result_vars.contains(&sym) => true,
-            Some(ExprView::EnumInit { enum_name, .. }) => {
-                let en = self.table.symbols.resolve(enum_name);
-                en == "Result" || en.starts_with("__Result_")
-            }
-            Some(ExprView::Call { callee, .. })
-                if matches!(
-                    self.table.symbols.resolve(callee),
-                    "__rux_str_parse_i32" | "__rux_fs_read_to_string" | "__rux_fs_read"
-                ) =>
-            {
-                true
-            }
-            _ => matches!(
-                self.resolve_expr_type(expr).map(|t| t.classify()),
-                Some(TypeKind::Enum(eidx))
-                    if self
-                        .table
-                        .enums
-                        .get(eidx)
-                        .map(|e| {
-                            let en = self.table.symbols.resolve(e.name);
-                            en == "Result" || en.starts_with("__Result_")
-                        })
-                        .unwrap_or(false)
-            ),
-        }
-    }
-
-    pub(super) fn is_slice_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::ByteStrLit(_) | ExprView::StrLit(_) | ExprView::SubSlice { .. }) => {
-                true
-            }
-            Some(ExprView::Call { callee, .. })
-                if matches!(
-                    self.table.symbols.resolve(callee),
-                    "String::as_str" | "String::as_bytes"
-                ) =>
-            {
-                true
-            }
-            Some(ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            }) if self.table.symbols.resolve(callee) == "__rux_str_trim" => {
-                if arg_count >= 1 {
-                    let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
-                    !self.is_string_expr(arg0)
-                } else {
-                    true
-                }
-            }
-            _ => matches!(
-                self.resolve_expr_type(expr).map(|t| t.strip_ref()),
-                Some(TypeId::BYTES | TypeId::STR)
-            ),
-        }
-    }
-
-    pub(super) fn push_recv_call(
-        &mut self,
-        callee: &str,
-        recv: ExprId,
-        args: &[ExprId],
-        sp: Span,
-    ) -> ExprId {
-        let callee_sym = self.table.symbols.intern(callee);
-        let mut full = Vec::with_capacity(1 + args.len());
-        full.push(recv);
-        full.extend_from_slice(args);
-        let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
-        self.table.pod.push_expr(
-            ExprView::Call {
-                callee: callee_sym,
-                list_start,
-                arg_count,
-            },
-            sp,
-        )
-    }
-
-    pub(super) fn fold_compound_rhs(
-        &mut self,
-        op_kind: TokenKind,
-        lhs_view: ExprView,
-        lhs_span: Span,
-        rhs: ExprId,
-    ) -> ExprId {
-        let bop = match op_kind {
-            TokenKind::PlusEq => BinaryOp::Add,
-            TokenKind::MinusEq => BinaryOp::Sub,
-            TokenKind::StarEq => BinaryOp::Mul,
-            _ => return rhs,
-        };
-        let lhs_id = self.table.pod.push_expr(lhs_view, lhs_span);
-        let sp = Span::new(lhs_span.start, self.span_of(rhs).end);
-        self.table.pod.push_expr(
-            ExprView::Binary { op: bop, lhs: lhs_id, rhs },
-            sp,
-        )
-    }
-
-    pub(super) fn resolve_unqualified_call_name(&self, raw: &str) -> String {
-        if let Some(aliased) = self.use_aliases.get(raw) {
-            return aliased.clone();
-        }
-        if let Some(mod_fn) = self.mod_local_fns.get(raw) {
-            return mod_fn.clone();
-        }
-        raw.to_string()
-    }
-
-    fn eq_zero_expr(&mut self, lhs: ExprId, sp: Span) -> ExprId {
-        let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-        self.table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Eq, lhs, rhs: z },
-            sp,
-        )
-    }
-
-    pub(super) fn try_lower_builtin_method_call(
-        &mut self,
-        expr: ExprId,
-        mname: &str,
-        method_targs: &[String],
-        args: &[ExprId],
-        sp: Span,
-    ) -> Option<ExprId> {
-        if (self.is_string_expr(expr) || self.is_slice_expr(expr))
-            && (mname == "trim"
-                || mname == "starts_with"
-                || mname == "parse")
-        {
-            if mname == "trim" && args.is_empty() {
-                return Some(self.push_recv_call("__rux_str_trim", expr, &[], sp));
-            }
-            if mname == "starts_with" && args.len() == 1 {
-                return Some(self.push_recv_call("__rux_str_starts_with", expr, args, sp));
-            }
-            if mname == "parse"
-                && args.is_empty()
-                && method_targs
-                    .first()
-                    .map(|t| matches!(t.as_str(), "i32" | "isize" | "i64" | "_"))
-                    .unwrap_or(true)
-            {
-                let _ = ensure_builtin_enum(&mut self.table, "Result");
-                return Some(self.push_recv_call("__rux_str_parse_i32", expr, &[], sp));
-            }
-        }
-        if mname == "len" && args.is_empty() && (self.is_slice_expr(expr) || self.is_array_expr(expr).is_some()) {
-            return Some(self.table.pod.push_expr(ExprView::SliceLen(expr), sp));
-        }
-        if mname == "is_empty" && args.is_empty() && (self.is_slice_expr(expr) || self.is_array_expr(expr).is_some()) {
-            let slen = self.table.pod.push_expr(ExprView::SliceLen(expr), sp);
-            return Some(self.eq_zero_expr(slen, sp));
-        }
-        if mname == "as_bytes" && args.is_empty() {
-            return Some(if self.is_string_expr(expr) {
-                self.push_recv_call("String::as_bytes", expr, &[], sp)
-            } else {
-                expr
-            });
-        }
-        if mname == "as_str" && args.is_empty() {
-            return Some(if self.is_string_expr(expr) {
-                self.push_recv_call("String::as_str", expr, &[], sp)
-            } else {
-                expr
-            });
-        }
-        if self.is_string_expr(expr)
-            && matches!(mname, "push_str" | "push" | "len" | "is_empty" | "clear")
-        {
-            if mname == "is_empty" {
-                let slen = self.push_recv_call("String::len", expr, &[], sp);
-                return Some(self.eq_zero_expr(slen, sp));
-            }
-            let mapped = if mname == "push" {
-                "String::push_byte".to_string()
-            } else {
-                format!("String::{}", mname)
-            };
-            return Some(self.push_recv_call(&mapped, expr, args, sp));
-        }
-        if args.is_empty() && matches!(mname, "len" | "is_empty") {
-            if let Some((ExprView::Var(bs), _)) = self.table.pod.expr_node(expr) {
-                if let Some(&str_sym) = self.bytes_alias_str.get(&bs) {
-                    let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
-                    let slen = self.push_recv_call("String::len", s_var, &[], sp);
-                    return Some(if mname == "is_empty" {
-                        self.eq_zero_expr(slen, sp)
-                    } else {
-                        slen
-                    });
-                }
-            }
-        }
-        if self.is_vec_expr(expr) && matches!(mname, "push" | "pop" | "len" | "is_empty" | "clear") {
-            if mname == "push" && args.len() == 1 {
-                self.record_untyped_push_link(expr, args[0]);
-                let mut targets = Vec::new();
-                self.collect_expr_untyped_vec_roots(expr, &mut targets, 0);
-                if !targets.is_empty() {
-                    if let Some(elem_ty) = self
-                        .resolve_elem_expr_type_preserving_borrow(args[0])
-                        .filter(|&t| t != TypeId::UNKNOWN)
-                    {
-                        self.backpatch_untyped_vec_vars(
-                            &targets,
-                            elem_ty,
-                            PodParser::resolve_expr_type,
-                            PodParser::resolve_elem_expr_type_preserving_borrow,
-                        );
-                    }
-                }
-            }
-            if mname == "pop" {
-                if let Some(TypeKind::Vec(elem_ty)) =
-                    self.resolve_expr_type(expr).map(|t| t.classify())
-                {
-                    let _ = self.ensure_option_enum(elem_ty);
-                } else {
-                    let _ = ensure_builtin_enum(&mut self.table, "Option");
-                }
-            }
-            if mname == "is_empty" {
-                let vlen = self.push_recv_call("Vec::len", expr, &[], sp);
-                return Some(self.eq_zero_expr(vlen, sp));
-            }
-            return Some(self.push_recv_call(&format!("Vec::{}", mname), expr, args, sp));
-        }
-        if self.is_map_expr(expr)
-            && matches!(
-                mname,
-                "insert" | "get" | "contains_key" | "remove" | "len" | "is_empty" | "clear"
-            )
-        {
-            if matches!(mname, "insert" | "get" | "remove") {
-                if let Some(TypeKind::Map(_, val_ty)) =
-                    self.resolve_expr_type(expr).map(|t| t.classify())
-                {
-                    if mname != "get" || self.is_copy_type_syntax(val_ty) {
-                        let _ = self.ensure_option_enum(val_ty);
-                    } else {
-                        let _ = ensure_builtin_enum(&mut self.table, "Option");
-                    }
-                } else {
-                    let _ = ensure_builtin_enum(&mut self.table, "Option");
-                }
-            }
-            if mname == "is_empty" {
-                let mlen = self.push_recv_call("HashMap::len", expr, &[], sp);
-                return Some(self.eq_zero_expr(mlen, sp));
-            }
-            return Some(self.push_recv_call(&format!("HashMap::{}", mname), expr, args, sp));
-        }
-        if matches!(mname, "copied" | "cloned") && args.is_empty() {
-            return Some(expr);
-        }
-        if matches!(
-            mname,
-            "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or"
-        ) {
-            let resolved_enum = self
-                .resolve_expr_type(expr)
-                .and_then(|t| match t.classify() {
-                    TypeKind::Enum(eidx) => self.table.enums.get(eidx),
-                    _ => None,
-                })
-                .map(|e| self.table.symbols.resolve(e.name).to_string());
-            let enum_str = resolved_enum.unwrap_or_else(|| {
-                if matches!(mname, "is_ok" | "is_err")
-                    || (matches!(mname, "unwrap" | "unwrap_or") && self.is_result_expr(expr))
-                {
-                    "Result".to_string()
-                } else {
-                    "Option".to_string()
-                }
-            });
-            let bind_sym = self.fresh_synth_sym("adt_v");
-            if let Some(sugared) = lower_adt_method_sugar(
-                &mut self.table,
-                expr,
-                mname,
-                args.first().copied(),
-                &enum_str,
-                sp,
-                bind_sym,
-            ) {
-                return Some(sugared);
-            }
-        }
-        None
-    }
-
-    pub(super) fn register_let_binding_types(
-        &mut self,
-        name: SymbolId,
-        mut ty: TypeId,
-        init: ExprId,
-    ) -> TypeId {
-        let had_explicit_ty = ty != TypeId::UNKNOWN;
-        if had_explicit_ty {
-            self.inferred_let_vars.remove(&name);
-        } else {
-            self.inferred_let_vars.insert(name);
-        }
-        if ty == TypeId::UNKNOWN {
-            if let Some(inferred) = self.resolve_expr_type(init) {
-                ty = inferred;
-            }
-        }
-        if let TypeKind::Struct(sidx) = ty.classify() {
-            self.local_structs.insert(name, sidx);
-        } else if let TypeKind::Enum(eidx) = ty.classify() {
-            self.local_enums.insert(name, eidx);
-        } else if let Some(sidx) = self.infer_expr_struct_idx(init) {
-            self.local_structs.insert(name, sidx);
-            if ty == TypeId::UNKNOWN {
-                ty = TypeId::struct_type(sidx as u32);
-            }
-        } else if let Some((ExprView::EnumInit { enum_name, .. }, _)) =
-            self.table.pod.expr_node(init)
-        {
-            if let Some((eidx, _)) = self.lookup_enum(enum_name) {
-                self.local_enums.insert(name, eidx);
-                if ty == TypeId::UNKNOWN {
-                    ty = TypeId::enum_type(eidx as u32);
-                }
-            }
-        }
-        if matches!(ty.classify(), TypeKind::Map(_, _)) || self.is_map_expr(init) {
-            let (k_ty, v_ty) = match ty.classify() {
-                TypeKind::Map(k, v) => (k, v),
-                _ => (TypeId::I32, TypeId::I32),
-            };
-            self.map_vars.insert(name, (k_ty, v_ty));
-            if ty == TypeId::UNKNOWN {
-                ty = TypeId::map_of(k_ty, v_ty);
-            }
-        }
-        if matches!(ty.classify(), TypeKind::Vec(_)) || self.is_vec_expr(init) {
-            let elem_ty = match ty.classify() {
-                TypeKind::Vec(e) => e,
-                _ => match self.resolve_expr_type(init).map(|t| t.classify()) {
-                    Some(TypeKind::Vec(e)) => e,
-                    _ => TypeId::I32,
-                },
-            };
-            self.vec_vars.insert(name, elem_ty);
-            let is_new_vec_call = matches!(
-                self.table.pod.expr_node(init).map(|(v, _)| v),
-                Some(ExprView::Call { callee, .. })
-                    if matches!(self.table.symbols.resolve(callee), "Vec::new" | "Vec::with_capacity")
-            );
-            if !had_explicit_ty && is_new_vec_call {
-                self.untyped_vec_vars.insert(name);
-            } else {
-                self.untyped_vec_vars.remove(&name);
-            }
-            if ty == TypeId::UNKNOWN {
-                ty = TypeId::vec_of(elem_ty);
-            }
-        } else {
-            self.untyped_vec_vars.remove(&name);
-        }
-        if matches!(ty.classify(), TypeKind::ArrayI32(_) | TypeKind::Array(_, _))
-            || self.is_array_expr(init).is_some()
-        {
-            let (elem_ty, arr_len) = match ty.classify() {
-                TypeKind::ArrayI32(n) => (TypeId::I32, n as u32),
-                TypeKind::Array(elem, n) => (elem, n as u32),
-                _ => self.is_array_expr(init).unwrap_or((TypeId::I32, 1)),
-            };
-            if elem_ty == TypeId::I32 {
-                self.array_vars.insert(name, arr_len);
-                self.scalar_var_types.remove(&name);
-                if ty == TypeId::UNKNOWN {
-                    ty = TypeId::array_i32(arr_len);
-                }
-            } else {
-                self.array_vars.remove(&name);
-                if ty == TypeId::UNKNOWN {
-                    ty = TypeId::array_of(elem_ty, arr_len);
-                }
-            }
-        }
-        if ty.strip_ref() == TypeId::STRING || self.is_string_expr(init) {
-            self.string_vars.insert(name);
-            if ty == TypeId::UNKNOWN {
-                ty = self.resolve_expr_type(init).unwrap_or(TypeId::STRING);
-            }
-            if let Some(bk) = ty.borrow_kind() {
-                self.ref_params.insert(name);
-                self.ref_param_kinds.insert(name, bk);
-            }
-        }
-        if let Some((ExprView::Call { callee, list_start, arg_count }, _)) =
-            self.table.pod.expr_node(init)
-        {
-            if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 {
-                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                if let Some((ExprView::Var(str_sym), _)) = self.table.pod.expr_node(recv) {
-                    self.bytes_alias_str.insert(name, str_sym);
-                }
-            }
-        }
-        if self.is_result_expr(init)
-            || matches!(
-                ty.classify(),
-                TypeKind::Enum(eidx)
-                    if self
-                        .table
-                        .enums
-                        .get(eidx)
-                        .map(|e| {
-                            let en = self.table.symbols.resolve(e.name);
-                            en == "Result" || en.starts_with("__Result_")
-                        })
-                        .unwrap_or(false)
-            )
-        {
-            self.result_vars.insert(name);
-            if !self.local_enums.contains_key(&name) {
-                if let Some((eidx, _)) = self.lookup_enum_by_name("Result") {
-                    self.local_enums.insert(name, eidx);
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::enum_type(eidx as u32);
-                    }
-                }
-            }
-        }
-        if ty.strip_ref() == TypeId::STR {
-            self.str_vars.insert(name);
-            self.slice_vars.insert(name);
-        } else if ty.strip_ref() == TypeId::BYTES
-            || (!self.is_string_expr(init) && self.is_slice_expr(init))
-        {
-            self.slice_vars.insert(name);
-            if ty == TypeId::UNKNOWN {
-                let init_ty = self.resolve_expr_type(init);
-                if matches!(init_ty.map(|t| t.strip_ref()), Some(TypeId::STR)) {
-                    self.str_vars.insert(name);
-                    ty = init_ty.unwrap_or(TypeId::STR);
-                } else {
-                    ty = init_ty.unwrap_or(TypeId::BYTES);
-                }
-            }
-        }
-        if !self.local_structs.contains_key(&name)
-            && !self.vec_vars.contains_key(&name)
-            && !self.array_vars.contains_key(&name)
-            && !self.map_vars.contains_key(&name)
-            && !self.string_vars.contains(&name)
-            && !self.slice_vars.contains(&name)
-        {
-            self.scoped_scalars.insert(name);
-            if ty != TypeId::UNKNOWN {
-                self.scalar_var_types.insert(name, ty);
-            }
-        }
-        if let Some(bk) = ty
-            .is_explicit_ref()
-            .then(|| ty.borrow_kind())
-            .flatten()
-            .or_else(|| self.infer_expr_borrow_hint(init))
-        {
-            self.ref_param_kinds.insert(name, bk);
-        } else {
-            self.ref_param_kinds.remove(&name);
-        }
-        self.untyped_push_links.remove(&name);
-        let mut linked_untyped = Vec::new();
-        self.collect_expr_untyped_vec_roots(init, &mut linked_untyped, 0);
-        if linked_untyped.is_empty() {
-            self.untyped_vec_links.remove(&name);
-        } else {
-            self.untyped_vec_links.insert(name, (init, linked_untyped));
-        }
-        ty
-    }
-
-    pub(super) fn lower_index_postfix(
-        &mut self,
-        expr: ExprId,
-        index: ExprId,
-        sp: Span,
-    ) -> ExprId {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            }) if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 => {
-                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                self.push_recv_call("String::byte_at", recv, &[index], sp)
-            }
-            Some(ExprView::Var(bs)) if self.bytes_alias_str.contains_key(&bs) => {
-                let str_sym = self.bytes_alias_str[&bs];
-                let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
-                self.push_recv_call("String::byte_at", s_var, &[index], sp)
-            }
-            _ if self.is_map_expr(expr) => {
-                self.push_recv_call("HashMap::index", expr, &[index], sp)
-            }
-            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. })
-                if !self.slice_vars.contains(&sym) =>
-            {
-                self.table
-                    .pod
-                    .push_expr(ExprView::ArrayIndex { base: sym, index }, sp)
-            }
-            _ => self
-                .table
-                .pod
-                .push_expr(ExprView::SliceIndex { base: expr, index }, sp),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::core::BorrowKind;
-    use crate::syntax::PodParser;
-
-    #[test]
-    fn test_parse_bom_attrs_inline_mod_use_drop_assert_and_param_borrows() {
-        let src = "\u{feff}\
-use crate::a::b::item;\n\
-use crate::a::b::other as aliased;\n\
-\n\
-#[derive(Copy, Clone)]\n\
-struct Guard {\n\
-    fd: i32,\n\
-}\n\
-\n\
-impl Drop for Guard {\n\
-    fn drop(&mut self) {}\n\
-}\n\
-\n\
-fn borrow_g(g: &Guard, v: &mut Vec<i32>, owned: Vec<i32>) -> i32 {\n\
-    g.fd\n\
-}\n\
-\n\
-fn top_add(x: i32) -> i32 {\n\
-    x + 1\n\
-}\n\
-\n\
-#[cfg(not(test))]\n\
-fn prod_only() -> i32 {\n\
-    1\n\
-}\n\
-\n\
-#[cfg(test)]\n\
-mod tests {\n\
-    use super::top_add;\n\
-    const BASE: i32 = 10;\n\
-    struct LocalBox { v: i32 }\n\
-    fn helper(x: i32) -> i32 {\n\
-        let b = LocalBox { v: x + BASE };\n\
-        b.v\n\
-    }\n\
-    #[test]\n\
-    fn test_assertions() {\n\
-        let a = helper(top_add(4));\n\
-        assert!(a == 15);\n\
-        assert_eq!(a, 15, \"must match\");\n\
-        assert_ne!(a, 0);\n\
-    }\n\
-}\n";
-
-        let table = PodParser::parse_module(src).expect("parse module with BOM and inline mod");
-        assert!(table.struct_has_drop(0), "impl Drop must set struct_has_drop");
-        assert!(!table.structs[0].is_copy, "impl Drop must force is_copy = false");
-
-        let borrow_idx = table
-            .functions
-            .iter()
-            .position(|f| table.symbols.resolve(f.name) == "borrow_g")
-            .unwrap();
-        assert_eq!(table.param_borrow(borrow_idx, 0), Some(BorrowKind::Shared));
-        assert_eq!(table.param_borrow(borrow_idx, 1), Some(BorrowKind::Mutable));
-        assert_eq!(table.param_borrow(borrow_idx, 2), None);
-
-        let prod_idx = table
-            .functions
-            .iter()
-            .position(|f| table.symbols.resolve(f.name) == "prod_only")
-            .unwrap();
-        assert!(!table.is_cfg_test_fn(prod_idx));
-
-        let helper_idx = table
-            .functions
-            .iter()
-            .position(|f| table.symbols.resolve(f.name) == "tests::helper")
-            .unwrap();
-        assert!(!table.is_test_fn(helper_idx));
-        assert!(table.is_cfg_test_fn(helper_idx));
-
-        let test_idx = table
-            .functions
-            .iter()
-            .position(|f| table.symbols.resolve(f.name) == "tests::test_assertions")
-            .unwrap();
-        assert!(table.is_test_fn(test_idx));
-        assert!(table.is_cfg_test_fn(test_idx));
-
-        assert!(table.constants.iter().any(|c| table.symbols.resolve(c.name) == "tests::BASE" && c.value == 10));
-        assert!(table.imports.iter().any(|imp| {
-            table.symbols.resolve(imp.module_name) == "a::b"
-                && imp.item_name.map(|s| table.symbols.resolve(s)) == Some("item")
-        }));
-        assert!(table.imports.iter().any(|imp| {
-            table.symbols.resolve(imp.module_name) == "a::b"
-                && imp.item_name.map(|s| table.symbols.resolve(s)) == Some("aliased")
-        }));
-    }
-
-    #[test]
-    fn test_parse_m1_b2b_features_and_fused_iterators() {
-        use crate::core::pod_ast::{ExprView, StmtView};
-        use crate::core::{StmtId, TypeId, TypeKind};
-
-        let src = r#"
-use std::collections::HashMap;
-use std::env::args;
-
-struct Inner { val: i32 }
-impl Inner {
-    fn get_val(&self) -> i32 { self.val }
-}
-struct Outer {
-    inner: Inner,
-    buf: Vec<i32>,
-}
-
-fn id<T>(x: T) -> T { x }
-
-fn make_pair(x: i32) -> (i32, i32) {
-    (x, x + 1)
-}
-
-fn demo() -> i32 {
-    let p = make_pair(10);
-    let (a, b) = p;
-    let (mut c, _) = (a + p.0, b + p.1);
-    c += id::<i32>(1);
-
-    let s = String::from("  42  ");
-    let t = s.trim();
-    let ok_sw = t.starts_with("4");
-    let parsed = " 42 ".trim().parse::<i32>().unwrap_or(0);
-    let msg = format!("c={}, ok={}, p={}", c, ok_sw, parsed);
-    println!("{}", msg);
-
-    let v = vec![0, 1, 2, 5];
-    let s1 = v.iter().copied().filter(|x| x != 0).map(|x| 100 / x).sum();
-    let s2 = v.iter().filter(|x| x != 0).filter(|x| 100 / x > 30).count();
-    let s3 = v.iter().enumerate().filter(|(i, x)| i > 0 && x > 1).fold(0, |acc, (i, x)| acc + i + x);
-    let v2 = v.iter().map(|x| x * 2).collect::<Vec<_>>();
-
-    let mut sum_for = 0;
-    for (i, x) in v2.iter().enumerate() {
-        sum_for += i + x;
-    }
-
-    let mut m: HashMap<i32, i32> = HashMap::new();
-    m.insert(1, 10);
-    for (k, val) in &m {
-        sum_for += k + val;
-    }
-
-    let o = Outer { inner: Inner { val: 7 }, buf: vec![3, 4] };
-    let iv = o.inner.get_val();
-    let blen = o.buf.len();
-    let b0 = o.buf[0];
-
-    let fs_res = std::fs::read_to_string("nonexistent.txt");
-    let fs_ok = fs_res.is_ok();
-    let cli_n = std::env::args().len();
-    let cli_v = args().collect::<Vec<String>>();
-
-    if fs_ok { cli_v.len() } else { s1 + s2 + s3 + sum_for + iv + blen + b0 + cli_n }
-}
-"#;
-        let table = PodParser::parse_module(src).expect("M1-B2B showcase must parse cleanly");
-        assert!(
-            table.structs.iter().any(|s| table.symbols.resolve(s.name) == "__Tuple2_i32_i32"),
-            "Expected synthetic __Tuple2_i32_i32 struct"
-        );
-        let demo_fn = table
-            .functions
-            .iter()
-            .find(|f| table.symbols.resolve(f.name) == "demo")
-            .expect("demo function");
-        let make_pair_fn = table
-            .functions
-            .iter()
-            .find(|f| table.symbols.resolve(f.name) == "make_pair")
-            .expect("make_pair function");
-        assert!(matches!(make_pair_fn.return_ty.classify(), TypeKind::Struct(_)));
-
-        let mut saw_while = false;
-        let mut saw_push_int = false;
-        let mut saw_hm_cap = false;
-        let mut saw_fs_read = false;
-        let mut saw_cli_argc = false;
-        let mut saw_cli_arg = false;
-        let mut saw_str_trim = false;
-        let mut saw_str_parse = false;
-        let mut saw_inner_method = false;
-        let mut saw_buf_len = false;
-        for off in 0..demo_fn.stmt_len {
-            if let Some((stmt, _)) = table.pod.stmt_node(StmtId(demo_fn.stmt_start + off)) {
-                match stmt {
-                    StmtView::While { .. } => saw_while = true,
-                    StmtView::Expr(e) | StmtView::Let { init: e, .. } => {
-                        if let Some((ExprView::Call { callee, .. }, _)) = table.pod.expr_node(e) {
-                            match table.symbols.resolve(callee) {
-                                "__rux_push_int" => saw_push_int = true,
-                                "__rux_hashmap_cap" => saw_hm_cap = true,
-                                "__rux_fs_read_to_string" => saw_fs_read = true,
-                                "__rux_cli_argc" => saw_cli_argc = true,
-                                "__rux_str_trim" => saw_str_trim = true,
-                                "__rux_str_parse_i32" => saw_str_parse = true,
-                                "Inner::get_val" => saw_inner_method = true,
-                                "Vec::len" => saw_buf_len = true,
-                                _ => {}
-                            }
-                        } else if let Some((ExprView::Var(_), _)) = table.pod.expr_node(e) {
-                            let _ = TypeId::STRING;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut idx = 0u32;
-        while let Some((view, _)) = table.pod.expr_node(crate::core::ExprId(idx)) {
-            if let ExprView::Call { callee, .. } = view {
-                let cname = table.symbols.resolve(callee);
-                if cname == "__rux_cli_arg" {
-                    saw_cli_arg = true;
-                } else if cname == "__rux_str_parse_i32" {
-                    saw_str_parse = true;
-                } else if cname == "__rux_str_trim" {
-                    saw_str_trim = true;
-                }
-            }
-            idx += 1;
-        }
-        assert!(saw_while, "Expected fused iterator & for-loop While statements");
-        assert!(saw_push_int, "Expected format! builder __rux_push_int");
-        assert!(saw_hm_cap, "Expected HashMap bucket loop __rux_hashmap_cap");
-        assert!(saw_fs_read, "Expected std::fs::read_to_string -> __rux_fs_read_to_string");
-        assert!(saw_cli_argc && saw_cli_arg, "Expected CLI args desugaring");
-        assert!(saw_str_trim && saw_str_parse, "Expected .trim() and .parse::<i32>()");
-        assert!(saw_inner_method && saw_buf_len, "Expected FieldAccess method resolution");
-    }
-
-    #[test]
-    fn test_parse_hashmap_if_let_while_let_match_and_for_kv_string_bindings() {
-        use crate::core::pod_ast::ExprView;
-
-        let src = r#"
-use std::collections::HashMap;
-
-fn sum_patterns() -> i32 {
-    let mut m: HashMap<String, String> = HashMap::new();
-    m.insert(String::from("alpha"), String::from("  beta "));
-    let mut acc = 0;
-    let v = 10;
-    if let Some(v) = m.get("alpha") {
-        acc += v.len() as i32;
-        if v.starts_with(" ") {
-            acc += v.trim().len() as i32;
-        }
-    } else {
-        acc += v;
-    }
-    let expr_len = if let Some(v) = m.get("alpha") { v.len() as i32 } else { 0 };
-    acc += expr_len + v;
-
-    let match_len = match m.get("alpha") {
-        Some(v) => v.len() as i32,
-        None => 0,
-    };
-    acc += match_len;
-
-    for (kk, vv) in &m {
-        acc += kk.len() as i32 + vv.len() as i32;
-    }
-    for (kk, vv) in m.iter() {
-        acc += kk.len() as i32 + vv.len() as i32;
-    }
-
-    let mut vs: Vec<String> = Vec::new();
-    vs.push(String::from("xyz"));
-    while let Some(s) = vs.pop() {
-        acc += s.len() as i32;
-    }
-    acc
-}
-"#;
-        let table = PodParser::parse_module(src).expect("pattern String bindings must parse");
-        let mut string_len_calls = 0usize;
-        let mut trim_calls = 0usize;
-        let mut hm_get_matches = 0usize;
-        let mut wlet_cont_lets = 0usize;
-        let mut idx = 0u32;
-        while let Some((view, _)) = table.pod.expr_node(crate::core::ExprId(idx)) {
-            match view {
-                ExprView::Call { callee, .. } => {
-                    let cname = table.symbols.resolve(callee);
-                    assert!(
-                        !cname.starts_with("Self::"),
-                        "Unexpected unresolved method call `{}`",
-                        cname
-                    );
-                    if cname == "String::len" {
-                        string_len_calls += 1;
-                    } else if cname == "__rux_str_trim" {
-                        trim_calls += 1;
-                    }
-                }
-                ExprView::Match { scrutinee, .. } => {
-                    if let Some((ExprView::Call { callee, .. }, _)) = table.pod.expr_node(scrutinee) {
-                        if table.symbols.resolve(callee) == "HashMap::get" {
-                            hm_get_matches += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            idx += 1;
-        }
-        let mut s_idx = 0u32;
-        while let Some((stmt, _)) = table.pod.stmt_node(crate::core::StmtId(s_idx)) {
-            if let crate::core::pod_ast::StmtView::Let { name, .. } = stmt {
-                if table.symbols.resolve(name).starts_with("__wlet_cont_") {
-                    wlet_cont_lets += 1;
-                }
-            }
-            s_idx += 1;
-        }
-        assert!(
-            string_len_calls >= 9,
-            "Expected >= 9 String::len calls, got {}",
-            string_len_calls
-        );
-        assert_eq!(trim_calls, 1);
-        assert_eq!(hm_get_matches, 3, "Expected 3 single-pass HashMap::get matches");
-        assert_eq!(wlet_cont_lets, 1, "Expected single-pass __wlet_cont loop lowering");
     }
 }

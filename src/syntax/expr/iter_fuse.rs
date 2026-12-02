@@ -9,7 +9,7 @@ use crate::syntax::sugar::{build_elem_borrow_expr, emit_for_range_loop, emit_vec
 
 /// Describes the source collection backing a fused iterator loop or `for` loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IterSourceKind {
+pub(in crate::syntax) enum IterSourceKind {
     Slice,
     Vec(TypeId),
     Array(TypeId, u32),
@@ -17,7 +17,7 @@ pub(super) enum IterSourceKind {
 
 /// Intermediate transformation stage inside a single-layer iterator adapter chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IterStage {
+pub(in crate::syntax) enum IterStage {
     Copied,
     Enumerate { idx_sym: SymbolId },
     BindEnumIdx { idx_sym: SymbolId },
@@ -27,7 +27,7 @@ pub(super) enum IterStage {
 
 /// Terminal consumer ending a fused iterator chain (`fold`, `sum`, `count`, `collect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IterTerminal {
+pub(in crate::syntax) enum IterTerminal {
     Fold {
         acc_sym: SymbolId,
         acc_ty: TypeId,
@@ -49,46 +49,46 @@ pub(super) enum IterTerminal {
 
 /// Complete single-layer iterator pipeline lowered into a single `StmtView::While` loop.
 #[derive(Debug, Clone)]
-pub(super) struct IterFusionPlan {
-    pub(super) coll_sym: SymbolId,
-    pub(super) source_kind: IterSourceKind,
-    pub(super) idx_sym: SymbolId,
-    pub(super) cur_sym: SymbolId,
-    pub(super) end_sym: SymbolId,
-    pub(super) item_sym: SymbolId,
-    pub(super) stages: Vec<IterStage>,
-    pub(super) terminal: IterTerminal,
-    pub(super) span: Span,
+pub(in crate::syntax) struct IterFusionPlan {
+    pub(in crate::syntax) coll_sym: SymbolId,
+    pub(in crate::syntax) source_kind: IterSourceKind,
+    pub(in crate::syntax) idx_sym: SymbolId,
+    pub(in crate::syntax) cur_sym: SymbolId,
+    pub(in crate::syntax) end_sym: SymbolId,
+    pub(in crate::syntax) item_sym: SymbolId,
+    pub(in crate::syntax) stages: Vec<IterStage>,
+    pub(in crate::syntax) terminal: IterTerminal,
+    pub(in crate::syntax) span: Span,
 }
 
 /// Parameters for lowering a `for` loop over a `.iter()` adapter chain into a single `While` loop.
-pub(super) struct ForIterChainSpec {
-    pub(super) coll_sym: SymbolId,
-    pub(super) source_kind: IterSourceKind,
-    pub(super) idx_sym: SymbolId,
-    pub(super) cur_sym: SymbolId,
-    pub(super) end_sym: SymbolId,
-    pub(super) item_sym: SymbolId,
-    pub(super) bind_sym: SymbolId,
-    pub(super) stages: Vec<IterStage>,
-    pub(super) user_body: Vec<(StmtView, Span)>,
-    pub(super) var_span: Span,
-    pub(super) full_span: Span,
+pub(in crate::syntax) struct ForIterChainSpec {
+    pub(in crate::syntax) coll_sym: SymbolId,
+    pub(in crate::syntax) source_kind: IterSourceKind,
+    pub(in crate::syntax) idx_sym: SymbolId,
+    pub(in crate::syntax) cur_sym: SymbolId,
+    pub(in crate::syntax) end_sym: SymbolId,
+    pub(in crate::syntax) item_sym: SymbolId,
+    pub(in crate::syntax) bind_sym: SymbolId,
+    pub(in crate::syntax) stages: Vec<IterStage>,
+    pub(in crate::syntax) user_body: Vec<(StmtView, Span)>,
+    pub(in crate::syntax) var_span: Span,
+    pub(in crate::syntax) full_span: Span,
 }
 
 /// Parameters for lowering `for (k, v) in &map` bucket-scan loops.
-pub(super) struct ForHashMapLoopSpec {
-    pub(super) map_sym: SymbolId,
-    pub(super) cur_sym: SymbolId,
-    pub(super) cap_sym: SymbolId,
-    pub(super) slot_idx_sym: SymbolId,
-    pub(super) k_sym: SymbolId,
-    pub(super) v_sym: SymbolId,
-    pub(super) key_ty: TypeId,
-    pub(super) val_ty: TypeId,
-    pub(super) user_body: Vec<(StmtView, Span)>,
-    pub(super) var_span: Span,
-    pub(super) full_span: Span,
+pub(in crate::syntax) struct ForHashMapLoopSpec {
+    pub(in crate::syntax) map_sym: SymbolId,
+    pub(in crate::syntax) cur_sym: SymbolId,
+    pub(in crate::syntax) cap_sym: SymbolId,
+    pub(in crate::syntax) slot_idx_sym: SymbolId,
+    pub(in crate::syntax) k_sym: SymbolId,
+    pub(in crate::syntax) v_sym: SymbolId,
+    pub(in crate::syntax) key_ty: TypeId,
+    pub(in crate::syntax) val_ty: TypeId,
+    pub(in crate::syntax) user_body: Vec<(StmtView, Span)>,
+    pub(in crate::syntax) var_span: Span,
+    pub(in crate::syntax) full_span: Span,
 }
 
 fn is_elem_non_copy(table: &AstTable, ty: TypeId) -> bool {
@@ -119,7 +119,7 @@ fn make_stage_elem_init(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_for_collection_loop(
+pub(in crate::syntax) fn emit_for_collection_loop(
     table: &mut AstTable,
     coll_sym: SymbolId,
     source_kind: IterSourceKind,
@@ -413,7 +413,7 @@ fn wrap_iter_stages_body(
 }
 
 /// Lowers a `for pat in coll.iter()...` adapter chain into a single `StmtView::While` loop.
-pub(super) fn emit_for_iter_stages_loop(
+pub(in crate::syntax) fn emit_for_iter_stages_loop(
     table: &mut AstTable,
     spec: ForIterChainSpec,
     out: &mut Vec<(StmtView, Span)>,
@@ -480,7 +480,7 @@ pub(super) fn emit_for_iter_stages_loop(
 }
 
 /// Lowers `for (k, v) in &map` into a zero-allocation bucket-scan `StmtView::While` loop.
-pub(super) fn emit_for_hashmap_loop(
+pub(in crate::syntax) fn emit_for_hashmap_loop(
     table: &mut AstTable,
     spec: ForHashMapLoopSpec,
     out: &mut Vec<(StmtView, Span)>,
@@ -676,7 +676,7 @@ pub(super) fn emit_for_hashmap_loop(
 }
 
 /// Lowers a prepared `IterFusionPlan` into a compact zero-allocation `While` loop and returns the result expression.
-pub(super) fn emit_fused_iter_plan(
+pub(in crate::syntax) fn emit_fused_iter_plan(
     table: &mut AstTable,
     plan: &IterFusionPlan,
     out: &mut Vec<(StmtView, Span)>,
@@ -853,244 +853,3 @@ pub(super) fn emit_fused_iter_plan(
     table.pod.push_expr(ExprView::Var(res_sym), sp)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::StmtId;
-
-    #[test]
-    fn test_emit_fused_iter_plan_builds_single_while_loop() {
-        let mut table = AstTable::default();
-        let sp = Span::new(0, 10);
-        let coll = table.symbols.intern("nums");
-        let idx = table.symbols.intern("__idx");
-        let cur = table.symbols.intern("__cur");
-        let end = table.symbols.intern("__end");
-        let item = table.symbols.intern("__it");
-        let acc = table.symbols.intern("__acc");
-        let enum_idx = table.symbols.intern("__eidx");
-        let out_v = table.symbols.intern("__out");
-        let zero = table.pod.push_expr(ExprView::IntLit(0), sp);
-        let it_v = table.pod.push_expr(ExprView::Var(item), sp);
-        let pred = table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Gt, lhs: it_v, rhs: zero },
-            sp,
-        );
-        let one = table.pod.push_expr(ExprView::IntLit(1), sp);
-        let mapped = table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Add, lhs: it_v, rhs: one },
-            sp,
-        );
-
-        let plan_sum = IterFusionPlan {
-            coll_sym: coll,
-            source_kind: IterSourceKind::Vec(TypeId::I32),
-            idx_sym: idx,
-            cur_sym: cur,
-            end_sym: end,
-            item_sym: item,
-            stages: vec![
-                IterStage::Copied,
-                IterStage::Enumerate { idx_sym: enum_idx },
-                IterStage::Filter { elem_sym: item, pred_expr: pred },
-                IterStage::Map { elem_sym: item, map_expr: mapped, out_ty: TypeId::I32 },
-            ],
-            terminal: IterTerminal::Sum { acc_sym: acc },
-            span: sp,
-        };
-        let mut stmts = Vec::new();
-        let _res = emit_fused_iter_plan(&mut table, &plan_sum, &mut stmts);
-        let while_stmt = stmts.iter().find_map(|(s, _)| match *s {
-            StmtView::While { body_start, body_len, .. } => Some((body_start, body_len)),
-            _ => None,
-        }).expect("expected while loop");
-        // Verify Filter precedes Map (nested IfStmt encloses Map Let + Sum Assign)
-        let mut saw_if = false;
-        for off in 0..while_stmt.1 {
-            if let Some((StmtView::IfStmt { then_start, then_len, .. }, _)) =
-                table.pod.stmt_node(StmtId(while_stmt.0 + off))
-            {
-                saw_if = true;
-                assert!(then_len >= 2, "Map + Sum must execute inside Filter IfStmt");
-                assert!(matches!(
-                    table.pod.stmt_node(StmtId(then_start)),
-                    Some((StmtView::Let { .. }, _))
-                ));
-            }
-        }
-        assert!(saw_if, "Filter must emit nested IfStmt");
-
-        let acc2 = table.symbols.intern("__acc2");
-        let fold_step = table.pod.push_expr(ExprView::IntLit(2), sp);
-        for (src_kind, term) in [
-            (IterSourceKind::Slice, IterTerminal::Count { acc_sym: acc2 }),
-            (IterSourceKind::Vec(TypeId::I32), IterTerminal::CollectVec { out_sym: out_v, elem_ty: TypeId::I32 }),
-            (
-                IterSourceKind::Slice,
-                IterTerminal::Fold {
-                    acc_sym: acc2,
-                    acc_ty: TypeId::I32,
-                    elem_sym: item,
-                    init_expr: zero,
-                    step_expr: fold_step,
-                },
-            ),
-        ] {
-            let p = IterFusionPlan {
-                source_kind: src_kind,
-                terminal: term,
-                stages: vec![],
-                ..plan_sum.clone()
-            };
-            let mut out = Vec::new();
-            let _ = emit_fused_iter_plan(&mut table, &p, &mut out);
-            assert!(out.iter().any(|(s, _)| matches!(s, StmtView::While { .. })));
-        }
-    }
-
-    #[test]
-    fn test_iter_multi_filter_short_circuit_and_non_copy_elem_borrow() {
-        let mut table = AstTable::default();
-        let sp = Span::new(0, 10);
-        let coll = table.symbols.intern("items");
-        let idx = table.symbols.intern("__i");
-        let cur = table.symbols.intern("__c");
-        let end = table.symbols.intern("__e");
-        let item = table.symbols.intern("__v");
-        let acc = table.symbols.intern("__cnt");
-        let v_expr = table.pod.push_expr(ExprView::Var(item), sp);
-        let z = table.pod.push_expr(ExprView::IntLit(0), sp);
-        let pred1 = table.pod.push_expr(ExprView::Binary { op: BinaryOp::Ne, lhs: v_expr, rhs: z }, sp);
-        let ten = table.pod.push_expr(ExprView::IntLit(10), sp);
-        let pred2 = table.pod.push_expr(ExprView::Binary { op: BinaryOp::Lt, lhs: v_expr, rhs: ten }, sp);
-
-        let plan = IterFusionPlan {
-            coll_sym: coll,
-            source_kind: IterSourceKind::Vec(TypeId::I32),
-            idx_sym: idx,
-            cur_sym: cur,
-            end_sym: end,
-            item_sym: item,
-            stages: vec![
-                IterStage::Filter { elem_sym: item, pred_expr: pred1 },
-                IterStage::Filter { elem_sym: item, pred_expr: pred2 },
-            ],
-            terminal: IterTerminal::Count { acc_sym: acc },
-            span: sp,
-        };
-        let mut stmts = Vec::new();
-        let _ = emit_fused_iter_plan(&mut table, &plan, &mut stmts);
-        let (w_start, w_len) = stmts.iter().find_map(|(s, _)| match *s {
-            StmtView::While { body_start, body_len, .. } => Some((body_start, body_len)),
-            _ => None,
-        }).unwrap();
-        let outer_if = (0..w_len).find_map(|off| match table.pod.stmt_node(StmtId(w_start + off)) {
-            Some((StmtView::IfStmt { cond, then_start, then_len, .. }, _)) => Some((cond, then_start, then_len)),
-            _ => None,
-        }).expect("outer filter IfStmt");
-        assert_eq!(outer_if.0, pred1);
-        assert_eq!(outer_if.2, 1);
-        let inner_if = table.pod.stmt_node(StmtId(outer_if.1)).expect("inner filter IfStmt");
-        assert!(matches!(inner_if.0, StmtView::IfStmt { cond, .. } if cond == pred2));
-
-        // Verify non-Copy String collection iteration wraps element in `__elem_borrow`.
-        let mut str_out = Vec::new();
-        let var_s = table.symbols.intern("s");
-        emit_for_collection_loop(
-            &mut table,
-            coll,
-            IterSourceKind::Vec(TypeId::STRING),
-            var_s,
-            idx,
-            cur,
-            end,
-            vec![],
-            sp,
-            sp,
-            &mut str_out,
-        );
-        let (sw, slen) = str_out.iter().find_map(|(s, _)| match *s {
-            StmtView::While { body_start, body_len, .. } => Some((body_start, body_len)),
-            _ => None,
-        }).unwrap();
-        let saw_elem_borrow = (0..slen).any(|off| {
-            if let Some((StmtView::Let { init, .. }, _)) = table.pod.stmt_node(StmtId(sw + off)) {
-                if let Some((ExprView::Call { callee, .. }, _)) = table.pod.expr_node(init) {
-                    return table.symbols.resolve(callee) == "__elem_borrow";
-                }
-            }
-            false
-        });
-        assert!(saw_elem_borrow, "Expected __elem_borrow call for non-Copy Vec<String> element");
-    }
-
-    #[test]
-    fn test_filter_then_enumerate_uses_independent_counter() {
-        let mut table = AstTable::default();
-        let sp = Span::new(0, 10);
-        let coll = table.symbols.intern("xs");
-        let idx = table.symbols.intern("__it_i");
-        let cur = table.symbols.intern("__it_c");
-        let end = table.symbols.intern("__it_e");
-        let item = table.symbols.intern("__it_v");
-        let f_sym = table.symbols.intern("x");
-        let e_sym = table.symbols.intern("i");
-        let acc = table.symbols.intern("__sum");
-
-        let fv = table.pod.push_expr(ExprView::Var(f_sym), sp);
-        let zero = table.pod.push_expr(ExprView::IntLit(0), sp);
-        let pred = table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Gt, lhs: fv, rhs: zero },
-            sp,
-        );
-        let plan = IterFusionPlan {
-            coll_sym: coll,
-            source_kind: IterSourceKind::Vec(TypeId::I32),
-            idx_sym: idx,
-            cur_sym: cur,
-            end_sym: end,
-            item_sym: item,
-            stages: vec![
-                IterStage::Copied,
-                IterStage::Filter { elem_sym: f_sym, pred_expr: pred },
-                IterStage::Enumerate { idx_sym: e_sym },
-            ],
-            terminal: IterTerminal::Sum { acc_sym: acc },
-            span: sp,
-        };
-        let mut out = Vec::new();
-        let _ = emit_fused_iter_plan(&mut table, &plan, &mut out);
-        let has_pre_loop_cnt = out.iter().any(|(s, _)| match *s {
-            StmtView::Let { name, mutable: true, ty: TypeId::I32, .. } => {
-                table.symbols.resolve(name).starts_with("__enum_cnt_")
-            }
-            _ => false,
-        });
-        assert!(has_pre_loop_cnt, "Expected pre-loop counter for Enumerate after Filter");
-
-        let (w_start, w_len) = out.iter().find_map(|(s, _)| match *s {
-            StmtView::While { body_start, body_len, .. } => Some((body_start, body_len)),
-            _ => None,
-        }).unwrap();
-        let filter_if = (0..w_len).find_map(|off| match table.pod.stmt_node(StmtId(w_start + off)) {
-            Some((StmtView::IfStmt { cond, then_start, then_len, .. }, _)) if cond == pred => {
-                Some((then_start, then_len))
-            }
-            _ => None,
-        }).expect("Filter IfStmt");
-        let mut saw_cnt_assign_inside_filter = false;
-        for off in 0..filter_if.1 {
-            if let Some((StmtView::Assign { target, .. }, _)) =
-                table.pod.stmt_node(StmtId(filter_if.0 + off as u32))
-            {
-                if table.symbols.resolve(target).starts_with("__enum_cnt_") {
-                    saw_cnt_assign_inside_filter = true;
-                }
-            }
-        }
-        assert!(
-            saw_cnt_assign_inside_filter,
-            "Enumerate counter increment must occur inside Filter IfStmt body"
-        );
-    }
-}

@@ -9,13 +9,13 @@ use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FormatPiece {
+pub(in crate::syntax) enum FormatPiece {
     Literal(String),
     Placeholder,
 }
 
 /// Unescapes standard Rust string (`"..."`) and byte-string (`b"..."`) literals.
-pub(super) fn unescape_rust_str(raw: &str) -> String {
+pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
     let trimmed = raw.strip_prefix('b').unwrap_or(raw);
     let inner = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         &trimmed[1..trimmed.len() - 1]
@@ -47,7 +47,7 @@ pub(super) fn unescape_rust_str(raw: &str) -> String {
 }
 
 /// Evaluates a compile-time `const` integer POD expression against already-bound constants.
-pub(super) fn eval_const_expr(
+pub(in crate::syntax) fn eval_const_expr(
     table: &AstTable,
     const_values: &HashMap<SymbolId, i32>,
     id: ExprId,
@@ -96,13 +96,17 @@ pub(super) fn eval_const_expr(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintHoistAction {
+pub(in crate::syntax) enum PrintHoistAction {
     Skip,
     Direct,
     BorrowVar(SymbolId),
 }
 
-pub(super) fn expr_may_have_side_effect(table: &AstTable, id: ExprId, depth: usize) -> bool {
+pub(in crate::syntax) fn expr_may_have_side_effect(
+    table: &AstTable,
+    id: ExprId,
+    depth: usize,
+) -> bool {
     if depth >= 32 {
         return true;
     }
@@ -193,7 +197,8 @@ pub(super) fn expr_may_have_side_effect(table: &AstTable, id: ExprId, depth: usi
 }
 
 /// Lowers a parsed Rust format string + argument expressions into flat `StmtView::Print` nodes.
-pub(super) fn emit_formatted_prints(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::syntax) fn emit_formatted_prints(
     table: &mut AstTable,
     synth_counter: &mut u32,
     fmt_str: &str,
@@ -317,7 +322,7 @@ pub(super) fn emit_formatted_prints(
 
 /// Splits an unescaped Rust format string into literal runs and `{}` / `{:?}` placeholders,
 /// handling `{{` and `}}` escape pairs identically to `rustc`.
-pub(super) fn split_format_string(fmt: &str) -> Vec<FormatPiece> {
+pub(in crate::syntax) fn split_format_string(fmt: &str) -> Vec<FormatPiece> {
     let mut pieces = Vec::new();
     let mut cur_lit = String::new();
     let mut chars = fmt.chars().peekable();
@@ -356,7 +361,7 @@ pub(super) fn split_format_string(fmt: &str) -> Vec<FormatPiece> {
 
 /// Lowers `format!(fmt, args...)` into a zero-vtable `String::new()` + `push_str` / `__rux_push_int`
 /// builder sequence emitted into `out`.
-pub(super) fn emit_format_string_builder(
+pub(in crate::syntax) fn emit_format_string_builder(
     table: &mut AstTable,
     fmt_str: &str,
     fmt_span: Span,

@@ -1,0 +1,10 @@
+//! Expression parsing, postfix dispatch, and fused iterator pipelines for `rux::syntax`.
+//!
+//! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
+//! `generics`, `macro_exp`, `sugar`, `state`, `parser`, and `types`
+//! (never referencing `stmt` or `items`).
+
+mod iter_chain;
+pub(super) mod iter_fuse;
+mod postfix;
+mod primary;
