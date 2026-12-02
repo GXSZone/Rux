@@ -4,8 +4,12 @@
 //! Centralizes all inter-procedural relocations, read-only byte-slice pools, and OS syscall/IAT stubs
 //! so that all four `emit` backends consume a fully relocated `LinkedImage`.
 
+mod icf;
 pub mod linker;
 mod runtime;
+
+#[cfg(test)]
+mod tests;
 
 use crate::core::{OptLevel, TargetTriple};
 use std::collections::HashMap;

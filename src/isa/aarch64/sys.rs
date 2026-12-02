@@ -1,8 +1,8 @@
 //! AArch64 unsigned ALU/comparison encoding and M2-B `SysIntrinsic` lowering helpers.
 
-use super::{
-    enc_add_x_from_sp_imm12, enc_bl, enc_cmp_w_imm12, enc_cmp_w_reg, enc_csel_w, enc_cset_w,
-    enc_msub_w, emit_load_imm_w, push_inst, SCRATCH2,
+use super::enc::{
+    emit_agg_addr_x, emit_load_imm_w, enc_bl, enc_cmp_w_imm12, enc_cmp_w_reg, enc_csel_w,
+    enc_cset_w, enc_msub_w, push_inst, SCRATCH2,
 };
 use crate::core::BinaryOp;
 use crate::isa::{CodeReloc, RelocTarget};
@@ -58,32 +58,6 @@ pub(super) fn emit_unsigned_binop(code: &mut Vec<u8>, op: BinaryOp, rd: u8, rl: 
     }
 }
 
-/// Computes `&stack[slot]` into 64-bit register `xd`.
-pub(super) fn emit_agg_addr_x_with_base(
-    code: &mut Vec<u8>,
-    rd: u8,
-    agg_word_base: usize,
-    slot: u16,
-) {
-    let mut rem = (agg_word_base + (slot as usize)) * 4;
-    if rem < 4096 {
-        push_inst(code, enc_add_x_from_sp_imm12(rd, rem as u16));
-    } else {
-        push_inst(code, enc_add_x_from_sp_imm12(rd, 0));
-        while rem > 0 {
-            let step = rem.min(4092);
-            push_inst(
-                code,
-                0x9100_0000
-                    | (((step as u32) & 0x0FFF) << 10)
-                    | ((rd as u32) << 5)
-                    | (rd as u32),
-            );
-            rem -= step;
-        }
-    }
-}
-
 /// Emits M2-B `SysIntrinsic` calls (`FsReadAll`, `CliArgCount`, `CliArgAt`, `AssertFail`).
 /// Note: For `CliArgAt`, the caller must have loaded `idx_reg` into `w0` before calling this helper.
 pub(super) fn emit_m2b_sys_intrinsic(
@@ -98,8 +72,8 @@ pub(super) fn emit_m2b_sys_intrinsic(
             dst_vec_slot,
             is_string,
         } => {
-            emit_agg_addr_x_with_base(code, 0, agg_word_base, path_slot);
-            emit_agg_addr_x_with_base(code, 1, agg_word_base, dst_vec_slot);
+            emit_agg_addr_x(code, 0, agg_word_base, path_slot);
+            emit_agg_addr_x(code, 1, agg_word_base, dst_vec_slot);
             emit_load_imm_w(code, 2, i32::from(is_string));
             let call_offset = code.len();
             push_inst(code, enc_bl(0));
@@ -124,7 +98,7 @@ pub(super) fn emit_m2b_sys_intrinsic(
         }
         SysIntrinsic::CliArgAt { dst_str_slot, .. } => {
             // `w0` already holds `idx_reg`.
-            emit_agg_addr_x_with_base(code, 1, agg_word_base, dst_str_slot);
+            emit_agg_addr_x(code, 1, agg_word_base, dst_str_slot);
             let call_offset = code.len();
             push_inst(code, enc_bl(0));
             relocs.push(CodeReloc {
