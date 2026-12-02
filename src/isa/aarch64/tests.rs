@@ -1058,3 +1058,58 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
         assert_eq!(ret, 86, "o2={}", o2);
     }
 }
+
+#[test]
+fn test_aarch64_m2b_unsigned_ops_and_branch_fusion_in_verifier_vm() {
+    // Compute:
+    //   a = 0xFFFF_FFFFu32 (-1 as i32), b = 2
+    //   d = a UDiv b (0x7FFF_FFFF)
+    //   r = a URem 10 (5)
+    //   s = a UShr 1 (0x7FFF_FFFF)
+    //   c1 = (a UGt b) ? 10 : 0 (10, tests branch fusion!)
+    //   c2 = (b ULt a) ? 20 : 0 (20)
+    //   return (d == s) + r + c1 + c2 = 1 + 5 + 10 + 20 = 36
+    let mf = MirFunction {
+        name_sym: SymbolId(99),
+        symbol_name: "u_ops".to_string(),
+        agg_slots: 0,
+        strings: vec![],
+        callees: vec![],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: -1 },
+            MirInst::LoadImm { dst: 1, imm: 2 },
+            MirInst::LoadImm { dst: 2, imm: 10 },
+            MirInst::BinOp { op: BinaryOp::UDiv, dst: 3, lhs: 0, rhs: 1 },
+            MirInst::BinOp { op: BinaryOp::URem, dst: 4, lhs: 0, rhs: 2 },
+            MirInst::LoadImm { dst: 14, imm: 1 },
+            MirInst::BinOp { op: BinaryOp::UShr, dst: 5, lhs: 0, rhs: 14 },
+            MirInst::BinOp { op: BinaryOp::Eq, dst: 6, lhs: 3, rhs: 5 },
+            // Single-use UGt + JumpIfZero (triggers O2 branch fusion)
+            MirInst::BinOp { op: BinaryOp::UGt, dst: 7, lhs: 0, rhs: 1 },
+            MirInst::JumpIfZero { cond_reg: 7, target_label: 0 },
+            MirInst::LoadImm { dst: 8, imm: 10 },
+            MirInst::Jump(1),
+            MirInst::Label(0),
+            MirInst::LoadImm { dst: 8, imm: 0 },
+            MirInst::Label(1),
+            MirInst::BinOp { op: BinaryOp::ULt, dst: 9, lhs: 1, rhs: 0 },
+            MirInst::JumpIfZero { cond_reg: 9, target_label: 2 },
+            MirInst::LoadImm { dst: 10, imm: 20 },
+            MirInst::Jump(3),
+            MirInst::Label(2),
+            MirInst::LoadImm { dst: 10, imm: 0 },
+            MirInst::Label(3),
+            MirInst::BinOp { op: BinaryOp::Add, dst: 11, lhs: 6, rhs: 4 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 12, lhs: 11, rhs: 8 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 13, lhs: 12, rhs: 10 },
+            MirInst::Ret { src: 13 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for o2 in [false, true] {
+        let obj = emit_object(&mf, o2);
+        let rep = Arm64VerifierVm::execute_with_report(&obj.code, 0, 0, 0, &[]).unwrap();
+        assert_eq!(rep.exit_code, 36, "o2={}", o2);
+    }
+}

@@ -486,13 +486,31 @@ impl StaticLinker {
                         )?;
                     }
 
-                    RelocTarget::RuntimeFsReadAll
-                    | RelocTarget::RuntimeCliArgs
-                    | RelocTarget::RuntimeAssertFail => {
-                        return Err(format!(
-                            "Contract 13 runtime stub {:?} not yet synthesized in Wave 0",
-                            reloc.target
-                        ));
+                    RelocTarget::RuntimeFsReadAll => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.fs_read_all()?,
+                        )?;
+                    }
+
+                    RelocTarget::RuntimeCliArgs => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.cli_args()?,
+                        )?;
+                    }
+
+                    RelocTarget::RuntimeAssertFail => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.assert_fail()?,
+                        )?;
                     }
                 }
             }
@@ -1691,5 +1709,154 @@ mod tests {
         assert_eq!(icf.folded_functions, 1);
         assert_eq!(sym_offs["static_fn$mono_a"], sym_offs["static_fn$mono_b"]);
         assert_ne!(sym_offs["static_fn$mono_a"], sym_offs["static_fn$mono_c"]);
+    }
+
+    #[test]
+    fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
+        use crate::core::SymbolId;
+        use crate::isa::aarch64::Arm64VerifierVm;
+        use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats, MirVecOp, SysIntrinsic};
+
+        let tmp_path = std::env::temp_dir().join("rux_m2b_backend_test.txt");
+        std::fs::write(&tmp_path, b"hello_m2b").unwrap();
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+
+        let main_fn = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".to_string(),
+            agg_slots: 12,
+            strings: vec![tmp_str],
+            callees: vec![],
+            insts: vec![
+                MirInst::VecOp(MirVecOp::InitStaticStr {
+                    base_slot: 0,
+                    str_idx: 0,
+                }),
+                MirInst::VecOp(MirVecOp::Init { base_slot: 4 }),
+                MirInst::SysCall {
+                    dst: 0,
+                    op: SysIntrinsic::FsReadAll {
+                        path_slot: 0,
+                        dst_vec_slot: 4,
+                        is_string: true,
+                    },
+                },
+                MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 4 }),
+                MirInst::VecOp(MirVecOp::Free {
+                    base_slot: 4,
+                    elem_bytes: 1,
+                }),
+                MirInst::SysCall {
+                    dst: 1,
+                    op: SysIntrinsic::CliArgCount { dst: 1 },
+                },
+                MirInst::LoadImm { dst: 2, imm: 1 },
+                MirInst::VecOp(MirVecOp::Init { base_slot: 8 }),
+                MirInst::SysCall {
+                    dst: 3,
+                    op: SysIntrinsic::CliArgAt {
+                        idx_reg: 2,
+                        dst_str_slot: 8,
+                    },
+                },
+                MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 8 }),
+                MirInst::VecOp(MirVecOp::Free {
+                    base_slot: 8,
+                    elem_bytes: 1,
+                }),
+                MirInst::Ret { src: 1 },
+            ],
+            opt_stats: MirOptStats::default(),
+        };
+
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        let main_mod = MirModule {
+            functions: vec![main_fn],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn: name_to_fn.clone(),
+        };
+
+        let assert_fn = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".to_string(),
+            agg_slots: 0,
+            strings: vec![],
+            callees: vec![],
+            insts: vec![
+                MirInst::SysCall {
+                    dst: 0,
+                    op: SysIntrinsic::AssertFail { line: 99 },
+                },
+                MirInst::LoadImm { dst: 1, imm: 0 },
+                MirInst::Ret { src: 1 },
+            ],
+            opt_stats: MirOptStats::default(),
+        };
+        let assert_mod = MirModule {
+            functions: vec![assert_fn],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        };
+
+        let cli_args = vec!["prog".to_string(), ":arg1".to_string()];
+        for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
+            let img = StaticLinker::link_standalone(&main_mod, target, OptLevel::O2).unwrap();
+            let rep =
+                Arm64VerifierVm::execute_with_report(&img.code, img.entry_offset, 0, 0, &cli_args)
+                    .unwrap();
+            assert_eq!(rep.exit_code, 2, "target={:?}", target);
+            assert_eq!(rep.stdout, "hello_m2b:arg1", "target={:?}", target);
+            assert_eq!(rep.live_mmap_allocs, 0, "leak on target={:?}", target);
+
+            let a_img = StaticLinker::link_standalone(&assert_mod, target, OptLevel::O2).unwrap();
+            let a_rep =
+                Arm64VerifierVm::execute_with_report(&a_img.code, a_img.entry_offset, 0, 0, &[])
+                    .unwrap();
+            assert_eq!(a_rep.exit_code, 101, "assert target={:?}", target);
+        }
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
+        use crate::core::SymbolId;
+        use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats};
+
+        let pure_fn = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".to_string(),
+            agg_slots: 0,
+            strings: vec![],
+            callees: vec![],
+            insts: vec![
+                MirInst::LoadImm { dst: 0, imm: 42 },
+                MirInst::Ret { src: 0 },
+            ],
+            opt_stats: MirOptStats::default(),
+        };
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        let module = MirModule {
+            functions: vec![pure_fn],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        };
+
+        for target in [
+            TargetTriple::X86_64Windows,
+            TargetTriple::X86_64Linux,
+            TargetTriple::AArch64Linux,
+            TargetTriple::AArch64MacOS,
+        ] {
+            let img = StaticLinker::link_standalone(&module, target, OptLevel::O2).unwrap();
+            assert_eq!(img.sections.runtime_stub_bytes, 0, "target={:?}", target);
+            assert!(!img.has_sys_io, "target={:?}", target);
+            assert!(img.win64_iat_patches.is_empty(), "target={:?}", target);
+        }
     }
 }

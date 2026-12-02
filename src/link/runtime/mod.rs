@@ -12,6 +12,8 @@
 //! reside exclusively in stack frames (`rsp` / `sp`), never mutating `.text`.
 
 mod aarch64;
+mod sys_a64;
+mod sys_x64;
 mod x86_64;
 
 use crate::core::{AbiKind, IsaKind, TargetTriple};
@@ -97,6 +99,9 @@ pub(super) struct SynthesizedRuntime {
     os_alloc_page: Option<usize>,
     vec_grow: Option<usize>,
     vec_free: Option<usize>,
+    fs_read_all: Option<usize>,
+    cli_args: Option<usize>,
+    assert_fail: Option<usize>,
 }
 
 impl SynthesizedRuntime {
@@ -258,6 +263,79 @@ impl SynthesizedRuntime {
             rt.vec_free = Some(off);
         }
 
+        if needs.fs_read_all {
+            align_buf(code, fn_align);
+            let off = match kind {
+                RuntimeKind::Standalone => match target {
+                    TargetTriple::X86_64Windows => {
+                        sys_x64::emit_win64_fs_read_all(code, win64_iat_patches)
+                    }
+                    TargetTriple::X86_64Linux => sys_x64::emit_linux_x64_fs_read_all(code),
+                    TargetTriple::AArch64Linux => sys_a64::emit_aarch64_fs_read_all(code, false),
+                    TargetTriple::AArch64MacOS => sys_a64::emit_aarch64_fs_read_all(code, true),
+                },
+                RuntimeKind::HostJit(cb) => {
+                    require_jit_fn(cb.fs_read_all_fn, "fs_read_all_fn")?;
+                    emit_jit_direct_bridge(code, target, cb.fs_read_all_fn as u64)
+                }
+            };
+            symbol_offsets.insert("__rux_rt_fs_read_all".to_string(), off);
+            rt.fs_read_all = Some(off);
+        }
+
+        if needs.cli_args {
+            align_buf(code, fn_align);
+            let off = match kind {
+                RuntimeKind::Standalone => match target {
+                    TargetTriple::X86_64Windows => {
+                        sys_x64::emit_win64_cli_args(code, win64_iat_patches)
+                    }
+                    TargetTriple::X86_64Linux => sys_x64::emit_linux_x64_cli_args(code),
+                    TargetTriple::AArch64Linux => sys_a64::emit_aarch64_cli_args(code, false),
+                    TargetTriple::AArch64MacOS => sys_a64::emit_aarch64_cli_args(code, true),
+                },
+                RuntimeKind::HostJit(cb) => {
+                    require_jit_fn(cb.cli_argc_fn, "cli_argc_fn")?;
+                    require_jit_fn(cb.cli_arg_at_fn, "cli_arg_at_fn")?;
+                    match target.isa() {
+                        IsaKind::X86_64 => sys_x64::emit_x86_64_jit_cli_args_bridge(
+                            code,
+                            target.abi(),
+                            cb.cli_argc_fn as u64,
+                            cb.cli_arg_at_fn as u64,
+                        ),
+                        IsaKind::AArch64 => sys_a64::emit_aarch64_jit_cli_args_bridge(
+                            code,
+                            cb.cli_argc_fn as u64,
+                            cb.cli_arg_at_fn as u64,
+                        ),
+                    }
+                }
+            };
+            symbol_offsets.insert("__rux_rt_cli_args".to_string(), off);
+            rt.cli_args = Some(off);
+        }
+
+        if needs.assert_fail {
+            align_buf(code, fn_align);
+            let off = match kind {
+                RuntimeKind::Standalone => match target {
+                    TargetTriple::X86_64Windows => {
+                        sys_x64::emit_win64_assert_fail(code, win64_iat_patches)
+                    }
+                    TargetTriple::X86_64Linux => sys_x64::emit_linux_x64_assert_fail(code),
+                    TargetTriple::AArch64Linux => sys_a64::emit_aarch64_assert_fail(code, false),
+                    TargetTriple::AArch64MacOS => sys_a64::emit_aarch64_assert_fail(code, true),
+                },
+                RuntimeKind::HostJit(cb) => {
+                    require_jit_fn(cb.test_fail_fn, "test_fail_fn")?;
+                    emit_jit_direct_bridge(code, target, cb.test_fail_fn as u64)
+                }
+            };
+            symbol_offsets.insert("__rux_rt_assert_fail".to_string(), off);
+            rt.assert_fail = Some(off);
+        }
+
         Ok(rt)
     }
 
@@ -304,6 +382,21 @@ impl SynthesizedRuntime {
     pub(super) fn vec_free(&self) -> Result<usize, String> {
         self.vec_free
             .ok_or_else(|| "Missing runtime vec_free stub".to_string())
+    }
+
+    pub(super) fn fs_read_all(&self) -> Result<usize, String> {
+        self.fs_read_all
+            .ok_or_else(|| "Missing runtime fs_read_all stub".to_string())
+    }
+
+    pub(super) fn cli_args(&self) -> Result<usize, String> {
+        self.cli_args
+            .ok_or_else(|| "Missing runtime cli_args stub".to_string())
+    }
+
+    pub(super) fn assert_fail(&self) -> Result<usize, String> {
+        self.assert_fail
+            .ok_or_else(|| "Missing runtime assert_fail stub".to_string())
     }
 }
 

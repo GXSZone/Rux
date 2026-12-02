@@ -5,7 +5,7 @@
 
 use crate::core::TargetTriple;
 use crate::link::{HostRuntimeCallbacks, LinkedImage};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -16,6 +16,8 @@ use std::time::Duration;
 thread_local! {
     static JIT_STDOUT_BUFFER: RefCell<String> = const { RefCell::new(String::new()) };
     static JIT_VEC_ARENA: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
+    static JIT_ASSERT_FAILED: Cell<Option<u32>> = const { Cell::new(None) };
+    static JIT_CLI_ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Host callback for printing a 32-bit signed integer (`newline != 0` appends `\n`).
@@ -173,6 +175,119 @@ pub extern "C" fn host_jit_vec_free(desc_ptr: *mut u32, _elem_bytes: usize) {
     }
 }
 
+/// Stores `bytes` into `JIT_VEC_ARENA` (if non-empty) and writes `[ptr_lo, ptr_hi, len, cap]` to `desc_ptr`.
+unsafe fn write_bytes_to_jit_desc(desc_ptr: *mut u32, bytes: Vec<u8>) {
+    let len = bytes.len();
+    if len == 0 {
+        unsafe {
+            *desc_ptr = 0;
+            *desc_ptr.add(1) = 0;
+            *desc_ptr.add(2) = 0;
+            *desc_ptr.add(3) = 0;
+        }
+        return;
+    }
+    let boxed = bytes.into_boxed_slice();
+    let addr = boxed.as_ptr() as usize;
+    JIT_VEC_ARENA.with(|arena| arena.borrow_mut().push(boxed));
+    unsafe {
+        *desc_ptr = (addr & 0xFFFF_FFFF) as u32;
+        *desc_ptr.add(1) = (addr >> 32) as u32;
+        *desc_ptr.add(2) = len as u32;
+        *desc_ptr.add(3) = len as u32;
+    }
+}
+
+/// Host callback for `FsReadAll(path_desc, dst_vec, is_string) -> i32`.
+pub extern "C" fn host_jit_fs_read_all(
+    path_desc: *const u32,
+    dst_vec: *mut u32,
+    is_string: i32,
+) -> i32 {
+    if dst_vec.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid 16-byte stack descriptor for `dst_vec`.
+    unsafe {
+        *dst_vec = 0;
+        *dst_vec.add(1) = 0;
+        *dst_vec.add(2) = 0;
+        *dst_vec.add(3) = 0;
+    }
+    if path_desc.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid 16-byte `[ptr_lo, ptr_hi, len, cap]` path descriptor.
+    let (ptr, len) = unsafe {
+        let lo = *path_desc as u64;
+        let hi = *path_desc.add(1) as u64;
+        (((hi << 32) | lo) as *const u8, *path_desc.add(2) as usize)
+    };
+    if ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: `ptr` points to `len` valid UTF-8 bytes of the path slice.
+    let raw_path = unsafe { slice::from_raw_parts(ptr, len) };
+    let Ok(path_str) = std::str::from_utf8(raw_path) else {
+        return -1;
+    };
+    let bytes = if is_string != 0 {
+        match fs::read_to_string(path_str) {
+            Ok(s) => s.into_bytes(),
+            Err(_) => return -1,
+        }
+    } else {
+        match fs::read(path_str) {
+            Ok(b) => b,
+            Err(_) => return -1,
+        }
+    };
+    // SAFETY: `dst_vec` is non-null and holds 4 `u32` slots.
+    unsafe { write_bytes_to_jit_desc(dst_vec, bytes) };
+    0
+}
+
+/// Host callback for `CliArgCount() -> i32`.
+pub extern "C" fn host_jit_cli_argc() -> i32 {
+    JIT_CLI_ARGS.with(|args| args.borrow().len() as i32)
+}
+
+/// Host callback for `CliArgAt(idx, dst_str) -> i32`.
+pub extern "C" fn host_jit_cli_arg_at(idx: i32, dst_str: *mut u32) -> i32 {
+    if dst_str.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller passes a valid 16-byte stack descriptor for `dst_str`.
+    unsafe {
+        *dst_str = 0;
+        *dst_str.add(1) = 0;
+        *dst_str.add(2) = 0;
+        *dst_str.add(3) = 0;
+    }
+    if idx < 0 {
+        return 0;
+    }
+    let bytes = JIT_CLI_ARGS.with(|args| {
+        args.borrow()
+            .get(idx as usize)
+            .map(|s| s.as_bytes().to_vec())
+    });
+    if let Some(b) = bytes {
+        // SAFETY: `dst_str` is non-null and holds 4 `u32` slots.
+        unsafe { write_bytes_to_jit_desc(dst_str, b) };
+    }
+    0
+}
+
+/// Host callback for `AssertFail(line: u32)`: records the failing line without killing the host process.
+pub extern "C" fn host_jit_test_fail(line: u32) {
+    JIT_ASSERT_FAILED.with(|flag| {
+        if flag.get().is_none() {
+            flag.set(Some(line));
+        }
+    });
+}
+
 /// Returns the number of live heap allocations currently retained in the host JIT arena (for RAII leak verification).
 pub fn host_jit_live_alloc_count() -> usize {
     JIT_VEC_ARENA.with(|arena| arena.borrow().len())
@@ -232,6 +347,7 @@ pub struct JitExecReport {
     pub stdout: String,
     pub elapsed: Duration,
     pub live_allocs: usize,
+    pub assertion_failed: Option<u32>,
 }
 
 pub struct JitExecutor;
@@ -251,6 +367,10 @@ impl JitExecutor {
         let os_pg: extern "C" fn(i32) -> i32 = host_jit_os_alloc_page;
         let vg: extern "C" fn(*mut u32, usize) = host_jit_vec_grow;
         let vf: extern "C" fn(*mut u32, usize) = host_jit_vec_free;
+        let fs_ra: extern "C" fn(*const u32, *mut u32, i32) -> i32 = host_jit_fs_read_all;
+        let cli_c: extern "C" fn() -> i32 = host_jit_cli_argc;
+        let cli_a: extern "C" fn(i32, *mut u32) -> i32 = host_jit_cli_arg_at;
+        let t_fail: extern "C" fn(u32) = host_jit_test_fail;
         HostRuntimeCallbacks {
             print_i32_fn: p_i32 as usize,
             print_str_fn: p_str as usize,
@@ -260,7 +380,10 @@ impl JitExecutor {
             os_alloc_page_fn: os_pg as usize,
             vec_grow_fn: vg as usize,
             vec_free_fn: vf as usize,
-            ..HostRuntimeCallbacks::default()
+            fs_read_all_fn: fs_ra as usize,
+            cli_argc_fn: cli_c as usize,
+            cli_arg_at_fn: cli_a as usize,
+            test_fail_fn: t_fail as usize,
         }
     }
 
@@ -280,6 +403,17 @@ impl JitExecutor {
         image: &LinkedImage,
         arg0: i32,
         arg1: i32,
+    ) -> Result<JitExecReport, String> {
+        Self::execute_audited_with_args(image, arg0, arg1, &[])
+    }
+
+    /// Executes a `LinkedImage` on the host CPU with injected `cli_args`, sampling `live_allocs`
+    /// and `assertion_failed` before clearing TLS arenas.
+    pub fn execute_audited_with_args(
+        image: &LinkedImage,
+        arg0: i32,
+        arg1: i32,
+        cli_args: &[String],
     ) -> Result<JitExecReport, String> {
         let host = TargetTriple::host();
         if image.target != host {
@@ -312,14 +446,25 @@ impl JitExecutor {
 
         JIT_STDOUT_BUFFER.with(|buf| buf.borrow_mut().clear());
         JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
+        JIT_ASSERT_FAILED.with(|flag| flag.set(None));
+        JIT_CLI_ARGS.with(|args| {
+            let mut v = args.borrow_mut();
+            v.clear();
+            v.extend(cli_args.iter().cloned());
+        });
 
         // Allocate 16KB-aligned pages compatible with both 4KB (x86_64/Linux) and 16KB (Apple Silicon) hosts.
         let alloc_size = align_up(image.code.len(), 0x4000);
         let run_res =
             platform::run_machine_code(&image.code, alloc_size, image.entry_offset, arg0, arg1);
         let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len());
+        let assertion_failed = JIT_ASSERT_FAILED.with(|flag| flag.replace(None));
         JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
-        let (exit_code, elapsed) = run_res?;
+        JIT_CLI_ARGS.with(|args| args.borrow_mut().clear());
+        let (mut exit_code, elapsed) = run_res?;
+        if assertion_failed.is_some() {
+            exit_code = 101;
+        }
 
         let captured = JIT_STDOUT_BUFFER.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
         Ok(JitExecReport {
@@ -327,6 +472,7 @@ impl JitExecutor {
             stdout: captured,
             elapsed,
             live_allocs,
+            assertion_failed,
         })
     }
 
@@ -775,5 +921,67 @@ mod tests {
         assert_eq!(report.stdout, "JitStaticOk");
         assert_eq!(report.live_allocs, 0);
         assert_eq!(host_jit_live_alloc_count(), 0);
+    }
+
+    #[test]
+    fn test_m2b_host_jit_callbacks_fs_cli_and_assert_fail() {
+        let tmp_path = std::env::temp_dir().join("rux_m2b_jit_test.txt");
+        fs::write(&tmp_path, b"jit_file_data").unwrap();
+        let path_bytes = tmp_path.to_string_lossy().into_owned().into_bytes();
+
+        JIT_VEC_ARENA.with(|a| a.borrow_mut().clear());
+        JIT_ASSERT_FAILED.with(|f| f.set(None));
+        JIT_CLI_ARGS.with(|a| {
+            *a.borrow_mut() = vec!["jit_prog".to_string(), "alpha".to_string()];
+        });
+
+        let addr = path_bytes.as_ptr() as usize;
+        let path_desc: [u32; 4] = [
+            (addr & 0xFFFF_FFFF) as u32,
+            (addr >> 32) as u32,
+            path_bytes.len() as u32,
+            0,
+        ];
+        let mut dst_vec = [0u32; 4];
+        let rc = host_jit_fs_read_all(path_desc.as_ptr(), dst_vec.as_mut_ptr(), 1);
+        assert_eq!(rc, 0);
+        assert_eq!(dst_vec[2], 13);
+        assert_eq!(host_jit_live_alloc_count(), 1);
+        host_jit_vec_free(dst_vec.as_mut_ptr(), 1);
+        assert_eq!(host_jit_live_alloc_count(), 0);
+
+        let missing_path = b"__definitely_missing_m2b_file__.txt";
+        let maddr = missing_path.as_ptr() as usize;
+        let mdesc: [u32; 4] = [
+            (maddr & 0xFFFF_FFFF) as u32,
+            (maddr >> 32) as u32,
+            missing_path.len() as u32,
+            0,
+        ];
+        assert_eq!(
+            host_jit_fs_read_all(mdesc.as_ptr(), dst_vec.as_mut_ptr(), 1),
+            -1
+        );
+        assert_eq!(host_jit_live_alloc_count(), 0);
+
+        assert_eq!(host_jit_cli_argc(), 2);
+        let mut cli_desc = [0u32; 4];
+        assert_eq!(host_jit_cli_arg_at(1, cli_desc.as_mut_ptr()), 0);
+        assert_eq!(cli_desc[2], 5);
+        assert_eq!(host_jit_live_alloc_count(), 1);
+        host_jit_vec_free(cli_desc.as_mut_ptr(), 1);
+        assert_eq!(host_jit_live_alloc_count(), 0);
+
+        host_jit_test_fail(77);
+        assert_eq!(JIT_ASSERT_FAILED.with(|f| f.replace(None)), Some(77));
+
+        let cb = JitExecutor::host_callbacks();
+        assert_ne!(cb.fs_read_all_fn, 0);
+        assert_ne!(cb.cli_argc_fn, 0);
+        assert_ne!(cb.cli_arg_at_fn, 0);
+        assert_ne!(cb.test_fail_fn, 0);
+
+        JIT_CLI_ARGS.with(|a| a.borrow_mut().clear());
+        let _ = fs::remove_file(&tmp_path);
     }
 }

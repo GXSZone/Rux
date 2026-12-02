@@ -3,6 +3,8 @@
 //! Executes linked AArch64 machine-code images directly on any host platform (including Windows
 //! and Linux x86-64) with isolated stack/anonymous-mmap arenas and captured standard output.
 
+use std::collections::HashMap;
+
 const VM_STACK_BASE: u64 = 0x7FFF_0000_0000_0000;
 const VM_STACK_SIZE: usize = 64 * 1024;
 const VM_MMAP_BASE: u64 = 0x5000_0000;
@@ -10,6 +12,11 @@ const VM_MMAP_INIT_SIZE: usize = 64 * 1024;
 const VM_MMAP_MAX_SIZE: usize = 16 * 1024 * 1024;
 const VM_EXIT_LR_SENTINEL: u64 = 0xFFFF_0000_DEAD_BEE0;
 const VM_MAX_STEPS: usize = 5_000_000;
+
+struct VmOpenFile {
+    data: Vec<u8>,
+    pos: usize,
+}
 
 struct Arm64Cpu<'a> {
     code: &'a [u8],
@@ -24,11 +31,22 @@ struct Arm64Cpu<'a> {
     mmap_arena: Vec<u8>,
     mmap_cursor: usize,
     mmap_free_blocks: Vec<(usize, usize)>,
+    mmap_live: HashMap<u64, usize>,
+    fds: HashMap<i64, VmOpenFile>,
+    next_fd: i64,
+    cli_args: &'a [String],
     stdout: String,
+    stderr: String,
 }
 
 impl<'a> Arm64Cpu<'a> {
-    fn new(code: &'a [u8], entry_byte_offset: usize, arg0: i32, arg1: i32) -> Self {
+    fn new(
+        code: &'a [u8],
+        entry_byte_offset: usize,
+        arg0: i32,
+        arg1: i32,
+        cli_args: &'a [String],
+    ) -> Self {
         let mut x = [0u64; 31];
         x[0] = (arg0 as u32) as u64;
         x[1] = (arg1 as u32) as u64;
@@ -46,7 +64,12 @@ impl<'a> Arm64Cpu<'a> {
             mmap_arena: vec![0u8; VM_MMAP_INIT_SIZE],
             mmap_cursor: 0,
             mmap_free_blocks: Vec::new(),
+            mmap_live: HashMap::new(),
+            fds: HashMap::new(),
+            next_fd: 3,
+            cli_args,
             stdout: String::new(),
+            stderr: String::new(),
         }
     }
 
@@ -204,22 +227,232 @@ impl<'a> Arm64Cpu<'a> {
         ))
     }
 
+    fn read_c_string(&self, addr: u64) -> Result<String, String> {
+        let mut bytes = Vec::new();
+        for i in 0..4096u64 {
+            let b = self.mem_read(addr.wrapping_add(i), 1)? as u8;
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn alloc_fd(&mut self, data: Vec<u8>) -> i64 {
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.fds.insert(fd, VmOpenFile { data, pos: 0 });
+        fd
+    }
+
     fn step_svc(&mut self) -> Result<Option<i32>, String> {
         let (x8, x16) = (self.x[8], self.x[16]);
+        let is_darwin = x8 == 0 && x16 != 0;
         // Linux `exit` (93) or macOS `exit` (1 / 0x2000001).
         if x8 == 93 || x16 == 1 || x16 == 0x2000_001 {
             return Ok(Some(self.x[0] as i32));
         }
-        // Linux `write` (64) or macOS `write` (4 / 0x2000004) targeting stdout (`fd == 1`).
-        if (x8 == 64 || x16 == 4 || x16 == 0x2000_004) && self.x[0] == 1 {
-            let (buf, len) = (self.x[1], self.x[2] as usize);
+        // Linux `write` (64) or macOS `write` (4 / 0x2000004) targeting stdout (1) or stderr (2).
+        if (x8 == 64 || x16 == 4 || x16 == 0x2000_004) && (self.x[0] == 1 || self.x[0] == 2) {
+            let (fd, buf, len) = (self.x[0], self.x[1], self.x[2] as usize);
             let mut raw = Vec::with_capacity(len);
             for i in 0..len {
                 raw.push(self.mem_read(buf.wrapping_add(i as u64), 1)? as u8);
             }
-            self.stdout.push_str(&String::from_utf8_lossy(&raw));
+            let text = String::from_utf8_lossy(&raw);
+            if fd == 1 {
+                self.stdout.push_str(&text);
+            } else {
+                self.stderr.push_str(&text);
+            }
             self.x[0] = self.x[2];
             self.c = false;
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `openat` (56).
+        if x8 == 56 {
+            let path = self.read_c_string(self.x[1])?;
+            if path == "/proc/self/cmdline" {
+                let mut data = Vec::new();
+                for arg in self.cli_args {
+                    data.extend_from_slice(arg.as_bytes());
+                    data.push(0);
+                }
+                self.x[0] = self.alloc_fd(data) as u64;
+            } else if let Ok(data) = std::fs::read(&path) {
+                self.x[0] = self.alloc_fd(data) as u64;
+            } else {
+                self.x[0] = (-2i64) as u64; // -ENOENT
+            }
+            self.c = false;
+            self.pc += 4;
+            return Ok(None);
+        }
+        // macOS `open` (5 / 0x2000005).
+        if x16 == 5 || x16 == 0x2000_005 {
+            let path = self.read_c_string(self.x[0])?;
+            if let Ok(data) = std::fs::read(&path) {
+                self.x[0] = self.alloc_fd(data) as u64;
+                self.c = false;
+            } else {
+                self.x[0] = 2; // ENOENT
+                self.c = true;
+            }
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `read` (63) or macOS `read` (3 / 0x2000003).
+        if x8 == 63 || x16 == 3 || x16 == 0x2000_003 {
+            let fd = self.x[0] as i64;
+            let (buf, count) = (self.x[1], self.x[2] as usize);
+            if let Some(f) = self.fds.get(&fd) {
+                let avail = f.data.len().saturating_sub(f.pos);
+                let n = avail.min(count);
+                let chunk = f.data[f.pos..f.pos + n].to_vec();
+                for (i, &b) in chunk.iter().enumerate() {
+                    self.mem_write(buf.wrapping_add(i as u64), 1, b as u64)?;
+                }
+                if let Some(f_mut) = self.fds.get_mut(&fd) {
+                    f_mut.pos += n;
+                }
+                self.x[0] = n as u64;
+                self.c = false;
+            } else if is_darwin {
+                self.x[0] = 9; // EBADF
+                self.c = true;
+            } else {
+                self.x[0] = (-9i64) as u64;
+            }
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `pread64` (67) or macOS `pread` (153 / 0x2000099).
+        if x8 == 67 || x16 == 153 || x16 == 0x2000_099 {
+            let fd = self.x[0] as i64;
+            let (buf, count, off) = (self.x[1], self.x[2] as usize, self.x[3] as usize);
+            if let Some(f) = self.fds.get(&fd) {
+                let avail = f.data.len().saturating_sub(off);
+                let n = avail.min(count);
+                let chunk = f.data[off..off + n].to_vec();
+                for (i, &b) in chunk.iter().enumerate() {
+                    self.mem_write(buf.wrapping_add(i as u64), 1, b as u64)?;
+                }
+                self.x[0] = n as u64;
+                self.c = false;
+            } else if is_darwin {
+                self.x[0] = 9;
+                self.c = true;
+            } else {
+                self.x[0] = (-9i64) as u64;
+            }
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `lseek` (62) or macOS `lseek` (199 / 0x20000C7).
+        if x8 == 62 || x16 == 199 || x16 == 0x2000_0C7 {
+            let fd = self.x[0] as i64;
+            let off = self.x[1] as i64;
+            let whence = self.x[2] as i32;
+            if let Some(f) = self.fds.get_mut(&fd) {
+                let base = match whence {
+                    0 => 0i64,
+                    1 => f.pos as i64,
+                    2 => f.data.len() as i64,
+                    _ => -1i64,
+                };
+                let new_pos = base.saturating_add(off);
+                if base < 0 || new_pos < 0 {
+                    if is_darwin {
+                        self.x[0] = 22; // EINVAL
+                        self.c = true;
+                    } else {
+                        self.x[0] = (-22i64) as u64;
+                    }
+                } else {
+                    f.pos = new_pos as usize;
+                    self.x[0] = new_pos as u64;
+                    self.c = false;
+                }
+            } else if is_darwin {
+                self.x[0] = 9;
+                self.c = true;
+            } else {
+                self.x[0] = (-9i64) as u64;
+            }
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `close` (57) or macOS `close` (6 / 0x2000006).
+        if x8 == 57 || x16 == 6 || x16 == 0x2000_006 {
+            let fd = self.x[0] as i64;
+            self.fds.remove(&fd);
+            self.x[0] = 0;
+            self.c = false;
+            self.pc += 4;
+            return Ok(None);
+        }
+        // Linux `getpid` (172) or macOS `getpid` (20 / 0x2000014).
+        if x8 == 172 || x16 == 20 || x16 == 0x2000_014 {
+            self.x[0] = 1000;
+            self.c = false;
+            self.pc += 4;
+            return Ok(None);
+        }
+        // macOS `__sysctl` (202 / 0x20000CA): supports `CTL_KERN(1), KERN_PROCARGS2(49)`.
+        if x16 == 202 || x16 == 0x2000_0CA {
+            let (mib_ptr, mib_len, oldp, oldlenp) =
+                (self.x[0], self.x[1] as usize, self.x[2], self.x[3]);
+            if mib_len >= 2 {
+                let mib0 = self.mem_read(mib_ptr, 4)? as u32;
+                let mib1 = self.mem_read(mib_ptr.wrapping_add(4), 4)? as u32;
+                if mib0 == 1 && mib1 == 49 {
+                    let mut buf = Vec::new();
+                    buf.extend_from_slice(&(self.cli_args.len() as u32).to_le_bytes());
+                    if let Some(first) = self.cli_args.first() {
+                        buf.extend_from_slice(first.as_bytes());
+                    }
+                    buf.push(0);
+                    while buf.len() % 4 != 0 {
+                        buf.push(0);
+                    }
+                    for arg in self.cli_args {
+                        buf.extend_from_slice(arg.as_bytes());
+                        buf.push(0);
+                    }
+                    if oldp == 0 {
+                        if oldlenp != 0 {
+                            self.mem_write(oldlenp, 8, buf.len() as u64)?;
+                        }
+                        self.x[0] = 0;
+                        self.c = false;
+                    } else {
+                        let cap = if oldlenp != 0 {
+                            self.mem_read(oldlenp, 8)? as usize
+                        } else {
+                            0
+                        };
+                        if cap < buf.len() {
+                            self.x[0] = 12; // ENOMEM
+                            self.c = true;
+                        } else {
+                            for (i, &b) in buf.iter().enumerate() {
+                                self.mem_write(oldp.wrapping_add(i as u64), 1, b as u64)?;
+                            }
+                            if oldlenp != 0 {
+                                self.mem_write(oldlenp, 8, buf.len() as u64)?;
+                            }
+                            self.x[0] = 0;
+                            self.c = false;
+                        }
+                    }
+                    self.pc += 4;
+                    return Ok(None);
+                }
+            }
+            self.x[0] = 22; // EINVAL
+            self.c = true;
             self.pc += 4;
             return Ok(None);
         }
@@ -251,7 +484,9 @@ impl<'a> Arm64Cpu<'a> {
                     off
                 }
             };
-            self.x[0] = VM_MMAP_BASE + offset as u64;
+            let addr = VM_MMAP_BASE + offset as u64;
+            self.mmap_live.insert(addr, req);
+            self.x[0] = addr;
             self.c = false;
             self.pc += 4;
             return Ok(None);
@@ -260,6 +495,7 @@ impl<'a> Arm64Cpu<'a> {
         if x8 == 215 || x16 == 73 || x16 == 0x2000_049 {
             let addr = self.x[0];
             let len = ((self.x[1] as usize).max(4096) + 4095) & !4095;
+            self.mmap_live.remove(&addr);
             if addr >= VM_MMAP_BASE {
                 let off = (addr - VM_MMAP_BASE) as usize;
                 let end = off.saturating_add(len).min(self.mmap_arena.len());
@@ -281,10 +517,15 @@ impl<'a> Arm64Cpu<'a> {
         Ok(None)
     }
 
-    fn run(mut self) -> Result<(i32, String), String> {
+    fn run(mut self) -> Result<Arm64ExecReport, String> {
         for _ in 0..VM_MAX_STEPS {
             if self.pc as u64 == VM_EXIT_LR_SENTINEL {
-                return Ok((self.x[0] as i32, self.stdout));
+                return Ok(Arm64ExecReport {
+                    exit_code: self.x[0] as i32,
+                    stdout: self.stdout,
+                    stderr: self.stderr,
+                    live_mmap_allocs: self.mmap_live.len(),
+                });
             }
             if self.pc % 4 != 0 || self.pc + 4 > self.code.len() {
                 return Err(format!(
@@ -300,7 +541,12 @@ impl<'a> Arm64Cpu<'a> {
                 self.code[self.pc + 3],
             ]);
             if let Some(exit_code) = self.step_inst(inst)? {
-                return Ok((exit_code, self.stdout));
+                return Ok(Arm64ExecReport {
+                    exit_code,
+                    stdout: self.stdout,
+                    stderr: self.stderr,
+                    live_mmap_allocs: self.mmap_live.len(),
+                });
             }
         }
         Err(format!(
@@ -964,6 +1210,15 @@ fn decode_logical_imm(n: u32, imms: u32, immr: u32, width: u32) -> Option<u64> {
     Some(if width == 32 { pattern & 0xFFFF_FFFF } else { pattern })
 }
 
+/// Execution report from `Arm64VerifierVm::execute_with_report`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arm64ExecReport {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub live_mmap_allocs: usize,
+}
+
 /// Cross-platform in-memory AArch64 machine-code verifier VM.
 pub struct Arm64VerifierVm;
 
@@ -983,6 +1238,17 @@ impl Arm64VerifierVm {
         arg0: i32,
         arg1: i32,
     ) -> Result<(i32, String), String> {
+        let rep = Self::execute_with_report(code, entry_byte_offset, arg0, arg1, &[])?;
+        Ok((rep.exit_code, rep.stdout))
+    }
+
+    pub fn execute_with_report(
+        code: &[u8],
+        entry_byte_offset: usize,
+        arg0: i32,
+        arg1: i32,
+        cli_args: &[String],
+    ) -> Result<Arm64ExecReport, String> {
         if entry_byte_offset % 4 != 0 || entry_byte_offset >= code.len() {
             return Err(format!(
                 "Arm64VerifierVm: invalid entry offset {} (code len={})",
@@ -990,6 +1256,6 @@ impl Arm64VerifierVm {
                 code.len()
             ));
         }
-        Arm64Cpu::new(code, entry_byte_offset, arg0, arg1).run()
+        Arm64Cpu::new(code, entry_byte_offset, arg0, arg1, cli_args).run()
     }
 }

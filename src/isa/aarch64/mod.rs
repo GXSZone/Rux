@@ -3,8 +3,9 @@
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `x86_64`, `link`, `emit`, and `service`.
 
+mod sys;
 mod verifier;
-pub use verifier::Arm64VerifierVm;
+pub use verifier::{Arm64ExecReport, Arm64VerifierVm};
 
 use crate::core::{BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
@@ -633,6 +634,19 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 | MirVecOp::AllocZero { base_slot, .. }
                 | MirVecOp::Free { base_slot, .. },
             ) => Some(base_slot as usize + 4),
+            MirInst::SysCall {
+                op:
+                    SysIntrinsic::FsReadAll {
+                        path_slot,
+                        dst_vec_slot,
+                        ..
+                    },
+                ..
+            } => Some((path_slot as usize + 4).max(dst_vec_slot as usize + 4)),
+            MirInst::SysCall {
+                op: SysIntrinsic::CliArgAt { dst_str_slot, .. },
+                ..
+            } => Some(dst_str_slot as usize + 4),
             MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot, .. }) => {
                 Some(ptr_slot as usize + 2)
             }
@@ -845,7 +859,11 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                     | BinaryOp::Lt
                     | BinaryOp::Le
                     | BinaryOp::Gt
-                    | BinaryOp::Ge),
+                    | BinaryOp::Ge
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe),
                 dst,
                 lhs,
                 rhs,
@@ -866,7 +884,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                             BinaryOp::Le => 0xC, // GT
                             BinaryOp::Gt => 0xD, // LE
                             BinaryOp::Ge => 0xB, // LT
-                            _ => unreachable!(),
+                            _ => sys::unsigned_inv_cond(op).unwrap(),
                         };
                         push_inst(&mut code, enc_cmp_w_reg(rl, rr));
                         let inst_offset = code.len();
@@ -1004,7 +1022,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                     | BinaryOp::UGt
                     | BinaryOp::UGe
                     | BinaryOp::UShr => {
-                        push_inst(&mut code, enc_movz_w(rd, 0, 0)); // Contract 13 placeholder
+                        sys::emit_unsigned_binop(&mut code, op, rd, rl, rr);
                     }
                     BinaryOp::Eq
                     | BinaryOp::Ne
@@ -1224,7 +1242,10 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                     | SysIntrinsic::CliArgCount { .. }
                     | SysIntrinsic::CliArgAt { .. }
                     | SysIntrinsic::AssertFail { .. } => {
-                        push_inst(&mut code, enc_movz_w(0, 0, 0)); // Contract 13 placeholder
+                        if let SysIntrinsic::CliArgAt { idx_reg, .. } = op {
+                            read_vreg_into(&mut code, idx_reg, 0);
+                        }
+                        sys::emit_m2b_sys_intrinsic(&mut code, &mut relocs, agg_word_base, op);
                     }
                 }
                 write_vreg_from(&mut code, dst, 0);

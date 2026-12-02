@@ -10,14 +10,14 @@ enum A64FixKind {
     CbnzX(u32),
 }
 
-struct A64Stub {
+pub(super) struct A64Stub {
     buf: Vec<u8>,
     labels: [Option<usize>; 8],
     fixups: Vec<(usize, u8, A64FixKind)>,
 }
 
 impl A64Stub {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             buf: Vec::with_capacity(128),
             labels: [None; 8],
@@ -26,43 +26,58 @@ impl A64Stub {
     }
 
     #[inline]
-    fn emit(&mut self, inst: u32) {
+    pub(super) fn emit(&mut self, inst: u32) {
         self.buf.extend_from_slice(&inst.to_le_bytes());
     }
 
     #[inline]
-    fn bind(&mut self, label: u8) {
+    pub(super) fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    pub(super) fn patch_inst(&mut self, pos: usize, inst: u32) {
+        self.buf[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
+    }
+
+    #[inline]
+    pub(super) fn emit_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    pub(super) fn bind(&mut self, label: u8) {
         self.labels[label as usize] = Some(self.buf.len());
     }
 
     #[inline]
-    fn b(&mut self, label: u8) {
+    pub(super) fn b(&mut self, label: u8) {
         self.fixups.push((self.buf.len(), label, A64FixKind::B));
         self.emit(0);
     }
 
     #[inline]
-    fn b_cond(&mut self, cond: u8, label: u8) {
+    pub(super) fn b_cond(&mut self, cond: u8, label: u8) {
         self.fixups
             .push((self.buf.len(), label, A64FixKind::BCond(cond)));
         self.emit(0);
     }
 
     #[inline]
-    fn cbz_x(&mut self, rt: u32, label: u8) {
+    pub(super) fn cbz_x(&mut self, rt: u32, label: u8) {
         self.fixups
             .push((self.buf.len(), label, A64FixKind::CbzX(rt)));
         self.emit(0);
     }
 
     #[inline]
-    fn cbnz_x(&mut self, rt: u32, label: u8) {
+    pub(super) fn cbnz_x(&mut self, rt: u32, label: u8) {
         self.fixups
             .push((self.buf.len(), label, A64FixKind::CbnzX(rt)));
         self.emit(0);
     }
 
-    fn append_to(mut self, code: &mut Vec<u8>) -> usize {
+    pub(super) fn append_to(mut self, code: &mut Vec<u8>) -> usize {
         align_buf(code, 4);
         for (pos, label, kind) in self.fixups {
             let target = self.labels[label as usize].expect("unbound AArch64 label");
@@ -496,7 +511,7 @@ pub(super) fn emit_aarch64_jit_bridge(
 // ============================================================================
 
 #[inline]
-fn emit_a64_syscall(s: &mut A64Stub, is_macos: bool, linux_nr: u16, macos_nr: u16) {
+pub(super) fn emit_a64_syscall(s: &mut A64Stub, is_macos: bool, linux_nr: u16, macos_nr: u16) {
     if is_macos {
         s.emit(a64_movz_x(16, macos_nr));
         s.emit(0xD400_1001); // svc #0x80
@@ -507,42 +522,42 @@ fn emit_a64_syscall(s: &mut A64Stub, is_macos: bool, linux_nr: u16, macos_nr: u1
 }
 
 #[inline]
-const fn a64_ret() -> u32 {
+pub(super) const fn a64_ret() -> u32 {
     0xD65F_03C0
 }
 
 #[inline]
-const fn a64_movz_x(rd: u32, imm16: u16) -> u32 {
+pub(super) const fn a64_movz_x(rd: u32, imm16: u16) -> u32 {
     0xD280_0000 | ((imm16 as u32) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_movk_x(rd: u32, imm16: u16, hw: u32) -> u32 {
+pub(super) const fn a64_movk_x(rd: u32, imm16: u16, hw: u32) -> u32 {
     0xF280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_mov_x(rd: u32, rm: u32) -> u32 {
+pub(super) const fn a64_mov_x(rd: u32, rm: u32) -> u32 {
     0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31)
 }
 
 #[inline]
-const fn a64_add_imm_x(rd: u32, rn: u32, imm12: u32) -> u32 {
+pub(super) const fn a64_add_imm_x(rd: u32, rn: u32, imm12: u32) -> u32 {
     0x9100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_sub_imm_x(rd: u32, rn: u32, imm12: u32) -> u32 {
+pub(super) const fn a64_sub_imm_x(rd: u32, rn: u32, imm12: u32) -> u32 {
     0xD100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_sub_reg_x(rd: u32, rn: u32, rm: u32) -> u32 {
+pub(super) const fn a64_sub_reg_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCB00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_cmp_imm_x(rn: u32, imm12: u32) -> u32 {
+pub(super) const fn a64_cmp_imm_x(rn: u32, imm12: u32) -> u32 {
     0xF100_001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
 }
 
@@ -567,51 +582,51 @@ const fn a64_mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
-const fn a64_strb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+pub(super) const fn a64_strb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
     0x3900_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
-const fn a64_ldrb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+pub(super) const fn a64_ldrb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
     0x3940_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
-const fn a64_str_x_sp(rt: u32, slot8: u32) -> u32 {
+pub(super) const fn a64_str_x_sp(rt: u32, slot8: u32) -> u32 {
     0xF900_03E0 | ((slot8 & 0xFFF) << 10) | (rt & 31)
 }
 
 #[inline]
-const fn a64_ldr_x_sp(rt: u32, slot8: u32) -> u32 {
+pub(super) const fn a64_ldr_x_sp(rt: u32, slot8: u32) -> u32 {
     0xF940_03E0 | ((slot8 & 0xFFF) << 10) | (rt & 31)
 }
 
 #[inline]
-const fn a64_str_w_uoff(rt: u32, rn: u32, slot4: u32) -> u32 {
+pub(super) const fn a64_str_w_uoff(rt: u32, rn: u32, slot4: u32) -> u32 {
     0xB900_0000 | ((slot4 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
-const fn a64_ldr_w_uoff(rt: u32, rn: u32, slot4: u32) -> u32 {
+pub(super) const fn a64_ldr_w_uoff(rt: u32, rn: u32, slot4: u32) -> u32 {
     0xB940_0000 | ((slot4 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
-const fn a64_add_reg_x(rd: u32, rn: u32, rm: u32) -> u32 {
+pub(super) const fn a64_add_reg_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_cmp_reg_x(rn: u32, rm: u32) -> u32 {
+pub(super) const fn a64_cmp_reg_x(rn: u32, rm: u32) -> u32 {
     0xEB00_001F | ((rm & 31) << 16) | ((rn & 31) << 5)
 }
 
 #[inline]
-const fn a64_orr_x_lsl32(rd: u32, rn: u32, rm: u32) -> u32 {
+pub(super) const fn a64_orr_x_lsl32(rd: u32, rn: u32, rm: u32) -> u32 {
     0xAA00_8000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
-const fn a64_lsr_x_32(rd: u32, rn: u32) -> u32 {
+pub(super) const fn a64_lsr_x_32(rd: u32, rn: u32) -> u32 {
     0xD360_FC00 | ((rn & 31) << 5) | (rd & 31)
 }

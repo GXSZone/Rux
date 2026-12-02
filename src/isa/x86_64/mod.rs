@@ -9,6 +9,8 @@ use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::{HashMap, HashSet};
 
+mod sys;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PhysReg {
     hw: u8,
@@ -630,6 +632,19 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                 | MirVecOp::AllocZero { base_slot, .. }
                 | MirVecOp::Free { base_slot, .. },
             ) => Some(base_slot as usize + 4),
+            MirInst::SysCall {
+                op:
+                    SysIntrinsic::FsReadAll {
+                        path_slot,
+                        dst_vec_slot,
+                        ..
+                    },
+                ..
+            } => Some((path_slot as usize + 4).max(dst_vec_slot as usize + 4)),
+            MirInst::SysCall {
+                op: SysIntrinsic::CliArgAt { dst_str_slot, .. },
+                ..
+            } => Some(dst_str_slot as usize + 4),
             MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot, .. }) => {
                 Some(ptr_slot as usize + 2)
             }
@@ -761,7 +776,11 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                     | BinaryOp::Lt
                     | BinaryOp::Le
                     | BinaryOp::Gt
-                    | BinaryOp::Ge),
+                    | BinaryOp::Ge
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe),
                 dst,
                 lhs,
                 rhs,
@@ -782,7 +801,7 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                             BinaryOp::Le => 0x8F, // jg
                             BinaryOp::Gt => 0x8E, // jle
                             BinaryOp::Ge => 0x8C, // jl
-                            _ => unreachable!(),
+                            _ => sys::unsigned_inv_jcc(op).unwrap(),
                         };
                         code.extend_from_slice(&[0x39, 0xC8]); // cmp eax, ecx
                         emit_branch(
@@ -963,7 +982,7 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                     | BinaryOp::UGt
                     | BinaryOp::UGe
                     | BinaryOp::UShr => {
-                        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (Contract 13 placeholder)
+                        sys::emit_unsigned_binop(&mut code, op);
                     }
                 }
                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
@@ -1160,7 +1179,18 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                     | SysIntrinsic::CliArgCount { .. }
                     | SysIntrinsic::CliArgAt { .. }
                     | SysIntrinsic::AssertFail { .. } => {
-                        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (Contract 13 placeholder)
+                        sys::emit_m2b_sys_intrinsic(
+                            &mut code,
+                            &mut relocs,
+                            abi,
+                            &plan,
+                            pool,
+                            cs_bytes,
+                            spill_slots,
+                            agg_slots,
+                            param_regs,
+                            op,
+                        );
                     }
                 }
                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
