@@ -5,7 +5,7 @@ use crate::link::{IatPatch, Win64Import};
 
 pub(super) struct X64Stub {
     buf: Vec<u8>,
-    labels: [Option<usize>; 8],
+    labels: [Option<usize>; 12],
     fixups: Vec<(usize, u8)>,
     iat_relocs: Vec<(usize, Win64Import)>,
 }
@@ -14,7 +14,7 @@ impl X64Stub {
     pub(super) fn new() -> Self {
         Self {
             buf: Vec::with_capacity(128),
-            labels: [None; 8],
+            labels: [None; 12],
             fixups: Vec::new(),
             iat_relocs: Vec::new(),
         }

@@ -355,6 +355,11 @@ impl<'a> PodParser<'a> {
                 }
                 TokenKind::KwAs => {
                     let as_tok = self.advance();
+                    let sign_ext_shift = match self.peek().lexeme(self.source) {
+                        "i8" => Some(24),
+                        "i16" => Some(16),
+                        _ => None,
+                    };
                     let target_ty = self.parse_type();
                     let end = self
                         .tokens
@@ -368,6 +373,25 @@ impl<'a> PodParser<'a> {
                         },
                         sp,
                     );
+                    if let Some(shift) = sign_ext_shift {
+                        let sh = self.table.pod.push_expr(ExprView::IntLit(shift), sp);
+                        let shl = self.table.pod.push_expr(
+                            ExprView::Binary {
+                                op: BinaryOp::Shl,
+                                lhs: expr,
+                                rhs: sh,
+                            },
+                            sp,
+                        );
+                        expr = self.table.pod.push_expr(
+                            ExprView::Binary {
+                                op: BinaryOp::Shr,
+                                lhs: shl,
+                                rhs: sh,
+                            },
+                            sp,
+                        );
+                    }
                 }
                 TokenKind::Dot => {
                     self.advance();

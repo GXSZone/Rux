@@ -1120,8 +1120,16 @@ impl<'a> FnLowerer<'a> {
                 if matches!(cname, "HashMap::new" | "HashMap::with_capacity") {
                     return Some((TypeId::map_of(TypeId::I32, TypeId::I32), 6));
                 }
-                if matches!(cname, "String::new" | "String::from" | "to_string") {
+                if matches!(cname, "String::new" | "String::from" | "to_string" | "__rux_cli_arg") {
                     return Some((TypeId::STRING, 4));
+                }
+                if cname == "__rux_fs_read_to_string" {
+                    let eidx = self.find_builtin_enum_idx("__Result_String_i32", "Result");
+                    return Some((TypeId::enum_type(eidx), 5));
+                }
+                if cname == "__rux_fs_read" {
+                    let eidx = self.find_builtin_enum_idx("__Result_Vec_u8_i32", "Result");
+                    return Some((TypeId::enum_type(eidx), 5));
                 }
                 if cname == "String::as_str" {
                     return Some((TypeId::STR, 4));

@@ -12,6 +12,8 @@ const LBL_4: u8 = 4;
 const LBL_5: u8 = 5;
 const LBL_6: u8 = 6;
 const LBL_7: u8 = 7;
+const LBL_8: u8 = 8;
+const LBL_9: u8 = 9;
 
 /// Emits the HostJit trampoline for `RuntimeCliArgs(idx: i32, dst_str: *mut u32)`.
 pub(super) fn emit_x86_64_jit_cli_args_bridge(
@@ -344,7 +346,7 @@ pub(super) fn emit_win64_cli_args(code: &mut Vec<u8>, iat_patches: &mut Vec<IatP
     s.bind(LBL_4); // .unquoted
     s.emit(&[0x48, 0x89, 0xF7]); // mov rdi, rsi (tok_start)
     // Scan until space, tab, or NUL.
-    // Reuse LBL_7 as .tok_end; inline short loop.
+    let uq_pos = s.buf_len();
     s.emit(&[0x8A, 0x06]); // mov al, [rsi]
     s.emit(&[0x84, 0xC0]); // test al, al
     s.jcc8(0x74, LBL_7);
@@ -353,8 +355,8 @@ pub(super) fn emit_win64_cli_args(code: &mut Vec<u8>, iat_patches: &mut Vec<IatP
     s.emit(&[0x3C, 0x09]); // cmp al, '\t'
     s.jcc8(0x74, LBL_7);
     s.emit(&[0x48, 0xFF, 0xC6]); // inc rsi
-    // jmp back -18 bytes to `mov al, [rsi]`
-    s.emit(&[0xEB, 0xEE]);
+    let uq_back = (uq_pos as isize - (s.buf_len() as isize + 2)) as i8;
+    s.emit(&[0xEB, uq_back as u8]);
 
     s.bind(LBL_7); // .tok_end: rdi = start, rsi = end
     s.emit(&[0x48, 0x89, 0xF1]); // mov rcx, rsi
@@ -365,7 +367,7 @@ pub(super) fn emit_win64_cli_args(code: &mut Vec<u8>, iat_patches: &mut Vec<IatP
     s.emit(&[0x48, 0xFF, 0xC6]); // inc rsi
     // Check if ebx == r12d (found target idx).
     s.emit(&[0x44, 0x39, 0xE3]); // cmp ebx, r12d
-    s.emit(&[0x75, 0x43]); // jne .next_count (+67)
+    s.jcc8(0x75, LBL_8); // jne .next_count
     // Found target arg: allocate aligned page if len > 0.
     s.emit(&[0x85, 0xC9]); // test ecx, ecx
     s.jcc8(0x74, LBL_5); // jz .end_scan (returns 0, dst_str already zeroed)
@@ -388,8 +390,8 @@ pub(super) fn emit_win64_cli_args(code: &mut Vec<u8>, iat_patches: &mut Vec<IatP
     s.emit(&[0x45, 0x89, 0x75, 0x08]); // mov [r13+8], r14d
     s.emit(&[0x41, 0x89, 0x5D, 0x0C]); // mov [r13+12], ebx
     s.emit(&[0x31, 0xC0]); // xor eax, eax
-    s.emit(&[0xEB, 0x0E]); // jmp .ret (+14)
-    // .next_count:
+    s.jcc8(0xEB, LBL_9); // jmp .ret
+    s.bind(LBL_8); // .next_count
     s.emit(&[0xFF, 0xC3]); // inc ebx
     s.jcc8(0xEB, LBL_1); // jmp .next_tok
 
@@ -400,7 +402,7 @@ pub(super) fn emit_win64_cli_args(code: &mut Vec<u8>, iat_patches: &mut Vec<IatP
     s.emit(&[0x79, 0x02]); // jns +2
     s.emit(&[0x89, 0xD8]); // mov eax, ebx
 
-    // .ret:
+    s.bind(LBL_9); // .ret
     s.emit(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
     s.emit(&[0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B]);
     s.emit(&[0xC3]);

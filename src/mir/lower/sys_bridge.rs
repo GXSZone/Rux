@@ -36,6 +36,133 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
+    /// Emits `PrintInt` for `value`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
+    pub(super) fn emit_print_int_for_expr(&mut self, value: ExprId, vr: u16, newline: bool) {
+        let is_wide_unsigned = self
+            .infer_expr_scalar_ty(value, 0)
+            .map(|t| t.strip_ref())
+            .is_some_and(|t| matches!(t, TypeId::U32 | TypeId::U64 | TypeId::USIZE));
+        if !is_wide_unsigned {
+            self.insts.push(MirInst::PrintInt { src: vr, newline });
+            return;
+        }
+        let zero = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zero, imm: 0 });
+        let is_neg = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Lt,
+            dst: is_neg,
+            lhs: vr,
+            rhs: zero,
+        });
+        let l_signed = self.alloc_label();
+        let l_done = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_neg,
+            target_label: l_signed,
+        });
+        let ten = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: ten, imm: 10 });
+        let hi = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::UDiv,
+            dst: hi,
+            lhs: vr,
+            rhs: ten,
+        });
+        let lo = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::URem,
+            dst: lo,
+            lhs: vr,
+            rhs: ten,
+        });
+        self.insts.push(MirInst::PrintInt {
+            src: hi,
+            newline: false,
+        });
+        self.insts.push(MirInst::PrintInt { src: lo, newline });
+        self.insts.push(MirInst::Jump(l_done));
+        self.insts.push(MirInst::Label(l_signed));
+        self.insts.push(MirInst::PrintInt { src: vr, newline });
+        self.insts.push(MirInst::Label(l_done));
+    }
+
+    /// Emits `__rux_push_int` for `format!`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
+    pub(super) fn emit_push_int_for_expr(
+        &mut self,
+        dest_slot: u16,
+        val_expr: ExprId,
+        val_reg: u16,
+        buf_slot: u16,
+    ) {
+        let is_wide_unsigned = self
+            .infer_expr_scalar_ty(val_expr, 0)
+            .map(|t| t.strip_ref())
+            .is_some_and(|t| matches!(t, TypeId::U32 | TypeId::U64 | TypeId::USIZE));
+        if !is_wide_unsigned {
+            MirEmitView {
+                insts: &mut self.insts,
+                next_reg: &mut self.next_reg,
+                next_lbl: &mut self.next_lbl,
+            }
+            .emit_push_int(dest_slot, val_reg, buf_slot);
+            return;
+        }
+        let zero = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zero, imm: 0 });
+        let is_neg = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Lt,
+            dst: is_neg,
+            lhs: val_reg,
+            rhs: zero,
+        });
+        let l_signed = self.alloc_label();
+        let l_done = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_neg,
+            target_label: l_signed,
+        });
+        let ten = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: ten, imm: 10 });
+        let hi = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::UDiv,
+            dst: hi,
+            lhs: val_reg,
+            rhs: ten,
+        });
+        let lo = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::URem,
+            dst: lo,
+            lhs: val_reg,
+            rhs: ten,
+        });
+        MirEmitView {
+            insts: &mut self.insts,
+            next_reg: &mut self.next_reg,
+            next_lbl: &mut self.next_lbl,
+        }
+        .emit_push_int(dest_slot, hi, buf_slot);
+        MirEmitView {
+            insts: &mut self.insts,
+            next_reg: &mut self.next_reg,
+            next_lbl: &mut self.next_lbl,
+        }
+        .emit_push_int(dest_slot, lo, buf_slot);
+        self.insts.push(MirInst::Jump(l_done));
+        self.insts.push(MirInst::Label(l_signed));
+        MirEmitView {
+            insts: &mut self.insts,
+            next_reg: &mut self.next_reg,
+            next_lbl: &mut self.next_lbl,
+        }
+        .emit_push_int(dest_slot, val_reg, buf_slot);
+        self.insts.push(MirInst::Label(l_done));
+    }
+
     /// Promotes signed `Div/Rem/Lt/Le/Gt/Ge/Shr` to unsigned variants when either operand is unsigned.
     pub(super) fn resolve_binop_unsigned(
         &self,
@@ -77,7 +204,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn infer_expr_scalar_ty(&self, eid: ExprId, depth: usize) -> Option<TypeId> {
+    pub(super) fn infer_expr_scalar_ty(&self, eid: ExprId, depth: usize) -> Option<TypeId> {
         if eid == ExprId::NONE || depth >= 16 {
             return None;
         }
@@ -336,21 +463,26 @@ impl<'a> FnLowerer<'a> {
                     .first()
                     .and_then(|&eid| self.extract_const_line(eid))
                     .unwrap_or(0);
-                let dst = self.alloc_reg();
-                self.insts.push(MirInst::SysCall {
-                    dst,
-                    op: SysIntrinsic::AssertFail { line },
-                });
                 if let Some(&inline_target) = self.inline_ret_stack.last() {
+                    self.emit_drops_from_excluding(0, None);
+                    let dst = self.alloc_reg();
+                    self.insts.push(MirInst::SysCall {
+                        dst,
+                        op: SysIntrinsic::AssertFail { line },
+                    });
                     self.insts.push(MirInst::LoadImm {
                         dst: inline_target.ret_reg,
                         imm: 101,
                     });
-                    self.emit_drops_from_excluding(0, None);
                     self.insts.push(MirInst::Jump(inline_target.exit_label));
                     Some(inline_target.ret_reg)
                 } else {
                     self.emit_drops_from(0);
+                    let dst = self.alloc_reg();
+                    self.insts.push(MirInst::SysCall {
+                        dst,
+                        op: SysIntrinsic::AssertFail { line },
+                    });
                     let exit_reg = self.alloc_reg();
                     self.insts.push(MirInst::LoadImm {
                         dst: exit_reg,

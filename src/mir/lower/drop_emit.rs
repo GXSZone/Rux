@@ -1162,6 +1162,12 @@ impl<'a> FnLowerer<'a> {
             });
         }
         if let TypeKind::Vec(elem_ty) = ty.classify() {
+            if elem_ty == TypeId::U8 {
+                return Some(DropResource::PageBuffer {
+                    base_slot,
+                    elem_bytes: 1,
+                });
+            }
             let stride = self.vec_elem_stride(elem_ty);
             if self.drop_resource_for_ty_depth(0, elem_ty, depth + 1).is_some() {
                 return Some(DropResource::VecWithDrop {

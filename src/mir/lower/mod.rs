@@ -392,6 +392,8 @@ impl<'a> FnLowerer<'a> {
                 } => {
                     if ty != TypeId::UNKNOWN {
                         self.var_tys.insert(name, ty);
+                    } else if let Some(inferred) = self.infer_expr_scalar_ty(init, 0) {
+                        self.var_tys.insert(name, inferred);
                     }
                     if let Some(map) = shadowed_syms.as_deref_mut() {
                         self.record_shadowed_sym(name, map);
@@ -1421,12 +1423,20 @@ impl<'a> FnLowerer<'a> {
                 let ir = self.lower_expr(index);
                 if let Some((bslot, bty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
                     let d = self.alloc_reg();
-                    if matches!(bty.classify(), TypeKind::Vec(_)) {
-                        self.insts.push(MirInst::VecOp(MirVecOp::Get {
-                            dst: d,
-                            base_slot: bslot,
-                            index_reg: ir,
-                        }));
+                    if let TypeKind::Vec(elem) = bty.classify() {
+                        if elem == TypeId::U8 {
+                            self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                                dst: d,
+                                base_slot: bslot,
+                                index_reg: ir,
+                            }));
+                        } else {
+                            self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                                dst: d,
+                                base_slot: bslot,
+                                index_reg: ir,
+                            }));
+                        }
                         return d;
                     }
                     if matches!(bty.classify(), TypeKind::ArrayI32(_) | TypeKind::Array(_, _)) {
@@ -1560,18 +1570,29 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 let ir = self.lower_expr(index);
-                let (bslot, is_vec) = self
+                let (bslot, vec_elem) = self
                     .agg_vars
                     .get(&base)
-                    .map(|&(s, ty)| (s, matches!(ty.classify(), TypeKind::Vec(_))))
-                    .unwrap_or((0, false));
+                    .map(|&(s, ty)| match ty.classify() {
+                        TypeKind::Vec(elem) => (s, Some(elem)),
+                        _ => (s, None),
+                    })
+                    .unwrap_or((0, None));
                 let d = self.alloc_reg();
-                if is_vec {
-                    self.insts.push(MirInst::VecOp(MirVecOp::Get {
-                        dst: d,
-                        base_slot: bslot,
-                        index_reg: ir,
-                    }));
+                if let Some(elem) = vec_elem {
+                    if elem == TypeId::U8 {
+                        self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                        }));
+                    } else {
+                        self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                        }));
+                    }
                 } else {
                     self.insts.push(MirInst::StackLoad {
                         dst: d,
@@ -1648,10 +1669,17 @@ impl<'a> FnLowerer<'a> {
                         }));
                     } else {
                         let vr = self.lower_expr(exprs[1]);
-                        self.insts.push(MirInst::VecOp(MirVecOp::Push {
-                            base_slot: bslot,
-                            val_reg: vr,
-                        }));
+                        if eff_ty == TypeId::U8 {
+                            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
+                                base_slot: bslot,
+                                byte_reg: vr,
+                            }));
+                        } else {
+                            self.insts.push(MirInst::VecOp(MirVecOp::Push {
+                                base_slot: bslot,
+                                val_reg: vr,
+                            }));
+                        }
                     }
                     if let Some(wb) = writeback {
                         self.emit_indirect_or_elem_writeback(&wb);

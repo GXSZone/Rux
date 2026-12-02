@@ -470,12 +470,7 @@ impl<'a> FnLowerer<'a> {
                     };
                 let val_reg = (self.eval_expr_cb)(self, args[1]);
                 let buf_slot = self.alloc_agg(12);
-                MirEmitView {
-                    insts: &mut self.insts,
-                    next_reg: &mut self.next_reg,
-                    next_lbl: &mut self.next_lbl,
-                }
-                .emit_push_int(dest_slot, val_reg, buf_slot);
+                self.emit_push_int_for_expr(dest_slot, args[1], val_reg, buf_slot);
                 if let Some(wb) = writeback {
                     self.emit_elem_borrow_writeback(&wb);
                 }
@@ -879,7 +874,7 @@ impl<'a> FnLowerer<'a> {
             return sreg;
         }
         let vr = self.lower_expr(value);
-        self.insts.push(MirInst::PrintInt { src: vr, newline });
+        self.emit_print_int_for_expr(value, vr, newline);
         vr
     }
 }
