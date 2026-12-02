@@ -279,7 +279,7 @@ fn canonicalize_relocs(
             RelocTarget::RuntimeCliArgs => CanonicalTarget::RuntimeCliArgs,
             RelocTarget::RuntimeAssertFail => CanonicalTarget::RuntimeAssertFail,
             RelocTarget::FloatConst { bits, is_f64 } => CanonicalTarget::FloatConst {
-                bits: *bits,
+                bits: if *is_f64 { *bits } else { *bits & 0xFFFF_FFFF },
                 is_f64: *is_f64,
             },
             RelocTarget::RuntimePrintFloat { is_f64, newline } => {

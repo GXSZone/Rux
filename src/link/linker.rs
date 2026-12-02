@@ -192,9 +192,10 @@ impl StaticLinker {
         )?;
         let runtime_stub_bytes = code.len().saturating_sub(rt_start);
 
-        // Append suffix-merged, deduplicated NUL-terminated string pool after all executable instructions.
+        // Append suffix-merged, deduplicated NUL-terminated string pool and 8B-aligned float pool.
         let rodata_start = code.len();
         let fn_strings = Self::append_string_pool(&mut code, objects, &emitted_offsets)?;
+        let float_pool = Self::append_float_pool(&mut code, objects, &emitted_offsets);
         let rodata_bytes = code.len().saturating_sub(rodata_start);
 
         // Apply inter-procedural, runtime, byte-slice handle, and image-base relocations.
@@ -439,7 +440,31 @@ impl StaticLinker {
                         )?;
                     }
 
-                    RelocTarget::FloatConst { .. } | RelocTarget::RuntimePrintFloat { .. } => {}
+                    RelocTarget::FloatConst { bits, is_f64 } => {
+                        let key = (Self::norm_float_bits(*bits, *is_f64), *is_f64);
+                        let const_off = *float_pool.get(&key).ok_or_else(|| {
+                            format!(
+                                "Missing float constant pool slot for (0x{:016X}, is_f64={}) in `{}`",
+                                key.0, key.1, obj.symbol_name
+                            )
+                        })?;
+                        Self::patch_float_const_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            reloc.addr_load_offset.map(|o| fn_base + o),
+                            const_off,
+                        )?;
+                    }
+
+                    RelocTarget::RuntimePrintFloat { is_f64, newline } => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.print_float(*is_f64, *newline)?,
+                        )?;
+                    }
                 }
             }
         }
@@ -466,6 +491,10 @@ impl StaticLinker {
 
     fn scan_runtime_needs(objects: &[ObjectCode], emitted_offsets: &[Option<usize>]) -> RuntimeNeeds {
         let mut console_io = false;
+        let mut print_f32 = false;
+        let mut print_f32_ln = false;
+        let mut print_f64 = false;
+        let mut print_f64_ln = false;
         let mut fs_write = false;
         let mut fs_size = false;
         let mut fs_read_byte = false;
@@ -485,8 +514,13 @@ impl StaticLinker {
                     RelocTarget::RuntimePrintInt
                     | RelocTarget::RuntimePrintIntLn
                     | RelocTarget::RuntimePrintStr { .. }
-                    | RelocTarget::RuntimePrintDynStr
-                    | RelocTarget::RuntimePrintFloat { .. } => console_io = true,
+                    | RelocTarget::RuntimePrintDynStr => console_io = true,
+                    RelocTarget::RuntimePrintFloat { is_f64, newline } => match (is_f64, newline) {
+                        (false, false) => print_f32 = true,
+                        (false, true) => print_f32_ln = true,
+                        (true, false) => print_f64 = true,
+                        (true, true) => print_f64_ln = true,
+                    },
                     RelocTarget::RuntimeFsWrite { .. } => fs_write = true,
                     RelocTarget::RuntimeFsSize { .. } => fs_size = true,
                     RelocTarget::RuntimeFsReadByte { .. } => fs_read_byte = true,
@@ -517,6 +551,52 @@ impl StaticLinker {
             cli_args,
             assert_fail,
         )
+        .with_float_prints(print_f32, print_f32_ln, print_f64, print_f64_ln)
+    }
+
+    #[inline]
+    fn norm_float_bits(bits: u64, is_f64: bool) -> u64 {
+        if is_f64 {
+            bits
+        } else {
+            bits & 0xFFFF_FFFF
+        }
+    }
+
+    /// Appends an 8-byte-aligned, bit-exact deduplicated float constant pool to `.rodata`.
+    /// Appends zero bytes when no active function references `RelocTarget::FloatConst`.
+    fn append_float_pool(
+        code: &mut Vec<u8>,
+        objects: &[ObjectCode],
+        emitted_offsets: &[Option<usize>],
+    ) -> HashMap<(u64, bool), usize> {
+        let mut pool = HashMap::new();
+        for (idx, obj) in objects.iter().enumerate() {
+            if emitted_offsets[idx].is_none() {
+                continue;
+            }
+            for reloc in &obj.relocs {
+                if let RelocTarget::FloatConst { bits, is_f64 } = reloc.target {
+                    let key = (Self::norm_float_bits(bits, is_f64), is_f64);
+                    if pool.contains_key(&key) {
+                        continue;
+                    }
+                    if pool.is_empty() {
+                        crate::link::runtime::align_buf(code, 8);
+                    }
+                    let off = code.len();
+                    debug_assert_eq!(off % 8, 0);
+                    if is_f64 {
+                        code.extend_from_slice(&key.0.to_le_bytes());
+                    } else {
+                        code.extend_from_slice(&(key.0 as u32).to_le_bytes());
+                        code.extend_from_slice(&[0u8; 4]);
+                    }
+                    pool.insert(key, off);
+                }
+            }
+        }
+        pool
     }
 
     pub(super) fn append_string_pool(
@@ -869,6 +949,74 @@ impl StaticLinker {
                 let inst = 0x1000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | rd;
                 code[load_pos..load_pos + 4].copy_from_slice(&inst.to_le_bytes());
                 Ok(())
+            }
+        }
+    }
+
+    fn patch_float_const_reloc(
+        code: &mut [u8],
+        isa: IsaKind,
+        call_pos: usize,
+        addr_load_pos: Option<usize>,
+        target_off: usize,
+    ) -> Result<(), String> {
+        let pos = addr_load_pos.unwrap_or(call_pos);
+        match isa {
+            IsaKind::X86_64 => {
+                if pos + 4 > code.len() {
+                    return Err(format!(
+                        "x86_64 FloatConst disp32 at {} exceeds code size {}",
+                        pos,
+                        code.len()
+                    ));
+                }
+                let disp64 = (target_off as i64) - ((pos + 4) as i64);
+                let disp32 = i32::try_from(disp64).map_err(|_| {
+                    format!("x86_64 FloatConst RIP disp32 overflow: {}", disp64)
+                })?;
+                code[pos..pos + 4].copy_from_slice(&disp32.to_le_bytes());
+                Ok(())
+            }
+            IsaKind::AArch64 => {
+                if pos + 4 > code.len() {
+                    return Err(format!(
+                        "AArch64 FloatConst instruction at {} exceeds code size {}",
+                        pos,
+                        code.len()
+                    ));
+                }
+                let orig = u32::from_le_bytes([
+                    code[pos],
+                    code[pos + 1],
+                    code[pos + 2],
+                    code[pos + 3],
+                ]);
+                if (orig & 0x9F00_0000) == 0x1000_0000 {
+                    Self::patch_pc_rel_addr(code, isa, pos, target_off)
+                } else if (orig & 0x3F00_0000) == 0x1C00_0000 {
+                    let delta = (target_off as i64) - (pos as i64);
+                    if delta % 4 != 0 {
+                        return Err(format!(
+                            "AArch64 LDR literal target misalignment: pos={}, target_off={}",
+                            pos, target_off
+                        ));
+                    }
+                    let words = delta / 4;
+                    if !(-(1 << 18)..(1 << 18)).contains(&words) {
+                        return Err(format!(
+                            "AArch64 LDR literal imm19 overflow: {} words",
+                            words
+                        ));
+                    }
+                    let patched = (orig & 0xFF00_001F) | ((((words as i32) as u32) & 0x7FFFF) << 5);
+                    code[pos..pos + 4].copy_from_slice(&patched.to_le_bytes());
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Unsupported AArch64 FloatConst instruction 0x{:08X} at {}",
+                        orig, pos
+                    ))
+                }
             }
         }
     }

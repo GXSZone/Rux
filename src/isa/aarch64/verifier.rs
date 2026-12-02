@@ -21,6 +21,7 @@ struct VmOpenFile {
 struct Arm64Cpu<'a> {
     code: &'a [u8],
     x: [u64; 31],
+    d: [u64; 32],
     sp: u64,
     pc: usize,
     n: bool,
@@ -54,6 +55,7 @@ impl<'a> Arm64Cpu<'a> {
         Self {
             code,
             x,
+            d: [0u64; 32],
             sp: VM_STACK_BASE + (VM_STACK_SIZE - 16) as u64,
             pc: entry_byte_offset,
             n: false,
@@ -74,24 +76,24 @@ impl<'a> Arm64Cpu<'a> {
     }
 
     #[inline(always)]
-    fn read_x_zr(&self, reg: u8) -> u64 {
+    pub(super) fn read_x_zr(&self, reg: u8) -> u64 {
         if reg >= 31 { 0 } else { self.x[reg as usize] }
     }
 
     #[inline(always)]
-    fn write_x_zr(&mut self, reg: u8, val: u64) {
+    pub(super) fn write_x_zr(&mut self, reg: u8, val: u64) {
         if reg < 31 {
             self.x[reg as usize] = val;
         }
     }
 
     #[inline(always)]
-    fn read_w_zr(&self, reg: u8) -> u32 {
+    pub(super) fn read_w_zr(&self, reg: u8) -> u32 {
         self.read_x_zr(reg) as u32
     }
 
     #[inline(always)]
-    fn write_w_zr(&mut self, reg: u8, val: u32) {
+    pub(super) fn write_w_zr(&mut self, reg: u8, val: u32) {
         if reg < 31 {
             self.x[reg as usize] = val as u64;
         }
@@ -107,12 +109,12 @@ impl<'a> Arm64Cpu<'a> {
     }
 
     #[inline(always)]
-    fn read_x_sp(&self, reg: u8) -> u64 {
+    pub(super) fn read_x_sp(&self, reg: u8) -> u64 {
         if reg == 31 { self.sp } else { self.x[(reg & 0x1F) as usize] }
     }
 
     #[inline(always)]
-    fn write_x_sp(&mut self, reg: u8, val: u64) {
+    pub(super) fn write_x_sp(&mut self, reg: u8, val: u64) {
         if reg == 31 {
             self.sp = val;
         } else {
@@ -189,7 +191,7 @@ impl<'a> Arm64Cpu<'a> {
         }
     }
 
-    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> {
+    pub(super) fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> {
         let end = addr.saturating_add(size as u64);
         if addr >= VM_STACK_BASE && end <= VM_STACK_BASE + VM_STACK_SIZE as u64 {
             let off = (addr - VM_STACK_BASE) as usize;
@@ -209,7 +211,7 @@ impl<'a> Arm64Cpu<'a> {
         ))
     }
 
-    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
+    pub(super) fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
         let end = addr.saturating_add(size as u64);
         if addr >= VM_STACK_BASE && end <= VM_STACK_BASE + VM_STACK_SIZE as u64 {
             let off = (addr - VM_STACK_BASE) as usize;
@@ -1117,10 +1119,59 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
 
+        if super::verifier_fp::step_fp_inst(self, inst)? {
+            return Ok(None);
+        }
+
         Err(format!(
             "Arm64VerifierVm: unsupported instruction 0x{:08X} at byte offset 0x{:X}",
             inst, self.pc
         ))
+    }
+}
+
+impl<'a> super::verifier_fp::FpVmHost for Arm64Cpu<'a> {
+    fn pc(&self) -> usize {
+        self.pc
+    }
+    fn advance_pc(&mut self) {
+        self.pc += 4;
+    }
+    fn read_x_zr(&self, reg: u8) -> u64 {
+        Arm64Cpu::read_x_zr(self, reg)
+    }
+    fn write_x_zr(&mut self, reg: u8, val: u64) {
+        Arm64Cpu::write_x_zr(self, reg, val);
+    }
+    fn read_w_zr(&self, reg: u8) -> u32 {
+        Arm64Cpu::read_w_zr(self, reg)
+    }
+    fn write_w_zr(&mut self, reg: u8, val: u32) {
+        Arm64Cpu::write_w_zr(self, reg, val);
+    }
+    fn read_x_sp(&self, reg: u8) -> u64 {
+        Arm64Cpu::read_x_sp(self, reg)
+    }
+    fn write_x_sp(&mut self, reg: u8, val: u64) {
+        Arm64Cpu::write_x_sp(self, reg, val);
+    }
+    fn set_nzcv(&mut self, n: bool, z: bool, c: bool, v: bool) {
+        self.n = n;
+        self.z = z;
+        self.c = c;
+        self.v = v;
+    }
+    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> {
+        Arm64Cpu::mem_read(self, addr, size)
+    }
+    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
+        Arm64Cpu::mem_write(self, addr, size, val)
+    }
+    fn read_d_reg(&self, reg: u8) -> u64 {
+        self.d[(reg & 0x1F) as usize]
+    }
+    fn write_d_reg(&mut self, reg: u8, val: u64) {
+        self.d[(reg & 0x1F) as usize] = val;
     }
 }
 
@@ -1132,7 +1183,7 @@ fn read_le_uint(slice: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn sign_extend(val: u64, bits: u32) -> i64 {
+pub(super) fn sign_extend(val: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((val << shift) as i64) >> shift
 }
@@ -1160,7 +1211,7 @@ fn shift_val_64(val: u64, shift_type: u32, amt: u32) -> u64 {
 }
 
 #[inline(always)]
-fn extend_reg_val(val: u64, option: u32, shift: u32) -> u64 {
+pub(super) fn extend_reg_val(val: u64, option: u32, shift: u32) -> u64 {
     let ext = match option & 7 {
         0 => (val as u8) as u64,
         1 => (val as u16) as u64,

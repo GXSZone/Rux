@@ -12,6 +12,8 @@
 //! reside exclusively in stack frames (`rsp` / `sp`), never mutating `.text`.
 
 mod aarch64;
+mod float_a64;
+mod float_x64;
 mod sys_a64;
 mod sys_x64;
 mod x86_64;
@@ -23,6 +25,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RuntimeNeeds {
     console_io: bool,
+    print_f32: bool,
+    print_f32_ln: bool,
+    print_f64: bool,
+    print_f64_ln: bool,
     fs_write: bool,
     fs_size: bool,
     fs_read_byte: bool,
@@ -51,6 +57,10 @@ impl RuntimeNeeds {
     ) -> Self {
         Self {
             console_io,
+            print_f32: false,
+            print_f32_ln: false,
+            print_f64: false,
+            print_f64_ln: false,
             fs_write,
             fs_size,
             fs_read_byte,
@@ -64,8 +74,28 @@ impl RuntimeNeeds {
     }
 
     #[inline]
+    pub(super) const fn with_float_prints(
+        mut self,
+        print_f32: bool,
+        print_f32_ln: bool,
+        print_f64: bool,
+        print_f64_ln: bool,
+    ) -> Self {
+        self.print_f32 = print_f32;
+        self.print_f32_ln = print_f32_ln;
+        self.print_f64 = print_f64;
+        self.print_f64_ln = print_f64_ln;
+        self
+    }
+
+    #[inline]
+    pub(super) const fn has_float_print(self) -> bool {
+        self.print_f32 || self.print_f32_ln || self.print_f64 || self.print_f64_ln
+    }
+
+    #[inline]
     pub(super) const fn has_console_io(self) -> bool {
-        self.console_io
+        self.console_io || self.has_float_print()
     }
 
     #[inline]
@@ -93,6 +123,10 @@ pub(super) struct SynthesizedRuntime {
     print_str: Option<usize>,
     print_i32: Option<usize>,
     print_i32_ln: Option<usize>,
+    print_f32: Option<usize>,
+    print_f32_ln: Option<usize>,
+    print_f64: Option<usize>,
+    print_f64_ln: Option<usize>,
     fs_write: Option<usize>,
     fs_size: Option<usize>,
     fs_read_byte: Option<usize>,
@@ -141,6 +175,110 @@ impl SynthesizedRuntime {
             rt.print_str = Some(p_str);
             rt.print_i32 = Some(p_i32);
             rt.print_i32_ln = Some(p_ln);
+        }
+
+        if needs.has_float_print() {
+            align_buf(code, fn_align);
+            match kind {
+                RuntimeKind::Standalone => match target.isa() {
+                    IsaKind::X86_64 => {
+                        let print_str_off = if target == TargetTriple::X86_64Windows {
+                            match rt.print_str {
+                                Some(off) => off,
+                                None => {
+                                    let p_str =
+                                        x86_64::emit_win64_print_str(code, win64_iat_patches);
+                                    symbol_offsets.insert("__zg_rt_print_str".to_string(), p_str);
+                                    rt.print_str = Some(p_str);
+                                    p_str
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        let stubs = float_x64::emit_x86_64_float_prints(
+                            code,
+                            target.abi(),
+                            print_str_off,
+                            needs.print_f32,
+                            needs.print_f32_ln,
+                            needs.print_f64,
+                            needs.print_f64_ln,
+                        );
+                        rt.print_f32 = stubs.print_f32;
+                        rt.print_f32_ln = stubs.print_f32_ln;
+                        rt.print_f64 = stubs.print_f64;
+                        rt.print_f64_ln = stubs.print_f64_ln;
+                    }
+                    IsaKind::AArch64 => {
+                        let is_macos = target == TargetTriple::AArch64MacOS;
+                        let stubs = float_a64::emit_aarch64_float_prints(
+                            code,
+                            is_macos,
+                            needs.print_f32,
+                            needs.print_f32_ln,
+                            needs.print_f64,
+                            needs.print_f64_ln,
+                        );
+                        rt.print_f32 = stubs.print_f32;
+                        rt.print_f32_ln = stubs.print_f32_ln;
+                        rt.print_f64 = stubs.print_f64;
+                        rt.print_f64_ln = stubs.print_f64_ln;
+                    }
+                },
+                RuntimeKind::HostJit(cb) => {
+                    if needs.print_f32 || needs.print_f32_ln {
+                        require_jit_fn(cb.print_f32_fn, "print_f32_fn")?;
+                    }
+                    if needs.print_f64 || needs.print_f64_ln {
+                        require_jit_fn(cb.print_f64_fn, "print_f64_fn")?;
+                    }
+                    if needs.print_f32 {
+                        rt.print_f32 = Some(emit_jit_print_float_bridge(
+                            code,
+                            target,
+                            false,
+                            cb.print_f32_fn as u64,
+                        ));
+                    }
+                    if needs.print_f32_ln {
+                        rt.print_f32_ln = Some(emit_jit_print_float_bridge(
+                            code,
+                            target,
+                            true,
+                            cb.print_f32_fn as u64,
+                        ));
+                    }
+                    if needs.print_f64 {
+                        rt.print_f64 = Some(emit_jit_print_float_bridge(
+                            code,
+                            target,
+                            false,
+                            cb.print_f64_fn as u64,
+                        ));
+                    }
+                    if needs.print_f64_ln {
+                        rt.print_f64_ln = Some(emit_jit_print_float_bridge(
+                            code,
+                            target,
+                            true,
+                            cb.print_f64_fn as u64,
+                        ));
+                    }
+                }
+            }
+            if let Some(off) = rt.print_f32 {
+                symbol_offsets.insert("__rux_rt_print_f32".to_string(), off);
+            }
+            if let Some(off) = rt.print_f32_ln {
+                symbol_offsets.insert("__rux_rt_print_f32_ln".to_string(), off);
+            }
+            if let Some(off) = rt.print_f64 {
+                symbol_offsets.insert("__rux_rt_print_f64".to_string(), off);
+            }
+            if let Some(off) = rt.print_f64_ln {
+                symbol_offsets.insert("__rux_rt_print_f64_ln".to_string(), off);
+            }
         }
 
         if needs.fs_write {
@@ -398,6 +536,16 @@ impl SynthesizedRuntime {
         self.assert_fail
             .ok_or_else(|| "Missing runtime assert_fail stub".to_string())
     }
+
+    pub(super) fn print_float(&self, is_f64: bool, newline: bool) -> Result<usize, String> {
+        match (is_f64, newline) {
+            (false, false) => self.print_f32,
+            (false, true) => self.print_f32_ln,
+            (true, false) => self.print_f64,
+            (true, true) => self.print_f64_ln,
+        }
+        .ok_or_else(|| "Missing runtime print_float stub".to_string())
+    }
 }
 
 #[inline]
@@ -485,5 +633,19 @@ fn emit_jit_print_i32_bridge(
             x86_64::emit_x86_64_jit_print_i32_bridge(code, target.abi(), newline, fn_addr)
         }
         IsaKind::AArch64 => aarch64::emit_aarch64_jit_bridge(code, Some(newline), fn_addr),
+    }
+}
+
+fn emit_jit_print_float_bridge(
+    code: &mut Vec<u8>,
+    target: TargetTriple,
+    newline: bool,
+    fn_addr: u64,
+) -> usize {
+    match target.isa() {
+        IsaKind::X86_64 => {
+            x86_64::emit_x86_64_jit_print_float_bridge(code, target.abi(), newline, fn_addr)
+        }
+        IsaKind::AArch64 => aarch64::emit_aarch64_jit_print_float_bridge(code, newline, fn_addr),
     }
 }

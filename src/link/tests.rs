@@ -653,3 +653,283 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
         assert!(img.win64_iat_patches.is_empty(), "target={:?}", target);
     }
 }
+
+#[test]
+fn test_float_rodata_8b_aligned_dedup_icf_and_zero_bloat_for_int_only() {
+    use crate::core::SymbolId;
+    use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats};
+
+    // 1. ICF must NOT merge functions with identical code bytes that reference different FloatConst values,
+    //    and MUST merge functions that reference identical FloatConst bit patterns.
+    let code_bytes = vec![0xF2, 0x0F, 0x10, 0x05, 0, 0, 0, 0, 0xC3];
+    let f_a = make_dummy_obj(
+        "fn_a",
+        code_bytes.clone(),
+        vec![],
+        vec![CodeReloc {
+            call_offset: 4,
+            target: RelocTarget::FloatConst {
+                bits: 1.5_f64.to_bits(),
+                is_f64: true,
+            },
+            addr_load_offset: Some(4),
+            aux_addr_load_offset: None,
+        }],
+    );
+    let f_b = make_dummy_obj(
+        "fn_b",
+        code_bytes.clone(),
+        vec![],
+        vec![CodeReloc {
+            call_offset: 4,
+            target: RelocTarget::FloatConst {
+                bits: 2.5_f64.to_bits(),
+                is_f64: true,
+            },
+            addr_load_offset: Some(4),
+            aux_addr_load_offset: None,
+        }],
+    );
+    let f_c = make_dummy_obj(
+        "fn_c",
+        code_bytes,
+        vec![],
+        vec![CodeReloc {
+            call_offset: 4,
+            target: RelocTarget::FloatConst {
+                bits: 1.5_f64.to_bits(),
+                is_f64: true,
+            },
+            addr_load_offset: Some(4),
+            aux_addr_load_offset: None,
+        }],
+    );
+
+    let objs = [f_a, f_b, f_c];
+    let (_code, syms, rep) = StaticLinker::fold_identical_objects(&objs, 1);
+    assert_eq!(rep.unique_functions, 2);
+    assert_eq!(rep.folded_functions, 1);
+    assert_ne!(syms["fn_a"], syms["fn_b"]);
+    assert_eq!(syms["fn_a"], syms["fn_c"]);
+
+    // 2. FloatConst rodata pool must be 8-byte aligned and deduplicated bit-exactly,
+    //    while PrintInt-only programs emit zero float runtime bytes.
+    let int_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "main".to_string(),
+        agg_slots: 0,
+        strings: vec!["hi".to_string()],
+        callees: vec![],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 7 },
+            MirInst::PrintInt {
+                src: 0,
+                newline: true,
+            },
+            MirInst::Ret { src: 0 },
+        ],
+        float_consts: vec![],
+        opt_stats: MirOptStats::default(),
+    };
+    let mut name_to_fn = HashMap::new();
+    name_to_fn.insert("main".to_string(), 0);
+    let int_mod = MirModule {
+        functions: vec![int_fn],
+        entry_index: 0,
+        sym_to_fn: HashMap::new(),
+        name_to_fn,
+    };
+    for target in [
+        TargetTriple::X86_64Windows,
+        TargetTriple::X86_64Linux,
+        TargetTriple::AArch64Linux,
+        TargetTriple::AArch64MacOS,
+    ] {
+        let img = StaticLinker::link_standalone(&int_mod, target, OptLevel::O2).unwrap();
+        assert!(
+            !img.symbol_offsets.contains_key("__rux_rt_print_f32")
+                && !img.symbol_offsets.contains_key("__rux_rt_print_f64"),
+            "zero-bloat violation on {:?}",
+            target
+        );
+    }
+}
+
+#[test]
+fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
+    use crate::core::SymbolId;
+    use crate::isa::aarch64::Arm64VerifierVm;
+    use crate::mir::{FloatCvtKind, MirFloatOp, MirFunction, MirInst, MirModule, MirOptStats};
+
+    // Odd-length string forces string pool to unaligned offset so linker must 8B-align float rodata.
+    let main_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "main".to_string(),
+        agg_slots: 0,
+        strings: vec!["hdr:".to_string()],
+        callees: vec![],
+        float_consts: vec![
+            2.0_f64.to_bits(),
+            2.5_f64.to_bits(),
+            (-0.0_f64).to_bits(),
+            f64::NAN.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            (-3.14_f64).to_bits(),
+            1e20_f64.to_bits(),
+            0.0_f64.to_bits(),
+            2.5_f32.to_bits() as u64,
+        ],
+        insts: vec![
+            MirInst::PrintStr {
+                str_idx: 0,
+                newline: false,
+            },
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 1,
+                pool_idx: 0,
+                is_f64: true,
+            }), // 2.0
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 2,
+                pool_idx: 1,
+                is_f64: true,
+            }), // 2.5
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 3,
+                pool_idx: 2,
+                is_f64: true,
+            }), // -0.0
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 4,
+                pool_idx: 3,
+                is_f64: true,
+            }), // NaN
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 5,
+                pool_idx: 4,
+                is_f64: true,
+            }), // inf
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 6,
+                pool_idx: 5,
+                is_f64: true,
+            }), // -inf
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 7,
+                pool_idx: 6,
+                is_f64: true,
+            }), // -3.14
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 8,
+                pool_idx: 7,
+                is_f64: true,
+            }), // 1e20
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 9,
+                pool_idx: 8,
+                is_f64: true,
+            }), // 0.0
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 10,
+                pool_idx: 9,
+                is_f64: false,
+            }), // 2.5f32
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 1,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 2,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 3,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 4,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 5,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 6,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 7,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 8,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 9,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 10,
+                is_f64: false,
+                newline: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F32ToI32,
+                dst: 0,
+                src: 10,
+            }),
+            MirInst::Ret { src: 0 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+    let mut name_to_fn = HashMap::new();
+    name_to_fn.insert("main".to_string(), 0);
+    let module = MirModule {
+        functions: vec![main_fn],
+        entry_index: 0,
+        sym_to_fn: HashMap::new(),
+        name_to_fn,
+    };
+
+    for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
+        let img = StaticLinker::link_standalone(&module, target, OptLevel::O0).unwrap();
+        let rep = Arm64VerifierVm::execute_with_report(&img.code, img.entry_offset, 0, 0, &[])
+            .unwrap();
+        assert_eq!(rep.exit_code, 2, "target={:?}", target);
+        assert_eq!(
+            rep.stdout,
+            "hdr:2\n2.5\n-0\nNaN\ninf\n-inf\n-3.14\n1e20\n0\n2.5",
+            "target={:?}",
+            target
+        );
+    }
+
+    // Also link x86_64 Standalone and HostJit images to verify relocation patching and float pool alignment.
+    for target in [TargetTriple::X86_64Windows, TargetTriple::X86_64Linux] {
+        let img = StaticLinker::link_standalone(&module, target, OptLevel::O0).unwrap();
+        assert!(img.has_console_io);
+        assert!(img.sections.rodata_bytes >= 9 * 8);
+    }
+    let jit_cb = HostRuntimeCallbacks {
+        print_i32_fn: 0x1000,
+        print_str_fn: 0x2000,
+        print_f32_fn: 0x3000,
+        print_f64_fn: 0x4000,
+        ..HostRuntimeCallbacks::default()
+    };
+    let jit_img = StaticLinker::link_host_jit(&module, OptLevel::O0, jit_cb).unwrap();
+    assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_f32"));
+    assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_f64_ln"));
+}

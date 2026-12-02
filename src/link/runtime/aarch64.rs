@@ -506,6 +506,25 @@ pub(super) fn emit_aarch64_jit_bridge(
     s.append_to(code)
 }
 
+/// Host JIT bridge for AAPCS64 `(s0|d0 = val, w0 = newline)`.
+pub(super) fn emit_aarch64_jit_print_float_bridge(
+    code: &mut Vec<u8>,
+    newline: bool,
+    fn_addr: u64,
+) -> usize {
+    let mut s = A64Stub::new();
+    s.emit(0xA9BF_7BFD); // stp x29, x30, [sp, #-16]!
+    s.emit(0x5280_0000 | (u32::from(newline) << 5)); // movz w0, #0|#1
+    s.emit(a64_movz_x(16, (fn_addr & 0xFFFF) as u16));
+    s.emit(a64_movk_x(16, ((fn_addr >> 16) & 0xFFFF) as u16, 1));
+    s.emit(a64_movk_x(16, ((fn_addr >> 32) & 0xFFFF) as u16, 2));
+    s.emit(a64_movk_x(16, ((fn_addr >> 48) & 0xFFFF) as u16, 3));
+    s.emit(0xD63F_0200); // blr x16
+    s.emit(0xA8C1_7BFD); // ldp x29, x30, [sp], #16
+    s.emit(a64_ret());
+    s.append_to(code)
+}
+
 // ============================================================================
 // Pure Bitwise AArch64 Instruction Encoders
 // ============================================================================

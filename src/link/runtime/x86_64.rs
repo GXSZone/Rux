@@ -848,3 +848,25 @@ pub(super) fn emit_x86_64_jit_print_i32_bridge(
     code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
     start
 }
+
+/// Host JIT bridge for `(f32|f64 in xmm0, newline: i32 in arg_gp)`:
+/// Win64 passes `newline` in `edx` (arg slot 1); SysV64 passes `newline` in `edi` (first GP arg).
+pub(super) fn emit_x86_64_jit_print_float_bridge(
+    code: &mut Vec<u8>,
+    abi: AbiKind,
+    newline: bool,
+    fn_addr: u64,
+) -> usize {
+    let start = code.len();
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    match (abi, newline) {
+        (AbiKind::Win64, false) => code.extend_from_slice(&[0x31, 0xD2]),
+        (AbiKind::Win64, true) => code.extend_from_slice(&[0xBA, 1, 0, 0, 0]),
+        (_, false) => code.extend_from_slice(&[0x31, 0xFF]),
+        (_, true) => code.extend_from_slice(&[0xBF, 1, 0, 0, 0]),
+    }
+    code.extend_from_slice(&[0x48, 0xB8]);
+    code.extend_from_slice(&fn_addr.to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    start
+}

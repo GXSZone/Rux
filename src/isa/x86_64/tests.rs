@@ -524,3 +524,142 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         }
     }
 }
+
+#[test]
+fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
+    use crate::mir::{FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp};
+
+    let fp_fn = MirFunction {
+        name_sym: SymbolId(2),
+        symbol_name: "fp_worker".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: vec!["fp_callee".to_string()],
+        float_consts: vec![
+            0.0_f64.to_bits(),
+            2.5_f64.to_bits(),
+            3.25_f32.to_bits() as u64,
+        ],
+        insts: vec![
+            MirInst::LoadParam {
+                dst: 0,
+                param_idx: 0,
+            },
+            MirInst::FloatOp(MirFloatOp::LoadParam {
+                dst: 10,
+                param_idx: 1,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 11,
+                pool_idx: 0,
+                is_f64: true,
+            }), // +0.0 -> xorps
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 12,
+                pool_idx: 1,
+                is_f64: true,
+            }), // 2.5 -> FloatConst reloc
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 13,
+                pool_idx: 2,
+                is_f64: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::Bin {
+                op: FloatBinOp::Rem,
+                is_f64: true,
+                dst: 14,
+                lhs: 10,
+                rhs: 12,
+            }),
+            MirInst::FloatOp(MirFloatOp::Neg {
+                is_f64: true,
+                dst: 15,
+                src: 14,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cmp {
+                op: FloatCmpOp::Lt,
+                is_f64: true,
+                dst: 1,
+                lhs: 15,
+                rhs: 12,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64ToI32,
+                dst: 2,
+                src: 15,
+            }),
+            MirInst::FloatOp(MirFloatOp::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 15,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::StackLoad {
+                dst: 16,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 16,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::Call {
+                dst: 17,
+                callee_idx: 0,
+                args: [0, 16, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 3,
+                ptr_arg_mask: 0,
+                deref_arg_mask: 0,
+            },
+            MirInst::Ret { src: 17 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let o0_plan = build_spill_only_plan(&fp_fn.insts);
+    assert!(o0_plan.has_calls);
+    assert_eq!(o0_plan.vreg_float_kind(10), Some(true));
+    assert_eq!(o0_plan.vreg_float_kind(13), Some(false));
+    assert_eq!(o0_plan.vreg_float_kind(17), None);
+    assert_eq!(o0_plan.vreg_float_kind(1), None);
+    assert_eq!(o0_plan.fp_spill_slots, 7);
+
+    let obj_win_o0 = emit_object(&fp_fn, AbiKind::Win64, false);
+    // +0.0 LoadConst skips FloatConst reloc; 2.5, 3.25, and Neg sign mask emit FloatConst relocs.
+    assert!(obj_win_o0
+        .relocs
+        .iter()
+        .any(|r| matches!(r.target, RelocTarget::FloatConst { bits, is_f64: true } if bits == 2.5_f64.to_bits())));
+    assert!(obj_win_o0
+        .relocs
+        .iter()
+        .any(|r| matches!(r.target, RelocTarget::FloatConst { bits, is_f64: true } if bits == 0x8000_0000_0000_0000)));
+    assert!(obj_win_o0.relocs.iter().any(|r| matches!(
+        r.target,
+        RelocTarget::RuntimePrintFloat {
+            is_f64: true,
+            newline: true
+        }
+    )));
+    // Win64 LoadParam idx=1 moves xmm1 (`F2 0F 11` store xmm1) whereas SysV64 fp_rank=0 uses xmm0.
+    assert!(obj_win_o0.code.windows(3).any(|w| w == [0xF2, 0x0F, 0x11]));
+    let obj_sysv_o0 = emit_object(&fp_fn, AbiKind::SysV64, false);
+    assert!(!obj_sysv_o0.code.is_empty());
+
+    // Verify Win64 prologue/epilogue emits full 128-bit `movdqu` save/restore (`F3 0F 7F` / `F3 0F 6F`)
+    // for used `xmm6..xmm15` pool indices.
+    let mut o2_plan = o0_plan.clone();
+    o2_plan.fp_locations.insert(14, RegLocation::Phys(0)); // xmm6
+    o2_plan.used_fp_pool_indices = vec![0];
+    let obj_win_o2 = emit_object_with_plan(&fp_fn, AbiKind::Win64, true, o2_plan.clone());
+    assert!(obj_win_o2.code.windows(3).any(|w| w == [0xF3, 0x0F, 0x7F]));
+    assert!(obj_win_o2.code.windows(3).any(|w| w == [0xF3, 0x0F, 0x6F]));
+
+    let obj_sysv_o2 = emit_object_with_plan(&fp_fn, AbiKind::SysV64, true, o2_plan);
+    assert!(!obj_sysv_o2.code.windows(3).any(|w| w == [0xF3, 0x0F, 0x7F]));
+}
