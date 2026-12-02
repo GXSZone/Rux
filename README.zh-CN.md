@@ -6,6 +6,14 @@
   <strong>Rux</strong>（<code>rux</code>）是一个零第三方依赖、面向系统级标准 Rust（<code>.rs</code>）子集的自研原生编译器，围绕 <strong>MIT 公理化设计</strong>与<strong>深模块</strong>工程准则从第一性原理构建——无需 LLVM、外部链接器与 <code>libc</code>/CRT，直出 <strong>Windows x86_64（PE32+）</strong>、<strong>Linux x86_64 / AArch64（ELF64）</strong>、<strong>macOS Apple Silicon（Mach-O 64）</strong> 独立原生可执行文件与宿主机 <strong>W^X 内存 JIT</strong>。
 </p>
 
+<div align="center" style="display: flex; justify-content: center; align-items: center; gap: 6px; flex-wrap: wrap;">
+  <a href="https://github.com/GXSZone/Rux/blob/main/docs/zh-CN/CHANGELOG.md" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Version-0.1.0-3B82F6?style=flat-square" width="90" height="20" style="width: 90px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://github.com/GXSZone/Rux/blob/main/LICENSE-MIT" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-22C55E?style=flat-square" width="158" height="20" style="width: 158px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://www.rust-lang.org/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Rust-2021%20Edition%20%C2%B7%20Zero--Dep-F59E0B?style=flat-square" width="178" height="20" style="width: 178px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://github.com/GXSZone/Rux" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Platform-Win%20%7C%20Linux%20%7C%20macOS-A78BFA?style=flat-square" width="182" height="20" style="width: 182px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://linux.do/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Community-LINUX%20DO-06B6D4?style=flat-square" width="138" height="20" style="width: 138px; height: 20px; display: block; margin: 0;" /></a>
+</div>
+
 <br />
 
 <p align="center">

@@ -6,6 +6,14 @@
   <strong>Rux</strong> (<code>rux</code>) is a zero-dependency native compiler for a systems-focused subset of standard Rust (<code>.rs</code>), built from first principles around <strong>MIT Axiomatic Design</strong> and <strong>Deep Modules</strong>—compiling directly to standalone zero-CRT executables for <strong>Windows x86_64 (PE32+)</strong>, <strong>Linux x86_64 / AArch64 (ELF64)</strong>, <strong>macOS Apple Silicon (Mach-O 64)</strong>, and host <strong>W^X in-memory JIT</strong> without LLVM or external linkers.
 </p>
 
+<div align="center" style="display: flex; justify-content: center; align-items: center; gap: 6px; flex-wrap: wrap;">
+  <a href="https://github.com/GXSZone/Rux/blob/main/CHANGELOG.md" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Version-0.1.0-3B82F6?style=flat-square" width="90" height="20" style="width: 90px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://github.com/GXSZone/Rux/blob/main/LICENSE-MIT" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-22C55E?style=flat-square" width="158" height="20" style="width: 158px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://www.rust-lang.org/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Rust-2021%20Edition%20%C2%B7%20Zero--Dep-F59E0B?style=flat-square" width="178" height="20" style="width: 178px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://github.com/GXSZone/Rux" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Platform-Win%20%7C%20Linux%20%7C%20macOS-A78BFA?style=flat-square" width="182" height="20" style="width: 182px; height: 20px; display: block; margin: 0;" /></a>
+  <a href="https://linux.do/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Community-LINUX%20DO-06B6D4?style=flat-square" width="138" height="20" style="width: 138px; height: 20px; display: block; margin: 0;" /></a>
+</div>
+
 <br />
 
 <p align="center">
