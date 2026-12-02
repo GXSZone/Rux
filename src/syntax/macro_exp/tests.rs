@@ -509,3 +509,52 @@ fn test_public_api_surface_and_custom_depth() {
     assert!(depth_err.message().contains("limit (3)"));
     let _ = depth_err.span();
 }
+
+#[test]
+fn test_scoped_preprocessor_fast_path_redefinition_and_field_hygiene() {
+    use super::expand_source_tokens_scoped;
+
+    // Fast path: source without `macro_rules` returns None with zero overhead.
+    let plain = "fn main() -> i32 { let v = vec![1, 2]; println!(\"{}\", v.len()); 0 }";
+    assert!(expand_source_tokens_scoped(plain).unwrap().is_none());
+
+    // Comment mentioning `macro_rules` without an actual definition still returns None.
+    let comment_only = "// macro_rules! not_a_macro\nfn main() -> i32 { 0 }";
+    assert!(expand_source_tokens_scoped(comment_only).unwrap().is_none());
+
+    // Field access `p.x`, struct field init `Point { x: x }`, and `println!` override stay intact.
+    let src = r#"
+        struct Point { x: i32 }
+        macro_rules! make_pt {
+            ($v:expr) => {{
+                let x: i32 = $v;
+                let p = Point { x: x + 1 };
+                p.x
+            }};
+        }
+        mod custom {
+            macro_rules! println {
+                ($e:expr) => { let logged = $e; };
+            }
+            pub fn run() { println!(42); }
+        }
+        fn main() -> i32 {
+            let x: i32 = 5;
+            println!("{}", x);
+            make_pt!(x)
+        }
+    "#;
+    let (toks, lexs) = expand_source_tokens_scoped(src)
+        .expect("scoped expand")
+        .expect("had macros");
+    assert_eq!(toks.len(), lexs.len());
+    assert_eq!(toks.last().unwrap().kind, TokenKind::Eof);
+
+    // Ensure `p.x` and struct field label `x:` were NOT mangled, while local `let x` and `let p` WERE mangled.
+    let joined = lexs.join(" ");
+    assert!(joined.contains("Point { x : x__hyg_"), "got: {joined}");
+    assert!(joined.contains("p__hyg_") && joined.contains(" . x"), "got: {joined}");
+    assert!(!joined.contains(". x__hyg_"), "got: {joined}");
+    assert!(joined.contains("logged__hyg_"), "got: {joined}");
+    assert!(joined.contains("println ! ( \"{}\" , x )"), "got: {joined}");
+}

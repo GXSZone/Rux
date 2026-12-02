@@ -9,7 +9,8 @@
 pub use super::fragments::FragmentKind;
 use super::fragments::match_fragment_candidates;
 use super::tt::{
-    is_ident_leaf, is_keyword_kind, tree_span, DelimKind, MacroError, TokenStream, TokenTree,
+    is_ident_leaf, is_keyword_kind, is_macro_name_leaf, tree_span, DelimKind, MacroError,
+    TokenStream, TokenTree,
 };
 use crate::core::Span;
 use crate::syntax::lexer::{Token, TokenKind};
@@ -228,7 +229,7 @@ pub fn extract_macro_rules_from_stream(
     Ok((defs, remaining))
 }
 
-fn try_parse_macro_rules_at(
+pub(super) fn try_parse_macro_rules_at(
     stream: &TokenStream,
     start_idx: usize,
 ) -> Result<Option<(MacroDef, usize)>, MacroError> {
@@ -295,7 +296,7 @@ fn try_parse_macro_rules_at(
         ));
     };
     let name = stream.lexeme_at(name_idx).unwrap_or("");
-    if !is_ident_leaf(name_tok, name) {
+    if !is_macro_name_leaf(name_tok, name) {
         return Err(MacroError::new(
             format!("Invalid macro name `{}`", name),
             name_tok.span,

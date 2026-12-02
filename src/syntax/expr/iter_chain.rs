@@ -244,21 +244,21 @@ impl<'a> PodParser<'a> {
             if matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
                 self.advance();
             }
-            let idx_tok = self.expect(TokenKind::Ident, "tuple index variable");
-            let idx_sym = if idx_tok.lexeme(self.source) == "_" {
+            let (_, idx_i) = self.expect_idx(TokenKind::Ident, "tuple index variable");
+            let idx_sym = if self.lex_at(idx_i) == "_" {
                 None
             } else {
-                Some(self.intern_tok(idx_tok))
+                Some(self.intern_at(idx_i))
             };
             self.expect(TokenKind::Comma, "`,`");
             while matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
                 self.advance();
             }
-            let val_tok = self.expect(TokenKind::Ident, "tuple element variable");
-            let val_sym = if val_tok.lexeme(self.source) == "_" {
+            let (_, val_i) = self.expect_idx(TokenKind::Ident, "tuple element variable");
+            let val_sym = if self.lex_at(val_i) == "_" {
                 self.fresh_synth_sym("iter_unused")
             } else {
-                self.intern_tok(val_tok)
+                self.intern_at(val_i)
             };
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
@@ -269,11 +269,11 @@ impl<'a> PodParser<'a> {
         while matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
             self.advance();
         }
-        let p_tok = self.expect(TokenKind::Ident, "closure parameter");
-        let p_sym = if p_tok.lexeme(self.source) == "_" {
+        let (_, p_i) = self.expect_idx(TokenKind::Ident, "closure parameter");
+        let p_sym = if self.lex_at(p_i) == "_" {
             self.fresh_synth_sym("iter_unused")
         } else {
-            self.intern_tok(p_tok)
+            self.intern_at(p_i)
         };
         if self.peek().kind == TokenKind::Colon {
             self.advance();
@@ -317,7 +317,7 @@ impl<'a> PodParser<'a> {
         let mut is_borrowed_elem = !is_slice && !self.is_copy_type_syntax(cur_elem_ty);
 
         while self.peek().kind == TokenKind::Dot && self.peek_n(1).kind == TokenKind::Ident {
-            let mname = self.peek_n(1).lexeme(self.source);
+            let mname = self.peek_n_lex(1);
             if !matches!(mname, "copied" | "cloned" | "enumerate" | "filter" | "map") {
                 break;
             }
@@ -480,7 +480,7 @@ impl<'a> PodParser<'a> {
             self.pending_stmts.truncate(saved_pending_len);
             return None;
         }
-        let term_name = self.peek_n(1).lexeme(self.source).to_string();
+        let term_name = self.peek_n_lex(1).to_string();
         if !matches!(term_name.as_str(), "fold" | "sum" | "count" | "collect") {
             self.cursor = saved_cursor;
             self.errors.truncate(saved_err_len);
@@ -531,8 +531,8 @@ impl<'a> PodParser<'a> {
                 if self.peek().kind == TokenKind::KwMut {
                     self.advance();
                 }
-                let acc_tok = self.expect(TokenKind::Ident, "fold accumulator");
-                let acc_sym = self.intern_tok(acc_tok);
+                let (_, acc_idx) = self.expect_idx(TokenKind::Ident, "fold accumulator");
+                let acc_sym = self.intern_at(acc_idx);
                 if self.peek().kind == TokenKind::Colon {
                     self.advance();
                     let _ = self.parse_type();

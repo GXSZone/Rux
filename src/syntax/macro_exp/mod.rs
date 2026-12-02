@@ -17,13 +17,14 @@ pub mod tt;
 #[cfg(test)]
 mod tests;
 
+use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use hygiene::HygieneTable;
-use matcher::{parse_macro_rules_in_source, MacroDef, MacroRegistry};
+use matcher::{parse_macro_rules_in_source, try_parse_macro_rules_at, MacroDef, MacroRegistry};
 use transcriber::{
     expand_invocation_recursive, expand_stream_recursive, render_hygienic_source,
-    DEFAULT_MAX_RECURSION_DEPTH,
+    render_hygienic_tokens, DEFAULT_MAX_RECURSION_DEPTH,
 };
-use tt::{MacroError, TokenStream};
+use tt::{DelimKind, MacroError, TokenStream, TokenTree};
 
 /// Unified deep interface for compiling, registering, and hygienically expanding
 /// `macro_rules!` macros over `TokenStream`s and source text.
@@ -139,4 +140,74 @@ impl MacroExpander {
     pub fn render_hygienic_source(&self, stream: &TokenStream) -> String {
         render_hygienic_source(stream, &self.hygiene)
     }
+}
+
+fn collect_exported_macros(
+    stream: &TokenStream,
+    exported: &mut MacroRegistry,
+    has_any_def: &mut bool,
+) -> Result<(), MacroError> {
+    let mut i = 0usize;
+    while i < stream.len() {
+        if let Some((def, next_idx)) = try_parse_macro_rules_at(stream, i)? {
+            *has_any_def = true;
+            if def.is_exported() {
+                exported.register(def);
+            }
+            i = next_idx;
+            continue;
+        }
+        if let Some(TokenTree::Delimited {
+            delim: DelimKind::Brace,
+            stream: inner,
+            ..
+        }) = stream.get(i)
+        {
+            collect_exported_macros(inner, exported, has_any_def)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Fast-path-preserving, scope-aware macro preprocessor for `PodParser::parse_module`.
+///
+/// Returns `Ok(None)` with zero extra allocations when `source` contains no `macro_rules!`
+/// definitions. When `macro_rules!` definitions exist, collects `#[macro_export]` macros across
+/// inline `mod` blocks, expands user macros per lexical/module scope while preserving built-in
+/// macro fast paths unless explicitly shadowed, and returns original-span tokens paired with
+/// hygienically renamed lexemes.
+pub(in crate::syntax) fn expand_source_tokens_scoped(
+    source: &str,
+) -> Result<Option<(Vec<Token>, Vec<String>)>, MacroError> {
+    if !source.contains("macro_rules") {
+        return Ok(None);
+    }
+    let raw_tokens = SwarLexer::tokenize(source);
+    let stream = TokenStream::from_tokens(&raw_tokens, source)?;
+    let mut exported = MacroRegistry::new();
+    let mut has_any_def = false;
+    collect_exported_macros(&stream, &mut exported, &mut has_any_def)?;
+    if !has_any_def {
+        return Ok(None);
+    }
+
+    let mut hygiene = HygieneTable::new();
+    let expanded = expand_stream_recursive(
+        &exported,
+        &mut hygiene,
+        &stream,
+        DEFAULT_MAX_RECURSION_DEPTH,
+    )?;
+    let flat = render_hygienic_tokens(&expanded, &hygiene);
+    let mut tokens = Vec::with_capacity(flat.len() + 1);
+    let mut lexemes = Vec::with_capacity(flat.len() + 1);
+    for (tok, _, lex) in flat {
+        tokens.push(tok);
+        lexemes.push(lex);
+    }
+    let eof_span = raw_tokens.last().map(|t| t.span).unwrap_or_default();
+    tokens.push(Token::new(TokenKind::Eof, eof_span));
+    lexemes.push(String::new());
+    Ok(Some((tokens, lexemes)))
 }

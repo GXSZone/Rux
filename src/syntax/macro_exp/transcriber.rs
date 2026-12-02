@@ -7,14 +7,15 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use super::fragments::FragmentKind;
 use super::hygiene::{HygieneTable, SyntaxContextId};
 use super::matcher::{
-    extract_macro_rules_from_stream, match_macro_invocation_with_rule, BindingValue, MacroBindings,
+    match_macro_invocation_with_rule, try_parse_macro_rules_at, BindingValue, MacroBindings,
     MacroRegistry, RepeatOp,
 };
 use super::tt::{
-    is_ident_leaf, is_keyword_kind, serialize_flat_tokens, tree_span, DelimKind, MacroError,
-    TokenStream, TokenTree,
+    is_ident_leaf, is_keyword_kind, is_macro_name_leaf, serialize_flat_tokens, tree_span,
+    DelimKind, MacroError, TokenStream, TokenTree,
 };
 use crate::core::Span;
 use crate::syntax::lexer::{Token, TokenKind};
@@ -112,82 +113,84 @@ fn expand_stream_at_depth(
     depth: usize,
     max_depth: usize,
 ) -> Result<TokenStream, MacroError> {
-    // Support local `macro_rules!` definitions inside blocks by scoping them to a cloned registry.
-    let (local_defs, cleaned_stream) = extract_macro_rules_from_stream(stream)?;
-    let mut local_registry_storage: Option<MacroRegistry> = None;
-    if !local_defs.is_empty() {
-        let mut cloned = registry.clone();
-        for def in local_defs {
-            cloned.register(def);
-        }
-        local_registry_storage = Some(cloned);
-    }
-    let active_registry = local_registry_storage.as_ref().unwrap_or(registry);
-
+    // Support inline and scoped `macro_rules!` definitions by lazily cloning the active registry.
+    let mut local_registry: Option<MacroRegistry> = None;
     let mut out = TokenStream::new();
     let mut i = 0usize;
 
-    while let Some(cur_tree) = cleaned_stream.get(i) {
-        if let (
-            TokenTree::Leaf(name_tok, name_ctx),
-            Some(TokenTree::Leaf(
-                bang_tok @ Token {
-                    kind: TokenKind::Bang,
-                    ..
-                },
-                _,
-            )),
-            Some(TokenTree::Delimited {
-                delim,
-                open_span,
-                close_span,
-                stream: call_args,
-            }),
-        ) = (cur_tree, cleaned_stream.get(i + 1), cleaned_stream.get(i + 2))
-        {
-            let macro_name = cleaned_stream.lexeme_at(i).unwrap_or("");
-            if is_ident_leaf(*name_tok, macro_name) {
-                if active_registry.contains(macro_name) {
-                    if depth >= max_depth {
-                        return Err(MacroError::new(
-                            format!(
-                                "Macro recursion depth limit ({}) exceeded while expanding `{}!`",
-                                max_depth, macro_name
-                            ),
-                            name_tok.span,
-                        ));
-                    }
-                    let expanded = expand_invocation_at_depth(
-                        active_registry,
-                        hygiene,
-                        macro_name,
-                        call_args,
-                        depth,
-                        max_depth,
-                    )?;
-                    out.extend_from_stream(&expanded);
-                    i += 3;
-                    continue;
+    while let Some(cur_tree) = stream.get(i) {
+        if let Some((def, next_idx)) = try_parse_macro_rules_at(stream, i)? {
+            local_registry
+                .get_or_insert_with(|| registry.clone())
+                .register(def);
+            i = next_idx;
+            continue;
+        }
+
+        let active_registry = local_registry.as_ref().unwrap_or(registry);
+
+        if let Some(call) = detect_macro_call(stream, i) {
+            let should_expand = if call.is_qualified {
+                active_registry
+                    .get(call.name)
+                    .is_some_and(|d| d.is_exported())
+            } else {
+                active_registry.contains(call.name)
+            };
+
+            if should_expand {
+                if depth >= max_depth {
+                    return Err(MacroError::new(
+                        format!(
+                            "Macro recursion depth limit ({}) exceeded while expanding `{}!`",
+                            max_depth, call.name
+                        ),
+                        call.name_span,
+                    ));
                 }
-                // Built-in or unknown macro: preserve outer invocation and expand nested calls in args.
-                let expanded_args = expand_stream_at_depth(
+                let expanded = expand_invocation_at_depth(
                     active_registry,
                     hygiene,
-                    call_args,
+                    call.name,
+                    call.args,
                     depth,
                     max_depth,
                 )?;
-                out.push_leaf(*name_tok, *name_ctx, macro_name);
-                out.push_leaf(*bang_tok, SyntaxContextId::ROOT, "!");
-                out.push_delimited(*delim, *open_span, *close_span, expanded_args);
-                i += 3;
+                let prev_kind = last_leaf_kind(&out);
+                let next_kind = next_leaf_kind(stream, call.next_idx);
+                if should_parenthesize_expanded(&expanded, prev_kind, next_kind) {
+                    out.push_delimited(
+                        DelimKind::Paren,
+                        call.open_span,
+                        call.close_span,
+                        expanded,
+                    );
+                } else {
+                    out.extend_from_stream(&expanded);
+                }
+                i = call.next_idx;
+                continue;
+            }
+
+            if !call.is_qualified {
+                let expanded_args = expand_stream_at_depth(
+                    active_registry,
+                    hygiene,
+                    call.args,
+                    depth,
+                    max_depth,
+                )?;
+                out.push_leaf(call.name_tok, call.name_ctx, call.name);
+                out.push_leaf(call.bang_tok, SyntaxContextId::ROOT, "!");
+                out.push_delimited(call.delim, call.open_span, call.close_span, expanded_args);
+                i = call.next_idx;
                 continue;
             }
         }
 
         match cur_tree {
             TokenTree::Leaf(tok, ctx) => {
-                let lex = cleaned_stream.lexeme_at(i).unwrap_or("");
+                let lex = stream.lexeme_at(i).unwrap_or("");
                 out.push_leaf(*tok, *ctx, lex);
             }
             TokenTree::Delimited {
@@ -205,6 +208,208 @@ fn expand_stream_at_depth(
     }
 
     Ok(out)
+}
+
+struct MacroCallSite<'a> {
+    name: &'a str,
+    name_tok: Token,
+    name_ctx: SyntaxContextId,
+    name_span: Span,
+    bang_tok: Token,
+    delim: DelimKind,
+    open_span: Span,
+    close_span: Span,
+    args: &'a TokenStream,
+    next_idx: usize,
+    is_qualified: bool,
+}
+
+fn detect_macro_call<'a>(stream: &'a TokenStream, idx: usize) -> Option<MacroCallSite<'a>> {
+    let TokenTree::Leaf(first_tok, first_ctx) = stream.get(idx)? else {
+        return None;
+    };
+    let first_lex = stream.lexeme_at(idx).unwrap_or("");
+
+    if is_macro_name_leaf(*first_tok, first_lex) {
+        if let (
+            Some(TokenTree::Leaf(bang_tok @ Token { kind: TokenKind::Bang, .. }, _)),
+            Some(TokenTree::Delimited {
+                delim,
+                open_span,
+                close_span,
+                stream: args,
+            }),
+        ) = (stream.get(idx + 1), stream.get(idx + 2))
+        {
+            return Some(MacroCallSite {
+                name: first_lex,
+                name_tok: *first_tok,
+                name_ctx: *first_ctx,
+                name_span: first_tok.span,
+                bang_tok: *bang_tok,
+                delim: *delim,
+                open_span: *open_span,
+                close_span: *close_span,
+                args,
+                next_idx: idx + 3,
+                is_qualified: false,
+            });
+        }
+    }
+
+    if !is_ident_leaf(*first_tok, first_lex) {
+        return None;
+    }
+    let mut cur = idx + 1;
+    let mut last_tok = *first_tok;
+    let mut last_ctx = *first_ctx;
+    let mut last_lex = first_lex;
+    let mut saw_cc = false;
+
+    while let (
+        Some(TokenTree::Leaf(Token { kind: TokenKind::ColonColon, .. }, _)),
+        Some(TokenTree::Leaf(seg_tok, seg_ctx)),
+    ) = (stream.get(cur), stream.get(cur + 1))
+    {
+        let seg_lex = stream.lexeme_at(cur + 1).unwrap_or("");
+        if !is_macro_name_leaf(*seg_tok, seg_lex) {
+            return None;
+        }
+        saw_cc = true;
+        last_tok = *seg_tok;
+        last_ctx = *seg_ctx;
+        last_lex = seg_lex;
+        cur += 2;
+    }
+
+    if !saw_cc {
+        return None;
+    }
+
+    if let (
+        Some(TokenTree::Leaf(bang_tok @ Token { kind: TokenKind::Bang, .. }, _)),
+        Some(TokenTree::Delimited {
+            delim,
+            open_span,
+            close_span,
+            stream: args,
+        }),
+    ) = (stream.get(cur), stream.get(cur + 1))
+    {
+        return Some(MacroCallSite {
+            name: last_lex,
+            name_tok: last_tok,
+            name_ctx: last_ctx,
+            name_span: last_tok.span,
+            bang_tok: *bang_tok,
+            delim: *delim,
+            open_span: *open_span,
+            close_span: *close_span,
+            args,
+            next_idx: cur + 2,
+            is_qualified: true,
+        });
+    }
+
+    None
+}
+
+fn last_leaf_kind(stream: &TokenStream) -> Option<TokenKind> {
+    match stream.last() {
+        Some(TokenTree::Leaf(tok, _)) => Some(tok.kind),
+        _ => None,
+    }
+}
+
+fn next_leaf_kind(stream: &TokenStream, idx: usize) -> Option<TokenKind> {
+    match stream.get(idx) {
+        Some(TokenTree::Leaf(tok, _)) => Some(tok.kind),
+        _ => None,
+    }
+}
+
+fn is_expr_op_boundary_prev(kind: Option<TokenKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Caret
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::Bang
+        )
+    )
+}
+
+fn is_expr_op_boundary_next(kind: Option<TokenKind>) -> bool {
+    is_expr_op_boundary_prev(kind)
+        || matches!(
+            kind,
+            Some(TokenKind::Dot | TokenKind::KwAs | TokenKind::Question)
+        )
+}
+
+fn should_parenthesize_expanded(
+    expanded: &TokenStream,
+    prev_kind: Option<TokenKind>,
+    next_kind: Option<TokenKind>,
+) -> bool {
+    if expanded.len() <= 1 {
+        return false;
+    }
+    if !is_expr_op_boundary_prev(prev_kind) && !is_expr_op_boundary_next(next_kind) {
+        return false;
+    }
+    if let Some(TokenTree::Leaf(first_tok, _)) = expanded.get(0) {
+        if matches!(
+            first_tok.kind,
+            TokenKind::KwLet
+                | TokenKind::KwFn
+                | TokenKind::KwStruct
+                | TokenKind::KwEnum
+                | TokenKind::KwImpl
+                | TokenKind::KwTrait
+                | TokenKind::KwMod
+                | TokenKind::KwUse
+                | TokenKind::KwConst
+                | TokenKind::KwPub
+                | TokenKind::Hash
+                | TokenKind::KwFor
+                | TokenKind::KwWhile
+                | TokenKind::KwLoop
+                | TokenKind::KwReturn
+                | TokenKind::KwBreak
+                | TokenKind::KwContinue
+        ) {
+            return false;
+        }
+    }
+    !expanded.iter().any(|tree| {
+        matches!(
+            tree,
+            TokenTree::Leaf(
+                Token {
+                    kind: TokenKind::Semi | TokenKind::Comma | TokenKind::FatArrow,
+                    ..
+                },
+                _
+            )
+        )
+    })
 }
 
 fn compile_template(stream: &TokenStream) -> Result<Vec<TemplateElement>, MacroError> {
@@ -355,6 +560,13 @@ fn compile_dollar_template(
     ))
 }
 
+fn template_literal_kind(el: Option<&TemplateElement>) -> Option<TokenKind> {
+    match el {
+        Some(TemplateElement::Literal { token, .. }) => Some(token.kind),
+        _ => None,
+    }
+}
+
 fn transcribe_elements(
     elements: &[TemplateElement],
     bindings: &MacroBindings,
@@ -362,7 +574,7 @@ fn transcribe_elements(
     exp_scope: u32,
     out: &mut TokenStream,
 ) -> Result<(), MacroError> {
-    for el in elements {
+    for (el_idx, el) in elements.iter().enumerate() {
         match el {
             TemplateElement::Literal { token, ctx, lexeme } => {
                 let marked = hygiene.extend(*ctx, exp_scope, true);
@@ -386,9 +598,25 @@ fn transcribe_elements(
                     ));
                 };
                 match val {
-                    BindingValue::Fragment { stream, .. } => {
-                        // Preserve the captured argument's original SyntaxContextId!
-                        out.extend_from_stream(stream);
+                    BindingValue::Fragment { kind, stream } => {
+                        let prev_kind = el_idx
+                            .checked_sub(1)
+                            .and_then(|pi| template_literal_kind(elements.get(pi)));
+                        let next_kind = template_literal_kind(elements.get(el_idx + 1));
+                        if *kind == FragmentKind::Expr
+                            && should_parenthesize_expanded(stream, prev_kind, next_kind)
+                        {
+                            let fsp = stream.span();
+                            out.push_delimited(
+                                DelimKind::Paren,
+                                Span::new(fsp.start, fsp.start),
+                                Span::new(fsp.end, fsp.end),
+                                stream.clone(),
+                            );
+                        } else {
+                            // Preserve the captured argument's original SyntaxContextId!
+                            out.extend_from_stream(stream);
+                        }
                     }
                     BindingValue::Repetition(_) => {
                         return Err(MacroError::new(
@@ -523,12 +751,12 @@ fn collect_template_vars(
     }
 }
 
-/// Renders an expanded `TokenStream` into valid source text while deterministically renaming
-/// macro-introduced local variable bindings via `HygieneTable::hygienic_ident_name`.
-///
-/// Caller identifiers (`SyntaxContextId::ROOT`), `$x:ident` arguments passed into macros, and
-/// external function/type names not declared inside a macro scope retain their original names.
-pub fn render_hygienic_source(stream: &TokenStream, hygiene: &HygieneTable) -> String {
+/// Flattens an expanded `TokenStream` into `(Token, SyntaxContextId, String)` tuples while
+/// deterministically renaming macro-introduced local variable bindings and preserving original spans.
+pub fn render_hygienic_tokens(
+    stream: &TokenStream,
+    hygiene: &HygieneTable,
+) -> Vec<(Token, SyntaxContextId, String)> {
     let mut scopes: Vec<Vec<(String, SyntaxContextId)>> = vec![Vec::new()];
     let mut flat_renamed: Vec<(Token, SyntaxContextId, String)> = Vec::new();
     let mut pending_for_bindings: Vec<(String, SyntaxContextId)> = Vec::new();
@@ -539,7 +767,31 @@ pub fn render_hygienic_source(stream: &TokenStream, hygiene: &HygieneTable) -> S
         &mut pending_for_bindings,
         &mut flat_renamed,
     );
+    flat_renamed
+}
+
+/// Renders an expanded `TokenStream` into valid source text while deterministically renaming
+/// macro-introduced local variable bindings via `HygieneTable::hygienic_ident_name`.
+///
+/// Caller identifiers (`SyntaxContextId::ROOT`), `$x:ident` arguments passed into macros, and
+/// external function/type names not declared inside a macro scope retain their original names.
+pub fn render_hygienic_source(stream: &TokenStream, hygiene: &HygieneTable) -> String {
+    let flat_renamed = render_hygienic_tokens(stream, hygiene);
     serialize_flat_tokens(&flat_renamed)
+}
+
+fn is_pattern_ctor_or_ignored(stream: &TokenStream, idx: usize, lex: &str) -> bool {
+    if matches!(lex, "_" | "ref" | "None" | "Some" | "Ok" | "Err") {
+        return true;
+    }
+    match stream.get(idx + 1) {
+        Some(TokenTree::Leaf(Token { kind: TokenKind::ColonColon, .. }, _)) => true,
+        Some(TokenTree::Delimited {
+            delim: DelimKind::Paren | DelimKind::Brace,
+            ..
+        }) => true,
+        _ => false,
+    }
 }
 
 fn render_stream_rec(
@@ -550,6 +802,8 @@ fn render_stream_rec(
     out: &mut Vec<(Token, SyntaxContextId, String)>,
 ) {
     let mut i = 0usize;
+    let mut prev_kind: Option<TokenKind> = None;
+    let mut pending_fn_scope = false;
 
     while let Some(tree) = stream.get(i) {
         match tree {
@@ -565,10 +819,17 @@ fn render_stream_rec(
                     delim.open_str().to_string(),
                 ));
                 if *delim == DelimKind::Brace {
-                    let frame = std::mem::take(pending_for_bindings);
-                    scopes.push(frame);
-                    render_stream_rec(inner, hygiene, scopes, pending_for_bindings, out);
-                    scopes.pop();
+                    if pending_fn_scope {
+                        pending_fn_scope = false;
+                        let mut fn_scopes = vec![Vec::new()];
+                        let mut fn_pending = Vec::new();
+                        render_stream_rec(inner, hygiene, &mut fn_scopes, &mut fn_pending, out);
+                    } else {
+                        let frame = std::mem::take(pending_for_bindings);
+                        scopes.push(frame);
+                        render_stream_rec(inner, hygiene, scopes, pending_for_bindings, out);
+                        scopes.pop();
+                    }
                 } else {
                     render_stream_rec(inner, hygiene, scopes, pending_for_bindings, out);
                 }
@@ -577,9 +838,11 @@ fn render_stream_rec(
                     SyntaxContextId::ROOT,
                     delim.close_str().to_string(),
                 ));
+                prev_kind = Some(delim.close_kind());
                 i += 1;
             }
             TokenTree::Leaf(tok, ctx) if tok.kind == TokenKind::KwLet => {
+                let is_cond_let = matches!(prev_kind, Some(TokenKind::KwIf | TokenKind::KwWhile));
                 out.push((*tok, *ctx, "let".to_string()));
                 i += 1;
                 if let Some(&TokenTree::Leaf(mut_tok, mut_ctx)) = stream.get(i) {
@@ -597,22 +860,18 @@ fn render_stream_rec(
                                 TokenKind::Colon | TokenKind::Eq | TokenKind::Semi
                             ) =>
                         {
+                            prev_kind = Some(TokenKind::KwLet);
                             break;
                         }
                         TokenTree::Leaf(btok, bctx) => {
                             let lex = stream.lexeme_at(i).unwrap_or("");
-                            let next_is_sep = matches!(
-                                stream.get(i + 1),
-                                Some(TokenTree::Leaf(
-                                    Token {
-                                        kind: TokenKind::ColonColon,
-                                        ..
-                                    },
-                                    _
-                                ))
-                            );
-                            if is_ident_leaf(*btok, lex) && *bctx != SyntaxContextId::ROOT && !next_is_sep {
-                                if let Some(top) = scopes.last_mut() {
+                            if is_ident_leaf(*btok, lex)
+                                && *bctx != SyntaxContextId::ROOT
+                                && !is_pattern_ctor_or_ignored(stream, i, lex)
+                            {
+                                if is_cond_let {
+                                    pending_for_bindings.push((lex.to_string(), *bctx));
+                                } else if let Some(top) = scopes.last_mut() {
                                     top.push((lex.to_string(), *bctx));
                                 }
                                 let renamed = hygiene.hygienic_ident_name(lex, *bctx);
@@ -620,6 +879,7 @@ fn render_stream_rec(
                             } else {
                                 out.push((*btok, *bctx, lex.to_string()));
                             }
+                            prev_kind = Some(btok.kind);
                             i += 1;
                         }
                         TokenTree::Delimited {
@@ -633,12 +893,19 @@ fn render_stream_rec(
                                 SyntaxContextId::ROOT,
                                 delim.open_str().to_string(),
                             ));
-                            record_pattern_bindings(pat_inner, hygiene, scopes, out);
+                            if is_cond_let {
+                                let mut tmp_scopes = vec![Vec::new()];
+                                record_pattern_bindings(pat_inner, hygiene, &mut tmp_scopes, out);
+                                pending_for_bindings.extend(tmp_scopes.pop().unwrap_or_default());
+                            } else {
+                                record_pattern_bindings(pat_inner, hygiene, scopes, out);
+                            }
                             out.push((
                                 Token::new(delim.close_kind(), *close_span),
                                 SyntaxContextId::ROOT,
                                 delim.close_str().to_string(),
                             ));
+                            prev_kind = Some(delim.close_kind());
                             i += 1;
                         }
                     }
@@ -646,29 +913,56 @@ fn render_stream_rec(
             }
             TokenTree::Leaf(tok, ctx) if tok.kind == TokenKind::KwFor => {
                 out.push((*tok, *ctx, "for".to_string()));
+                prev_kind = Some(TokenKind::KwFor);
                 i += 1;
                 while let Some(TokenTree::Leaf(ftok, fctx)) = stream.get(i) {
                     if ftok.kind == TokenKind::KwIn {
                         break;
                     }
                     let lex = stream.lexeme_at(i).unwrap_or("");
-                    if is_ident_leaf(*ftok, lex) && *fctx != SyntaxContextId::ROOT {
+                    if is_ident_leaf(*ftok, lex)
+                        && *fctx != SyntaxContextId::ROOT
+                        && !is_pattern_ctor_or_ignored(stream, i, lex)
+                    {
                         pending_for_bindings.push((lex.to_string(), *fctx));
                         out.push((*ftok, *fctx, hygiene.hygienic_ident_name(lex, *fctx)));
                     } else {
                         out.push((*ftok, *fctx, lex.to_string()));
                     }
+                    prev_kind = Some(ftok.kind);
                     i += 1;
                 }
             }
             TokenTree::Leaf(tok, ctx) => {
+                if tok.kind == TokenKind::KwFn {
+                    pending_fn_scope = true;
+                } else if tok.kind == TokenKind::Semi {
+                    pending_fn_scope = false;
+                }
                 let lex = stream.lexeme_at(i).unwrap_or("");
-                let rendered = if is_ident_leaf(*tok, lex) {
+                let is_member_or_path =
+                    matches!(prev_kind, Some(TokenKind::Dot | TokenKind::ColonColon));
+                let next_is_colon = matches!(
+                    stream.get(i + 1),
+                    Some(TokenTree::Leaf(Token { kind: TokenKind::Colon, .. }, _))
+                );
+                let is_label_like = next_is_colon
+                    && matches!(
+                        prev_kind,
+                        None | Some(
+                            TokenKind::LBrace
+                                | TokenKind::Comma
+                                | TokenKind::LParen
+                                | TokenKind::Pipe
+                        )
+                    );
+                let rendered = if is_ident_leaf(*tok, lex) && !is_member_or_path && !is_label_like {
                     resolve_hygienic_ident(lex, *ctx, scopes, hygiene)
                 } else {
                     lex.to_string()
                 };
                 out.push((*tok, *ctx, rendered));
+                prev_kind = Some(tok.kind);
                 i += 1;
             }
         }

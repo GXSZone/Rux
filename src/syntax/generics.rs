@@ -44,15 +44,23 @@ pub(super) struct ClosureBinding {
 pub(super) fn snapshot_body_tokens(
     source: &str,
     tokens: &[Token],
+    token_lexemes: Option<&[String]>,
     start_tok: usize,
     end_tok: usize,
 ) -> Vec<(bool, String)> {
+    let lex_of = |i: usize, tok: Token| -> &str {
+        if let Some(lexs) = token_lexemes {
+            lexs.get(i).map(String::as_str).unwrap_or("")
+        } else {
+            tok.lexeme(source)
+        }
+    };
     let limit = end_tok.min(tokens.len().saturating_sub(1));
     let mut out = Vec::with_capacity(limit.saturating_sub(start_tok) + 1);
     let mut idx = start_tok;
     while idx <= limit {
         let tok = tokens[idx];
-        let lx = tok.lexeme(source);
+        let lx = lex_of(idx, tok);
         if matches!(tok.kind, TokenKind::IntLit(_)) && lx.starts_with('\'') && !lx.ends_with('\'') {
             let mut merged = lx.to_string();
             let mut last_end = tok.span.end;
@@ -62,7 +70,7 @@ pub(super) fn snapshot_body_tokens(
                 if nxt.span.start != last_end {
                     break;
                 }
-                let nlx = nxt.lexeme(source);
+                let nlx = lex_of(j, nxt);
                 if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                     merged.push_str(nlx);
                     last_end = nxt.span.end;
@@ -75,7 +83,7 @@ pub(super) fn snapshot_body_tokens(
             idx = j;
             continue;
         }
-        let is_ident = tok.kind == TokenKind::Ident;
+        let is_ident = tok.kind == TokenKind::Ident && !lx.starts_with('\'');
         out.push((is_ident, lx.to_string()));
         idx += 1;
     }

@@ -375,7 +375,7 @@ impl<'a> PodParser<'a> {
                     let sign_ext_shift = if src_is_float {
                         None
                     } else {
-                        match self.peek().lexeme(self.source) {
+                        match self.peek_lex() {
                             "i8" => Some(24),
                             "i16" => Some(16),
                             _ => None,
@@ -426,8 +426,8 @@ impl<'a> PodParser<'a> {
                             .push_expr(ExprView::FieldAccess { base: expr, field }, sp);
                         continue;
                     }
-                    let f_tok = self.expect(TokenKind::Ident, "field or method name");
-                    let mname = f_tok.lexeme(self.source).to_string();
+                    let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field or method name");
+                    let mname = self.lex_at(f_idx).to_string();
                     let method_targs = if self.peek().kind == TokenKind::ColonColon
                         && self.peek_n(1).kind == TokenKind::Lt
                     {
@@ -596,7 +596,7 @@ impl<'a> PodParser<'a> {
                             .unwrap_or(method_key);
                         expr = self.push_recv_call(&call_name, expr, &args, sp);
                     } else {
-                        let field = self.intern_tok(f_tok);
+                        let field = self.intern_at(f_idx);
                         let sp = Span::new(self.span_of(expr).start, f_tok.span.end);
                         expr = self
                             .table

@@ -286,11 +286,11 @@ impl<'a> PodParser<'a> {
                     self.skip_optional_lifetime();
                 }
                 _ => {
-                    self.advance();
+                    let (_, tok_idx) = self.advance_idx();
                     if !cur.is_empty() && tok.kind == TokenKind::Ident {
                         cur.push(' ');
                     }
-                    cur.push_str(tok.lexeme(self.source));
+                    cur.push_str(self.lex_at(tok_idx));
                 }
             }
         }
@@ -662,7 +662,7 @@ impl<'a> PodParser<'a> {
     fn parse_borrowed_slice_type(&mut self, kind: BorrowKind) -> (TypeId, Option<BorrowKind>) {
         self.advance(); // `[`
         if self.peek().kind == TokenKind::Ident
-            && self.peek().lexeme(self.source) == "u8"
+            && self.peek_lex() == "u8"
             && self.peek_n(1).kind == TokenKind::RBracket
         {
             self.advance();
@@ -672,11 +672,11 @@ impl<'a> PodParser<'a> {
         let elem_ty = self.parse_elem_type_preserving_borrow();
         if self.peek().kind == TokenKind::Semi {
             self.advance();
-            let len_tok = self.advance();
+            let (len_tok, len_idx) = self.advance_idx();
             let len = match len_tok.kind {
                 TokenKind::IntLit(n) if n > 0 => n as u32,
                 TokenKind::Ident => {
-                    let s = self.intern_tok(len_tok);
+                    let s = self.intern_at(len_idx);
                     self.const_values.get(&s).copied().unwrap_or(1).max(1) as u32
                 }
                 _ => 1,
@@ -690,8 +690,12 @@ impl<'a> PodParser<'a> {
 
     fn skip_optional_lifetime(&mut self) {
         let tok = self.peek();
+        let lx = self.peek_lex().to_string();
+        if tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\'') {
+            self.advance();
+            return;
+        }
         if let TokenKind::IntLit(_) = tok.kind {
-            let lx = tok.lexeme(self.source);
             if lx.starts_with('\'') && !lx.ends_with('\'') {
                 let mut last_end = tok.span.end;
                 self.advance();
@@ -700,7 +704,7 @@ impl<'a> PodParser<'a> {
                     if nxt.span.start != last_end {
                         break;
                     }
-                    let nlx = nxt.lexeme(self.source);
+                    let nlx = self.peek_lex();
                     if nlx
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -792,7 +796,7 @@ impl<'a> PodParser<'a> {
             if self.peek().kind == TokenKind::LBracket {
                 return self.parse_borrowed_slice_type(BorrowKind::Shared);
             }
-            if self.peek().kind == TokenKind::Ident && self.peek().lexeme(self.source) == "str" {
+            if self.peek().kind == TokenKind::Ident && self.peek_lex() == "str" {
                 self.advance();
                 return (TypeId::STR, Some(BorrowKind::Shared));
             }
@@ -821,11 +825,11 @@ impl<'a> PodParser<'a> {
             self.advance();
             let elem_ty = self.parse_elem_type_preserving_borrow();
             self.expect(TokenKind::Semi, "`;`");
-            let len_tok = self.advance();
+            let (len_tok, len_idx) = self.advance_idx();
             let len = match len_tok.kind {
                 TokenKind::IntLit(n) if n > 0 => n as u32,
                 TokenKind::Ident => {
-                    let s = self.intern_tok(len_tok);
+                    let s = self.intern_at(len_idx);
                     self.const_values.get(&s).copied().unwrap_or(1).max(1) as u32
                 }
                 _ => 1,
@@ -833,16 +837,16 @@ impl<'a> PodParser<'a> {
             self.expect(TokenKind::RBracket, "`]`");
             return (TypeId::array_of(elem_ty, len), None);
         }
-        let tok = self.advance();
-        let mut raw_ty = tok.lexeme(self.source).to_string();
+        let (_, tok_idx) = self.advance_idx();
+        let mut raw_ty = self.lex_at(tok_idx).to_string();
         if self.peek().kind == TokenKind::ColonColon && self.peek_n(1).kind != TokenKind::Lt {
             let mut segs = vec![raw_ty.clone()];
             while self.peek().kind == TokenKind::ColonColon
                 && self.peek_n(1).kind != TokenKind::Lt
             {
                 self.advance();
-                let seg_tok = self.expect(TokenKind::Ident, "type path segment");
-                segs.push(seg_tok.lexeme(self.source).to_string());
+                let (_, seg_idx) = self.expect_idx(TokenKind::Ident, "type path segment");
+                segs.push(self.lex_at(seg_idx).to_string());
             }
             let resolved = self.resolve_module_path(&segs);
             if !resolved.is_empty() {
@@ -972,16 +976,16 @@ impl<'a> PodParser<'a> {
         let mut mut_mask = 0u8;
         let mut ref_mask = 0u8;
 
-        let p_tok = self.advance();
-        let raw_first = p_tok.lexeme(self.source).to_string();
+        let (_, p_idx) = self.advance_idx();
+        let raw_first = self.lex_at(p_idx).to_string();
         if self.peek().kind == TokenKind::ColonColon {
             if raw_first == "Option" || raw_first == "Result" {
                 let _ = ensure_builtin_enum(&mut self.table, &raw_first);
             }
             enum_name = self.table.symbols.intern(&raw_first);
             self.advance();
-            let v_tok = self.expect(TokenKind::Ident, "enum variant");
-            variant_name = self.intern_tok(v_tok);
+            let (_, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
+            variant_name = self.intern_at(v_idx);
         } else if let Some((e_str, v_str, _)) = resolve_prelude_variant(&raw_first) {
             let _ = ensure_builtin_enum(&mut self.table, e_str);
             enum_name = self.table.symbols.intern(e_str);
@@ -1001,21 +1005,19 @@ impl<'a> PodParser<'a> {
                             is_mut_bind = true;
                         }
                         self.advance();
-                    } else if self.peek().kind == TokenKind::Ident
-                        && self.peek().lexeme(self.source) == "ref"
-                    {
+                    } else if self.peek().kind == TokenKind::Ident && self.peek_lex() == "ref" {
                         is_ref_bind = true;
                         self.advance();
                     } else {
                         break;
                     }
                 }
-                let b_tok = self.expect(TokenKind::Ident, "pattern binding");
+                let (_, b_idx) = self.expect_idx(TokenKind::Ident, "pattern binding");
                 if (binding_count as usize) < bindings.len() {
-                    if b_tok.lexeme(self.source) == "_" {
+                    if self.lex_at(b_idx) == "_" {
                         bindings[binding_count as usize] = SymbolId::NONE;
                     } else {
-                        bindings[binding_count as usize] = self.intern_tok(b_tok);
+                        bindings[binding_count as usize] = self.intern_at(b_idx);
                         if is_mut_bind {
                             mut_mask |= 1u8 << binding_count;
                         }

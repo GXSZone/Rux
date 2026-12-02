@@ -935,7 +935,9 @@ fn is_binary_op_kind(kind: Option<TokenKind>) -> bool {
                 | TokenKind::Star
                 | TokenKind::StarEq
                 | TokenKind::Slash
+                | TokenKind::SlashEq
                 | TokenKind::Percent
+                | TokenKind::PercentEq
                 | TokenKind::Amp
                 | TokenKind::AmpAmp
                 | TokenKind::Pipe

@@ -127,8 +127,8 @@ impl<'a> PodParser<'a> {
 
         let parse_expr = self.parse_expr_hook;
         if self.peek().kind == TokenKind::StrLit {
-            let fmt_tok = self.advance();
-            let fmt_str = unescape_rust_str(fmt_tok.lexeme(self.source));
+            let (fmt_tok, fmt_idx) = self.advance_idx();
+            let fmt_str = unescape_rust_str(self.lex_at(fmt_idx));
             let mut fmt_args = Vec::new();
             while self.peek().kind == TokenKind::Comma {
                 self.advance();
@@ -271,8 +271,8 @@ impl<'a> PodParser<'a> {
         self.advance(); // `!`
         self.expect(TokenKind::LParen, "`(`");
         let (fmt_str, fmt_span) = if self.peek().kind == TokenKind::StrLit {
-            let ft = self.advance();
-            (unescape_rust_str(ft.lexeme(self.source)), ft.span)
+            let (ft, ft_idx) = self.advance_idx();
+            (unescape_rust_str(self.lex_at(ft_idx)), ft.span)
         } else {
             (String::new(), kw_tok.span)
         };

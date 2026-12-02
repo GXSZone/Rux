@@ -18,14 +18,32 @@ use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 impl<'a> PodParser<'a> {
     /// Parses a complete `.rs` source module into a 16B-indexed `AstTable`.
     pub fn parse_module(source: &'a str) -> Result<AstTable, Vec<ParseError>> {
-        let tokens = SwarLexer::tokenize(source);
-        let mut p = Self::new(
-            source,
-            tokens,
-            Self::parse_mono_slice_items,
-            Self::parse_stmt_block_hook,
-            Self::parse_expr_dispatch_hook,
-        );
+        let mut p = match crate::syntax::macro_exp::expand_source_tokens_scoped(source) {
+            Ok(Some((tokens, lexemes))) => Self::new(
+                source,
+                tokens,
+                Self::parse_mono_slice_items,
+                Self::parse_stmt_block_hook,
+                Self::parse_expr_dispatch_hook,
+            )
+            .with_token_lexemes(lexemes),
+            Ok(None) => {
+                let tokens = SwarLexer::tokenize(source);
+                Self::new(
+                    source,
+                    tokens,
+                    Self::parse_mono_slice_items,
+                    Self::parse_stmt_block_hook,
+                    Self::parse_expr_dispatch_hook,
+                )
+            }
+            Err(err) => {
+                return Err(vec![ParseError {
+                    message: err.message().to_string(),
+                    span: err.span(),
+                }]);
+            }
+        };
         p.parse_item_sequence(false);
         if p.errors.is_empty() {
             Ok(p.table)
@@ -40,6 +58,10 @@ impl<'a> PodParser<'a> {
         while !self.is_eof() {
             if stop_on_rbrace && self.peek().kind == TokenKind::RBrace {
                 break;
+            }
+            if self.peek().kind == TokenKind::Semi {
+                self.advance();
+                continue;
             }
             if self.peek().kind == TokenKind::Hash {
                 let flags = self.parse_attribute_flags();
@@ -64,11 +86,12 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwImpl => self.parse_top_impl(),
                 TokenKind::KwFn => self.parse_function(attrs),
                 _ => {
-                    let tok = self.advance();
+                    let (tok, tok_idx) = self.advance_idx();
+                    let found = self.lex_at(tok_idx).to_string();
                     self.errors.push(ParseError {
                         message: format!(
                             "Expected Rust item (`fn`, `struct`, `trait`, `impl`, `enum`, `const`, `mod`, `use`), found `{}`",
-                            tok.lexeme(self.source)
+                            found
                         ),
                         span: tok.span,
                     });
@@ -79,8 +102,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_mod_decl(&mut self, attrs: ParsedAttrFlags) {
         let kw = self.expect(TokenKind::KwMod, "`mod`");
-        let name_tok = self.expect(TokenKind::Ident, "module name");
-        let raw_name = name_tok.lexeme(self.source).to_string();
+        let (_, name_idx) = self.expect_idx(TokenKind::Ident, "module name");
+        let raw_name = self.lex_at(name_idx).to_string();
         if self.peek().kind == TokenKind::LBrace {
             self.advance();
             let prev_cfg_test = self.in_cfg_test_mod;
@@ -212,10 +235,10 @@ impl<'a> PodParser<'a> {
                 is_glob = true;
                 break;
             } else if matches!(tok.kind, TokenKind::Ident | TokenKind::KwMod)
-                || matches!(tok.lexeme(self.source), "crate" | "self" | "super")
+                || matches!(self.peek_lex(), "crate" | "self" | "super")
             {
-                let seg = self.advance();
-                segments.push(seg.lexeme(self.source).to_string());
+                let (_, seg_idx) = self.advance_idx();
+                segments.push(self.lex_at(seg_idx).to_string());
             } else if tok.kind == TokenKind::LBrace {
                 self.advance();
                 let prefix_segs = self.resolve_module_path(&segments);
@@ -226,24 +249,26 @@ impl<'a> PodParser<'a> {
                     }
                     if self.peek().kind == TokenKind::Ident || self.peek().kind == TokenKind::KwMod {
                         let mut item_segs = prefix_segs.clone();
-                        let first_it = self.advance();
+                        let (first_it, first_idx) = self.advance_idx();
                         let mut it_span = first_it.span;
-                        item_segs.push(first_it.lexeme(self.source).to_string());
+                        item_segs.push(self.lex_at(first_idx).to_string());
                         while self.peek().kind == TokenKind::ColonColon {
                             self.advance();
                             if self.peek().kind == TokenKind::Star {
                                 self.advance();
                                 break;
                             }
-                            let next_seg = self.expect(TokenKind::Ident, "import path segment");
+                            let (next_seg, next_idx) =
+                                self.expect_idx(TokenKind::Ident, "import path segment");
                             it_span = Span::new(it_span.start, next_seg.span.end);
-                            item_segs.push(next_seg.lexeme(self.source).to_string());
+                            item_segs.push(self.lex_at(next_idx).to_string());
                         }
                         let alias = if self.peek().kind == TokenKind::KwAs {
                             self.advance();
-                            let al_tok = self.expect(TokenKind::Ident, "import alias");
+                            let (al_tok, al_idx) =
+                                self.expect_idx(TokenKind::Ident, "import alias");
                             it_span = Span::new(it_span.start, al_tok.span.end);
-                            Some(al_tok.lexeme(self.source).to_string())
+                            Some(self.lex_at(al_idx).to_string())
                         } else {
                             None
                         };
@@ -270,8 +295,8 @@ impl<'a> PodParser<'a> {
 
         let alias = if self.peek().kind == TokenKind::KwAs {
             self.advance();
-            let al_tok = self.expect(TokenKind::Ident, "import alias");
-            Some(al_tok.lexeme(self.source).to_string())
+            let (_, al_idx) = self.expect_idx(TokenKind::Ident, "import alias");
+            Some(self.lex_at(al_idx).to_string())
         } else {
             None
         };
@@ -294,7 +319,7 @@ impl<'a> PodParser<'a> {
         let mut depth = 1usize;
         let mut expect_param = true;
         while !self.is_eof() && depth > 0 {
-            let tok = self.advance();
+            let (tok, tok_idx) = self.advance_idx();
             match tok.kind {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Gt => depth -= 1,
@@ -302,7 +327,7 @@ impl<'a> PodParser<'a> {
                 TokenKind::Comma if depth == 1 => expect_param = true,
                 TokenKind::Colon if depth == 1 => expect_param = false,
                 TokenKind::Ident if depth == 1 && expect_param => {
-                    params.push(tok.lexeme(self.source).to_string());
+                    params.push(self.lex_at(tok_idx).to_string());
                     expect_param = false;
                 }
                 _ => {}
@@ -387,12 +412,12 @@ impl<'a> PodParser<'a> {
                         colon_idx = Some(param_toks.len());
                     }
                 }
-                let lx = tk.lexeme(self.source);
+                let lx = self.peek_lex().to_string();
                 if matches!(tk.kind, TokenKind::IntLit(_))
                     && lx.starts_with('\'')
                     && !lx.ends_with('\'')
                 {
-                    let mut merged = lx.to_string();
+                    let mut merged = lx;
                     let mut last_end = tk.span.end;
                     self.advance();
                     while !self.is_eof() {
@@ -400,7 +425,7 @@ impl<'a> PodParser<'a> {
                         if nxt.span.start != last_end {
                             break;
                         }
-                        let nlx = nxt.lexeme(self.source);
+                        let nlx = self.peek_lex();
                         if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                             merged.push_str(nlx);
                             last_end = nxt.span.end;
@@ -423,7 +448,7 @@ impl<'a> PodParser<'a> {
                     _ => {}
                 }
                 self.advance();
-                param_toks.push((tk.kind == TokenKind::Ident, lx.to_string()));
+                param_toks.push((tk.kind == TokenKind::Ident && !lx.starts_with('\''), lx));
             }
             if let Some(ci) = colon_idx {
                 out.push(param_toks[(ci + 1)..].to_vec());
@@ -447,8 +472,8 @@ impl<'a> PodParser<'a> {
         if self.peek().kind != TokenKind::Ident {
             return;
         }
-        let name_tok = self.advance();
-        let raw_name = name_tok.lexeme(self.source).to_string();
+        let (_, name_idx) = self.advance_idx();
+        let raw_name = self.lex_at(name_idx).to_string();
         let type_params = self.parse_generic_param_names();
         let param_type_tokens = self.collect_param_type_tokens();
         let mut brack = 0usize;
@@ -483,7 +508,13 @@ impl<'a> PodParser<'a> {
             }
         }
         let fn_end = self.cursor.saturating_sub(1);
-        let fn_tokens = snapshot_body_tokens(self.source, &self.tokens, fn_start, fn_end);
+        let fn_tokens = snapshot_body_tokens(
+            self.source,
+            &self.tokens,
+            self.token_lexemes.as_deref(),
+            fn_start,
+            fn_end,
+        );
         let impl_struct = self
             .current_impl
             .as_ref()
@@ -528,14 +559,20 @@ impl<'a> PodParser<'a> {
             }
         }
         let end = self.cursor.saturating_sub(1);
-        snapshot_body_tokens(self.source, &self.tokens, start, end)
+        snapshot_body_tokens(
+            self.source,
+            &self.tokens,
+            self.token_lexemes.as_deref(),
+            start,
+            end,
+        )
     }
 
     fn parse_top_struct(&mut self, is_copy: bool) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwStruct, "`struct`");
-            let name_tok = self.expect(TokenKind::Ident, "struct name");
-            let name = name_tok.lexeme(self.source).to_string();
+            let (_, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
+            let name = self.lex_at(name_idx).to_string();
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
@@ -560,8 +597,8 @@ impl<'a> PodParser<'a> {
     fn parse_top_enum(&mut self) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwEnum, "`enum`");
-            let name_tok = self.expect(TokenKind::Ident, "enum name");
-            let name = name_tok.lexeme(self.source).to_string();
+            let (_, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
+            let name = self.lex_at(name_idx).to_string();
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
@@ -588,15 +625,15 @@ impl<'a> PodParser<'a> {
             let saved = self.cursor;
             self.advance(); // `impl`
             let impl_type_params = self.parse_generic_param_names();
-            let first_tok = self.expect(TokenKind::Ident, "type or trait name");
-            let mut target_name = first_tok.lexeme(self.source).to_string();
+            let (_, first_idx) = self.expect_idx(TokenKind::Ident, "type or trait name");
+            let mut target_name = self.lex_at(first_idx).to_string();
             let mut trait_prefix = None;
             self.skip_angle_args();
             if self.peek().kind == TokenKind::KwFor {
                 trait_prefix = Some(target_name);
                 self.advance();
-                let st_tok = self.expect(TokenKind::Ident, "target struct name");
-                target_name = st_tok.lexeme(self.source).to_string();
+                let (_, st_idx) = self.expect_idx(TokenKind::Ident, "target struct name");
+                target_name = self.lex_at(st_idx).to_string();
                 self.skip_angle_args();
             }
             if self.generic_templates.contains_key(&target_name) {
@@ -629,6 +666,10 @@ impl<'a> PodParser<'a> {
     fn parse_mono_slice_items(sub: &mut PodParser<'_>) {
         let mut pending_attrs = ParsedAttrFlags::default();
         while !sub.is_eof() {
+            if sub.peek().kind == TokenKind::Semi {
+                sub.advance();
+                continue;
+            }
             if sub.peek().kind == TokenKind::Hash {
                 let flags = sub.parse_attribute_flags();
                 pending_attrs.derive_copy |= flags.derive_copy;
@@ -651,8 +692,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_concrete_struct(&mut self, is_copy: bool) {
         let kw = self.expect(TokenKind::KwStruct, "`struct`");
-        let name_tok = self.expect(TokenKind::Ident, "struct name");
-        let raw_name = name_tok.lexeme(self.source).to_string();
+        let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
+        let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         let sidx = self.table.structs.len();
@@ -670,8 +711,8 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             self.skip_visibility();
-            let f_tok = self.expect(TokenKind::Ident, "field name");
-            let f_sym = self.intern_tok(f_tok);
+            let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field name");
+            let f_sym = self.intern_at(f_idx);
             self.expect(TokenKind::Colon, "`:`");
             let (mut f_ty, mut f_borrow) = self.parse_type_with_borrow();
             if f_borrow.is_none() {
@@ -719,8 +760,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_trait_decl(&mut self) {
         let kw = self.expect(TokenKind::KwTrait, "`trait`");
-        let name_tok = self.expect(TokenKind::Ident, "trait name");
-        let name = self.intern_tok(name_tok);
+        let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "trait name");
+        let name = self.intern_at(name_idx);
         self.skip_angle_args();
         self.expect(TokenKind::LBrace, "`{`");
         let mut required_methods = Vec::new();
@@ -728,8 +769,8 @@ impl<'a> PodParser<'a> {
             self.skip_visibility();
             if self.peek().kind == TokenKind::KwFn {
                 self.advance();
-                let m_tok = self.expect(TokenKind::Ident, "trait method name");
-                let m_sym = self.intern_tok(m_tok);
+                let (_, m_idx) = self.expect_idx(TokenKind::Ident, "trait method name");
+                let m_sym = self.intern_at(m_idx);
                 let mut brack = 0usize;
                 let mut paren = 0usize;
                 while !self.is_eof() {
@@ -771,8 +812,8 @@ impl<'a> PodParser<'a> {
     fn parse_concrete_impl_block(&mut self) {
         let kw = self.expect(TokenKind::KwImpl, "`impl`");
         self.skip_angle_args();
-        let first_tok = self.expect(TokenKind::Ident, "type or trait name");
-        let first_raw = first_tok.lexeme(self.source).to_string();
+        let (_, first_idx) = self.expect_idx(TokenKind::Ident, "type or trait name");
+        let first_raw = self.lex_at(first_idx).to_string();
         let first_resolved = if self.generic_templates.contains_key(&first_raw)
             && self.peek().kind == TokenKind::Lt
         {
@@ -785,8 +826,8 @@ impl<'a> PodParser<'a> {
         };
         let (trait_sym, raw_ty_name) = if self.peek().kind == TokenKind::KwFor {
             self.advance();
-            let st_tok = self.expect(TokenKind::Ident, "target struct name");
-            let st_raw = st_tok.lexeme(self.source).to_string();
+            let (_, st_idx) = self.expect_idx(TokenKind::Ident, "target struct name");
+            let st_raw = self.lex_at(st_idx).to_string();
             let sname = if self.generic_templates.contains_key(&st_raw)
                 && self.peek().kind == TokenKind::Lt
             {
@@ -796,7 +837,7 @@ impl<'a> PodParser<'a> {
                 self.skip_angle_args();
                 st_raw
             };
-            (Some(self.intern_tok(first_tok)), sname)
+            (Some(self.intern_at(first_idx)), sname)
         } else {
             (None, first_resolved)
         };
@@ -811,7 +852,7 @@ impl<'a> PodParser<'a> {
             }
         };
         let struct_exists = self.lookup_struct(ty_sym).is_some();
-        while !self.is_eof() && self.peek().lexeme(self.source) == "where" {
+        while !self.is_eof() && self.peek_lex() == "where" {
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
             }
@@ -832,7 +873,7 @@ impl<'a> PodParser<'a> {
             if self.peek().kind == TokenKind::KwFn {
                 let m_tok = self.peek_n(1);
                 if m_tok.kind == TokenKind::Ident {
-                    implemented_methods.push(self.intern_tok(m_tok));
+                    implemented_methods.push(self.intern_at(self.cursor + 1));
                 }
                 let fn_attrs = std::mem::take(&mut pending_attrs);
                 self.parse_function(fn_attrs);
@@ -864,8 +905,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_concrete_enum(&mut self) {
         let kw = self.expect(TokenKind::KwEnum, "`enum`");
-        let name_tok = self.expect(TokenKind::Ident, "enum name");
-        let raw_name = name_tok.lexeme(self.source).to_string();
+        let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
+        let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         let eidx = self.table.enums.len();
@@ -878,8 +919,8 @@ impl<'a> PodParser<'a> {
         let mut max_payload_slots = 0u32;
         let mut discr = 0i32;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-            let v_tok = self.expect(TokenKind::Ident, "enum variant");
-            let v_sym = self.intern_tok(v_tok);
+            let (v_tok, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
+            let v_sym = self.intern_at(v_idx);
             let mut payload_types = Vec::new();
             let mut v_end = v_tok.span.end;
             if self.peek().kind == TokenKind::LParen {
@@ -955,7 +996,7 @@ impl<'a> PodParser<'a> {
             && self.peek_n(1).kind == TokenKind::Ident
             && self.peek_n(2).kind == TokenKind::Lt
         {
-            let raw_fn = self.peek_n(1).lexeme(self.source).to_string();
+            let raw_fn = self.peek_n_lex(1).to_string();
             let tmpl_key = if let Some((_, _, ref impl_name)) = self.current_impl {
                 format!("{}::{}", impl_name, raw_fn)
             } else if !self.mod_stack.is_empty() {
@@ -970,19 +1011,17 @@ impl<'a> PodParser<'a> {
             }
         }
         let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
-        let name_tok = self.expect(TokenKind::Ident, "function name");
-        let raw_fn_name = name_tok.lexeme(self.source);
+        let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "function name");
         let name = if let Some((_, _, ref impl_name)) = self.current_impl {
-            self.table
-                .symbols
-                .intern(&format!("{}::{}", impl_name, raw_fn_name))
+            let full = format!("{}::{}", impl_name, self.lex_at(name_idx));
+            self.table.symbols.intern(&full)
         } else if !self.mod_stack.is_empty() {
-            let qual = self.qualify_in_mod(raw_fn_name);
-            self.mod_local_fns
-                .insert(raw_fn_name.to_string(), qual.clone());
+            let raw_fn_name = self.lex_at(name_idx).to_string();
+            let qual = self.qualify_in_mod(&raw_fn_name);
+            self.mod_local_fns.insert(raw_fn_name, qual.clone());
             self.table.symbols.intern(&qual)
         } else {
-            self.intern_tok(name_tok)
+            self.intern_at(name_idx)
         };
         let mut is_generic = false;
         if self.peek().kind == TokenKind::Lt {
@@ -1000,20 +1039,16 @@ impl<'a> PodParser<'a> {
         while !self.is_eof() && self.peek().kind != TokenKind::RParen {
             if let Some((sidx, _, _)) = self.current_impl {
                 let self_match = if self.peek().kind == TokenKind::Amp {
-                    if self.peek_n(1).kind == TokenKind::KwMut
-                        && self.peek_n(2).lexeme(self.source) == "self"
-                    {
+                    if self.peek_n(1).kind == TokenKind::KwMut && self.peek_n_lex(2) == "self" {
                         Some((2usize, Some(BorrowKind::Mutable), true))
-                    } else if self.peek_n(1).lexeme(self.source) == "self" {
+                    } else if self.peek_n_lex(1) == "self" {
                         Some((1usize, Some(BorrowKind::Shared), false))
                     } else {
                         None
                     }
-                } else if self.peek().lexeme(self.source) == "self" {
+                } else if self.peek_lex() == "self" {
                     Some((0usize, None, false))
-                } else if self.peek().kind == TokenKind::KwMut
-                    && self.peek_n(1).lexeme(self.source) == "self"
-                {
+                } else if self.peek().kind == TokenKind::KwMut && self.peek_n_lex(1) == "self" {
                     Some((1usize, None, true))
                 } else {
                     None
@@ -1022,8 +1057,8 @@ impl<'a> PodParser<'a> {
                     for _ in 0..skip_cnt {
                         self.advance();
                     }
-                    let self_tok = self.advance();
-                    let self_sym = self.intern_tok(self_tok);
+                    let (_, self_idx) = self.advance_idx();
+                    let self_sym = self.intern_at(self_idx);
                     receiver_struct = Some(sidx);
                     receiver_borrow = bkind;
                     if let Some(bk) = bkind {
@@ -1045,8 +1080,8 @@ impl<'a> PodParser<'a> {
                 is_mut_binding = true;
                 self.advance();
             }
-            let p_tok = self.expect(TokenKind::Ident, "parameter");
-            let p_sym = self.intern_tok(p_tok);
+            let (_, p_idx) = self.expect_idx(TokenKind::Ident, "parameter");
+            let p_sym = self.intern_at(p_idx);
             self.expect(TokenKind::Colon, "`:`");
             let (p_ty, p_borrow) = self.parse_type_with_borrow();
             if let Some(bk) = p_borrow {
@@ -1113,7 +1148,7 @@ impl<'a> PodParser<'a> {
             return_ty = rty;
             return_borrow = rbor;
         }
-        while !self.is_eof() && self.peek().lexeme(self.source) == "where" {
+        while !self.is_eof() && self.peek_lex() == "where" {
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
             }

@@ -20,10 +20,9 @@ use crate::syntax::sugar::{emit_for_range_loop, emit_vec_push_stmt, emit_while_l
 impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn parse_const_decl(&mut self) {
         let kw = self.expect(TokenKind::KwConst, "`const`");
-        let name_tok = self.expect(TokenKind::Ident, "constant name");
-        let raw_name = name_tok.lexeme(self.source);
-        let short_sym = self.intern_tok(name_tok);
-        let qual_name = self.qualify_in_mod(raw_name);
+        let (_, name_idx) = self.expect_idx(TokenKind::Ident, "constant name");
+        let short_sym = self.intern_at(name_idx);
+        let qual_name = self.qualify_in_mod(self.lex_at(name_idx));
         let qual_sym = self.table.symbols.intern(&qual_name);
         if self.peek().kind == TokenKind::Colon {
             self.advance();
@@ -132,11 +131,11 @@ impl<'a> PodParser<'a> {
         while matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
             self.advance();
         }
-        let tok = self.expect(TokenKind::Ident, "loop variable");
-        let sym = if tok.lexeme(self.source) == "_" {
+        let (tok, tok_idx) = self.expect_idx(TokenKind::Ident, "loop variable");
+        let sym = if self.lex_at(tok_idx) == "_" {
             SymbolId::NONE
         } else {
-            self.intern_tok(tok)
+            self.intern_at(tok_idx)
         };
         (sym, tok.span)
     }
@@ -656,11 +655,11 @@ impl<'a> PodParser<'a> {
         } else {
             false
         };
-        let t = self.expect(TokenKind::Ident, "tuple binding variable");
-        let s = if t.lexeme(self.source) == "_" {
+        let (_, t_idx) = self.expect_idx(TokenKind::Ident, "tuple binding variable");
+        let s = if self.lex_at(t_idx) == "_" {
             SymbolId::NONE
         } else {
-            self.intern_tok(t)
+            self.intern_at(t_idx)
         };
         (m, s)
     }
@@ -764,8 +763,8 @@ impl<'a> PodParser<'a> {
             mutable = true;
             self.advance();
         }
-        let name_tok = self.expect(TokenKind::Ident, "variable name");
-        let name = self.intern_tok(name_tok);
+        let (_, name_idx) = self.expect_idx(TokenKind::Ident, "variable name");
+        let name = self.intern_at(name_idx);
         let mut ty = TypeId::UNKNOWN;
         let mut let_borrow = None;
         if self.peek().kind == TokenKind::Colon {
@@ -777,7 +776,7 @@ impl<'a> PodParser<'a> {
         self.expect(TokenKind::Eq, "`=`");
 
         if self.peek().kind == TokenKind::Ident
-            && self.peek().lexeme(self.source) == "vec"
+            && self.peek_lex() == "vec"
             && self.peek_n(1).kind == TokenKind::Bang
             && self.peek_n(2).kind == TokenKind::LBracket
         {
@@ -920,8 +919,8 @@ impl<'a> PodParser<'a> {
             && !matches!(self.peek_n(1).kind, TokenKind::Pipe | TokenKind::PipePipe)
         {
             self.advance();
-            let src_tok = self.expect(TokenKind::Ident, "moved variable");
-            let source = self.intern_tok(src_tok);
+            let (src_tok, src_idx) = self.expect_idx(TokenKind::Ident, "moved variable");
+            let source = self.intern_at(src_idx);
             if let Some(&sidx) = self.local_structs.get(&source) {
                 self.local_structs.insert(name, sidx);
             }

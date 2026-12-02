@@ -388,6 +388,13 @@ pub fn is_ident_leaf(token: Token, lexeme: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
 }
 
+/// Returns `true` if `token` + `lexeme` is a valid macro definition or invocation name
+/// (including `print`/`println`, which `SwarLexer` tokenizes as dedicated keywords).
+pub fn is_macro_name_leaf(token: Token, lexeme: &str) -> bool {
+    is_ident_leaf(token, lexeme)
+        || matches!(token.kind, TokenKind::KwPrint | TokenKind::KwPrintln)
+}
+
 /// Returns `true` if `kind` is a Rust keyword recognized by `SwarLexer`.
 pub const fn is_keyword_kind(kind: TokenKind) -> bool {
     matches!(

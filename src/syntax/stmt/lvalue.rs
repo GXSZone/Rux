@@ -154,8 +154,8 @@ impl<'a> PodParser<'a> {
         let saved_err_len = self.errors.len();
         let saved_pending_len = self.pending_stmts.len();
         let st = self.advance();
-        let ptr_tok = self.expect(TokenKind::Ident, "pointer variable");
-        let target = self.intern_tok(ptr_tok);
+        let (ptr_tok, ptr_idx) = self.expect_idx(TokenKind::Ident, "pointer variable");
+        let target = self.intern_at(ptr_idx);
         let mut segs: Vec<(bool, SymbolId, ExprId, Span)> = Vec::new();
         while !self.is_eof() {
             if self.peek().kind == TokenKind::Dot
@@ -166,12 +166,12 @@ impl<'a> PodParser<'a> {
                     break;
                 }
                 self.advance();
-                let f_tok = self.advance();
+                let (f_tok, f_idx) = self.advance_idx();
                 let field = match f_tok.kind {
                     TokenKind::IntLit(tup_idx) => {
                         self.table.symbols.intern(&format!("_{}", tup_idx))
                     }
-                    _ => self.intern_tok(f_tok),
+                    _ => self.intern_at(f_idx),
                 };
                 segs.push((false, field, ExprId::NONE, f_tok.span));
             } else if self.peek().kind == TokenKind::LBracket {
@@ -266,7 +266,7 @@ impl<'a> PodParser<'a> {
 
     pub(super) fn parse_ident_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
         if self.peek_n(1).kind == TokenKind::Bang {
-            let macro_name = self.peek().lexeme(self.source).to_string();
+            let macro_name = self.peek_lex().to_string();
             if matches!(macro_name.as_str(), "assert" | "assert_eq" | "assert_ne") {
                 let kw = self.advance();
                 self.parse_assert_macro(kw, &macro_name, out);
@@ -276,8 +276,8 @@ impl<'a> PodParser<'a> {
 
         let next_k = self.peek_n(1).kind;
         if Self::is_assign_or_compound_token(next_k) {
-            let t_tok = self.advance();
-            let target = self.intern_tok(t_tok);
+            let (t_tok, t_idx) = self.advance_idx();
+            let target = self.intern_at(t_idx);
             let op_tok = self.advance();
             let target_ty = self
                 .resolve_sym_type_with_overrides(target, &HashMap::new())
@@ -299,8 +299,8 @@ impl<'a> PodParser<'a> {
             let saved_err_len = self.errors.len();
             let saved_pending_len = self.pending_stmts.len();
 
-            let b_tok = self.advance();
-            let base = self.intern_tok(b_tok);
+            let (b_tok, b_idx) = self.advance_idx();
+            let base = self.intern_at(b_idx);
             let mut segs: Vec<(bool, SymbolId, ExprId, Span)> = Vec::new();
             let mut valid_lvalue = true;
 
@@ -318,12 +318,12 @@ impl<'a> PodParser<'a> {
                             break;
                         }
                         self.advance();
-                        let f_tok = self.advance();
+                        let (f_tok, f_idx) = self.advance_idx();
                         let field = match f_tok.kind {
                             TokenKind::IntLit(tup_idx) => {
                                 self.table.symbols.intern(&format!("_{}", tup_idx))
                             }
-                            _ => self.intern_tok(f_tok),
+                            _ => self.intern_at(f_idx),
                         };
                         segs.push((false, field, ExprId::NONE, f_tok.span));
                     } else {
@@ -420,12 +420,10 @@ impl<'a> PodParser<'a> {
         let expr = self.parse_expr(0);
         out.extend(self.pending_stmts.drain(..));
         if Self::is_assign_or_compound_token(self.peek().kind) {
-            let eq_tok = self.advance();
+            let (eq_tok, eq_idx) = self.advance_idx();
+            let bad_op = self.lex_at(eq_idx).to_string();
             self.errors.push(ParseError {
-                message: format!(
-                    "Invalid or unsupported assignment target before `{}`",
-                    eq_tok.lexeme(self.source)
-                ),
+                message: format!("Invalid or unsupported assignment target before `{}`", bad_op),
                 span: eq_tok.span,
             });
             let _ = self.parse_expr(0);

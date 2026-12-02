@@ -32,6 +32,7 @@ pub(super) struct ParsedAttrFlags {
 pub struct PodParser<'a> {
     pub(super) source: &'a str,
     pub(super) tokens: Vec<Token>,
+    pub(super) token_lexemes: Option<Vec<String>>,
     pub(super) cursor: usize,
     pub(super) table: AstTable,
     pub(super) errors: Vec<ParseError>,
@@ -100,6 +101,7 @@ impl<'a> PodParser<'a> {
         Self {
             source,
             tokens,
+            token_lexemes: None,
             cursor: 0,
             table: AstTable::default(),
             errors: Vec::new(),
@@ -158,6 +160,23 @@ impl<'a> PodParser<'a> {
         }
     }
 
+    pub(super) fn with_token_lexemes(mut self, lexemes: Vec<String>) -> Self {
+        self.token_lexemes = Some(lexemes);
+        self
+    }
+
+    #[inline(always)]
+    pub(super) fn lex_at(&self, idx: usize) -> &str {
+        if let Some(ref lexs) = self.token_lexemes {
+            lexs.get(idx).map(String::as_str).unwrap_or("")
+        } else {
+            self.tokens
+                .get(idx)
+                .map(|t| t.lexeme(self.source))
+                .unwrap_or("")
+        }
+    }
+
     #[inline(always)]
     pub(super) fn peek(&self) -> Token {
         self.tokens
@@ -167,11 +186,21 @@ impl<'a> PodParser<'a> {
     }
 
     #[inline(always)]
+    pub(super) fn peek_lex(&self) -> &str {
+        self.lex_at(self.cursor)
+    }
+
+    #[inline(always)]
     pub(super) fn peek_n(&self, n: usize) -> Token {
         self.tokens
             .get(self.cursor + n)
             .copied()
             .unwrap_or(Token::new(TokenKind::Eof, Span::new(0, 0)))
+    }
+
+    #[inline(always)]
+    pub(super) fn peek_n_lex(&self, n: usize) -> &str {
+        self.lex_at(self.cursor + n)
     }
 
     #[inline(always)]
@@ -184,6 +213,13 @@ impl<'a> PodParser<'a> {
     }
 
     #[inline(always)]
+    pub(super) fn advance_idx(&mut self) -> (Token, usize) {
+        let idx = self.cursor;
+        let t = self.advance();
+        (t, idx)
+    }
+
+    #[inline(always)]
     pub(super) fn is_eof(&self) -> bool {
         self.peek().kind == TokenKind::Eof
     }
@@ -191,17 +227,35 @@ impl<'a> PodParser<'a> {
     pub(super) fn expect(&mut self, expected: TokenKind, desc: &str) -> Token {
         let tok = self.peek();
         if tok.kind != expected {
+            let found = self.peek_lex().to_string();
             self.errors.push(ParseError {
-                message: format!("Expected {}, found `{}`", desc, tok.lexeme(self.source)),
+                message: format!("Expected {}, found `{}`", desc, found),
                 span: tok.span,
             });
         }
         self.advance()
     }
 
+    #[inline(always)]
+    pub(super) fn expect_idx(&mut self, expected: TokenKind, desc: &str) -> (Token, usize) {
+        let idx = self.cursor;
+        let tok = self.expect(expected, desc);
+        (tok, idx)
+    }
+
     #[inline]
-    pub(super) fn intern_tok(&mut self, tok: Token) -> SymbolId {
-        self.table.symbols.intern(tok.lexeme(self.source))
+    pub(super) fn intern_at(&mut self, idx: usize) -> SymbolId {
+        if let Some(ref lexs) = self.token_lexemes {
+            let s = lexs.get(idx).map(String::as_str).unwrap_or("");
+            self.table.symbols.intern(s)
+        } else {
+            let s = self
+                .tokens
+                .get(idx)
+                .map(|t| t.lexeme(self.source))
+                .unwrap_or("");
+            self.table.symbols.intern(s)
+        }
     }
 
     pub(super) fn fresh_synth_sym(&mut self, prefix: &str) -> SymbolId {
@@ -359,7 +413,7 @@ impl<'a> PodParser<'a> {
             let mut not_depth: Option<usize> = None;
             let mut top_idents: Vec<String> = Vec::new();
             while !self.is_eof() && depth > 0 {
-                let tok = self.advance();
+                let (tok, tok_idx) = self.advance_idx();
                 match tok.kind {
                     TokenKind::LBracket => depth += 1,
                     TokenKind::RBracket => depth -= 1,
@@ -378,14 +432,14 @@ impl<'a> PodParser<'a> {
                         }
                     }
                     TokenKind::Ident if depth == 1 => {
-                        let lx = tok.lexeme(self.source);
+                        let lx = self.lex_at(tok_idx).to_string();
                         if paren_depth == 0 {
-                            top_idents.push(lx.to_string());
                             if lx == "derive" {
                                 in_derive = true;
                             } else if lx == "cfg" {
                                 in_cfg = true;
                             }
+                            top_idents.push(lx);
                         } else if in_derive && lx == "Copy" {
                             flags.derive_copy = true;
                         } else if in_cfg && lx == "not" {
