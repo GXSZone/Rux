@@ -369,7 +369,7 @@ impl<'a> PodParser<'a> {
                     let sp = Span::new(self.span_of(expr).start, q_tok.span.end);
                     expr = self.table.pod.push_expr(ExprView::Try(expr), sp);
                 }
-                TokenKind::KwAs => {
+                TokenKind::KwAs if !self.stop_postfix_at_as => {
                     let as_tok = self.advance();
                     let src_is_float = self.resolve_expr_type(expr).is_some_and(|t| t.is_float());
                     let sign_ext_shift = if src_is_float {
@@ -499,7 +499,16 @@ impl<'a> PodParser<'a> {
                         }
 
                         let recv_ty = self.resolve_expr_type(expr).map(|t| t.strip_ref());
-                        let expected_params = if recv_ty == Some(TypeId::F32)
+                        let expected_params = if recv_ty
+                            .and_then(|t| t.strip_one_raw_ptr())
+                            .is_some()
+                            && mname == "write"
+                        {
+                            vec![recv_ty
+                                .and_then(|t| t.strip_one_raw_ptr())
+                                .map(|(inner, _)| inner)
+                                .unwrap_or(TypeId::I32)]
+                        } else if recv_ty == Some(TypeId::F32)
                             && matches!(mname.as_str(), "min" | "max")
                         {
                             vec![TypeId::F32]
@@ -518,6 +527,26 @@ impl<'a> PodParser<'a> {
                         };
                         let (args, rp_end) = self.parse_paren_args_with_expected(&expected_params);
                         let sp = Span::new(self.span_of(expr).start, rp_end);
+
+                        if mname == "cast" && args.is_empty() {
+                            if let Some((_, is_mut)) =
+                                self.resolve_expr_type(expr).and_then(|t| t.strip_one_raw_ptr())
+                            {
+                                let target_ty = if method_targs.len() == 1 {
+                                    let inner = self.parse_type_from_str(&method_targs[0]);
+                                    Some(TypeId::raw_ptr_of(inner, is_mut))
+                                } else {
+                                    self.expected_ptr_ty.filter(|t| t.is_raw_ptr())
+                                };
+                                if let Some(ty) = target_ty {
+                                    expr = self
+                                        .table
+                                        .pod
+                                        .push_expr(ExprView::Cast { expr, ty }, sp);
+                                    continue;
+                                }
+                            }
+                        }
 
                         if let Some(lowered) = self.try_lower_builtin_method_call(
                             expr,

@@ -4,8 +4,9 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `types`, `state`,
 //! `generics`, and `lexer` (zero cyclic imports).
 
+use crate::core::layout::{FieldLayoutInput, ReprSpec};
 use crate::core::pod_ast::{
-    AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StmtView, StructDef,
+    AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StmtView,
     StructFieldDef, TraitDef, TraitImplDef,
 };
 use crate::core::{BorrowKind, Span, TypeId, TypeKind};
@@ -13,6 +14,7 @@ use crate::syntax::generics::{
     snapshot_body_tokens, GenericFnTemplate, GenericImplTemplate, GenericTemplate,
 };
 use crate::syntax::lexer::{SwarLexer, TokenKind};
+use crate::syntax::parser::layout::ParsedStructField;
 use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 
 impl<'a> PodParser<'a> {
@@ -64,10 +66,9 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             if self.peek().kind == TokenKind::Hash {
+                let attr_span = self.peek().span;
                 let flags = self.parse_attribute_flags();
-                pending_attrs.derive_copy |= flags.derive_copy;
-                pending_attrs.is_test |= flags.is_test;
-                pending_attrs.is_cfg_test |= flags.is_cfg_test;
+                pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
             self.skip_visibility();
@@ -81,10 +82,12 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwUse => self.parse_use_decl(),
                 TokenKind::KwConst => self.parse_const_decl(),
                 TokenKind::KwTrait => self.parse_trait_decl(),
-                TokenKind::KwStruct => self.parse_top_struct(attrs.derive_copy),
-                TokenKind::KwEnum => self.parse_top_enum(),
+                TokenKind::KwStruct => self.parse_top_struct(attrs.derive_copy, attrs.repr),
+                TokenKind::KwUnion => self.parse_concrete_union(attrs.repr),
+                TokenKind::KwEnum => self.parse_top_enum(attrs.repr),
                 TokenKind::KwImpl => self.parse_top_impl(),
-                TokenKind::KwFn => self.parse_function(attrs),
+                TokenKind::KwFn | TokenKind::KwUnsafe => self.parse_function(attrs),
+                TokenKind::Ident if self.peek_lex() == "extern" => self.parse_function(attrs),
                 _ => {
                     let (tok, tok_idx) = self.advance_idx();
                     let found = self.lex_at(tok_idx).to_string();
@@ -110,6 +113,7 @@ impl<'a> PodParser<'a> {
             let prev_fns = self.mod_local_fns.clone();
             let prev_structs = self.mod_local_structs.clone();
             let prev_enums = self.mod_local_enums.clone();
+            let prev_unions = self.mod_local_unions.clone();
             let prev_aliases = self.use_aliases.clone();
             let prev_consts = self.const_values.clone();
 
@@ -126,6 +130,7 @@ impl<'a> PodParser<'a> {
             self.mod_local_fns = prev_fns;
             self.mod_local_structs = prev_structs;
             self.mod_local_enums = prev_enums;
+            self.mod_local_unions = prev_unions;
             self.use_aliases = prev_aliases;
             self.const_values = prev_consts;
             return;
@@ -186,6 +191,9 @@ impl<'a> PodParser<'a> {
             }
             if let Some((eidx, _)) = self.lookup_enum_by_name(&full_path) {
                 self.mod_local_enums.insert(local_name.clone(), eidx);
+            }
+            if let Some((uidx, _)) = self.lookup_union_by_name(&full_path) {
+                self.mod_local_unions.insert(local_name.clone(), uidx);
             }
         }
 
@@ -344,10 +352,9 @@ impl<'a> PodParser<'a> {
                 break;
             }
             if self.peek().kind == TokenKind::Hash {
+                let attr_span = self.peek().span;
                 let flags = self.parse_attribute_flags();
-                pending_attrs.derive_copy |= flags.derive_copy;
-                pending_attrs.is_test |= flags.is_test;
-                pending_attrs.is_cfg_test |= flags.is_cfg_test;
+                pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
             self.skip_visibility();
@@ -355,9 +362,19 @@ impl<'a> PodParser<'a> {
                 break;
             }
             let attrs = std::mem::take(&mut pending_attrs);
-            if self.peek().kind == TokenKind::KwFn
-                && self.peek_n(1).kind == TokenKind::Ident
-                && self.peek_n(2).kind == TokenKind::Lt
+            let mut fn_off = 0usize;
+            if self.peek().kind == TokenKind::KwUnsafe {
+                fn_off += 1;
+            }
+            if self.peek_n(fn_off).kind == TokenKind::Ident && self.peek_n_lex(fn_off) == "extern" {
+                fn_off += 1;
+                if self.peek_n(fn_off).kind == TokenKind::StrLit {
+                    fn_off += 1;
+                }
+            }
+            if self.peek_n(fn_off).kind == TokenKind::KwFn
+                && self.peek_n(fn_off + 1).kind == TokenKind::Ident
+                && self.peek_n(fn_off + 2).kind == TokenKind::Lt
             {
                 self.capture_generic_fn_template(attrs.is_cfg_test || self.in_cfg_test_mod);
                 continue;
@@ -464,6 +481,17 @@ impl<'a> PodParser<'a> {
     }
 
     fn capture_generic_fn_template(&mut self, is_cfg_test: bool) {
+        let mut is_unsafe = false;
+        if self.peek().kind == TokenKind::KwUnsafe {
+            is_unsafe = true;
+            self.advance();
+        }
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
+            self.advance();
+            if self.peek().kind == TokenKind::StrLit {
+                self.advance();
+            }
+        }
         let fn_start = self.cursor;
         if self.peek().kind != TokenKind::KwFn {
             return;
@@ -540,6 +568,7 @@ impl<'a> PodParser<'a> {
                 mod_prefix,
                 impl_struct,
                 is_cfg_test,
+                is_unsafe,
                 type_params,
                 param_type_tokens,
                 fn_tokens,
@@ -568,7 +597,7 @@ impl<'a> PodParser<'a> {
         )
     }
 
-    fn parse_top_struct(&mut self, is_copy: bool) {
+    fn parse_top_struct(&mut self, is_copy: bool, repr_opt: Option<ReprSpec>) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwStruct, "`struct`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
@@ -591,10 +620,10 @@ impl<'a> PodParser<'a> {
             );
             return;
         }
-        self.parse_concrete_struct(is_copy);
+        self.parse_concrete_struct(is_copy, repr_opt);
     }
 
-    fn parse_top_enum(&mut self) {
+    fn parse_top_enum(&mut self, repr_opt: Option<ReprSpec>) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwEnum, "`enum`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
@@ -617,7 +646,7 @@ impl<'a> PodParser<'a> {
             );
             return;
         }
-        self.parse_concrete_enum();
+        self.parse_concrete_enum(repr_opt);
     }
 
     fn parse_top_impl(&mut self) {
@@ -671,18 +700,18 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             if sub.peek().kind == TokenKind::Hash {
+                let attr_span = sub.peek().span;
                 let flags = sub.parse_attribute_flags();
-                pending_attrs.derive_copy |= flags.derive_copy;
-                pending_attrs.is_test |= flags.is_test;
-                pending_attrs.is_cfg_test |= flags.is_cfg_test;
+                pending_attrs.merge_from(flags, &mut sub.errors, attr_span);
                 continue;
             }
             let attrs = std::mem::take(&mut pending_attrs);
             match sub.peek().kind {
-                TokenKind::KwStruct => sub.parse_concrete_struct(attrs.derive_copy),
-                TokenKind::KwEnum => sub.parse_concrete_enum(),
+                TokenKind::KwStruct => sub.parse_concrete_struct(attrs.derive_copy, attrs.repr),
+                TokenKind::KwUnion => sub.parse_concrete_union(attrs.repr),
+                TokenKind::KwEnum => sub.parse_concrete_enum(attrs.repr),
                 TokenKind::KwImpl => sub.parse_concrete_impl_block(),
-                TokenKind::KwFn => sub.parse_function(attrs),
+                TokenKind::KwFn | TokenKind::KwUnsafe => sub.parse_function(attrs),
                 _ => {
                     sub.advance();
                 }
@@ -690,7 +719,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_concrete_struct(&mut self, is_copy: bool) {
+    fn parse_concrete_struct(&mut self, is_copy: bool, repr_opt: Option<ReprSpec>) {
         let kw = self.expect(TokenKind::KwStruct, "`struct`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
         let raw_name = self.lex_at(name_idx).to_string();
@@ -700,11 +729,17 @@ impl<'a> PodParser<'a> {
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
         }
+        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
+        if let Err(msg) = repr.validate_struct() {
+            self.errors.push(ParseError {
+                message: msg,
+                span: kw.span,
+            });
+        }
         self.skip_angle_args();
         self.expect(TokenKind::LBrace, "`{`");
-        let mut fields = Vec::new();
+        let mut parsed_fields = Vec::new();
         let mut field_borrows = Vec::new();
-        let mut cur_slot = 0u32;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             if self.peek().kind == TokenKind::Hash {
                 let _ = self.parse_attribute_flags();
@@ -714,48 +749,89 @@ impl<'a> PodParser<'a> {
             let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field name");
             let f_sym = self.intern_at(f_idx);
             self.expect(TokenKind::Colon, "`:`");
-            let (mut f_ty, mut f_borrow) = self.parse_type_with_borrow();
+            let (raw_ty, mut f_borrow) = self.parse_type_with_borrow();
+            let mut f_ty = raw_ty;
             if f_borrow.is_none() {
                 f_borrow = f_ty.borrow_kind();
             }
             if f_borrow.is_some() && f_ty.is_explicit_ref() {
                 f_ty = f_ty.strip_one_ref();
             }
-            let slots = if f_borrow == Some(BorrowKind::Mutable) {
-                2
-            } else {
-                self.type_slots(f_ty)
-            };
-            fields.push(StructFieldDef {
+            parsed_fields.push(ParsedStructField {
+                tok: f_tok,
                 name: f_sym,
                 ty: f_ty,
-                offset_bytes: cur_slot * 4,
-                slot_index: cur_slot,
-                span: f_tok.span,
+                borrow: f_borrow,
+                raw_ty,
             });
             field_borrows.push(f_borrow);
-            cur_slot += slots;
             if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
                 self.advance();
             }
         }
         let rb = self.expect(TokenKind::RBrace, "`}`");
-        let total_slots = cur_slot.max(1);
-        let eff_is_copy =
-            is_copy && !field_borrows.iter().any(|b| *b == Some(BorrowKind::Mutable));
-        self.table.structs.push(StructDef {
+        self.finalize_struct_def(
+            sidx,
             name,
-            name_span: name_tok.span,
-            fields,
-            size_bytes: total_slots * 4,
-            align_bytes: 4,
-            total_slots,
-            is_copy: eff_is_copy,
-            span: Span::new(kw.span.start, rb.span.end),
-        });
-        if field_borrows.iter().any(|b| b.is_some()) {
-            self.table.set_struct_field_borrows(sidx, field_borrows);
+            name_tok.span,
+            Span::new(kw.span.start, rb.span.end),
+            is_copy,
+            repr,
+            &parsed_fields,
+            field_borrows,
+        );
+    }
+
+    fn parse_concrete_union(&mut self, repr_opt: Option<ReprSpec>) {
+        let kw = self.expect(TokenKind::KwUnion, "`union`");
+        let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "union name");
+        let raw_name = self.lex_at(name_idx).to_string();
+        let qual_name = self.qualify_in_mod(&raw_name);
+        let name = self.table.symbols.intern(&qual_name);
+        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
+        if let Err(msg) = repr.validate_union() {
+            self.errors.push(ParseError {
+                message: msg,
+                span: kw.span,
+            });
         }
+        self.skip_angle_args();
+        self.expect(TokenKind::LBrace, "`{`");
+        let mut fields = Vec::new();
+        let mut inputs = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Hash {
+                let _ = self.parse_attribute_flags();
+                continue;
+            }
+            self.skip_visibility();
+            let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "union field name");
+            let f_sym = self.intern_at(f_idx);
+            self.expect(TokenKind::Colon, "`:`");
+            let f_ty = self.parse_elem_type_preserving_borrow();
+            let (sz, al) = self.resolve_field_size_align(f_ty, None);
+            inputs.push(FieldLayoutInput::new(f_ty, sz, al));
+            fields.push(StructFieldDef {
+                name: f_sym,
+                ty: f_ty,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: f_tok.span,
+            });
+            if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
+                self.advance();
+            }
+        }
+        let rb = self.expect(TokenKind::RBrace, "`}`");
+        self.finalize_union_def(
+            raw_name,
+            name,
+            name_tok.span,
+            Span::new(kw.span.start, rb.span.end),
+            repr,
+            fields,
+            &inputs,
+        );
     }
 
     fn parse_trait_decl(&mut self) {
@@ -863,17 +939,17 @@ impl<'a> PodParser<'a> {
         let mut pending_attrs = ParsedAttrFlags::default();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             if self.peek().kind == TokenKind::Hash {
+                let attr_span = self.peek().span;
                 let flags = self.parse_attribute_flags();
-                pending_attrs.derive_copy |= flags.derive_copy;
-                pending_attrs.is_test |= flags.is_test;
-                pending_attrs.is_cfg_test |= flags.is_cfg_test;
+                pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
             self.skip_visibility();
-            if self.peek().kind == TokenKind::KwFn {
-                let m_tok = self.peek_n(1);
-                if m_tok.kind == TokenKind::Ident {
-                    implemented_methods.push(self.intern_at(self.cursor + 1));
+            if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe) {
+                let m_off = if self.peek().kind == TokenKind::KwUnsafe { 2 } else { 1 };
+                let m_tok = self.peek_n(m_off);
+                if Self::is_ident_like(m_tok.kind) {
+                    implemented_methods.push(self.intern_at(self.cursor + m_off));
                 }
                 let fn_attrs = std::mem::take(&mut pending_attrs);
                 self.parse_function(fn_attrs);
@@ -903,7 +979,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_concrete_enum(&mut self) {
+    fn parse_concrete_enum(&mut self, repr_opt: Option<ReprSpec>) {
         let kw = self.expect(TokenKind::KwEnum, "`enum`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
         let raw_name = self.lex_at(name_idx).to_string();
@@ -912,6 +988,13 @@ impl<'a> PodParser<'a> {
         let eidx = self.table.enums.len();
         if !self.mod_stack.is_empty() {
             self.mod_local_enums.insert(raw_name, eidx);
+        }
+        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
+        if let Err(msg) = repr.validate_enum() {
+            self.errors.push(ParseError {
+                message: msg,
+                span: kw.span,
+            });
         }
         self.skip_angle_args();
         self.expect(TokenKind::LBrace, "`{`");
@@ -957,12 +1040,17 @@ impl<'a> PodParser<'a> {
             }
         }
         let rb = self.expect(TokenKind::RBrace, "`}`");
+        let mut total_slots = 1 + max_payload_slots;
+        if repr != ReprSpec::rust() {
+            self.table.set_enum_repr(eidx, repr);
+            total_slots = self.compute_enum_total_slots(repr, &variants, total_slots);
+        }
         self.table.enums.push(EnumDef {
             name,
             name_span: name_tok.span,
             variants,
             max_payload_slots,
-            total_slots: 1 + max_payload_slots,
+            total_slots,
             span: Span::new(kw.span.start, rb.span.end),
         });
     }
@@ -981,6 +1069,7 @@ impl<'a> PodParser<'a> {
         self.result_vars.clear();
         self.local_structs.clear();
         self.local_enums.clear();
+        self.local_unions.clear();
         self.ref_params.clear();
         self.ref_param_kinds.clear();
         self.closure_vars.clear();
@@ -992,6 +1081,22 @@ impl<'a> PodParser<'a> {
         self.current_fn_name = None;
         self.current_fn_params.clear();
         self.expected_float_ty = None;
+        self.expected_ptr_ty = None;
+        let mut is_unsafe = false;
+        let mut fn_start_span = self.peek().span;
+        if self.peek().kind == TokenKind::KwUnsafe {
+            is_unsafe = true;
+            self.advance();
+        }
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
+            if !is_unsafe {
+                fn_start_span = self.peek().span;
+            }
+            self.advance();
+            if self.peek().kind == TokenKind::StrLit {
+                self.advance();
+            }
+        }
         if self.peek().kind == TokenKind::KwFn
             && self.peek_n(1).kind == TokenKind::Ident
             && self.peek_n(2).kind == TokenKind::Lt
@@ -1007,10 +1112,14 @@ impl<'a> PodParser<'a> {
             if !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
                 self.capture_generic_fn_template(attrs.is_cfg_test || self.in_cfg_test_mod);
+                if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {
+                    tmpl.is_unsafe |= is_unsafe;
+                }
                 self.cursor = saved;
             }
         }
         let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
+        let start_pos = if is_unsafe { fn_start_span.start } else { fn_tok.span.start };
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "function name");
         let name = if let Some((_, _, ref impl_name)) = self.current_impl {
             let full = format!("{}::{}", impl_name, self.lex_at(name_idx));
@@ -1126,6 +1235,8 @@ impl<'a> PodParser<'a> {
                 }
             } else if let TypeKind::Struct(sidx) = p_ty.classify() {
                 self.local_structs.insert(p_sym, sidx);
+            } else if let TypeKind::Union(uidx) = p_ty.classify() {
+                self.local_unions.insert(p_sym, uidx);
             } else {
                 self.scoped_scalars.insert(p_sym);
                 if p_ty != TypeId::UNKNOWN {
@@ -1180,8 +1291,11 @@ impl<'a> PodParser<'a> {
             self_write_mask: 0,
             stmt_start,
             stmt_len,
-            span: Span::new(fn_tok.span.start, blk_span.end),
+            span: Span::new(start_pos, blk_span.end),
         });
+        if is_unsafe {
+            self.table.set_fn_unsafe(fn_idx, true);
+        }
         self.table.set_fn_attrs(
             fn_idx,
             FnAttrFlags {

@@ -21,7 +21,9 @@ pub(super) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
         "u64" => Some(TypeId::U64),
         "usize" => Some(TypeId::USIZE),
         "isize" => Some(TypeId::ISIZE),
-        "i8" | "i16" | "i32" | "char" => Some(TypeId::I32),
+        "i8" => Some(TypeId::I8),
+        "i16" => Some(TypeId::I16),
+        "i32" | "char" => Some(TypeId::I32),
         "i64" => Some(TypeId::I64),
         "f32" => Some(TypeId::F32),
         "f64" => Some(TypeId::F64),
@@ -232,9 +234,31 @@ impl<'a> PodParser<'a> {
         self.advance(); // `<`
         let mut cur = String::new();
         let mut depth = 1usize;
+        let mut paren_depth = 0usize;
+        let mut brack_depth = 0usize;
         while !self.is_eof() && depth > 0 {
             let tok = self.peek();
             match tok.kind {
+                TokenKind::LParen => {
+                    self.advance();
+                    paren_depth += 1;
+                    cur.push('(');
+                }
+                TokenKind::RParen => {
+                    self.advance();
+                    paren_depth = paren_depth.saturating_sub(1);
+                    cur.push(')');
+                }
+                TokenKind::LBracket => {
+                    self.advance();
+                    brack_depth += 1;
+                    cur.push('[');
+                }
+                TokenKind::RBracket => {
+                    self.advance();
+                    brack_depth = brack_depth.saturating_sub(1);
+                    cur.push(']');
+                }
                 TokenKind::Lt => {
                     self.advance();
                     depth += 1;
@@ -272,7 +296,7 @@ impl<'a> PodParser<'a> {
                         break;
                     }
                 }
-                TokenKind::Comma if depth == 1 => {
+                TokenKind::Comma if depth == 1 && paren_depth == 0 && brack_depth == 0 => {
                     self.advance();
                     let t = cur.trim().to_string();
                     if !t.is_empty() {
@@ -287,7 +311,13 @@ impl<'a> PodParser<'a> {
                 }
                 _ => {
                     let (_, tok_idx) = self.advance_idx();
-                    if !cur.is_empty() && tok.kind == TokenKind::Ident {
+                    if !cur.is_empty()
+                        && (matches!(
+                            tok.kind,
+                            TokenKind::Ident | TokenKind::KwConst | TokenKind::KwMut | TokenKind::Star
+                        ) && !(cur.ends_with('*')
+                            && matches!(tok.kind, TokenKind::KwConst | TokenKind::KwMut)))
+                    {
                         cur.push(' ');
                     }
                     cur.push_str(self.lex_at(tok_idx));
@@ -333,6 +363,7 @@ impl<'a> PodParser<'a> {
         sub.mod_local_fns = self.mod_local_fns.clone();
         sub.mod_local_structs = self.mod_local_structs.clone();
         sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
         sub.generic_templates = self.generic_templates.clone();
         sub.generic_fn_templates = self.generic_fn_templates.clone();
         sub.monomorphized_types = self.monomorphized_types.clone();
@@ -582,6 +613,7 @@ impl<'a> PodParser<'a> {
         sub.mod_local_fns = self.mod_local_fns.clone();
         sub.mod_local_structs = self.mod_local_structs.clone();
         sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
         if let Some(ref mp) = tmpl.mod_prefix {
             let pfx = format!("{}::", mp);
             for f in &sub.table.functions {
@@ -744,7 +776,63 @@ impl<'a> PodParser<'a> {
         self.parse_type_with_borrow().0
     }
 
+    pub(in crate::syntax) fn parse_type_from_str(&mut self, type_src: &str) -> TypeId {
+        let tokens = SwarLexer::tokenize(type_src);
+        let hook = self.parse_mono_items;
+        let stmt_hook = self.parse_stmt_block;
+        let expr_hook = self.parse_expr_hook;
+        let mut sub = PodParser::new(type_src, tokens, hook, stmt_hook, expr_hook);
+        sub.table = std::mem::take(&mut self.table);
+        sub.const_values = self.const_values.clone();
+        sub.std_fn_aliases = self.std_fn_aliases.clone();
+        sub.use_aliases = self.use_aliases.clone();
+        sub.inline_mods = self.inline_mods.clone();
+        sub.mod_stack = self.mod_stack.clone();
+        sub.mod_local_fns = self.mod_local_fns.clone();
+        sub.mod_local_structs = self.mod_local_structs.clone();
+        sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
+        sub.current_impl = self.current_impl.clone();
+        sub.generic_templates = self.generic_templates.clone();
+        sub.generic_fn_templates = self.generic_fn_templates.clone();
+        sub.monomorphized_types = self.monomorphized_types.clone();
+        sub.monomorphized_fns = self.monomorphized_fns.clone();
+        sub.monomorphized_origins = self.monomorphized_origins.clone();
+        sub.active_generic_params = self.active_generic_params.clone();
+        let ty = sub.parse_elem_type_preserving_borrow();
+        self.table = sub.table;
+        self.generic_templates = sub.generic_templates;
+        self.generic_fn_templates = sub.generic_fn_templates;
+        self.monomorphized_types = sub.monomorphized_types;
+        self.monomorphized_fns = sub.monomorphized_fns;
+        self.monomorphized_origins = sub.monomorphized_origins;
+        self.errors.extend(sub.errors);
+        ty
+    }
+
     pub(super) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
+        if self.peek().kind == TokenKind::Star {
+            let star_tok = self.advance();
+            let mutable = match self.peek().kind {
+                TokenKind::KwConst => {
+                    self.advance();
+                    false
+                }
+                TokenKind::KwMut => {
+                    self.advance();
+                    true
+                }
+                _ => {
+                    self.errors.push(crate::syntax::state::ParseError {
+                        message: "Expected `const` or `mut` after `*` in raw pointer type".to_string(),
+                        span: star_tok.span,
+                    });
+                    false
+                }
+            };
+            let inner = self.parse_elem_type_preserving_borrow();
+            return (TypeId::raw_ptr_of(inner, mutable), None);
+        }
         if self.peek().kind == TokenKind::LParen {
             self.advance();
             if self.peek().kind == TokenKind::RParen {
@@ -964,12 +1052,18 @@ impl<'a> PodParser<'a> {
                 if let Some((i, _)) = self.lookup_enum_by_name(other) {
                     return (TypeId::enum_type(i as u32), None);
                 }
+                if let Some((i, _)) = self.lookup_union_by_name(other) {
+                    return (TypeId::union_type(i as u32), None);
+                }
                 if let Some((_, short)) = other.rsplit_once("::") {
                     if let Some((i, _)) = self.lookup_struct_by_name(short) {
                         return (TypeId::struct_type(i as u32), None);
                     }
                     if let Some((i, _)) = self.lookup_enum_by_name(short) {
                         return (TypeId::enum_type(i as u32), None);
+                    }
+                    if let Some((i, _)) = self.lookup_union_by_name(short) {
+                        return (TypeId::union_type(i as u32), None);
                     }
                 }
                 TypeId::UNIT

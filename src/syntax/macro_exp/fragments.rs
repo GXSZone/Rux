@@ -525,7 +525,20 @@ impl<'a> Cursor<'a> {
             return false;
         }
         if self.eat_kind(TokenKind::Amp) {
-            let _ = self.eat_kind(TokenKind::KwMut);
+            if self.peek_lex() == "raw"
+                && matches!(
+                    self.peek_n(1).map(|(t, _)| match t {
+                        TokenTree::Leaf(tok, _) => Some(tok.kind),
+                        _ => None,
+                    }),
+                    Some(Some(TokenKind::KwConst | TokenKind::KwMut))
+                )
+            {
+                self.advance();
+                self.advance();
+            } else {
+                let _ = self.eat_kind(TokenKind::KwMut);
+            }
             if self.parse_prefix_expr(allow_struct) {
                 return true;
             }
@@ -703,6 +716,14 @@ impl<'a> Cursor<'a> {
                 }
                 true
             }
+            Some(TokenKind::KwUnsafe) => {
+                self.advance();
+                if !self.eat_delim(DelimKind::Brace) {
+                    self.pos = save;
+                    return false;
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -833,6 +854,7 @@ impl<'a> Cursor<'a> {
             Some(
                 TokenKind::KwFn
                 | TokenKind::KwStruct
+                | TokenKind::KwUnion
                 | TokenKind::KwEnum
                 | TokenKind::KwTrait
                 | TokenKind::KwImpl

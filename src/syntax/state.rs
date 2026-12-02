@@ -1,5 +1,7 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
+use crate::core::cold_meta::UnionDef;
+use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::{ClosureBinding, GenericFnTemplate, GenericTemplate};
@@ -27,6 +29,25 @@ pub(super) struct ParsedAttrFlags {
     pub(super) derive_copy: bool,
     pub(super) is_test: bool,
     pub(super) is_cfg_test: bool,
+    pub(super) repr: Option<ReprSpec>,
+}
+
+impl ParsedAttrFlags {
+    pub(super) fn merge_from(&mut self, other: Self, errors: &mut Vec<ParseError>, span: Span) {
+        self.derive_copy |= other.derive_copy;
+        self.is_test |= other.is_test;
+        self.is_cfg_test |= other.is_cfg_test;
+        if let Some(repr) = other.repr {
+            match self.repr {
+                Some(ref mut existing) => {
+                    if let Err(msg) = existing.merge(repr) {
+                        errors.push(ParseError { message: msg, span });
+                    }
+                }
+                None => self.repr = Some(repr),
+            }
+        }
+    }
 }
 
 pub struct PodParser<'a> {
@@ -45,6 +66,7 @@ pub struct PodParser<'a> {
     pub(super) mod_local_fns: HashMap<String, String>,
     pub(super) mod_local_structs: HashMap<String, usize>,
     pub(super) mod_local_enums: HashMap<String, usize>,
+    pub(super) mod_local_unions: HashMap<String, usize>,
     pub(super) current_impl: Option<(usize, SymbolId, String)>,
     pub(super) current_return_ty: TypeId,
     pub(super) slice_vars: HashSet<SymbolId>,
@@ -61,6 +83,7 @@ pub struct PodParser<'a> {
     pub(super) result_vars: HashSet<SymbolId>,
     pub(super) local_structs: HashMap<SymbolId, usize>,
     pub(super) local_enums: HashMap<SymbolId, usize>,
+    pub(super) local_unions: HashMap<SymbolId, usize>,
     pub(super) ref_params: HashSet<SymbolId>,
     pub(super) ref_param_kinds: HashMap<SymbolId, BorrowKind>,
     pub(super) generic_templates: HashMap<String, GenericTemplate>,
@@ -73,8 +96,10 @@ pub struct PodParser<'a> {
     pub(super) current_fn_params: Vec<(SymbolId, TypeId)>,
     pub(super) expected_struct_name: Option<String>,
     pub(super) expected_float_ty: Option<TypeId>,
+    pub(super) expected_ptr_ty: Option<TypeId>,
     pub(super) unsuffixed_floats: HashMap<ExprId, Span>,
     pub(super) pending_close_gt: bool,
+    pub(super) stop_postfix_at_as: bool,
     pub(super) closure_vars: HashMap<SymbolId, ClosureBinding>,
     pub(super) last_closure_expr: Option<(ExprId, ClosureBinding)>,
     pub(super) scoped_scalars: HashSet<SymbolId>,
@@ -114,6 +139,7 @@ impl<'a> PodParser<'a> {
             mod_local_fns: HashMap::new(),
             mod_local_structs: HashMap::new(),
             mod_local_enums: HashMap::new(),
+            mod_local_unions: HashMap::new(),
             current_impl: None,
             current_return_ty: TypeId::UNIT,
             slice_vars: HashSet::new(),
@@ -130,6 +156,7 @@ impl<'a> PodParser<'a> {
             result_vars: HashSet::new(),
             local_structs: HashMap::new(),
             local_enums: HashMap::new(),
+            local_unions: HashMap::new(),
             ref_params: HashSet::new(),
             ref_param_kinds: HashMap::new(),
             generic_templates: HashMap::new(),
@@ -142,8 +169,10 @@ impl<'a> PodParser<'a> {
             current_fn_params: Vec::new(),
             expected_struct_name: None,
             expected_float_ty: None,
+            expected_ptr_ty: None,
             unsuffixed_floats: HashMap::new(),
             pending_close_gt: false,
+            stop_postfix_at_as: false,
             closure_vars: HashMap::new(),
             last_closure_expr: None,
             scoped_scalars: HashSet::new(),
@@ -237,8 +266,16 @@ impl<'a> PodParser<'a> {
     }
 
     #[inline(always)]
+    pub(super) fn is_ident_like(kind: TokenKind) -> bool {
+        matches!(kind, TokenKind::Ident | TokenKind::KwUnion)
+    }
+
+    #[inline(always)]
     pub(super) fn expect_idx(&mut self, expected: TokenKind, desc: &str) -> (Token, usize) {
         let idx = self.cursor;
+        if expected == TokenKind::Ident && Self::is_ident_like(self.peek().kind) {
+            return (self.advance(), idx);
+        }
         let tok = self.expect(expected, desc);
         (tok, idx)
     }
@@ -312,6 +349,37 @@ impl<'a> PodParser<'a> {
 
     pub(super) fn lookup_enum(&self, sym: SymbolId) -> Option<(usize, &EnumDef)> {
         self.table.enums.iter().enumerate().find(|(_, d)| d.name == sym)
+    }
+
+    pub(super) fn lookup_union(&self, sym: SymbolId) -> Option<(usize, &UnionDef)> {
+        let idx = self.table.find_union_by_name(sym)?;
+        self.table.union_def(idx).map(|d| (idx, d))
+    }
+
+    pub(super) fn lookup_union_by_name(&self, name: &str) -> Option<(usize, &UnionDef)> {
+        if let Some(&idx) = self.mod_local_unions.get(name) {
+            return self.table.union_def(idx).map(|d| (idx, d));
+        }
+        if let Some(aliased) = self.use_aliases.get(name) {
+            if let Some(found) = (0..)
+                .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
+            {
+                return Some(found);
+            }
+        }
+        if !self.mod_stack.is_empty() {
+            let qual = self.qualify_in_mod(name);
+            if let Some(found) = (0..)
+                .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
+            {
+                return Some(found);
+            }
+        }
+        (0..)
+            .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+            .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
     }
 
     pub(super) fn lookup_struct_by_name(&self, name: &str) -> Option<(usize, &StructDef)> {
@@ -434,6 +502,23 @@ impl<'a> PodParser<'a> {
                     TokenKind::Ident if depth == 1 => {
                         let lx = self.lex_at(tok_idx).to_string();
                         if paren_depth == 0 {
+                            if lx == "repr" && self.peek().kind == TokenKind::LParen {
+                                if let Some(spec) = self.parse_repr_attr_args(tok.span) {
+                                    match flags.repr {
+                                        Some(ref mut existing) => {
+                                            if let Err(msg) = existing.merge(spec) {
+                                                self.errors.push(ParseError {
+                                                    message: msg,
+                                                    span: tok.span,
+                                                });
+                                            }
+                                        }
+                                        None => flags.repr = Some(spec),
+                                    }
+                                }
+                                top_idents.push(lx);
+                                continue;
+                            }
                             if lx == "derive" {
                                 in_derive = true;
                             } else if lx == "cfg" {
@@ -456,6 +541,113 @@ impl<'a> PodParser<'a> {
             }
         }
         flags
+    }
+
+    fn parse_repr_attr_args(&mut self, attr_span: Span) -> Option<ReprSpec> {
+        self.expect(TokenKind::LParen, "`(`");
+        let mut spec = ReprSpec::rust();
+        let mut saw_any = false;
+        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                continue;
+            }
+            let (item_tok, item_idx) = self.advance_idx();
+            let item_lex = self.lex_at(item_idx).to_string();
+            saw_any = true;
+            let mut part = ReprSpec::rust();
+            match item_lex.as_str() {
+                "C" => part.kind = ReprKind::C,
+                "Rust" => part.kind = ReprKind::Rust,
+                "transparent" => part.kind = ReprKind::Transparent,
+                "packed" => {
+                    if self.peek().kind == TokenKind::LParen {
+                        self.advance();
+                        let val = self.parse_repr_align_number(item_tok.span);
+                        self.expect(TokenKind::RParen, "`)`");
+                        part.packed = Some(val);
+                    } else {
+                        part.packed = Some(1);
+                    }
+                }
+                "align" => {
+                    if self.peek().kind == TokenKind::LParen {
+                        self.advance();
+                        let val = self.parse_repr_align_number(item_tok.span);
+                        self.expect(TokenKind::RParen, "`)`");
+                        part.align = Some(val);
+                    } else {
+                        self.errors.push(ParseError {
+                            message: "invalid `repr(align)` attribute: expected alignment argument".to_string(),
+                            span: item_tok.span,
+                        });
+                    }
+                }
+                other => {
+                    if let Some(ir) = ReprInt::parse(other) {
+                        part.int_repr = Some(ir);
+                    } else {
+                        self.errors.push(ParseError {
+                            message: format!("unrecognized representation hint `{}`", other),
+                            span: item_tok.span,
+                        });
+                        if self.peek().kind == TokenKind::LParen {
+                            self.advance();
+                            let mut pdepth = 1usize;
+                            while !self.is_eof() && pdepth > 0 {
+                                match self.advance().kind {
+                                    TokenKind::LParen => pdepth += 1,
+                                    TokenKind::RParen => pdepth -= 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Err(msg) = spec.merge(part) {
+                self.errors.push(ParseError {
+                    message: msg,
+                    span: item_tok.span,
+                });
+            }
+        }
+        if self.peek().kind == TokenKind::RParen {
+            self.advance();
+        }
+        if !saw_any {
+            self.errors.push(ParseError {
+                message: "empty `#[repr()]` attribute".to_string(),
+                span: attr_span,
+            });
+            return None;
+        }
+        if let Err(msg) = spec.validate() {
+            self.errors.push(ParseError {
+                message: msg,
+                span: attr_span,
+            });
+        }
+        Some(spec)
+    }
+
+    fn parse_repr_align_number(&mut self, fallback_span: Span) -> u32 {
+        let tok = self.peek();
+        match tok.kind {
+            TokenKind::IntLit(v) | TokenKind::TypedIntLit(v, _) if v >= 0 => {
+                self.advance();
+                v as u32
+            }
+            _ => {
+                self.advance();
+                self.errors.push(ParseError {
+                    message: "expected positive integer alignment inside `#[repr(...)]`".to_string(),
+                    span: if tok.span.start < tok.span.end { tok.span } else { fallback_span },
+                });
+                0
+            }
+        }
     }
 
     pub(super) fn collect_expr_untyped_arg_roots(

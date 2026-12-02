@@ -380,6 +380,7 @@ fn should_parenthesize_expanded(
             TokenKind::KwLet
                 | TokenKind::KwFn
                 | TokenKind::KwStruct
+                | TokenKind::KwUnion
                 | TokenKind::KwEnum
                 | TokenKind::KwImpl
                 | TokenKind::KwTrait

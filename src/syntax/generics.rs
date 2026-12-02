@@ -12,6 +12,7 @@ pub(super) struct GenericFnTemplate {
     pub(super) mod_prefix: Option<String>,
     pub(super) impl_struct: Option<(usize, String)>,
     pub(super) is_cfg_test: bool,
+    pub(super) is_unsafe: bool,
     pub(super) type_params: Vec<String>,
     pub(super) param_type_tokens: Vec<Vec<(bool, String)>>,
     pub(super) fn_tokens: Vec<(bool, String)>,
@@ -503,6 +504,9 @@ pub(super) fn build_monomorphized_fn_source(
     if tokens.len() < 2 {
         return out;
     }
+    if tmpl.is_unsafe {
+        out.push_str("unsafe ");
+    }
     out.push_str("fn ");
     out.push_str(mangled_short);
     out.push(' ');
@@ -657,6 +661,9 @@ fn scan_expr_free(
         | ExprView::SliceLen(e)
         | ExprView::Try(e)
         | ExprView::UnaryNeg(e)
+        | ExprView::UnsafeBlock(e)
+        | ExprView::RawAddrOf { target: e, .. }
+        | ExprView::UnionInit { value: e, .. }
         | ExprView::Cast { expr: e, .. } => {
             scan_expr_free(table, e, scoped_scalars, bound, seen_out, out);
         }

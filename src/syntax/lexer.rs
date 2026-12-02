@@ -35,6 +35,8 @@ pub enum TokenKind {
     KwMove,
     KwPrint,
     KwPrintln,
+    KwUnsafe,
+    KwUnion,
 
     Ident,
     IntLit(i32),
@@ -223,7 +225,9 @@ impl<'a> SwarLexer<'a> {
             b"u32" => Some(TypeId::U32),
             b"u64" => Some(TypeId::U64),
             b"usize" => Some(TypeId::USIZE),
-            b"i8" | b"i16" | b"i32" => Some(TypeId::I32),
+            b"i8" => Some(TypeId::I8),
+            b"i16" => Some(TypeId::I16),
+            b"i32" => Some(TypeId::I32),
             b"i64" => Some(TypeId::I64),
             b"isize" => Some(TypeId::ISIZE),
             _ => None,
@@ -550,6 +554,8 @@ impl<'a> SwarLexer<'a> {
                     b"move" => TokenKind::KwMove,
                     b"print" => TokenKind::KwPrint,
                     b"println" => TokenKind::KwPrintln,
+                    b"unsafe" => TokenKind::KwUnsafe,
+                    b"union" => TokenKind::KwUnion,
                     _ => TokenKind::Ident,
                 }
             }

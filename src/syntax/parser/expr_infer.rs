@@ -33,6 +33,10 @@ impl<'a> PodParser<'a> {
                     "unit".to_string()
                 } else if ty == TypeId::I64 {
                     "i64".to_string()
+                } else if ty == TypeId::I8 {
+                    "i8".to_string()
+                } else if ty == TypeId::I16 {
+                    "i16".to_string()
                 } else if ty == TypeId::U8 {
                     "u8".to_string()
                 } else if ty == TypeId::U16 {
@@ -256,6 +260,8 @@ impl<'a> PodParser<'a> {
             Some(TypeId::struct_type(sidx as u32))
         } else if let Some(&eidx) = self.local_enums.get(&sym) {
             Some(TypeId::enum_type(eidx as u32))
+        } else if let Some(&uidx) = self.local_unions.get(&sym) {
+            Some(TypeId::union_type(uidx as u32))
         } else if let Some(&elem) = self.vec_vars.get(&sym) {
             Some(TypeId::vec_of(elem))
         } else if let Some(&arr_len) = self.array_vars.get(&sym) {
@@ -294,24 +300,40 @@ impl<'a> PodParser<'a> {
             ExprView::StructInit { struct_name, .. } => {
                 self.lookup_struct(struct_name).map(|(i, _)| TypeId::struct_type(i as u32))
             }
+            ExprView::UnionInit { union_name, .. } => {
+                self.lookup_union(union_name).map(|(i, _)| TypeId::union_type(i as u32))
+            }
             ExprView::EnumInit { enum_name, .. } => {
                 self.lookup_enum(enum_name).map(|(i, _)| TypeId::enum_type(i as u32))
             }
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
                 self.resolve_sym_type_with_overrides(sym, overrides)
             }
+            ExprView::RawAddrOf { is_mut, target } => self
+                .resolve_expr_type_inner(target, overrides, depth + 1)
+                .map(|t| TypeId::raw_ptr_of(t, is_mut)),
+            ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
+            ExprView::UnsafeBlock(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::FieldAccess { base, field } => {
                 let base_ty = self.resolve_expr_type_inner(base, overrides, depth + 1)?;
-                let TypeKind::Struct(sidx) = base_ty.classify() else {
-                    return None;
-                };
-                self.table
-                    .structs
-                    .get(sidx)?
-                    .fields
-                    .iter()
-                    .find(|f| f.name == field)
-                    .map(|f| f.ty)
+                match base_ty.classify() {
+                    TypeKind::Struct(sidx) => self
+                        .table
+                        .structs
+                        .get(sidx)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field)
+                        .map(|f| f.ty),
+                    TypeKind::Union(uidx) => self
+                        .table
+                        .union_def(uidx)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field)
+                        .map(|f| f.ty),
+                    _ => None,
+                }
             }
             ExprView::BorrowField { base, field, .. } => {
                 let bty = if let Some(&ov) = overrides.get(&base) {
@@ -338,7 +360,13 @@ impl<'a> PodParser<'a> {
             }
             ExprView::Deref(inner) => self
                 .resolve_expr_type_inner(inner, overrides, depth + 1)
-                .map(|t| t.strip_ref()),
+                .map(|t| {
+                    if let Some((elem, _)) = t.strip_one_raw_ptr() {
+                        elem
+                    } else {
+                        t.strip_ref()
+                    }
+                }),
             ExprView::ArrayLit {
                 list_start,
                 list_len,
@@ -441,6 +469,20 @@ impl<'a> PodParser<'a> {
                     }
                     "f32::to_bits" => Some(TypeId::U32),
                     "f64::to_bits" => Some(TypeId::U64),
+                    "ptr::add" | "ptr::sub" | "ptr::offset" | "ptr::byte_add"
+                    | "ptr::byte_sub"
+                        if arg_count >= 1 =>
+                    {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        self.resolve_expr_type_inner(recv, overrides, depth + 1)
+                    }
+                    "ptr::is_null" => Some(TypeId::BOOL),
+                    "ptr::read" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        self.resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .and_then(|t| t.strip_one_raw_ptr().map(|(inner, _)| inner))
+                    }
+                    "ptr::write" => Some(TypeId::UNIT),
                     "__rux_str_starts_with" => Some(TypeId::BOOL),
                     "__rux_str_trim" => {
                         if arg_count >= 1 {

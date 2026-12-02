@@ -8,3 +8,4 @@ mod iter_chain;
 pub(super) mod iter_fuse;
 mod postfix;
 mod primary;
+mod unsafe_ops;

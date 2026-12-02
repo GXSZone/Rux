@@ -426,6 +426,8 @@ pub const fn is_keyword_kind(kind: TokenKind) -> bool {
             | TokenKind::KwMove
             | TokenKind::KwPrint
             | TokenKind::KwPrintln
+            | TokenKind::KwUnsafe
+            | TokenKind::KwUnion
     )
 }
 
@@ -459,6 +461,8 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::KwMove => Some("move"),
         TokenKind::KwPrint => Some("print"),
         TokenKind::KwPrintln => Some("println"),
+        TokenKind::KwUnsafe => Some("unsafe"),
+        TokenKind::KwUnion => Some("union"),
         TokenKind::LParen => Some("("),
         TokenKind::RParen => Some(")"),
         TokenKind::LBrace => Some("{"),

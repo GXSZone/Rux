@@ -25,6 +25,7 @@ pub(in crate::syntax) struct ParserLexicalSnapshot {
     result_vars: HashSet<SymbolId>,
     local_structs: HashMap<SymbolId, usize>,
     local_enums: HashMap<SymbolId, usize>,
+    local_unions: HashMap<SymbolId, usize>,
     ref_params: HashSet<SymbolId>,
     ref_param_kinds: HashMap<SymbolId, BorrowKind>,
     closure_vars: HashMap<SymbolId, ClosureBinding>,
@@ -40,6 +41,7 @@ pub(in crate::syntax) struct SavedIterVarBinding {
     prev_ref_kind: Option<BorrowKind>,
     prev_struct: Option<usize>,
     prev_enum: Option<usize>,
+    prev_union: Option<usize>,
     prev_vec: Option<TypeId>,
     was_untyped_vec: bool,
     prev_array: Option<u32>,
@@ -64,6 +66,7 @@ impl<'a> PodParser<'a> {
             result_vars: self.result_vars.clone(),
             local_structs: self.local_structs.clone(),
             local_enums: self.local_enums.clone(),
+            local_unions: self.local_unions.clone(),
             ref_params: self.ref_params.clone(),
             ref_param_kinds: self.ref_param_kinds.clone(),
             closure_vars: self.closure_vars.clone(),
@@ -83,6 +86,7 @@ impl<'a> PodParser<'a> {
         self.result_vars = snap.result_vars;
         self.local_structs = snap.local_structs;
         self.local_enums = snap.local_enums;
+        self.local_unions = snap.local_unions;
         self.ref_params = snap.ref_params;
         self.ref_param_kinds = snap.ref_param_kinds;
         self.closure_vars = snap.closure_vars;
@@ -112,6 +116,7 @@ impl<'a> PodParser<'a> {
             prev_ref_kind: self.ref_param_kinds.remove(&sym),
             prev_struct: self.local_structs.remove(&sym),
             prev_enum: self.local_enums.remove(&sym),
+            prev_union: self.local_unions.remove(&sym),
             prev_vec: self.vec_vars.remove(&sym),
             was_untyped_vec: self.untyped_vec_vars.remove(&sym),
             prev_array: self.array_vars.remove(&sym),
@@ -150,6 +155,9 @@ impl<'a> PodParser<'a> {
                 self.result_vars.insert(sym);
             }
             self.scoped_scalars.remove(&sym);
+        } else if let TypeKind::Union(uidx) = ty.classify() {
+            self.local_unions.insert(sym, uidx);
+            self.scoped_scalars.remove(&sym);
         } else if let TypeKind::Vec(elem) = ty.classify() {
             self.vec_vars.insert(sym, elem);
             self.scoped_scalars.remove(&sym);
@@ -173,6 +181,7 @@ impl<'a> PodParser<'a> {
             let sym = saved.sym;
             self.local_structs.remove(&sym);
             self.local_enums.remove(&sym);
+            self.local_unions.remove(&sym);
             self.vec_vars.remove(&sym);
             self.untyped_vec_vars.remove(&sym);
             self.array_vars.remove(&sym);
@@ -204,6 +213,9 @@ impl<'a> PodParser<'a> {
             }
             if let Some(e) = saved.prev_enum {
                 self.local_enums.insert(sym, e);
+            }
+            if let Some(u) = saved.prev_union {
+                self.local_unions.insert(sym, u);
             }
             if let Some(v) = saved.prev_vec {
                 self.vec_vars.insert(sym, v);

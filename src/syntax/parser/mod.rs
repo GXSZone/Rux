@@ -5,6 +5,7 @@
 //! `state`, and `expr_infer` (never referencing `types`, `expr`, `stmt`, or `items`).
 
 mod expr_infer;
+pub(in crate::syntax) mod layout;
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -497,6 +498,14 @@ impl<'a> PodParser<'a> {
             }
             return Some(self.push_recv_call(&format!("HashMap::{}", mname), expr, args, sp));
         }
+        if self.resolve_expr_type(expr).is_some_and(|t| t.is_raw_ptr())
+            && matches!(
+                mname,
+                "add" | "sub" | "offset" | "byte_add" | "byte_sub" | "is_null" | "read" | "write"
+            )
+        {
+            return Some(self.push_recv_call(&format!("ptr::{}", mname), expr, args, sp));
+        }
         if matches!(mname, "copied" | "cloned") && args.is_empty() {
             return Some(expr);
         }
@@ -555,8 +564,19 @@ impl<'a> PodParser<'a> {
         }
         if let TypeKind::Struct(sidx) = ty.classify() {
             self.local_structs.insert(name, sidx);
+        } else if let TypeKind::Union(uidx) = ty.classify() {
+            self.local_unions.insert(name, uidx);
         } else if let TypeKind::Enum(eidx) = ty.classify() {
             self.local_enums.insert(name, eidx);
+        } else if let Some((ExprView::UnionInit { union_name, .. }, _)) =
+            self.table.pod.expr_node(init)
+        {
+            if let Some((uidx, _)) = self.lookup_union(union_name) {
+                self.local_unions.insert(name, uidx);
+                if ty == TypeId::UNKNOWN {
+                    ty = TypeId::union_type(uidx as u32);
+                }
+            }
         } else if let Some(sidx) = self.infer_expr_struct_idx(init) {
             self.local_structs.insert(name, sidx);
             if ty == TypeId::UNKNOWN {
@@ -691,6 +711,7 @@ impl<'a> PodParser<'a> {
             }
         }
         if !self.local_structs.contains_key(&name)
+            && !self.local_unions.contains_key(&name)
             && !self.vec_vars.contains_key(&name)
             && !self.array_vars.contains_key(&name)
             && !self.map_vars.contains_key(&name)

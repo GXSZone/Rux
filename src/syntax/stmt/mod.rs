@@ -106,13 +106,19 @@ impl<'a> PodParser<'a> {
                     return;
                 }
                 let prev_exp_float = self.expected_float_ty;
+                let prev_exp_ptr = self.expected_ptr_ty;
                 self.expected_float_ty = if self.current_return_ty == TypeId::F32 {
                     Some(TypeId::F32)
                 } else {
                     None
                 };
+                self.expected_ptr_ty = self
+                    .current_return_ty
+                    .is_raw_ptr()
+                    .then_some(self.current_return_ty);
                 let val = self.parse_expr(0);
                 self.expected_float_ty = prev_exp_float;
+                self.expected_ptr_ty = prev_exp_ptr;
                 let semi = self.expect(TokenKind::Semi, "`;`");
                 out.extend(self.pending_stmts.drain(..));
                 out.push((
@@ -122,7 +128,7 @@ impl<'a> PodParser<'a> {
             }
             TokenKind::Star => self.parse_deref_assign_stmt(out),
             TokenKind::LParen => self.parse_paren_lvalue_or_expr_stmt(out),
-            TokenKind::Ident => self.parse_ident_stmt(out),
+            TokenKind::Ident | TokenKind::KwUnion => self.parse_ident_stmt(out),
             _ => self.parse_tail_or_expr_stmt(out),
         }
     }
@@ -961,6 +967,7 @@ impl<'a> PodParser<'a> {
             _ => {}
         }
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_ptr = self.expected_ptr_ty;
         self.expected_float_ty = match ty.classify() {
             TypeKind::Primitive(_) if ty == TypeId::F32 => Some(TypeId::F32),
             TypeKind::Array(elem, _) | TypeKind::Vec(elem) if elem == TypeId::F32 => {
@@ -968,8 +975,10 @@ impl<'a> PodParser<'a> {
             }
             _ => None,
         };
+        self.expected_ptr_ty = ty.is_raw_ptr().then_some(ty);
         let init = self.parse_expr(0);
         self.expected_float_ty = prev_exp_float;
+        self.expected_ptr_ty = prev_exp_ptr;
         self.expected_struct_name = prev_expected;
         out.extend(self.pending_stmts.drain(..));
 

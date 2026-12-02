@@ -57,12 +57,62 @@ impl<'a> PodParser<'a> {
             match view {
                 ExprView::Deref(inner) => {
                     saw_deref = true;
+                    if self.resolve_expr_type(inner).is_some_and(|t| t.is_raw_ptr())
+                        || matches!(
+                            self.table.pod.expr_node(inner).map(|(v, _)| v),
+                            Some(
+                                ExprView::Call { .. }
+                                    | ExprView::Cast { .. }
+                                    | ExprView::RawAddrOf { .. }
+                                    | ExprView::Deref(_)
+                            )
+                        )
+                    {
+                        return true;
+                    }
                     expr = inner;
                 }
                 ExprView::FieldAccess { base, .. } | ExprView::SliceIndex { base, .. } => {
                     expr = base;
                 }
                 ExprView::ArrayIndex { .. } | ExprView::Var(_) => return saw_deref,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_raw_deref_lvalue(&self, mut expr: ExprId) -> bool {
+        for _ in 0..32 {
+            let Some((view, _)) = self.table.pod.expr_node(expr) else {
+                return false;
+            };
+            match view {
+                ExprView::Deref(inner) => {
+                    if let Some(ty) = self.resolve_expr_type(inner) {
+                        if ty.is_raw_ptr() {
+                            return true;
+                        }
+                        if ty.is_explicit_ref() {
+                            return false;
+                        }
+                    }
+                    if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(inner) {
+                        if self.ref_params.contains(&sym) {
+                            return false;
+                        }
+                        return self
+                            .resolve_sym_type_with_overrides(sym, &HashMap::new())
+                            .is_some_and(|t| t.is_raw_ptr());
+                    }
+                    return !matches!(
+                        self.table.pod.expr_node(inner).map(|(v, _)| v),
+                        Some(ExprView::ArrayIndex { .. })
+                    );
+                }
+                ExprView::FieldAccess { base, .. } | ExprView::SliceIndex { base, .. } => {
+                    expr = base;
+                }
                 _ => return false,
             }
         }
@@ -107,20 +157,31 @@ impl<'a> PodParser<'a> {
             out.extend(self.pending_stmts.drain(..));
             let semi = self.expect(TokenKind::Semi, "`;`");
             let full_sp = Span::new(start_span.start, semi.span.end);
-            if let Some((ExprView::Deref(inner), _)) = self.table.pod.expr_node(lhs) {
-                if let Some((ExprView::Var(target), inner_sp)) = self.table.pod.expr_node(inner) {
-                    let value = if Self::compound_binop_for_token(op_tok.kind).is_some() {
-                        let ptr_var = self.table.pod.push_expr(ExprView::Var(target), inner_sp);
-                        let deref_lhs = self
-                            .table
-                            .pod
-                            .push_expr(ExprView::Deref(ptr_var), self.span_of(lhs));
-                        self.build_compound_value(op_tok.kind, deref_lhs, rhs, start_span.start)
-                    } else {
-                        rhs
-                    };
-                    out.push((StmtView::DerefAssign { target, value }, full_sp));
-                    return;
+            let is_raw = self.is_raw_deref_lvalue(lhs);
+            if !is_raw {
+                if let Some((ExprView::Deref(inner), _)) = self.table.pod.expr_node(lhs) {
+                    if let Some((ExprView::Var(target), inner_sp)) =
+                        self.table.pod.expr_node(inner)
+                    {
+                        let value = if Self::compound_binop_for_token(op_tok.kind).is_some() {
+                            let ptr_var =
+                                self.table.pod.push_expr(ExprView::Var(target), inner_sp);
+                            let deref_lhs = self
+                                .table
+                                .pod
+                                .push_expr(ExprView::Deref(ptr_var), self.span_of(lhs));
+                            self.build_compound_value(
+                                op_tok.kind,
+                                deref_lhs,
+                                rhs,
+                                start_span.start,
+                            )
+                        } else {
+                            rhs
+                        };
+                        out.push((StmtView::DerefAssign { target, value }, full_sp));
+                        return;
+                    }
                 }
             }
             let value = if Self::compound_binop_for_token(op_tok.kind).is_some() {
@@ -129,13 +190,23 @@ impl<'a> PodParser<'a> {
             } else {
                 rhs
             };
-            out.push((
-                StmtView::PathFieldAssign {
-                    target_expr: lhs,
-                    value,
-                },
-                full_sp,
-            ));
+            if is_raw {
+                out.push((
+                    StmtView::RawDerefAssign {
+                        ptr_expr: lhs,
+                        value,
+                    },
+                    full_sp,
+                ));
+            } else {
+                out.push((
+                    StmtView::PathFieldAssign {
+                        target_expr: lhs,
+                        value,
+                    },
+                    full_sp,
+                ));
+            }
             return;
         }
 
@@ -146,7 +217,7 @@ impl<'a> PodParser<'a> {
     }
 
     pub(super) fn parse_deref_assign_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
-        if self.peek_n(1).kind != TokenKind::Ident {
+        if !Self::is_ident_like(self.peek_n(1).kind) {
             self.parse_paren_lvalue_or_expr_stmt(out);
             return;
         }
@@ -187,13 +258,19 @@ impl<'a> PodParser<'a> {
             self.pending_stmts.truncate(saved_pending_len);
             self.errors.truncate(saved_err_len);
             self.cursor = saved_cursor;
-            self.parse_tail_or_expr_stmt(out);
+            self.parse_paren_lvalue_or_expr_stmt(out);
             return;
         }
         let assign_op = self.advance();
-        let target_ty = self
-            .resolve_sym_type_with_overrides(target, &HashMap::new())
-            .map(|t| t.strip_ref());
+        let target_sym_ty = self.resolve_sym_type_with_overrides(target, &HashMap::new());
+        let is_raw_ptr = target_sym_ty.is_some_and(|t| t.is_raw_ptr());
+        let target_ty = target_sym_ty.map(|t| {
+            if let Some((inner, _)) = t.strip_one_raw_ptr() {
+                inner
+            } else {
+                t.strip_ref()
+            }
+        });
         let rhs = self.parse_rhs_with_expected_lhs_ty(if segs.is_empty() { target_ty } else { None });
         out.extend(self.pending_stmts.drain(..));
         if segs.is_empty() {
@@ -205,10 +282,23 @@ impl<'a> PodParser<'a> {
                 rhs
             };
             let semi = self.expect(TokenKind::Semi, "`;`");
-            out.push((
-                StmtView::DerefAssign { target, value },
-                Span::new(st.span.start, semi.span.end),
-            ));
+            let full_sp = Span::new(st.span.start, semi.span.end);
+            if is_raw_ptr {
+                let ptr_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
+                let deref_lhs = self
+                    .table
+                    .pod
+                    .push_expr(ExprView::Deref(ptr_var), Span::new(st.span.start, ptr_tok.span.end));
+                out.push((
+                    StmtView::RawDerefAssign {
+                        ptr_expr: deref_lhs,
+                        value,
+                    },
+                    full_sp,
+                ));
+            } else {
+                out.push((StmtView::DerefAssign { target, value }, full_sp));
+            }
         } else {
             let inner = self.build_lvalue_expr(target, ptr_tok.span, &segs);
             let lspan = Span::new(st.span.start, self.span_of(inner).end);
@@ -221,10 +311,21 @@ impl<'a> PodParser<'a> {
                 rhs
             };
             let semi = self.expect(TokenKind::Semi, "`;`");
-            out.push((
-                StmtView::PathFieldAssign { target_expr, value },
-                Span::new(st.span.start, semi.span.end),
-            ));
+            let full_sp = Span::new(st.span.start, semi.span.end);
+            if is_raw_ptr {
+                out.push((
+                    StmtView::RawDerefAssign {
+                        ptr_expr: target_expr,
+                        value,
+                    },
+                    full_sp,
+                ));
+            } else {
+                out.push((
+                    StmtView::PathFieldAssign { target_expr, value },
+                    full_sp,
+                ));
+            }
         }
     }
 
