@@ -197,14 +197,13 @@ impl<'a> PodParser<'a> {
                                         op_span,
                                         sp,
                                     ),
-                                    InfixOpKind::Bin(bop) => self.table.pod.push_expr(
-                                        ExprView::Binary {
-                                            op: bop,
-                                            lhs,
-                                            rhs: expr,
-                                        },
-                                        sp,
-                                    ),
+                                    InfixOpKind::Bin(bop) => {
+                                        let op = self.resolve_unsigned_binop(bop, lhs, expr);
+                                        self.table.pod.push_expr(
+                                            ExprView::Binary { op, lhs, rhs: expr },
+                                            sp,
+                                        )
+                                    }
                                 };
                                 min_prec = outer_min_prec;
                             }
@@ -266,6 +265,26 @@ impl<'a> PodParser<'a> {
                     step = next_step;
                 }
             }
+        }
+    }
+
+    fn resolve_unsigned_binop(&self, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> BinaryOp {
+        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
+        if op == BinaryOp::Shr {
+            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
+        }
+        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
+        if !(lhs_u || rhs_u) {
+            return op;
+        }
+        match op {
+            BinaryOp::Div => BinaryOp::UDiv,
+            BinaryOp::Rem => BinaryOp::URem,
+            BinaryOp::Lt => BinaryOp::ULt,
+            BinaryOp::Le => BinaryOp::ULe,
+            BinaryOp::Gt => BinaryOp::UGt,
+            BinaryOp::Ge => BinaryOp::UGe,
+            _ => op,
         }
     }
 
@@ -335,20 +354,20 @@ impl<'a> PodParser<'a> {
                     expr = self.table.pod.push_expr(ExprView::Try(expr), sp);
                 }
                 TokenKind::KwAs => {
-                    self.advance();
-                    let ty_tok = self.advance();
-                    let sp = Span::new(self.span_of(expr).start, ty_tok.span.end);
-                    if ty_tok.lexeme(self.source) == "u8" {
-                        let mask = self.table.pod.push_expr(ExprView::IntLit(0xFF), ty_tok.span);
-                        expr = self.table.pod.push_expr(
-                            ExprView::Binary {
-                                op: BinaryOp::BitAnd,
-                                lhs: expr,
-                                rhs: mask,
-                            },
-                            sp,
-                        );
-                    }
+                    let as_tok = self.advance();
+                    let target_ty = self.parse_type();
+                    let end = self
+                        .tokens
+                        .get(self.cursor.saturating_sub(1))
+                        .map_or(as_tok.span.end, |t| t.span.end);
+                    let sp = Span::new(self.span_of(expr).start, end);
+                    expr = self.table.pod.push_expr(
+                        ExprView::Cast {
+                            expr,
+                            ty: target_ty,
+                        },
+                        sp,
+                    );
                 }
                 TokenKind::Dot => {
                     self.advance();
@@ -765,6 +784,12 @@ impl<'a> PodParser<'a> {
         let tok = self.advance();
         match tok.kind {
             TokenKind::IntLit(v) => self.table.pod.push_expr(ExprView::IntLit(v), tok.span),
+            TokenKind::TypedIntLit(v, ty) => {
+                let inner = self.table.pod.push_expr(ExprView::IntLit(v), tok.span);
+                self.table
+                    .pod
+                    .push_expr(ExprView::Cast { expr: inner, ty }, tok.span)
+            }
             TokenKind::KwTrue => self.table.pod.push_expr(ExprView::BoolLit(true), tok.span),
             TokenKind::KwFalse => self.table.pod.push_expr(ExprView::BoolLit(false), tok.span),
             TokenKind::StrLit => {

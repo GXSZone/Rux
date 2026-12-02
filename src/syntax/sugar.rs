@@ -361,12 +361,22 @@ pub(super) fn build_short_circuit_expr(
 fn build_assert_cond_stmt(
     table: &mut AstTable,
     fail_cond: ExprId,
+    line: i32,
     kw_span: Span,
     full_span: Span,
 ) -> (StmtView, Span) {
-    // Keep standalone exit code 101 for M1-B2A compatibility; M2-B will wire `__rux_assert_fail`.
-    let err_code = table.pod.push_expr(ExprView::IntLit(101), kw_span);
-    let (t_start, _) = table.pod.push_stmts(&[(StmtView::Return(err_code), kw_span)]);
+    let line_lit = table.pod.push_expr(ExprView::IntLit(line), kw_span);
+    let (arg_start, arg_count) = table.pod.push_expr_list(&[line_lit]);
+    let fail_fn = table.symbols.intern("__rux_assert_fail");
+    let call_expr = table.pod.push_expr(
+        ExprView::Call {
+            callee: fail_fn,
+            list_start: arg_start,
+            arg_count,
+        },
+        kw_span,
+    );
+    let (t_start, _) = table.pod.push_stmts(&[(StmtView::Expr(call_expr), kw_span)]);
     (
         StmtView::IfStmt {
             cond: fail_cond,
@@ -381,6 +391,7 @@ fn build_assert_cond_stmt(
 pub(super) fn build_assert_stmt(
     table: &mut AstTable,
     cond_expr: ExprId,
+    line: i32,
     kw_span: Span,
     full_span: Span,
 ) -> (StmtView, Span) {
@@ -393,33 +404,35 @@ pub(super) fn build_assert_stmt(
         },
         kw_span,
     );
-    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
+    build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
 pub(super) fn build_assert_eq_stmt(
     table: &mut AstTable,
     lhs: ExprId,
     rhs: ExprId,
+    line: i32,
     kw_span: Span,
     full_span: Span,
 ) -> (StmtView, Span) {
     let fail_cond = table
         .pod
         .push_expr(ExprView::Binary { op: BinaryOp::Ne, lhs, rhs }, kw_span);
-    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
+    build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
 pub(super) fn build_assert_ne_stmt(
     table: &mut AstTable,
     lhs: ExprId,
     rhs: ExprId,
+    line: i32,
     kw_span: Span,
     full_span: Span,
 ) -> (StmtView, Span) {
     let fail_cond = table
         .pod
         .push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs, rhs }, kw_span);
-    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
+    build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
 pub(super) fn build_ordered_struct_init(

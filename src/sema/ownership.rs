@@ -220,7 +220,8 @@ fn scan_expr(
         ExprView::Deref(t)
         | ExprView::FieldAccess { base: t, .. }
         | ExprView::SliceLen(t)
-        | ExprView::Try(t) => {
+        | ExprView::Try(t)
+        | ExprView::Cast { expr: t, .. } => {
             scan_expr(table, t, stmt_idx, depth_anchors, sym_depths, checker);
         }
         ExprView::SubSlice { base, start, end } => {

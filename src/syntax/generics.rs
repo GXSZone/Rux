@@ -641,7 +641,10 @@ fn scan_expr_free(
                 out.push(target);
             }
         }
-        ExprView::Deref(e) | ExprView::SliceLen(e) | ExprView::Try(e) => {
+        ExprView::Deref(e)
+        | ExprView::SliceLen(e)
+        | ExprView::Try(e)
+        | ExprView::Cast { expr: e, .. } => {
             scan_expr_free(table, e, scoped_scalars, bound, seen_out, out);
         }
         ExprView::FieldAccess { base, .. } => {

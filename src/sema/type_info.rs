@@ -238,6 +238,7 @@ fn infer_expr_type_depth(
             infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
                 .map(|t| t.strip_ref())
         }
+        ExprView::Cast { ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
         ExprView::BoolLit(_) => Some(TypeId::BOOL),
         ExprView::StrLit(_) => Some(TypeId::STR),
@@ -307,6 +308,10 @@ fn infer_expr_type_depth(
                     | BinaryOp::Le
                     | BinaryOp::Gt
                     | BinaryOp::Ge
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe
             ) {
                 Some(TypeId::BOOL)
             } else {
@@ -414,6 +419,7 @@ fn infer_expr_type_depth(
                             .position(|e| table.symbols.resolve(e.name) == "Result")
                     })
                     .map(|i| TypeId::enum_type(i as u32)),
+                "__rux_assert_fail" => Some(TypeId::UNIT),
                 "Vec::len"
                 | "String::len"
                 | "HashMap::len"

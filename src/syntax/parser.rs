@@ -359,12 +359,22 @@ impl<'a> PodParser<'a> {
             },
             ExprView::BoolLit(_) => Some(TypeId::BOOL),
             ExprView::Binary {
-                op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
+                op: BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe,
                 ..
             } => Some(TypeId::BOOL),
             ExprView::Binary { lhs, rhs, .. } => self
                 .resolve_expr_type_inner(lhs, overrides, depth + 1)
                 .or_else(|| self.resolve_expr_type_inner(rhs, overrides, depth + 1)),
+            ExprView::Cast { ty, .. } => Some(ty),
             ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
             ExprView::StrLit(_) => Some(TypeId::STR),
             ExprView::ByteStrLit(_) => Some(TypeId::BYTES),

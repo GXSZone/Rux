@@ -4,7 +4,7 @@
 //! `if`, `else`, `while`, `true`, `false`, `move`, `print`, `println`), byte-string literals
 //! (`b"..."`), single-byte character literals (`b'x'`), path separators (`::`), and fat arrows (`=>`).
 
-use crate::core::Span;
+use crate::core::{Span, TypeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -38,6 +38,7 @@ pub enum TokenKind {
 
     Ident,
     IntLit(i32),
+    TypedIntLit(i32, TypeId),
     StrLit,
     ByteStrLit,
 
@@ -352,19 +353,76 @@ impl<'a> SwarLexer<'a> {
                 }
             }
             b'0'..=b'9' => {
-                let mut val = (b - b'0') as i32;
+                let mut radix: u64 = 10;
+                let mut val: u64 = 0;
+                if b == b'0' && self.pos < self.src.len() {
+                    match self.src[self.pos] {
+                        b'x' | b'X' => {
+                            radix = 16;
+                            self.pos += 1;
+                        }
+                        b'b' | b'B' => {
+                            radix = 2;
+                            self.pos += 1;
+                        }
+                        b'o' | b'O' => {
+                            radix = 8;
+                            self.pos += 1;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    val = (b - b'0') as u64;
+                }
                 while self.pos < self.src.len() {
                     let c = self.src[self.pos];
-                    if c.is_ascii_digit() {
-                        val = val.saturating_mul(10).saturating_add((c - b'0') as i32);
+                    if c == b'_' {
                         self.pos += 1;
-                    } else if c == b'_' {
-                        self.pos += 1;
-                    } else {
+                        continue;
+                    }
+                    let digit = match c {
+                        b'0'..=b'9' => (c - b'0') as u64,
+                        b'a'..=b'f' if radix == 16 => (c - b'a' + 10) as u64,
+                        b'A'..=b'F' if radix == 16 => (c - b'A' + 10) as u64,
+                        _ => break,
+                    };
+                    if digit >= radix {
                         break;
                     }
+                    val = val.wrapping_mul(radix).wrapping_add(digit);
+                    self.pos += 1;
                 }
-                TokenKind::IntLit(val)
+                let mut suffix_ty: Option<TypeId> = None;
+                if self.pos < self.src.len()
+                    && matches!(self.src[self.pos], b'u' | b'i')
+                {
+                    let suf_start = self.pos;
+                    let mut suf_end = suf_start + 1;
+                    while suf_end < self.src.len()
+                        && (self.src[suf_end].is_ascii_alphanumeric() || self.src[suf_end] == b'_')
+                    {
+                        suf_end += 1;
+                    }
+                    let ty = match &self.src[suf_start..suf_end] {
+                        b"u8" => Some(TypeId::U8),
+                        b"u16" => Some(TypeId::U16),
+                        b"u32" => Some(TypeId::U32),
+                        b"u64" => Some(TypeId::U64),
+                        b"usize" => Some(TypeId::USIZE),
+                        b"i8" | b"i16" | b"i32" => Some(TypeId::I32),
+                        b"i64" => Some(TypeId::I64),
+                        b"isize" => Some(TypeId::ISIZE),
+                        _ => None,
+                    };
+                    if ty.is_some() {
+                        self.pos = suf_end;
+                        suffix_ty = ty;
+                    }
+                }
+                match suffix_ty {
+                    Some(ty) => TokenKind::TypedIntLit(val as u32 as i32, ty),
+                    None => TokenKind::IntLit(val as u32 as i32),
+                }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 while self.pos < self.src.len()
@@ -435,5 +493,17 @@ mod tests {
         assert_eq!(eof_tokens.len(), 1);
         assert_eq!(eof_tokens[0].kind, TokenKind::Eof);
         assert_eq!(eof_tokens[0].lexeme(only_bom), "");
+    }
+
+    #[test]
+    fn test_lexer_radix_and_typed_int_suffixes() {
+        let src = "0xFFFF_FFFFu32 0b1010_0101u8 0o755usize 0x8000_0000 42i64 7isize";
+        let tokens = SwarLexer::tokenize(src);
+        assert_eq!(tokens[0].kind, TokenKind::TypedIntLit(-1, TypeId::U32));
+        assert_eq!(tokens[1].kind, TokenKind::TypedIntLit(0xA5, TypeId::U8));
+        assert_eq!(tokens[2].kind, TokenKind::TypedIntLit(0o755, TypeId::USIZE));
+        assert_eq!(tokens[3].kind, TokenKind::IntLit(i32::MIN));
+        assert_eq!(tokens[4].kind, TokenKind::TypedIntLit(42, TypeId::I64));
+        assert_eq!(tokens[5].kind, TokenKind::TypedIntLit(7, TypeId::ISIZE));
     }
 }

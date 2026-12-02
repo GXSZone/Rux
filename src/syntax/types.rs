@@ -13,6 +13,23 @@ use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{ensure_builtin_enum, resolve_prelude_variant};
 use std::collections::HashMap;
 
+pub(super) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
+    match name {
+        "u8" => Some(TypeId::U8),
+        "u16" => Some(TypeId::U16),
+        "u32" => Some(TypeId::U32),
+        "u64" => Some(TypeId::U64),
+        "usize" => Some(TypeId::USIZE),
+        "isize" => Some(TypeId::ISIZE),
+        "i8" | "i16" | "i32" | "char" => Some(TypeId::I32),
+        "i64" => Some(TypeId::I64),
+        "bool" => Some(TypeId::BOOL),
+        "str" => Some(TypeId::STR),
+        "String" => Some(TypeId::STRING),
+        _ => None,
+    }
+}
+
 impl<'a> PodParser<'a> {
     fn effective_tuple_field_borrow(ty: TypeId, bor: Option<BorrowKind>) -> Option<BorrowKind> {
         bor.or_else(|| ty.borrow_kind())
@@ -901,13 +918,6 @@ impl<'a> PodParser<'a> {
         }
         self.skip_angle_args();
         let ty = match raw_ty.as_str() {
-            "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "isize" | "usize" | "char" => {
-                TypeId::I32
-            }
-            "i64" | "u64" => TypeId::I64,
-            "bool" => TypeId::BOOL,
-            "str" => TypeId::STR,
-            "String" => TypeId::STRING,
             "Option" => {
                 let idx = ensure_builtin_enum(&mut self.table, "Option");
                 TypeId::enum_type(idx as u32)
@@ -926,6 +936,9 @@ impl<'a> PodParser<'a> {
                 }
             }
             other => {
+                if let Some(prim) = primitive_type_by_name(other) {
+                    return (prim, None);
+                }
                 if self.active_generic_params.contains(other) {
                     return (TypeId::GENERIC_T, None);
                 }

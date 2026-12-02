@@ -73,7 +73,22 @@ pub(super) fn eval_const_expr(
                 BinaryOp::BitXor => l ^ r,
                 BinaryOp::Shl => l.wrapping_shl((r as u32) & 31),
                 BinaryOp::Shr => l.wrapping_shr((r as u32) & 31),
+                BinaryOp::UDiv => if r != 0 { ((l as u32) / (r as u32)) as i32 } else { 0 },
+                BinaryOp::URem => if r != 0 { ((l as u32) % (r as u32)) as i32 } else { 0 },
+                BinaryOp::ULt => i32::from((l as u32) < (r as u32)),
+                BinaryOp::ULe => i32::from((l as u32) <= (r as u32)),
+                BinaryOp::UGt => i32::from((l as u32) > (r as u32)),
+                BinaryOp::UGe => i32::from((l as u32) >= (r as u32)),
+                BinaryOp::UShr => ((l as u32).wrapping_shr((r as u32) & 31)) as i32,
                 _ => 0,
+            }
+        }
+        ExprView::Cast { expr, ty } => {
+            let v = eval_const_expr(table, const_values, expr);
+            match ty {
+                TypeId::U8 => v & 0xFF,
+                TypeId::U16 => v & 0xFFFF,
+                _ => v,
             }
         }
         _ => 0,

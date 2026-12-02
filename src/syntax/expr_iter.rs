@@ -398,17 +398,13 @@ impl<'a> PodParser<'a> {
         };
         match inner {
             "_" | "" => fallback,
-            "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "isize" | "usize" | "char" => {
-                TypeId::I32
-            }
-            "i64" | "u64" => TypeId::I64,
-            "bool" => TypeId::BOOL,
-            "String" => TypeId::STRING,
             "&str" => TypeId::STR,
             "&[u8]" => TypeId::BYTES,
-            other => self
-                .lookup_struct_by_name(other)
-                .map(|(i, _)| TypeId::struct_type(i as u32))
+            other => crate::syntax::types::primitive_type_by_name(other)
+                .or_else(|| {
+                    self.lookup_struct_by_name(other)
+                        .map(|(i, _)| TypeId::struct_type(i as u32))
+                })
                 .or_else(|| {
                     self.lookup_enum_by_name(other)
                         .map(|(i, _)| TypeId::enum_type(i as u32))

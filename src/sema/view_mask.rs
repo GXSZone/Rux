@@ -347,7 +347,10 @@ fn scan_expr_for_self(
                 }
             }
         }
-        ExprView::Deref(t) | ExprView::SliceLen(t) | ExprView::Try(t) => {
+        ExprView::Deref(t)
+        | ExprView::SliceLen(t)
+        | ExprView::Try(t)
+        | ExprView::Cast { expr: t, .. } => {
             scan_expr_for_self(table, sidx, self_sym, t, r_mask, w_mask, edges);
         }
         ExprView::SubSlice { base, start, end } => {

@@ -242,6 +242,10 @@ impl<'a> PodParser<'a> {
     ) {
         self.advance(); // `!`
         self.expect(TokenKind::LParen, "`(`");
+        let line = self
+            .source
+            .get(..kw.span.start as usize)
+            .map_or(1, |s| s.bytes().filter(|&b| b == b'\n').count() as i32 + 1);
         let stmt = match macro_name {
             "assert" => {
                 let cond = self.parse_expr(0);
@@ -251,6 +255,7 @@ impl<'a> PodParser<'a> {
                 build_assert_stmt(
                     &mut self.table,
                     cond,
+                    line,
                     kw.span,
                     Span::new(kw.span.start, end_pos),
                 )
@@ -266,6 +271,7 @@ impl<'a> PodParser<'a> {
                     &mut self.table,
                     lhs,
                     rhs,
+                    line,
                     kw.span,
                     Span::new(kw.span.start, end_pos),
                 )
@@ -281,6 +287,7 @@ impl<'a> PodParser<'a> {
                     &mut self.table,
                     lhs,
                     rhs,
+                    line,
                     kw.span,
                     Span::new(kw.span.start, end_pos),
                 )

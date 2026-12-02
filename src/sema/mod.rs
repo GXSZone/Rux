@@ -29,6 +29,9 @@ mod tests_r10;
 #[cfg(test)]
 #[path = "tests/tests_r16.rs"]
 mod tests_r16;
+#[cfg(test)]
+#[path = "tests/m2b.rs"]
+mod tests_m2b;
 
 pub use diagnostic::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
@@ -958,7 +961,7 @@ impl SemaAnalyzer {
                 checker.check_index_read(table, base, sp, report);
                 Self::check_expr(table, view_masks, index, None, checker, report);
             }
-            ExprView::SliceLen(inner) => {
+            ExprView::SliceLen(inner) | ExprView::Cast { expr: inner, .. } => {
                 Self::check_expr(table, view_masks, inner, None, checker, report);
             }
             ExprView::Try(inner) => {

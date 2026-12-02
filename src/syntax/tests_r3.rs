@@ -70,7 +70,8 @@ fn collect_expr_calls(table: &AstTable, eid: ExprId, callees: &mut Vec<String>) 
         ExprView::Deref(inner)
         | ExprView::FieldAccess { base: inner, .. }
         | ExprView::SliceLen(inner)
-        | ExprView::Try(inner) => collect_expr_calls(table, inner, callees),
+        | ExprView::Try(inner)
+        | ExprView::Cast { expr: inner, .. } => collect_expr_calls(table, inner, callees),
         ExprView::Binary { lhs, rhs, .. }
         | ExprView::SliceIndex { base: lhs, index: rhs } => {
             collect_expr_calls(table, lhs, callees);

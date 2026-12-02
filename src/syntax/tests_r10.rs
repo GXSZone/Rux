@@ -1254,3 +1254,66 @@ fn main() {
         other => panic!("expected vr: Vec<&mut Vec<String>>, got {other:?}"),
     }
 }
+
+#[test]
+fn test_m2b_unsigned_ops_casts_literals_and_assert_fail() {
+    use crate::core::BinaryOp;
+    let src = r#"
+fn calc(a: u32, b: u8, s: i32) -> u32 {
+    let x = 0xFFFF_FFFFu32;
+    let d = x / a;
+    let r = x % a;
+    let sh = x >> 1;
+    let ssh = s >> (a as u32);
+    let lt = (b as u16) < 300u16;
+    assert!(lt);
+    assert_eq!(d, r);
+    return sh + (ssh as u32);
+}
+"#;
+    let t = PodParser::parse_module(src).expect("M2-B unsigned/cast/assert must parse");
+    let f = t
+        .functions
+        .iter()
+        .find(|f| t.symbols.resolve(f.name) == "calc")
+        .unwrap();
+    assert_eq!(f.params[0].1, TypeId::U32);
+    assert_eq!(f.params[1].1, TypeId::U8);
+    assert_eq!(f.return_ty, TypeId::U32);
+
+    let mut ops = Vec::new();
+    let mut cast_tys = Vec::new();
+    let mut saw_assert_fail = false;
+    for off in 0..f.stmt_len {
+        let Some((stmt, _)) = t.pod.stmt_node(StmtId(f.stmt_start + off)) else {
+            continue;
+        };
+        match stmt {
+            StmtView::Let { init, .. } | StmtView::Return(init) => {
+                if let Some((ExprView::Binary { op, .. }, _)) = t.pod.expr_node(init) {
+                    ops.push(op);
+                }
+                if let Some((ExprView::Cast { ty, .. }, _)) = t.pod.expr_node(init) {
+                    cast_tys.push(ty);
+                }
+            }
+            StmtView::IfStmt { then_start, .. } => {
+                if let Some((StmtView::Expr(eid), _)) = t.pod.stmt_node(StmtId(then_start)) {
+                    if let Some((ExprView::Call { callee, .. }, _)) = t.pod.expr_node(eid) {
+                        if t.symbols.resolve(callee) == "__rux_assert_fail" {
+                            saw_assert_fail = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(ops.contains(&BinaryOp::UDiv), "ops={ops:?}");
+    assert!(ops.contains(&BinaryOp::URem), "ops={ops:?}");
+    assert!(ops.contains(&BinaryOp::UShr), "ops={ops:?}");
+    assert!(ops.contains(&BinaryOp::Shr), "ops={ops:?}");
+    assert!(ops.contains(&BinaryOp::ULt), "ops={ops:?}");
+    assert!(cast_tys.contains(&TypeId::U32), "cast_tys={cast_tys:?}");
+    assert!(saw_assert_fail, "assert! must lower to __rux_assert_fail");
+}

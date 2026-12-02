@@ -519,3 +519,78 @@ fn test_match_arm_8_bindings_and_hash() {
     let sig3 = table.signature("m", Some(&table.functions[0]));
     assert_ne!(sig2.semantic_hash, sig3.semantic_hash);
 }
+
+#[test]
+fn test_cast_and_unsigned_binop_roundtrip_and_hash() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+    assert_eq!(std::mem::size_of::<PodStmt>(), 16);
+    assert_eq!(std::mem::size_of::<Span>(), 8);
+    assert!(std::mem::size_of::<FunctionSignature>() <= 64);
+
+    let mut table = AstTable::default();
+    let fn_name = table.symbols.intern("uops");
+    let lit = table.pod.push_expr(ExprView::IntLit(255), Span::new(0, 3));
+    let cast_u8 = table
+        .pod
+        .push_expr(ExprView::Cast { expr: lit, ty: TypeId::U8 }, Span::new(0, 8));
+    let cast_u32 = table
+        .pod
+        .push_expr(ExprView::Cast { expr: lit, ty: TypeId::U32 }, Span::new(0, 9));
+    assert_eq!(table.pod.expr_node(cast_u8).map(|(v, _)| v), Some(ExprView::Cast { expr: lit, ty: TypeId::U8 }));
+    assert_eq!(table.pod.expr_node(cast_u32).map(|(v, _)| v), Some(ExprView::Cast { expr: lit, ty: TypeId::U32 }));
+
+    let ops = [
+        BinaryOp::UDiv,
+        BinaryOp::URem,
+        BinaryOp::ULt,
+        BinaryOp::ULe,
+        BinaryOp::UGt,
+        BinaryOp::UGe,
+        BinaryOp::UShr,
+    ];
+    let mut prev_hash = 0u64;
+    for (idx, &op) in ops.iter().enumerate() {
+        let bin = table.pod.push_expr(
+            ExprView::Binary { op, lhs: cast_u32, rhs: lit },
+            Span::new(0, 12),
+        );
+        assert_eq!(table.pod.expr_node(bin).map(|(v, _)| v), Some(ExprView::Binary { op, lhs: cast_u32, rhs: lit }));
+        let (fs, fl) = table.pod.push_stmts(&[(StmtView::Return(bin), Span::new(0, 12))]);
+        if idx == 0 {
+            table.functions.push(FunctionDef {
+                name: fn_name,
+                name_span: Span::new(0, 4),
+                params: vec![],
+                return_ty: TypeId::U32,
+                is_generic: false,
+                receiver_struct: None,
+                receiver_borrow: None,
+                self_read_mask: 0,
+                self_write_mask: 0,
+                stmt_start: fs,
+                stmt_len: fl,
+                span: Span::new(0, 12),
+            });
+        } else {
+            table.functions[0].stmt_start = fs;
+            table.functions[0].stmt_len = fl;
+        }
+        let sig = table.signature("m", Some(&table.functions[0]));
+        if idx > 0 {
+            assert_ne!(sig.semantic_hash, prev_hash);
+        }
+        prev_hash = sig.semantic_hash;
+    }
+
+    // Mutating Cast target type must change semantic_hash.
+    let (fs_u8, fl_u8) = table.pod.push_stmts(&[(StmtView::Return(cast_u8), Span::new(0, 8))]);
+    table.functions[0].stmt_start = fs_u8;
+    table.functions[0].stmt_len = fl_u8;
+    let sig_u8 = table.signature("m", Some(&table.functions[0]));
+
+    let (fs_u32, fl_u32) = table.pod.push_stmts(&[(StmtView::Return(cast_u32), Span::new(0, 9))]);
+    table.functions[0].stmt_start = fs_u32;
+    table.functions[0].stmt_len = fl_u32;
+    let sig_u32 = table.signature("m", Some(&table.functions[0]));
+    assert_ne!(sig_u8.semantic_hash, sig_u32.semantic_hash);
+}
