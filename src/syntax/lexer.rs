@@ -39,6 +39,9 @@ pub enum TokenKind {
     Ident,
     IntLit(i32),
     TypedIntLit(i32, TypeId),
+    /// IEEE-754 bit pattern (`f64::to_bits`, or zero-extended `f32::to_bits` when `Some(false)`).
+    /// Suffix tag: `None` = unsuffixed (defaults to `f64`), `Some(false)` = `f32`, `Some(true)` = `f64`.
+    FloatLit(u64, Option<bool>),
     StrLit,
     ByteStrLit,
 
@@ -64,7 +67,9 @@ pub enum TokenKind {
     Star,
     StarEq,
     Slash,
+    SlashEq,
     Percent,
+    PercentEq,
     Amp,
     AmpAmp,
     Pipe,
@@ -106,6 +111,7 @@ impl Token {
 pub struct SwarLexer<'a> {
     src: &'a [u8],
     pos: usize,
+    prev_was_dot: bool,
 }
 
 impl<'a> SwarLexer<'a> {
@@ -119,6 +125,7 @@ impl<'a> SwarLexer<'a> {
         let mut lx = Self {
             src: bytes,
             pos: start_pos,
+            prev_was_dot: false,
         };
         let mut out = Vec::with_capacity(source.len() / 3 + 8);
         loop {
@@ -199,6 +206,148 @@ impl<'a> SwarLexer<'a> {
         val as i32
     }
 
+    fn scan_integer_suffix(&mut self) -> Option<TypeId> {
+        if self.pos >= self.src.len() || !matches!(self.src[self.pos], b'u' | b'i') {
+            return None;
+        }
+        let suf_start = self.pos;
+        let mut suf_end = suf_start + 1;
+        while suf_end < self.src.len()
+            && (self.src[suf_end].is_ascii_alphanumeric() || self.src[suf_end] == b'_')
+        {
+            suf_end += 1;
+        }
+        let ty = match &self.src[suf_start..suf_end] {
+            b"u8" => Some(TypeId::U8),
+            b"u16" => Some(TypeId::U16),
+            b"u32" => Some(TypeId::U32),
+            b"u64" => Some(TypeId::U64),
+            b"usize" => Some(TypeId::USIZE),
+            b"i8" | b"i16" | b"i32" => Some(TypeId::I32),
+            b"i64" => Some(TypeId::I64),
+            b"isize" => Some(TypeId::ISIZE),
+            _ => None,
+        };
+        if ty.is_some() {
+            self.pos = suf_end;
+        }
+        ty
+    }
+
+    fn scan_float_suffix(&mut self) -> Option<bool> {
+        if self.pos + 3 > self.src.len() || self.src[self.pos] != b'f' {
+            return None;
+        }
+        let boundary_ok = self.pos + 3 == self.src.len()
+            || !(self.src[self.pos + 3].is_ascii_alphanumeric()
+                || self.src[self.pos + 3] == b'_');
+        if !boundary_ok {
+            return None;
+        }
+        let tag = match &self.src[self.pos..self.pos + 3] {
+            b"f32" => Some(false),
+            b"f64" => Some(true),
+            _ => None,
+        };
+        if tag.is_some() {
+            self.pos += 3;
+        }
+        tag
+    }
+
+    fn scan_number_literal(&mut self, start: usize, first_byte: u8) -> TokenKind {
+        let mut radix: u64 = 10;
+        let mut val: u64 = 0;
+        if first_byte == b'0' && self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b'x' | b'X' => {
+                    radix = 16;
+                    self.pos += 1;
+                }
+                b'b' | b'B' => {
+                    radix = 2;
+                    self.pos += 1;
+                }
+                b'o' | b'O' => {
+                    radix = 8;
+                    self.pos += 1;
+                }
+                _ => {}
+            }
+        } else {
+            val = (first_byte - b'0') as u64;
+        }
+
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos];
+            if c == b'_' {
+                self.pos += 1;
+                continue;
+            }
+            let digit = match c {
+                b'0'..=b'9' => (c - b'0') as u64,
+                b'a'..=b'f' if radix == 16 => (c - b'a' + 10) as u64,
+                b'A'..=b'F' if radix == 16 => (c - b'A' + 10) as u64,
+                _ => break,
+            };
+            if digit >= radix {
+                break;
+            }
+            val = val.wrapping_mul(radix).wrapping_add(digit);
+            self.pos += 1;
+        }
+
+        if radix == 10 && !self.prev_was_dot {
+            let mut has_dot = false;
+            // Strict disambiguation: only consume `.` as decimal point when immediately followed by an ASCII digit,
+            // preserving `0..10` (`DotDot`), `tuple.0`, and `1.abs()` intact.
+            if self.pos + 1 < self.src.len()
+                && self.src[self.pos] == b'.'
+                && self.src[self.pos + 1].is_ascii_digit()
+            {
+                has_dot = true;
+                self.pos += 1;
+                while self.pos < self.src.len()
+                    && (self.src[self.pos].is_ascii_digit() || self.src[self.pos] == b'_')
+                {
+                    self.pos += 1;
+                }
+            }
+
+            let mut has_exp = false;
+            if self.pos < self.src.len() && matches!(self.src[self.pos], b'e' | b'E') {
+                let mut exp_probe = self.pos + 1;
+                if exp_probe < self.src.len() && matches!(self.src[exp_probe], b'+' | b'-') {
+                    exp_probe += 1;
+                }
+                while exp_probe < self.src.len() && self.src[exp_probe] == b'_' {
+                    exp_probe += 1;
+                }
+                if exp_probe < self.src.len() && self.src[exp_probe].is_ascii_digit() {
+                    has_exp = true;
+                    self.pos = exp_probe;
+                    while self.pos < self.src.len()
+                        && (self.src[self.pos].is_ascii_digit() || self.src[self.pos] == b'_')
+                    {
+                        self.pos += 1;
+                    }
+                }
+            }
+
+            let num_end = self.pos;
+            let float_suffix = self.scan_float_suffix();
+            if has_dot || has_exp || float_suffix.is_some() {
+                let bits = parse_float_bits_bytes(&self.src[start..num_end], float_suffix == Some(false));
+                return TokenKind::FloatLit(bits, float_suffix);
+            }
+        }
+
+        match self.scan_integer_suffix() {
+            Some(ty) => TokenKind::TypedIntLit(val as u32 as i32, ty),
+            None => TokenKind::IntLit(val as u32 as i32),
+        }
+    }
+
     fn next_token(&mut self) -> Token {
         self.skip_ws_and_comments();
         let start = self.pos;
@@ -271,8 +420,22 @@ impl<'a> SwarLexer<'a> {
                     TokenKind::Star
                 }
             }
-            b'/' => TokenKind::Slash,
-            b'%' => TokenKind::Percent,
+            b'/' => {
+                if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                    self.pos += 1;
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            b'%' => {
+                if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                    self.pos += 1;
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             b'&' => {
                 if self.pos < self.src.len() && self.src[self.pos] == b'&' {
                     self.pos += 1;
@@ -352,78 +515,7 @@ impl<'a> SwarLexer<'a> {
                     TokenKind::Eq
                 }
             }
-            b'0'..=b'9' => {
-                let mut radix: u64 = 10;
-                let mut val: u64 = 0;
-                if b == b'0' && self.pos < self.src.len() {
-                    match self.src[self.pos] {
-                        b'x' | b'X' => {
-                            radix = 16;
-                            self.pos += 1;
-                        }
-                        b'b' | b'B' => {
-                            radix = 2;
-                            self.pos += 1;
-                        }
-                        b'o' | b'O' => {
-                            radix = 8;
-                            self.pos += 1;
-                        }
-                        _ => {}
-                    }
-                } else {
-                    val = (b - b'0') as u64;
-                }
-                while self.pos < self.src.len() {
-                    let c = self.src[self.pos];
-                    if c == b'_' {
-                        self.pos += 1;
-                        continue;
-                    }
-                    let digit = match c {
-                        b'0'..=b'9' => (c - b'0') as u64,
-                        b'a'..=b'f' if radix == 16 => (c - b'a' + 10) as u64,
-                        b'A'..=b'F' if radix == 16 => (c - b'A' + 10) as u64,
-                        _ => break,
-                    };
-                    if digit >= radix {
-                        break;
-                    }
-                    val = val.wrapping_mul(radix).wrapping_add(digit);
-                    self.pos += 1;
-                }
-                let mut suffix_ty: Option<TypeId> = None;
-                if self.pos < self.src.len()
-                    && matches!(self.src[self.pos], b'u' | b'i')
-                {
-                    let suf_start = self.pos;
-                    let mut suf_end = suf_start + 1;
-                    while suf_end < self.src.len()
-                        && (self.src[suf_end].is_ascii_alphanumeric() || self.src[suf_end] == b'_')
-                    {
-                        suf_end += 1;
-                    }
-                    let ty = match &self.src[suf_start..suf_end] {
-                        b"u8" => Some(TypeId::U8),
-                        b"u16" => Some(TypeId::U16),
-                        b"u32" => Some(TypeId::U32),
-                        b"u64" => Some(TypeId::U64),
-                        b"usize" => Some(TypeId::USIZE),
-                        b"i8" | b"i16" | b"i32" => Some(TypeId::I32),
-                        b"i64" => Some(TypeId::I64),
-                        b"isize" => Some(TypeId::ISIZE),
-                        _ => None,
-                    };
-                    if ty.is_some() {
-                        self.pos = suf_end;
-                        suffix_ty = ty;
-                    }
-                }
-                match suffix_ty {
-                    Some(ty) => TokenKind::TypedIntLit(val as u32 as i32, ty),
-                    None => TokenKind::IntLit(val as u32 as i32),
-                }
-            }
+            b'0'..=b'9' => self.scan_number_literal(start, b),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 while self.pos < self.src.len()
                     && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
@@ -470,8 +562,57 @@ impl<'a> SwarLexer<'a> {
                 TokenKind::Ident
             }
         };
+        self.prev_was_dot = kind == TokenKind::Dot;
         Token::new(kind, Span::new(start as u32, self.pos as u32))
     }
+}
+
+fn with_stripped_underscores<R>(raw: &[u8], f: impl FnOnce(&str) -> R) -> R {
+    let mut stack_buf = [0u8; 64];
+    if !raw.contains(&b'_') {
+        let s = std::str::from_utf8(raw).unwrap_or("0");
+        return f(s);
+    }
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<u8>> = None;
+    for &b in raw {
+        if b == b'_' {
+            continue;
+        }
+        if let Some(ref mut vec) = overflow {
+            vec.push(b);
+        } else if len < stack_buf.len() {
+            stack_buf[len] = b;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(raw.len());
+            vec.extend_from_slice(&stack_buf[..len]);
+            vec.push(b);
+            overflow = Some(vec);
+        }
+    }
+    match overflow {
+        Some(vec) => f(std::str::from_utf8(&vec).unwrap_or("0")),
+        None => f(std::str::from_utf8(&stack_buf[..len]).unwrap_or("0")),
+    }
+}
+
+pub(in crate::syntax) fn parse_float_bits_bytes(raw: &[u8], as_f32: bool) -> u64 {
+    with_stripped_underscores(raw, |s| {
+        if as_f32 {
+            s.parse::<f32>().unwrap_or(0.0).to_bits() as u64
+        } else {
+            s.parse::<f64>().unwrap_or(0.0).to_bits()
+        }
+    })
+}
+
+pub(in crate::syntax) fn parse_f32_bits_from_lexeme(lexeme: &str) -> u64 {
+    let stripped = lexeme
+        .strip_suffix("f32")
+        .or_else(|| lexeme.strip_suffix("f64"))
+        .unwrap_or(lexeme);
+    parse_float_bits_bytes(stripped.as_bytes(), true)
 }
 
 #[cfg(test)]
@@ -505,5 +646,49 @@ mod tests {
         assert_eq!(tokens[3].kind, TokenKind::IntLit(i32::MIN));
         assert_eq!(tokens[4].kind, TokenKind::TypedIntLit(42, TypeId::I64));
         assert_eq!(tokens[5].kind, TokenKind::TypedIntLit(7, TypeId::ISIZE));
+    }
+
+    #[test]
+    fn test_lexer_float_literals_disambiguation_and_compound_ops() {
+        let src = "0..10 0..=10 x.0 nested.0.1 1.abs() 1e-5 2.5E+3 1.5e-2 1_000.25_f64 3.14_f32 42f32 42_f64 0x10f32 -0.0 /= %=";
+        let tokens = SwarLexer::tokenize(src);
+        let kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::IntLit(0),
+                TokenKind::DotDot,
+                TokenKind::IntLit(10),
+                TokenKind::IntLit(0),
+                TokenKind::DotDotEq,
+                TokenKind::IntLit(10),
+                TokenKind::Ident,
+                TokenKind::Dot,
+                TokenKind::IntLit(0),
+                TokenKind::Ident,
+                TokenKind::Dot,
+                TokenKind::IntLit(0),
+                TokenKind::Dot,
+                TokenKind::IntLit(1),
+                TokenKind::IntLit(1),
+                TokenKind::Dot,
+                TokenKind::Ident,
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::FloatLit(1e-5f64.to_bits(), None),
+                TokenKind::FloatLit(2.5e3f64.to_bits(), None),
+                TokenKind::FloatLit(1.5e-2f64.to_bits(), None),
+                TokenKind::FloatLit(1000.25f64.to_bits(), Some(true)),
+                TokenKind::FloatLit(3.14f32.to_bits() as u64, Some(false)),
+                TokenKind::FloatLit(42.0f32.to_bits() as u64, Some(false)),
+                TokenKind::FloatLit(42.0f64.to_bits(), Some(true)),
+                TokenKind::IntLit(0x10f32),
+                TokenKind::Minus,
+                TokenKind::FloatLit(0.0f64.to_bits(), None),
+                TokenKind::SlashEq,
+                TokenKind::PercentEq,
+                TokenKind::Eof,
+            ]
+        );
     }
 }

@@ -8,7 +8,7 @@ mod expr_infer;
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
-use crate::syntax::lexer::TokenKind;
+use crate::syntax::lexer::{parse_f32_bits_from_lexeme, TokenKind};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{ensure_builtin_enum, lower_adt_method_sugar};
 
@@ -186,6 +186,21 @@ impl<'a> PodParser<'a> {
         )
     }
 
+    pub(in crate::syntax) fn compound_binop_for_token(kind: TokenKind) -> Option<BinaryOp> {
+        match kind {
+            TokenKind::PlusEq => Some(BinaryOp::Add),
+            TokenKind::MinusEq => Some(BinaryOp::Sub),
+            TokenKind::StarEq => Some(BinaryOp::Mul),
+            TokenKind::SlashEq => Some(BinaryOp::Div),
+            TokenKind::PercentEq => Some(BinaryOp::Rem),
+            _ => None,
+        }
+    }
+
+    pub(in crate::syntax) fn is_assign_or_compound_token(kind: TokenKind) -> bool {
+        kind == TokenKind::Eq || Self::compound_binop_for_token(kind).is_some()
+    }
+
     pub(in crate::syntax) fn fold_compound_rhs(
         &mut self,
         op_kind: TokenKind,
@@ -193,18 +208,138 @@ impl<'a> PodParser<'a> {
         lhs_span: Span,
         rhs: ExprId,
     ) -> ExprId {
-        let bop = match op_kind {
-            TokenKind::PlusEq => BinaryOp::Add,
-            TokenKind::MinusEq => BinaryOp::Sub,
-            TokenKind::StarEq => BinaryOp::Mul,
-            _ => return rhs,
+        let Some(raw_bop) = Self::compound_binop_for_token(op_kind) else {
+            return rhs;
         };
         let lhs_id = self.table.pod.push_expr(lhs_view, lhs_span);
-        let sp = Span::new(lhs_span.start, self.span_of(rhs).end);
+        let eff_rhs = if self.resolve_expr_type(lhs_id) == Some(TypeId::F32) {
+            self.retype_unsuffixed_float_to_f32(rhs)
+        } else {
+            rhs
+        };
+        let bop = self.resolve_unsigned_binop(raw_bop, lhs_id, eff_rhs);
+        let sp = Span::new(lhs_span.start, self.span_of(eff_rhs).end);
         self.table.pod.push_expr(
-            ExprView::Binary { op: bop, lhs: lhs_id, rhs },
+            ExprView::Binary {
+                op: bop,
+                lhs: lhs_id,
+                rhs: eff_rhs,
+            },
             sp,
         )
+    }
+
+    pub(in crate::syntax) fn retype_unsuffixed_float_to_f32(&mut self, expr: ExprId) -> ExprId {
+        if expr == ExprId::NONE {
+            return expr;
+        }
+        if let Some(&lit_sp) = self.unsuffixed_floats.get(&expr) {
+            let lexeme = self
+                .source
+                .get(lit_sp.start as usize..lit_sp.end as usize)
+                .unwrap_or("0.0");
+            let bits = parse_f32_bits_from_lexeme(lexeme);
+            let pool_idx = self.table.cold.intern_float(bits);
+            return self.table.pod.push_expr(
+                ExprView::FloatLit {
+                    is_f64: false,
+                    pool_idx,
+                },
+                lit_sp,
+            );
+        }
+        let Some((view, sp)) = self.table.pod.expr_node(expr) else {
+            return expr;
+        };
+        match view {
+            ExprView::UnaryNeg(inner) => {
+                let new_inner = self.retype_unsuffixed_float_to_f32(inner);
+                if new_inner == inner {
+                    expr
+                } else {
+                    self.table.pod.push_expr(ExprView::UnaryNeg(new_inner), sp)
+                }
+            }
+            ExprView::Binary {
+                op,
+                lhs,
+                rhs,
+            } if !matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe
+            ) =>
+            {
+                let new_lhs = self.retype_unsuffixed_float_to_f32(lhs);
+                let new_rhs = self.retype_unsuffixed_float_to_f32(rhs);
+                if new_lhs == lhs && new_rhs == rhs {
+                    expr
+                } else {
+                    self.table.pod.push_expr(
+                        ExprView::Binary {
+                            op,
+                            lhs: new_lhs,
+                            rhs: new_rhs,
+                        },
+                        sp,
+                    )
+                }
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                let new_then = self.retype_unsuffixed_float_to_f32(then_expr);
+                let new_else = if has_else && else_expr != ExprId::NONE {
+                    self.retype_unsuffixed_float_to_f32(else_expr)
+                } else {
+                    else_expr
+                };
+                if new_then == then_expr && new_else == else_expr {
+                    expr
+                } else {
+                    self.table.pod.push_expr(
+                        ExprView::If {
+                            cond,
+                            then_expr: new_then,
+                            else_expr: new_else,
+                            has_else,
+                        },
+                        sp,
+                    )
+                }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } if tail != ExprId::NONE => {
+                let new_tail = self.retype_unsuffixed_float_to_f32(tail);
+                if new_tail == tail {
+                    expr
+                } else {
+                    self.table.pod.push_expr(
+                        ExprView::Block {
+                            stmt_start,
+                            stmt_len,
+                            tail: new_tail,
+                        },
+                        sp,
+                    )
+                }
+            }
+            _ => expr,
+        }
     }
 
     pub(in crate::syntax) fn resolve_unqualified_call_name(&self, raw: &str) -> String {

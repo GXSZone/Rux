@@ -5,11 +5,49 @@
 //! `macro_exp`, `state`, `parser`, and `expr` (never referencing `stmt::mod`).
 
 use crate::core::pod_ast::{ExprView, StmtView};
-use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId};
+use crate::core::{ExprId, Span, SymbolId, TypeId};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{ParseError, PodParser};
+use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
+    fn parse_rhs_with_expected_lhs_ty(&mut self, lhs_ty: Option<TypeId>) -> ExprId {
+        let prev = self.expected_float_ty;
+        self.expected_float_ty = if lhs_ty == Some(TypeId::F32) {
+            Some(TypeId::F32)
+        } else {
+            None
+        };
+        let rhs = self.parse_expr(0);
+        self.expected_float_ty = prev;
+        rhs
+    }
+
+    fn build_compound_value(
+        &mut self,
+        op_kind: TokenKind,
+        lhs_read: ExprId,
+        rhs: ExprId,
+        start_pos: u32,
+    ) -> ExprId {
+        let Some(raw_bop) = Self::compound_binop_for_token(op_kind) else {
+            return rhs;
+        };
+        let eff_rhs = if self.resolve_expr_type(lhs_read) == Some(TypeId::F32) {
+            self.retype_unsuffixed_float_to_f32(rhs)
+        } else {
+            rhs
+        };
+        let bop = self.resolve_unsigned_binop(raw_bop, lhs_read, eff_rhs);
+        self.table.pod.push_expr(
+            ExprView::Binary {
+                op: bop,
+                lhs: lhs_read,
+                rhs: eff_rhs,
+            },
+            Span::new(start_pos, self.span_of(eff_rhs).end),
+        )
+    }
     fn is_valid_deref_lvalue(&self, mut expr: ExprId) -> bool {
         let mut saw_deref = false;
         for _ in 0..32 {
@@ -60,64 +98,36 @@ impl<'a> PodParser<'a> {
 
         let lhs = self.parse_expr(0);
         if self.errors.len() == saved_err_len
-            && matches!(
-                self.peek().kind,
-                TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-            )
+            && Self::is_assign_or_compound_token(self.peek().kind)
             && self.is_valid_deref_lvalue(lhs)
         {
             let op_tok = self.advance();
-            let rhs = self.parse_expr(0);
+            let lhs_ty = self.resolve_expr_type(lhs);
+            let rhs = self.parse_rhs_with_expected_lhs_ty(lhs_ty);
             out.extend(self.pending_stmts.drain(..));
             let semi = self.expect(TokenKind::Semi, "`;`");
             let full_sp = Span::new(start_span.start, semi.span.end);
             if let Some((ExprView::Deref(inner), _)) = self.table.pod.expr_node(lhs) {
                 if let Some((ExprView::Var(target), inner_sp)) = self.table.pod.expr_node(inner) {
-                    let value = match op_tok.kind {
-                        TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq => {
-                            let ptr_var = self.table.pod.push_expr(ExprView::Var(target), inner_sp);
-                            let deref_lhs = self
-                                .table
-                                .pod
-                                .push_expr(ExprView::Deref(ptr_var), self.span_of(lhs));
-                            let bop = match op_tok.kind {
-                                TokenKind::PlusEq => BinaryOp::Add,
-                                TokenKind::MinusEq => BinaryOp::Sub,
-                                _ => BinaryOp::Mul,
-                            };
-                            self.table.pod.push_expr(
-                                ExprView::Binary {
-                                    op: bop,
-                                    lhs: deref_lhs,
-                                    rhs,
-                                },
-                                Span::new(start_span.start, self.span_of(rhs).end),
-                            )
-                        }
-                        _ => rhs,
+                    let value = if Self::compound_binop_for_token(op_tok.kind).is_some() {
+                        let ptr_var = self.table.pod.push_expr(ExprView::Var(target), inner_sp);
+                        let deref_lhs = self
+                            .table
+                            .pod
+                            .push_expr(ExprView::Deref(ptr_var), self.span_of(lhs));
+                        self.build_compound_value(op_tok.kind, deref_lhs, rhs, start_span.start)
+                    } else {
+                        rhs
                     };
                     out.push((StmtView::DerefAssign { target, value }, full_sp));
                     return;
                 }
             }
-            let value = match op_tok.kind {
-                TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq => {
-                    let lhs_read = self.clone_lvalue_expr(lhs);
-                    let bop = match op_tok.kind {
-                        TokenKind::PlusEq => BinaryOp::Add,
-                        TokenKind::MinusEq => BinaryOp::Sub,
-                        _ => BinaryOp::Mul,
-                    };
-                    self.table.pod.push_expr(
-                        ExprView::Binary {
-                            op: bop,
-                            lhs: lhs_read,
-                            rhs,
-                        },
-                        Span::new(start_span.start, self.span_of(rhs).end),
-                    )
-                }
-                _ => rhs,
+            let value = if Self::compound_binop_for_token(op_tok.kind).is_some() {
+                let lhs_read = self.clone_lvalue_expr(lhs);
+                self.build_compound_value(op_tok.kind, lhs_read, rhs, start_span.start)
+            } else {
+                rhs
             };
             out.push((
                 StmtView::PathFieldAssign {
@@ -140,6 +150,9 @@ impl<'a> PodParser<'a> {
             self.parse_paren_lvalue_or_expr_stmt(out);
             return;
         }
+        let saved_cursor = self.cursor;
+        let saved_err_len = self.errors.len();
+        let saved_pending_len = self.pending_stmts.len();
         let st = self.advance();
         let ptr_tok = self.expect(TokenKind::Ident, "pointer variable");
         let target = self.intern_tok(ptr_tok);
@@ -148,6 +161,10 @@ impl<'a> PodParser<'a> {
             if self.peek().kind == TokenKind::Dot
                 && matches!(self.peek_n(1).kind, TokenKind::Ident | TokenKind::IntLit(_))
             {
+                if self.peek_n(1).kind == TokenKind::Ident && self.peek_n(2).kind == TokenKind::LParen
+                {
+                    break;
+                }
                 self.advance();
                 let f_tok = self.advance();
                 let field = match f_tok.kind {
@@ -166,29 +183,26 @@ impl<'a> PodParser<'a> {
                 break;
             }
         }
+        if !Self::is_assign_or_compound_token(self.peek().kind) {
+            self.pending_stmts.truncate(saved_pending_len);
+            self.errors.truncate(saved_err_len);
+            self.cursor = saved_cursor;
+            self.parse_tail_or_expr_stmt(out);
+            return;
+        }
         let assign_op = self.advance();
-        let rhs = self.parse_expr(0);
+        let target_ty = self
+            .resolve_sym_type_with_overrides(target, &HashMap::new())
+            .map(|t| t.strip_ref());
+        let rhs = self.parse_rhs_with_expected_lhs_ty(if segs.is_empty() { target_ty } else { None });
         out.extend(self.pending_stmts.drain(..));
         if segs.is_empty() {
-            let value = match assign_op.kind {
-                TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq => {
-                    let ptr_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
-                    let deref_lhs = self.table.pod.push_expr(ExprView::Deref(ptr_var), ptr_tok.span);
-                    let bop = match assign_op.kind {
-                        TokenKind::PlusEq => BinaryOp::Add,
-                        TokenKind::MinusEq => BinaryOp::Sub,
-                        _ => BinaryOp::Mul,
-                    };
-                    self.table.pod.push_expr(
-                        ExprView::Binary {
-                            op: bop,
-                            lhs: deref_lhs,
-                            rhs,
-                        },
-                        Span::new(st.span.start, self.span_of(rhs).end),
-                    )
-                }
-                _ => rhs,
+            let value = if Self::compound_binop_for_token(assign_op.kind).is_some() {
+                let ptr_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
+                let deref_lhs = self.table.pod.push_expr(ExprView::Deref(ptr_var), ptr_tok.span);
+                self.build_compound_value(assign_op.kind, deref_lhs, rhs, st.span.start)
+            } else {
+                rhs
             };
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.push((
@@ -199,25 +213,12 @@ impl<'a> PodParser<'a> {
             let inner = self.build_lvalue_expr(target, ptr_tok.span, &segs);
             let lspan = Span::new(st.span.start, self.span_of(inner).end);
             let target_expr = self.table.pod.push_expr(ExprView::Deref(inner), lspan);
-            let value = match assign_op.kind {
-                TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq => {
-                    let inner_r = self.build_lvalue_expr(target, ptr_tok.span, &segs);
-                    let deref_lhs = self.table.pod.push_expr(ExprView::Deref(inner_r), lspan);
-                    let bop = match assign_op.kind {
-                        TokenKind::PlusEq => BinaryOp::Add,
-                        TokenKind::MinusEq => BinaryOp::Sub,
-                        _ => BinaryOp::Mul,
-                    };
-                    self.table.pod.push_expr(
-                        ExprView::Binary {
-                            op: bop,
-                            lhs: deref_lhs,
-                            rhs,
-                        },
-                        Span::new(st.span.start, self.span_of(rhs).end),
-                    )
-                }
-                _ => rhs,
+            let value = if Self::compound_binop_for_token(assign_op.kind).is_some() {
+                let inner_r = self.build_lvalue_expr(target, ptr_tok.span, &segs);
+                let deref_lhs = self.table.pod.push_expr(ExprView::Deref(inner_r), lspan);
+                self.build_compound_value(assign_op.kind, deref_lhs, rhs, st.span.start)
+            } else {
+                rhs
             };
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.push((
@@ -274,14 +275,14 @@ impl<'a> PodParser<'a> {
         }
 
         let next_k = self.peek_n(1).kind;
-        if matches!(
-            next_k,
-            TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-        ) {
+        if Self::is_assign_or_compound_token(next_k) {
             let t_tok = self.advance();
             let target = self.intern_tok(t_tok);
             let op_tok = self.advance();
-            let rhs = self.parse_expr(0);
+            let target_ty = self
+                .resolve_sym_type_with_overrides(target, &HashMap::new())
+                .map(|t| t.strip_ref());
+            let rhs = self.parse_rhs_with_expected_lhs_ty(target_ty);
             out.extend(self.pending_stmts.drain(..));
             let value =
                 self.fold_compound_rhs(op_tok.kind, ExprView::Var(target), t_tok.span, rhs);
@@ -349,13 +350,12 @@ impl<'a> PodParser<'a> {
 
             if valid_lvalue
                 && !segs.is_empty()
-                && matches!(
-                    self.peek().kind,
-                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-                )
+                && Self::is_assign_or_compound_token(self.peek().kind)
             {
                 let op_tok = self.advance();
-                let rhs = self.parse_expr(0);
+                let lvalue_probe = self.build_lvalue_expr(base, b_tok.span, &segs);
+                let lvalue_ty = self.resolve_expr_type(lvalue_probe);
+                let rhs = self.parse_rhs_with_expected_lhs_ty(lvalue_ty);
                 out.extend(self.pending_stmts.drain(..));
                 let semi = self.expect(TokenKind::Semi, "`;`");
                 let full_sp = Span::new(b_tok.span.start, semi.span.end);
@@ -402,20 +402,7 @@ impl<'a> PodParser<'a> {
                     rhs
                 } else {
                     let lhs_read = self.build_lvalue_expr(base, b_tok.span, &segs);
-                    let bop = match op_tok.kind {
-                        TokenKind::PlusEq => BinaryOp::Add,
-                        TokenKind::MinusEq => BinaryOp::Sub,
-                        _ => BinaryOp::Mul,
-                    };
-                    let sp = Span::new(b_tok.span.start, self.span_of(rhs).end);
-                    self.table.pod.push_expr(
-                        ExprView::Binary {
-                            op: bop,
-                            lhs: lhs_read,
-                            rhs,
-                        },
-                        sp,
-                    )
+                    self.build_compound_value(op_tok.kind, lhs_read, rhs, b_tok.span.start)
                 };
                 out.push((StmtView::PathFieldAssign { target_expr, value }, full_sp));
                 return;
@@ -432,10 +419,7 @@ impl<'a> PodParser<'a> {
     pub(super) fn parse_tail_or_expr_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
         let expr = self.parse_expr(0);
         out.extend(self.pending_stmts.drain(..));
-        if matches!(
-            self.peek().kind,
-            TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-        ) {
+        if Self::is_assign_or_compound_token(self.peek().kind) {
             let eq_tok = self.advance();
             self.errors.push(ParseError {
                 message: format!(

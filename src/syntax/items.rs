@@ -5,7 +5,7 @@
 //! `generics`, and `lexer` (zero cyclic imports).
 
 use crate::core::pod_ast::{
-    AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StructDef,
+    AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StmtView, StructDef,
     StructFieldDef, TraitDef, TraitImplDef,
 };
 use crate::core::{BorrowKind, Span, TypeId, TypeKind};
@@ -949,6 +949,8 @@ impl<'a> PodParser<'a> {
         self.pending_stmts.clear();
         self.active_generic_params.clear();
         self.current_fn_name = None;
+        self.current_fn_params.clear();
+        self.expected_float_ty = None;
         if self.peek().kind == TokenKind::KwFn
             && self.peek_n(1).kind == TokenKind::Ident
             && self.peek_n(2).kind == TokenKind::Lt
@@ -1118,8 +1120,16 @@ impl<'a> PodParser<'a> {
         }
         self.current_return_ty = return_ty;
         self.current_fn_name = Some(name);
-        let (items, blk_span) = self.parse_stmt_vec();
+        self.current_fn_params = params.clone();
+        let (mut items, blk_span) = self.parse_stmt_vec();
+        if return_ty == TypeId::F32 {
+            if let Some((StmtView::Expr(e) | StmtView::Return(e), _)) = items.last_mut() {
+                let retyped = self.retype_unsuffixed_float_to_f32(*e);
+                *e = retyped;
+            }
+        }
         self.current_fn_name = None;
+        self.current_fn_params.clear();
         self.active_generic_params.clear();
         let (stmt_start, stmt_len) = self.table.pod.push_stmts(&items);
         let fn_idx = self.table.functions.len();

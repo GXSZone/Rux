@@ -106,7 +106,14 @@ impl<'a> PodParser<'a> {
                     ));
                     return;
                 }
+                let prev_exp_float = self.expected_float_ty;
+                self.expected_float_ty = if self.current_return_ty == TypeId::F32 {
+                    Some(TypeId::F32)
+                } else {
+                    None
+                };
                 let val = self.parse_expr(0);
+                self.expected_float_ty = prev_exp_float;
                 let semi = self.expect(TokenKind::Semi, "`;`");
                 out.extend(self.pending_stmts.drain(..));
                 out.push((
@@ -786,37 +793,69 @@ impl<'a> PodParser<'a> {
                 },
                 m_tok.span,
             );
+            let prev_exp_float = self.expected_float_ty;
+            self.expected_float_ty = match ty.classify() {
+                TypeKind::Vec(TypeId::F32) => Some(TypeId::F32),
+                _ => None,
+            };
             let mut elems = Vec::new();
             let mut repeat_spec: Option<(ExprId, ExprId)> = None;
             if self.peek().kind != TokenKind::RBracket {
                 let first = self.parse_expr(0);
                 if self.peek().kind == TokenKind::Semi {
                     self.advance();
+                    self.expected_float_ty = None;
                     repeat_spec = Some((first, self.parse_expr(0)));
                 } else {
+                    if self.expected_float_ty.is_none()
+                        && self.resolve_expr_type(first) == Some(TypeId::F32)
+                    {
+                        self.expected_float_ty = Some(TypeId::F32);
+                    }
                     elems.push(first);
                     while self.peek().kind == TokenKind::Comma {
                         self.advance();
                         if self.peek().kind == TokenKind::RBracket {
                             break;
                         }
-                        elems.push(self.parse_expr(0));
+                        let el = self.parse_expr(0);
+                        if self.expected_float_ty.is_none()
+                            && self.resolve_expr_type(el) == Some(TypeId::F32)
+                        {
+                            self.expected_float_ty = Some(TypeId::F32);
+                        }
+                        elems.push(el);
                     }
                 }
             }
+            self.expected_float_ty = prev_exp_float;
             self.expect(TokenKind::RBracket, "`]`");
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.extend(self.pending_stmts.drain(..));
             let elem_ty = match ty.classify() {
                 TypeKind::Vec(e) => e,
-                _ => repeat_spec
-                    .and_then(|(v, _)| self.resolve_elem_expr_type_preserving_borrow(v))
-                    .or_else(|| {
-                        elems
-                            .first()
-                            .and_then(|&v| self.resolve_elem_expr_type_preserving_borrow(v))
-                    })
-                    .unwrap_or(TypeId::I32),
+                _ => {
+                    let has_f32 = repeat_spec
+                        .is_some_and(|(v, _)| self.resolve_expr_type(v) == Some(TypeId::F32))
+                        || elems
+                            .iter()
+                            .any(|&v| self.resolve_expr_type(v) == Some(TypeId::F32));
+                    if has_f32 {
+                        for el in &mut elems {
+                            *el = self.retype_unsuffixed_float_to_f32(*el);
+                        }
+                        TypeId::F32
+                    } else {
+                        repeat_spec
+                            .and_then(|(v, _)| self.resolve_elem_expr_type_preserving_borrow(v))
+                            .or_else(|| {
+                                elems
+                                    .first()
+                                    .and_then(|&v| self.resolve_elem_expr_type_preserving_borrow(v))
+                            })
+                            .unwrap_or(TypeId::I32)
+                    }
+                }
             };
             self.vec_vars.insert(name, elem_ty);
             let vec_ty = TypeId::vec_of(elem_ty);
@@ -922,7 +961,16 @@ impl<'a> PodParser<'a> {
             }
             _ => {}
         }
+        let prev_exp_float = self.expected_float_ty;
+        self.expected_float_ty = match ty.classify() {
+            TypeKind::Primitive(_) if ty == TypeId::F32 => Some(TypeId::F32),
+            TypeKind::Array(elem, _) | TypeKind::Vec(elem) if elem == TypeId::F32 => {
+                Some(TypeId::F32)
+            }
+            _ => None,
+        };
         let init = self.parse_expr(0);
+        self.expected_float_ty = prev_exp_float;
         self.expected_struct_name = prev_expected;
         out.extend(self.pending_stmts.drain(..));
 
@@ -982,7 +1030,11 @@ impl<'a> PodParser<'a> {
                 .unwrap_or(BorrowKind::Shared);
             self.ref_param_kinds.insert(name, eff_bk);
             let reg_ty = self.register_let_binding_types(name, ty, init);
-            if matches!(reg_ty, TypeId::BYTES | TypeId::STR | TypeId::REF_I32 | TypeId::MUT_REF_I32) {
+            if matches!(
+                reg_ty,
+                TypeId::BYTES | TypeId::STR | TypeId::REF_I32 | TypeId::MUT_REF_I32
+            ) || reg_ty.is_explicit_ref()
+            {
                 ty = reg_ty;
             } else {
                 ty = TypeId::UNKNOWN;

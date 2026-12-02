@@ -644,6 +644,7 @@ fn scan_expr_free(
         ExprView::Deref(e)
         | ExprView::SliceLen(e)
         | ExprView::Try(e)
+        | ExprView::UnaryNeg(e)
         | ExprView::Cast { expr: e, .. } => {
             scan_expr_free(table, e, scoped_scalars, bound, seen_out, out);
         }

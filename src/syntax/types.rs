@@ -23,6 +23,8 @@ pub(super) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
         "isize" => Some(TypeId::ISIZE),
         "i8" | "i16" | "i32" | "char" => Some(TypeId::I32),
         "i64" => Some(TypeId::I64),
+        "f32" => Some(TypeId::F32),
+        "f64" => Some(TypeId::F64),
         "bool" => Some(TypeId::BOOL),
         "str" => Some(TypeId::STR),
         "String" => Some(TypeId::STRING),
@@ -779,7 +781,7 @@ impl<'a> PodParser<'a> {
                 {
                     return (inner, Some(BorrowKind::Mutable));
                 }
-                if inner.is_explicit_ref() {
+                if inner.is_explicit_ref() || inner.is_float() {
                     return (
                         TypeId::ref_of_elem(inner, BorrowKind::Mutable),
                         Some(BorrowKind::Mutable),
@@ -807,7 +809,7 @@ impl<'a> PodParser<'a> {
             {
                 return (inner, Some(BorrowKind::Shared));
             }
-            if inner.is_explicit_ref() {
+            if inner.is_explicit_ref() || inner.is_float() {
                 return (
                     TypeId::ref_of_elem(inner, BorrowKind::Shared),
                     Some(BorrowKind::Shared),

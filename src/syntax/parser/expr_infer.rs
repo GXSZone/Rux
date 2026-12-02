@@ -45,6 +45,10 @@ impl<'a> PodParser<'a> {
                     "usize".to_string()
                 } else if ty == TypeId::ISIZE {
                     "isize".to_string()
+                } else if ty == TypeId::F32 {
+                    "f32".to_string()
+                } else if ty == TypeId::F64 {
+                    "f64".to_string()
                 } else if ty == TypeId::REF_I32 {
                     "Ref_i32".to_string()
                 } else if ty == TypeId::MUT_REF_I32 {
@@ -100,6 +104,7 @@ impl<'a> PodParser<'a> {
             return bk == BorrowKind::Shared;
         }
         if ty.is_integer()
+            || ty.is_float()
             || matches!(
                 ty,
                 TypeId::BOOL
@@ -165,6 +170,7 @@ impl<'a> PodParser<'a> {
             {
                 4
             }
+            TypeKind::Primitive(_) if ty == TypeId::F64 => 2,
             TypeKind::Primitive(_) => 1,
         }
     }
@@ -373,6 +379,10 @@ impl<'a> PodParser<'a> {
                 .resolve_expr_type_inner(lhs, overrides, depth + 1)
                 .or_else(|| self.resolve_expr_type_inner(rhs, overrides, depth + 1)),
             ExprView::Cast { ty, .. } => Some(ty),
+            ExprView::FloatLit { is_f64, .. } => {
+                Some(if is_f64 { TypeId::F64 } else { TypeId::F32 })
+            }
+            ExprView::UnaryNeg(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
             ExprView::StrLit(_) => Some(TypeId::STR),
             ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
@@ -399,6 +409,14 @@ impl<'a> PodParser<'a> {
                     }
                     "String::as_str" => Some(TypeId::STR),
                     "String::as_bytes" => Some(TypeId::BYTES),
+                    "f32::abs" | "f32::sqrt" | "f32::min" | "f32::max" | "f32::from_bits" => {
+                        Some(TypeId::F32)
+                    }
+                    "f64::abs" | "f64::sqrt" | "f64::min" | "f64::max" | "f64::from_bits" => {
+                        Some(TypeId::F64)
+                    }
+                    "f32::to_bits" => Some(TypeId::U32),
+                    "f64::to_bits" => Some(TypeId::U64),
                     "__rux_str_starts_with" => Some(TypeId::BOOL),
                     "__rux_str_trim" => {
                         if arg_count >= 1 {
@@ -970,5 +988,30 @@ impl<'a> PodParser<'a> {
             return scrut_sym;
         }
         parsed_enum
+    }
+
+    pub(in crate::syntax) fn resolve_unsigned_binop(
+        &self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> BinaryOp {
+        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
+        if op == BinaryOp::Shr {
+            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
+        }
+        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
+        if !(lhs_u || rhs_u) {
+            return op;
+        }
+        match op {
+            BinaryOp::Div => BinaryOp::UDiv,
+            BinaryOp::Rem => BinaryOp::URem,
+            BinaryOp::Lt => BinaryOp::ULt,
+            BinaryOp::Le => BinaryOp::ULe,
+            BinaryOp::Gt => BinaryOp::UGt,
+            BinaryOp::Ge => BinaryOp::UGe,
+            _ => op,
+        }
     }
 }

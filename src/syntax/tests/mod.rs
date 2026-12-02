@@ -5,6 +5,7 @@ mod r10_inference;
 mod r3_borrow;
 mod r3_patterns;
 mod unit_core;
+mod wave_a1_float;
 
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{ExprId, StmtId};
@@ -79,6 +80,7 @@ fn collect_expr_calls(table: &AstTable, eid: ExprId, callees: &mut Vec<String>) 
         | ExprView::FieldAccess { base: inner, .. }
         | ExprView::SliceLen(inner)
         | ExprView::Try(inner)
+        | ExprView::UnaryNeg(inner)
         | ExprView::Cast { expr: inner, .. } => collect_expr_calls(table, inner, callees),
         ExprView::Binary { lhs, rhs, .. }
         | ExprView::SliceIndex { base: lhs, index: rhs } => {

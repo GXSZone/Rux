@@ -43,6 +43,7 @@ enum ExprFrame {
         op: InfixOpKind,
         op_span: Span,
         outer_min_prec: u8,
+        outer_expected_float_ty: Option<TypeId>,
     },
 }
 
@@ -131,22 +132,28 @@ impl<'a> PodParser<'a> {
                         let cur = self.peek();
                         if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
                             self.advance();
+                            let outer_exp = self.expected_float_ty;
+                            self.expected_float_ty = None;
                             stack.push(ExprFrame::Infix {
                                 lhs: expr,
                                 op: InfixOpKind::ShortOr,
                                 op_span: cur.span,
                                 outer_min_prec: min_prec,
+                                outer_expected_float_ty: outer_exp,
                             });
                             next_step = ParseStep::ParseOperand { min_prec: 2 };
                             break;
                         }
                         if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
                             self.advance();
+                            let outer_exp = self.expected_float_ty;
+                            self.expected_float_ty = None;
                             stack.push(ExprFrame::Infix {
                                 lhs: expr,
                                 op: InfixOpKind::ShortAnd,
                                 op_span: cur.span,
                                 outer_min_prec: min_prec,
+                                outer_expected_float_ty: outer_exp,
                             });
                             next_step = ParseStep::ParseOperand { min_prec: 3 };
                             break;
@@ -154,11 +161,21 @@ impl<'a> PodParser<'a> {
                         if let Some((op, prec)) = token_binop_prec(cur.kind) {
                             if prec >= min_prec {
                                 self.advance();
+                                let outer_exp = self.expected_float_ty;
+                                let lhs_ty = self.resolve_expr_type(expr);
+                                self.expected_float_ty = if lhs_ty == Some(TypeId::F32) {
+                                    Some(TypeId::F32)
+                                } else if self.expr_contains_unsuffixed_float(expr) {
+                                    outer_exp
+                                } else {
+                                    None
+                                };
                                 stack.push(ExprFrame::Infix {
                                     lhs: expr,
                                     op: InfixOpKind::Bin(op),
                                     op_span: cur.span,
                                     outer_min_prec: min_prec,
+                                    outer_expected_float_ty: outer_exp,
                                 });
                                 next_step = ParseStep::ParseOperand { min_prec: prec + 1 };
                                 break;
@@ -172,29 +189,47 @@ impl<'a> PodParser<'a> {
                                 op,
                                 op_span,
                                 outer_min_prec,
+                                outer_expected_float_ty,
                             }) => {
-                                let sp = Span::new(self.span_of(lhs).start, self.span_of(expr).end);
+                                self.expected_float_ty = outer_expected_float_ty;
+                                let mut lhs_eff = lhs;
+                                let mut rhs_eff = expr;
+                                if matches!(op, InfixOpKind::Bin(_)) {
+                                    let lty = self.resolve_expr_type(lhs_eff);
+                                    let rty = self.resolve_expr_type(rhs_eff);
+                                    if lty == Some(TypeId::F32) && rty == Some(TypeId::F64) {
+                                        rhs_eff = self.retype_unsuffixed_float_to_f32(rhs_eff);
+                                    } else if rty == Some(TypeId::F32) && lty == Some(TypeId::F64) {
+                                        lhs_eff = self.retype_unsuffixed_float_to_f32(lhs_eff);
+                                    }
+                                }
+                                let sp =
+                                    Span::new(self.span_of(lhs_eff).start, self.span_of(rhs_eff).end);
                                 expr = match op {
                                     InfixOpKind::ShortOr => build_short_circuit_expr(
                                         &mut self.table,
                                         true,
-                                        lhs,
-                                        expr,
+                                        lhs_eff,
+                                        rhs_eff,
                                         op_span,
                                         sp,
                                     ),
                                     InfixOpKind::ShortAnd => build_short_circuit_expr(
                                         &mut self.table,
                                         false,
-                                        lhs,
-                                        expr,
+                                        lhs_eff,
+                                        rhs_eff,
                                         op_span,
                                         sp,
                                     ),
                                     InfixOpKind::Bin(bop) => {
-                                        let op = self.resolve_unsigned_binop(bop, lhs, expr);
+                                        let op = self.resolve_unsigned_binop(bop, lhs_eff, rhs_eff);
                                         self.table.pod.push_expr(
-                                            ExprView::Binary { op, lhs, rhs: expr },
+                                            ExprView::Binary {
+                                                op,
+                                                lhs: lhs_eff,
+                                                rhs: rhs_eff,
+                                            },
                                             sp,
                                         )
                                     }
@@ -215,6 +250,7 @@ impl<'a> PodParser<'a> {
                                         };
                                         break;
                                     }
+                                    self.expected_float_ty = None;
                                     stack.push(ExprFrame::TupleSecond {
                                         open_span,
                                         first: expr,
@@ -262,23 +298,13 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn resolve_unsigned_binop(&self, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> BinaryOp {
-        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
-        if op == BinaryOp::Shr {
-            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
+    fn expr_contains_unsuffixed_float(&self, expr: ExprId) -> bool {
+        if self.unsuffixed_floats.contains_key(&expr) {
+            return true;
         }
-        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
-        if !(lhs_u || rhs_u) {
-            return op;
-        }
-        match op {
-            BinaryOp::Div => BinaryOp::UDiv,
-            BinaryOp::Rem => BinaryOp::URem,
-            BinaryOp::Lt => BinaryOp::ULt,
-            BinaryOp::Le => BinaryOp::ULe,
-            BinaryOp::Gt => BinaryOp::UGt,
-            BinaryOp::Ge => BinaryOp::UGe,
-            _ => op,
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::UnaryNeg(inner)) => self.expr_contains_unsuffixed_float(inner),
+            _ => false,
         }
     }
 
@@ -297,15 +323,11 @@ impl<'a> PodParser<'a> {
                 )
             }
             PrefixOpKind::Minus => {
-                let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok_span);
-                self.table.pod.push_expr(
-                    ExprView::Binary {
-                        op: BinaryOp::Sub,
-                        lhs: zero,
-                        rhs,
-                    },
-                    sp,
-                )
+                if let Some((ExprView::IntLit(v), _)) = self.table.pod.expr_node(rhs) {
+                    self.table.pod.push_expr(ExprView::IntLit(v.wrapping_neg()), sp)
+                } else {
+                    self.table.pod.push_expr(ExprView::UnaryNeg(rhs), sp)
+                }
             }
             PrefixOpKind::Star => self.table.pod.push_expr(ExprView::Deref(rhs), sp),
         }
@@ -349,10 +371,15 @@ impl<'a> PodParser<'a> {
                 }
                 TokenKind::KwAs => {
                     let as_tok = self.advance();
-                    let sign_ext_shift = match self.peek().lexeme(self.source) {
-                        "i8" => Some(24),
-                        "i16" => Some(16),
-                        _ => None,
+                    let src_is_float = self.resolve_expr_type(expr).is_some_and(|t| t.is_float());
+                    let sign_ext_shift = if src_is_float {
+                        None
+                    } else {
+                        match self.peek().lexeme(self.source) {
+                            "i8" => Some(24),
+                            "i16" => Some(16),
+                            _ => None,
+                        }
                     };
                     let target_ty = self.parse_type();
                     let end = self
@@ -471,7 +498,25 @@ impl<'a> PodParser<'a> {
                             }
                         }
 
-                        let (args, rp_end) = self.parse_paren_args();
+                        let recv_ty = self.resolve_expr_type(expr).map(|t| t.strip_ref());
+                        let expected_params = if recv_ty == Some(TypeId::F32)
+                            && matches!(mname.as_str(), "min" | "max")
+                        {
+                            vec![TypeId::F32]
+                        } else if let Some(sidx) = self.infer_expr_struct_idx(expr) {
+                            self.table
+                                .structs
+                                .get(sidx)
+                                .map(|sd| {
+                                    let key =
+                                        format!("{}::{}", self.table.symbols.resolve(sd.name), mname);
+                                    self.lookup_fn_param_types(&key, true)
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let (args, rp_end) = self.parse_paren_args_with_expected(&expected_params);
                         let sp = Span::new(self.span_of(expr).start, rp_end);
 
                         if let Some(lowered) = self.try_lower_builtin_method_call(
@@ -506,7 +551,8 @@ impl<'a> PodParser<'a> {
                                             .get(eidx)
                                             .map(|ed| self.table.symbols.resolve(ed.name).to_string()),
                                         TypeKind::Primitive(lbl)
-                                            if self.table.imports.is_empty()
+                                            if (matches!(lbl, "f32" | "f64")
+                                                || self.table.imports.is_empty())
                                                 && !matches!(
                                                     lbl,
                                                     "?" | "T" | "Custom" | "&i32" | "&mut i32"
