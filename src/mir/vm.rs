@@ -17,6 +17,7 @@ pub struct HeapAudit {
     pub live_bytes: usize,
     pub double_frees: usize,
     pub use_after_frees: usize,
+    pub assertion_failed: Option<u32>,
 }
 
 const VM_STACK_PTR_TAG: i32 = -1;
@@ -31,6 +32,7 @@ struct VmHeapState {
     double_frees: usize,
     use_after_frees: usize,
     null_derefs: usize,
+    assertion_failed: Option<u32>,
 }
 
 impl VmHeapState {
@@ -119,6 +121,30 @@ impl VmHeapState {
         self.null_derefs += 1;
     }
 
+    fn record_assertion_failed(&mut self, line: u32) {
+        if self.assertion_failed.is_none() {
+            self.assertion_failed = Some(line);
+        }
+    }
+
+    fn alloc_bytes(&mut self, bytes: Vec<u8>, cap: usize) -> (i32, usize) {
+        let len = bytes.len();
+        let vid = self.alloc(cap);
+        if let Some(hv) = self.vecs.get_mut((vid - 1) as usize) {
+            *hv = bytes;
+        }
+        (vid, len)
+    }
+
+    fn read_vec_bytes(&mut self, vid: i32, len: usize) -> Option<Vec<u8>> {
+        if !self.check_live(vid) {
+            return None;
+        }
+        self.vecs
+            .get((vid - 1) as usize)
+            .map(|hv| hv[..len.min(hv.len())].to_vec())
+    }
+
     fn null_deref_count(&self) -> usize {
         self.null_derefs
     }
@@ -131,6 +157,7 @@ impl VmHeapState {
             live_bytes: self.live_bytes,
             double_frees: self.double_frees,
             use_after_frees: self.use_after_frees,
+            assertion_failed: self.assertion_failed,
         }
     }
 
@@ -459,6 +486,14 @@ impl MirVm {
         module: &MirModule,
         args: &[i32],
     ) -> Result<(i32, String, HeapAudit), String> {
+        Self::execute_audited_with_cli(module, args, &[])
+    }
+
+    pub fn execute_audited_with_cli(
+        module: &MirModule,
+        args: &[i32],
+        cli_args: &[String],
+    ) -> Result<(i32, String, HeapAudit), String> {
         if module.functions.is_empty() {
             return Ok((0, String::new(), HeapAudit::default()));
         }
@@ -501,6 +536,7 @@ impl MirVm {
             module,
             module.entry_index,
             &args64,
+            cli_args,
             &rodata,
             &fn_slice_handles,
             &fn_str_spans,
@@ -523,7 +559,12 @@ impl MirVm {
                 audit.double_frees, audit.use_after_frees
             ));
         }
-        Ok((ret, stdout, audit))
+        let final_ret = if audit.assertion_failed.is_some() {
+            101
+        } else {
+            ret
+        };
+        Ok((final_ret, stdout, audit))
     }
 
     pub(super) fn resolve_callee_index(module: &MirModule, callee_name: &str) -> Option<usize> {
@@ -585,7 +626,15 @@ impl MirVm {
         }
     }
 
-    fn eval_sys_intrinsic(mf: &MirFunction, op: SysIntrinsic, regs: &[i32]) -> i32 {
+    fn eval_sys_intrinsic(
+        mf: &MirFunction,
+        op: SysIntrinsic,
+        regs: &mut [i32],
+        stack: &mut [i32],
+        rodata: &[u8],
+        heap: &mut VmHeapState,
+        cli_args: &[String],
+    ) -> i32 {
         match op {
             SysIntrinsic::FsWrite {
                 path_str,
@@ -632,10 +681,95 @@ impl MirVm {
                     ((req as usize + 4095) & !4095) as i32
                 }
             }
-            SysIntrinsic::FsReadAll { .. }
-            | SysIntrinsic::CliArgCount { .. }
-            | SysIntrinsic::CliArgAt { .. }
-            | SysIntrinsic::AssertFail { .. } => 0,
+            SysIntrinsic::FsReadAll {
+                path_slot,
+                dst_vec_slot,
+                is_string,
+            } => {
+                let pb = path_slot as usize;
+                let db = dst_vec_slot as usize;
+                if pb + 4 > stack.len() || db + 4 > stack.len() {
+                    return -1;
+                }
+                let vid = stack[pb];
+                let len = stack[pb + 2].max(0) as usize;
+                let cap = stack[pb + 3];
+                let path_bytes: Option<Vec<u8>> = if len == 0 {
+                    Some(Vec::new())
+                } else if vid < 0 && cap == 0 {
+                    let ro_off = (-vid - 1) as usize;
+                    let end = ro_off.saturating_add(len).min(rodata.len());
+                    (ro_off < end).then(|| rodata[ro_off..end].to_vec())
+                } else if vid > 0 {
+                    heap.read_vec_bytes(vid, len)
+                } else {
+                    None
+                };
+                let Some(pbytes) = path_bytes else {
+                    stack[db..db + 4].fill(0);
+                    return -1;
+                };
+                let Ok(path_str) = std::str::from_utf8(&pbytes) else {
+                    stack[db..db + 4].fill(0);
+                    return -1;
+                };
+                match fs::read(path_str) {
+                    Ok(bytes) => {
+                        if is_string && std::str::from_utf8(&bytes).is_err() {
+                            stack[db..db + 4].fill(0);
+                            return -1;
+                        }
+                        let alloc_cap = bytes.len().max(1);
+                        let (out_vid, out_len) = heap.alloc_bytes(bytes, alloc_cap);
+                        stack[db] = out_vid;
+                        stack[db + 1] = 0;
+                        stack[db + 2] = out_len as i32;
+                        stack[db + 3] = alloc_cap as i32;
+                        0
+                    }
+                    Err(_) => {
+                        stack[db..db + 4].fill(0);
+                        -1
+                    }
+                }
+            }
+            SysIntrinsic::CliArgCount { dst } => {
+                let cnt = cli_args.len() as i32;
+                if (dst as usize) < regs.len() {
+                    regs[dst as usize] = cnt;
+                }
+                cnt
+            }
+            SysIntrinsic::CliArgAt {
+                idx_reg,
+                dst_str_slot,
+            } => {
+                let db = dst_str_slot as usize;
+                if db + 4 > stack.len() {
+                    return -1;
+                }
+                let idx = regs[idx_reg as usize];
+                if idx < 0 || (idx as usize) >= cli_args.len() {
+                    stack[db..db + 4].fill(0);
+                    return -1;
+                }
+                let bytes = cli_args[idx as usize].as_bytes();
+                if bytes.is_empty() {
+                    stack[db..db + 4].fill(0);
+                } else {
+                    let alloc_cap = bytes.len();
+                    let (out_vid, out_len) = heap.alloc_bytes(bytes.to_vec(), alloc_cap);
+                    stack[db] = out_vid;
+                    stack[db + 1] = 0;
+                    stack[db + 2] = out_len as i32;
+                    stack[db + 3] = alloc_cap as i32;
+                }
+                0
+            }
+            SysIntrinsic::AssertFail { line } => {
+                heap.record_assertion_failed(line);
+                101
+            }
         }
     }
 
@@ -644,6 +778,7 @@ impl MirVm {
         module: &MirModule,
         fn_idx: usize,
         args: &[i64],
+        cli_args: &[String],
         rodata: &[u8],
         fn_slice_handles: &[Vec<i32>],
         fn_str_spans: &[Vec<(usize, usize)>],
@@ -842,6 +977,7 @@ impl MirVm {
                             module,
                             target_fn_idx,
                             &sub[..cnt],
+                            cli_args,
                             rodata,
                             fn_slice_handles,
                             fn_str_spans,
@@ -855,7 +991,15 @@ impl MirVm {
                     }
                 }
                 MirInst::SysCall { dst, op } => {
-                    regs[dst as usize] = Self::eval_sys_intrinsic(mf, op, &regs);
+                    regs[dst as usize] = Self::eval_sys_intrinsic(
+                        mf,
+                        op,
+                        &mut regs,
+                        &mut vm_stack[frame_base..frame_base + stack_cap],
+                        rodata,
+                        heap,
+                        cli_args,
+                    );
                 }
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::LoadParamPtr {

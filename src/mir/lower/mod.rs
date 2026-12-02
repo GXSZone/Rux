@@ -6,6 +6,7 @@ mod drop_emit;
 mod lvalue;
 mod match_expr;
 mod sret;
+mod sys_bridge;
 
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, OptLevel, StmtId, SymbolId, TypeId, TypeKind};
@@ -128,6 +129,7 @@ impl<'a> FnLowerer<'a> {
             is_main_fn,
             import_aliases: build_import_aliases(table),
             var_regs: HashMap::new(),
+            var_tys: HashMap::new(),
             agg_vars: HashMap::new(),
             agg_var_slots: HashMap::new(),
             enum_payload_tys: HashMap::new(),
@@ -388,6 +390,9 @@ impl<'a> FnLowerer<'a> {
                 StmtView::Let {
                     name, ty, init, ..
                 } => {
+                    if ty != TypeId::UNKNOWN {
+                        self.var_tys.insert(name, ty);
+                    }
                     if let Some(map) = shadowed_syms.as_deref_mut() {
                         self.record_shadowed_sym(name, map);
                     }
@@ -1577,7 +1582,9 @@ impl<'a> FnLowerer<'a> {
                 }
                 d
             }
+            ExprView::Cast { expr, ty } => self.lower_cast_expr(expr, ty),
             ExprView::Binary { op, lhs, rhs } => {
+                let op = self.resolve_binop_unsigned(op, lhs, rhs);
                 let lr = self.lower_expr(lhs);
                 let rr = self.lower_expr(rhs);
                 let d = self.alloc_reg();

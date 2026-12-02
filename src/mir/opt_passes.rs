@@ -388,6 +388,9 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                     SysIntrinsic::OsAllocPage { size_reg } => {
                         *size_reg = canon(*size_reg, &alias);
                     }
+                    SysIntrinsic::CliArgAt { idx_reg, .. } => {
+                        *idx_reg = canon(*idx_reg, &alias);
+                    }
                     _ => {}
                 }
                 kill_reg(dst, &mut expr_map, &mut alias);
@@ -642,6 +645,7 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
                 MirInst::PtrOp(pop)
             }
             MirInst::SysCall { dst, mut op } => {
+                let d = map_v(dst);
                 match &mut op {
                     SysIntrinsic::FsReadByte { index_reg, .. } => {
                         *index_reg = map_v(*index_reg);
@@ -649,9 +653,14 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
                     SysIntrinsic::OsAllocPage { size_reg } => {
                         *size_reg = map_v(*size_reg);
                     }
+                    SysIntrinsic::CliArgAt { idx_reg, .. } => {
+                        *idx_reg = map_v(*idx_reg);
+                    }
+                    SysIntrinsic::CliArgCount { dst: inner_dst } => {
+                        *inner_dst = d;
+                    }
                     _ => {}
                 }
-                let d = map_v(dst);
                 MirInst::SysCall { dst: d, op }
             }
             MirInst::VecOp(vop) => MirInst::VecOp(match vop {

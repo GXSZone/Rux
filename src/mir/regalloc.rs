@@ -243,6 +243,7 @@ impl LinearScanRegAlloc {
                     match op {
                         SysIntrinsic::FsReadByte { index_reg, .. } => touch(index_reg, i),
                         SysIntrinsic::OsAllocPage { size_reg } => touch(size_reg, i),
+                        SysIntrinsic::CliArgAt { idx_reg, .. } => touch(idx_reg, i),
                         _ => {}
                     }
                     touch(dst, i);

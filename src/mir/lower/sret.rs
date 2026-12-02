@@ -44,6 +44,9 @@ impl<'a> FnLowerer<'a> {
             });
         let is_drop_fn = self.table.symbols.resolve(func.name).ends_with("::drop");
         for (i, &(psym, pty)) in func.params.iter().enumerate() {
+            if pty != TypeId::UNKNOWN {
+                self.var_tys.insert(psym, pty);
+            }
             let param_borrow = fn_idx.and_then(|idx| self.table.param_borrow(idx, i));
             let is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
                 || pty.borrow_kind() == Some(BorrowKind::Mutable)

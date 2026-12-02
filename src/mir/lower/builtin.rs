@@ -329,6 +329,9 @@ impl<'a> FnLowerer<'a> {
         callee_name: &str,
         args: &[ExprId],
     ) -> Option<u16> {
+        if let Some(dst) = self.try_lower_sys_bridge(callee_name, args, None) {
+            return Some(dst);
+        }
         let op = match callee_name {
             "fs_write" if args.len() >= 2 => {
                 let path_str = self.extract_str_arg(args[0])?;
@@ -454,6 +457,9 @@ impl<'a> FnLowerer<'a> {
         args: &[ExprId],
         dest_base: Option<u16>,
     ) -> Option<u16> {
+        if let Some(dst) = self.try_lower_sys_bridge(callee_name, args, dest_base) {
+            return Some(dst);
+        }
         match callee_name {
             "__rux_push_int" if args.len() >= 2 => {
                 let (dest_slot, writeback) =

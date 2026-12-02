@@ -343,12 +343,15 @@ impl MirOptimizer {
                         | (BinaryOp::BitXor, _, Some(0))
                         | (BinaryOp::BitAnd, _, Some(-1))
                         | (BinaryOp::Shl, _, Some(0))
-                        | (BinaryOp::Shr, _, Some(0)) => Some(MirInst::MoveReg { dst, src: l }),
+                        | (BinaryOp::Shr, _, Some(0))
+                        | (BinaryOp::UShr, _, Some(0)) => Some(MirInst::MoveReg { dst, src: l }),
                         (BinaryOp::Add, Some(0), _)
                         | (BinaryOp::BitOr, Some(0), _)
                         | (BinaryOp::BitXor, Some(0), _)
                         | (BinaryOp::BitAnd, Some(-1), _) => Some(MirInst::MoveReg { dst, src: r }),
-                        (BinaryOp::Mul, _, Some(1)) | (BinaryOp::Div, _, Some(1)) => {
+                        (BinaryOp::Mul, _, Some(1))
+                        | (BinaryOp::Div, _, Some(1))
+                        | (BinaryOp::UDiv, _, Some(1)) => {
                             Some(MirInst::MoveReg { dst, src: l })
                         }
                         (BinaryOp::Mul, Some(1), _) => Some(MirInst::MoveReg { dst, src: r }),
@@ -356,7 +359,8 @@ impl MirOptimizer {
                         | (BinaryOp::Mul, Some(0), _)
                         | (BinaryOp::BitAnd, _, Some(0))
                         | (BinaryOp::BitAnd, Some(0), _)
-                        | (BinaryOp::Rem, _, Some(1)) => Some(MirInst::LoadImm { dst, imm: 0 }),
+                        | (BinaryOp::Rem, _, Some(1))
+                        | (BinaryOp::URem, _, Some(1)) => Some(MirInst::LoadImm { dst, imm: 0 }),
                         (BinaryOp::BitOr, _, Some(-1)) | (BinaryOp::BitOr, Some(-1), _) => {
                             Some(MirInst::LoadImm { dst, imm: -1 })
                         }
@@ -366,12 +370,20 @@ impl MirOptimizer {
                         (BinaryOp::BitAnd, _, _) | (BinaryOp::BitOr, _, _) if l == r => {
                             Some(MirInst::MoveReg { dst, src: l })
                         }
-                        (BinaryOp::Eq, _, _) | (BinaryOp::Le, _, _) | (BinaryOp::Ge, _, _)
+                        (BinaryOp::Eq, _, _)
+                        | (BinaryOp::Le, _, _)
+                        | (BinaryOp::Ge, _, _)
+                        | (BinaryOp::ULe, _, _)
+                        | (BinaryOp::UGe, _, _)
                             if l == r =>
                         {
                             Some(MirInst::LoadImm { dst, imm: 1 })
                         }
-                        (BinaryOp::Ne, _, _) | (BinaryOp::Lt, _, _) | (BinaryOp::Gt, _, _)
+                        (BinaryOp::Ne, _, _)
+                        | (BinaryOp::Lt, _, _)
+                        | (BinaryOp::Gt, _, _)
+                        | (BinaryOp::ULt, _, _)
+                        | (BinaryOp::UGt, _, _)
                             if l == r =>
                         {
                             Some(MirInst::LoadImm { dst, imm: 0 })
@@ -587,6 +599,9 @@ impl MirOptimizer {
                         }
                         SysIntrinsic::OsAllocPage { size_reg } => {
                             *size_reg = resolve(*size_reg, &copies);
+                        }
+                        SysIntrinsic::CliArgAt { idx_reg, .. } => {
+                            *idx_reg = resolve(*idx_reg, &copies);
                         }
                         _ => {}
                     }
@@ -909,6 +924,7 @@ impl MirOptimizer {
                         match op {
                             SysIntrinsic::FsReadByte { index_reg, .. } => im.insert(index_reg),
                             SysIntrinsic::OsAllocPage { size_reg } => im.insert(size_reg),
+                            SysIntrinsic::CliArgAt { idx_reg, .. } => im.insert(idx_reg),
                             _ => {}
                         }
                     }

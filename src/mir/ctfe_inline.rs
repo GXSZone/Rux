@@ -6,7 +6,7 @@
 
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
-use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, MAX_CALL_ARGS};
+use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::{HashMap, HashSet};
 
 const CTFE_STEP_BUDGET: usize = 20_000;
@@ -194,7 +194,15 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 }
                 _ => {}
             },
-            MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
+            MirInst::SysCall { dst, op } => {
+                max_r = max_r.max(dst);
+                match op {
+                    SysIntrinsic::FsReadByte { index_reg, .. } => max_r = max_r.max(index_reg),
+                    SysIntrinsic::OsAllocPage { size_reg } => max_r = max_r.max(size_reg),
+                    SysIntrinsic::CliArgAt { idx_reg, .. } => max_r = max_r.max(idx_reg),
+                    _ => {}
+                }
+            }
             MirInst::VecOp(vop) => match vop {
                 MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
                     max_r = max_r.max(val_reg);

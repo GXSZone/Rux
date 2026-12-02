@@ -64,6 +64,7 @@ pub(super) struct FnLowerer<'a> {
     pub(super) is_main_fn: bool,
     pub(super) import_aliases: HashMap<String, String>,
     pub(super) var_regs: HashMap<SymbolId, u16>,
+    pub(super) var_tys: HashMap<SymbolId, TypeId>,
     pub(super) agg_vars: HashMap<SymbolId, (u16, TypeId)>,
     pub(super) agg_var_slots: HashMap<SymbolId, u16>,
     pub(super) enum_payload_tys: HashMap<SymbolId, TypeId>,
