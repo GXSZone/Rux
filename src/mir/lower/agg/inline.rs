@@ -3,8 +3,8 @@
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    build_import_aliases, expr_has_borrow_root, is_str_like_ty, map_callee_agg_type,
-    resolve_nested_agg_slot, strip_mut_ref_target,
+    build_import_aliases, expr_has_borrow_root, fn_effective_return_ty, is_str_like_ty,
+    map_callee_agg_type, resolve_nested_agg_slot, strip_mut_ref_target,
 };
 use crate::mir::drop_lower::{
     collect_addr_taken_scalar_vars, collect_escaping_mut_params, collect_reassigned_vars,
@@ -12,7 +12,7 @@ use crate::mir::drop_lower::{
 use crate::mir::fn_ctx::{
     ElemBorrowOrigin, FnLowerer, InlineBoundParam, InlineRetTarget, PtrOrigin,
 };
-use crate::mir::ir::MirInst;
+use crate::mir::ir::{MirFloatOp, MirInst};
 use super::super::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
 use std::collections::HashSet;
 
@@ -278,7 +278,9 @@ impl<'a> FnLowerer<'a> {
                         .or_else(|| self.var_regs.get(&target).copied().map(PtrOrigin::VReg))
                 }
                 Some(ExprView::Var(target))
-                    if pty == TypeId::MUT_REF_I32 || param_is_mut_borrow =>
+                    if (pty.borrow_kind() == Some(BorrowKind::Mutable)
+                        && !self.is_agg_ty(strip_mut_ref_target(pty)))
+                        || param_is_mut_borrow =>
                 {
                     if let Some(orig) = self.elem_borrow_origins.get(&target) {
                         if orig.is_mutable || param_is_mut_borrow {
@@ -338,11 +340,21 @@ impl<'a> FnLowerer<'a> {
         bound_params: Vec<InlineBoundParam>,
         dest_agg: Option<(u16, TypeId)>,
     ) -> u16 {
-        let ret_reg = self.alloc_reg();
-        self.insts.push(MirInst::LoadImm {
-            dst: ret_reg,
-            imm: 0,
-        });
+        let eff_ret_ty = fn_effective_return_ty(callee_table, func);
+        let float_ret = if dest_agg.is_none() && eff_ret_ty.strip_ref().is_float() {
+            let is_f64 = eff_ret_ty.strip_ref().is_f64();
+            let fslot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+            Some((fslot, is_f64))
+        } else {
+            None
+        };
+        let ret_reg = if float_ret.is_some() {
+            0
+        } else {
+            let r = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: r, imm: 0 });
+            r
+        };
         let reg_watermark = self.next_reg;
         let agg_watermark = self.next_agg;
         let old_floor = std::mem::replace(&mut self.reg_floor, reg_watermark);
@@ -354,6 +366,7 @@ impl<'a> FnLowerer<'a> {
             build_import_aliases(callee_table),
         );
         let saved_vars = std::mem::take(&mut self.var_regs);
+        let saved_var_tys = std::mem::take(&mut self.var_tys);
         let saved_aggs = std::mem::take(&mut self.agg_vars);
         let saved_agg_slots = std::mem::take(&mut self.agg_var_slots);
         let saved_enum_payloads = std::mem::take(&mut self.enum_payload_tys);
@@ -400,6 +413,7 @@ impl<'a> FnLowerer<'a> {
 
         let is_drop_method = callee_table.symbols.resolve(func.name).ends_with("::drop");
         for (i, &(psym, pty)) in func.params.iter().enumerate() {
+            self.var_tys.insert(psym, pty);
             if let Some(bp) = bound_params.get(i) {
                 match bp {
                     &InlineBoundParam::Agg(bslot, bty, is_ref, opt_hint, ref borrowed_fields) => {
@@ -426,15 +440,19 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                     &InlineBoundParam::Scalar(areg, orig) => {
-                        if self.addr_taken_scalars.contains(&psym) {
-                            let sslot = self.alloc_agg(1);
-                            self.insts.push(MirInst::StackStore {
-                                base_slot: sslot,
-                                index_reg: 0,
-                                has_index: false,
-                                src: areg,
-                            });
+                        let is_float_param = pty.strip_ref().is_float();
+                        if self.addr_taken_scalars.contains(&psym)
+                            || (is_float_param && self.reassigned_vars.contains(&psym))
+                        {
+                            let slots = self.scalar_slot_count(pty);
+                            let sslot = self.alloc_agg(slots);
+                            self.emit_scalar_stack_store(sslot, 0, false, areg, pty);
                             self.scalar_addr_slots.insert(psym, sslot);
+                        } else if is_float_param {
+                            self.var_regs.insert(psym, areg);
+                            if let Some(po) = orig {
+                                self.ptr_origins.insert(psym, po);
+                            }
                         } else {
                             let pr = self.alloc_reg();
                             self.insts.push(MirInst::MoveReg { dst: pr, src: areg });
@@ -481,6 +499,7 @@ impl<'a> FnLowerer<'a> {
             ret_reg,
             exit_label,
             dest_agg,
+            float_ret,
         });
 
         let tail_agg_expr_opt = if dest_agg.is_some() && func.stmt_len > 0 {
@@ -517,10 +536,20 @@ impl<'a> FnLowerer<'a> {
             && func.return_ty != TypeId::UNIT
             && !matches!(self.insts.last(), Some(MirInst::Jump(lbl)) if *lbl == exit_label)
         {
-            self.insts.push(MirInst::MoveReg {
-                dst: ret_reg,
-                src: tail_r,
-            });
+            if let Some((fslot, is_f64)) = float_ret {
+                self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                    base_slot: fslot,
+                    index_reg: 0,
+                    has_index: false,
+                    src: tail_r,
+                    is_f64,
+                }));
+            } else {
+                self.insts.push(MirInst::MoveReg {
+                    dst: ret_reg,
+                    src: tail_r,
+                });
+            }
         }
         self.inline_ret_stack.pop();
         if matches!(self.insts.last(), Some(MirInst::Jump(lbl)) if *lbl == exit_label) {
@@ -530,6 +559,19 @@ impl<'a> FnLowerer<'a> {
             self.pop_drops();
         }
         self.insts.push(MirInst::Label(exit_label));
+        let final_ret = if let Some((fslot, is_f64)) = float_ret {
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+                dst,
+                base_slot: fslot,
+                index_reg: 0,
+                has_index: false,
+                is_f64,
+            }));
+            dst
+        } else {
+            ret_reg
+        };
 
         self.peak_agg = self.peak_agg.max(self.next_agg as usize);
         self.next_agg = agg_watermark;
@@ -539,6 +581,7 @@ impl<'a> FnLowerer<'a> {
         self.module_prefix = old_prefix;
         self.import_aliases = old_aliases;
         self.var_regs = saved_vars;
+        self.var_tys = saved_var_tys;
         self.agg_vars = saved_aggs;
         self.agg_var_slots = saved_agg_slots;
         self.enum_payload_tys = saved_enum_payloads;
@@ -567,6 +610,6 @@ impl<'a> FnLowerer<'a> {
         self.var_drop_flags = saved_flags;
         self.stmt_temp_drop_frames = saved_stmt_temp_drops;
 
-        ret_reg
+        final_ret
     }
 }

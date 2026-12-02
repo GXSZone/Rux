@@ -7,6 +7,7 @@
 pub mod borrow;
 pub mod diagnostic;
 mod expr_check;
+mod float_check;
 mod mut_origins;
 mod ownership;
 pub mod pattern;
@@ -29,6 +30,15 @@ use expr_check::{
     array_elem_types_compatible, check_expr_ctx, check_expr_in, check_mut_receiver_path,
     fn_needs_agg_sret_guard, ExprCheckCtx,
 };
+use float_check::{
+    check_float_expr_assign, check_float_field_assign, check_float_index_assign,
+    check_float_pair_strict, check_float_var_assign, infer_concrete_ty,
+};
+use std::cell::Cell;
+
+thread_local! {
+    static CURRENT_FN_RET_TY: Cell<TypeId> = const { Cell::new(TypeId::UNKNOWN) };
+}
 use mut_origins::{
     check_and_merge_direct_assign_origins, check_and_merge_path_assign_origins,
     check_mut_escape_return, check_mut_escape_store, merge_deref_mut_origins,
@@ -117,6 +127,7 @@ impl SemaAnalyzer {
                     explicit_mut
                 } else {
                     !pty.is_integer()
+                        && !pty.is_float()
                         && (pty == TypeId::MUT_REF_I32
                             || matches!(pty.classify(), TypeKind::Vec(_))
                             || pty.strip_ref() == TypeId::STRING)
@@ -136,6 +147,7 @@ impl SemaAnalyzer {
                 &mut sym_depths,
                 &mut checker,
             );
+            let prev_ret_ty = CURRENT_FN_RET_TY.with(|c| c.replace(func.return_ty));
             Self::check_stmts(
                 table,
                 &view_masks,
@@ -145,6 +157,7 @@ impl SemaAnalyzer {
                 &mut checker,
                 &mut report,
             );
+            CURRENT_FN_RET_TY.with(|c| c.set(prev_ret_ty));
             checker.flow(FlowOp::ExitScope);
         }
         report
@@ -258,6 +271,11 @@ impl SemaAnalyzer {
                         }
                     }
                     let (inf_enum, inf_struct) = infer_init_types(table, init);
+                    if ty != TypeId::UNKNOWN {
+                        if let Some(init_ty) = infer_concrete_ty(table, checker, init) {
+                            check_float_pair_strict(table, ty, init_ty, sp, "let binding", report);
+                        }
+                    }
                     let effective_ty = if ty == TypeId::UNKNOWN {
                         match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }.unwrap_or(ty)
                     } else {
@@ -315,6 +333,7 @@ impl SemaAnalyzer {
                 StmtView::Assign { target, value } => {
                     checker.check(table, BorrowCheckOp::CheckVarAssignWritable { target: target, span: sp }, report);
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    check_float_var_assign(table, checker, target, value, sp, report);
                     check_mut_escape_store(table, target, value, sp, checker, report, false);
                     update_assign_mut_origins(table, target, value, checker);
                     check_owned_rvalue_move(table, value, Some(target), sp, checker, report);
@@ -324,6 +343,7 @@ impl SemaAnalyzer {
                 StmtView::FieldAssign { base, field, value } => {
                     checker.check(table, BorrowCheckOp::CheckFieldAssign { base: base, field: field, span: sp }, report);
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    check_float_field_assign(table, checker, base, field, value, sp, report);
                     check_and_merge_direct_assign_origins(table, base, value, sp, checker, report);
                     check_owned_rvalue_move(table, value, None, sp, checker, report);
                     checker.check(table, BorrowCheckOp::ClearFieldMovedOnAssign { base: base, field: field }, report);
@@ -366,6 +386,7 @@ impl SemaAnalyzer {
                         checker.check(table, BorrowCheckOp::CheckPathFieldAssign { target_expr: target_expr, span: sp }, report);
                     }
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    check_float_expr_assign(table, checker, target_expr, value, sp, report);
                     check_and_merge_path_assign_origins(table, target_expr, value, sp, checker, report);
                     check_owned_rvalue_move(table, value, None, sp, checker, report);
                     checker.check(table, BorrowCheckOp::ClearPathFieldMoved(target_expr), report);
@@ -375,6 +396,7 @@ impl SemaAnalyzer {
                     checker.check(table, BorrowCheckOp::CheckIndexAssign { base: base, span: sp }, report);
                     check_expr_in(table, view_masks, index, in_loop, Self::check_stmts, checker, report);
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    check_float_index_assign(table, checker, base, value, sp, report);
                     check_and_merge_direct_assign_origins(table, base, value, sp, checker, report);
                     check_owned_rvalue_move(table, value, None, sp, checker, report);
                     checker.check(table, BorrowCheckOp::RefreshIndexAssignBorrows { base: base, value: value }, report);
@@ -382,6 +404,7 @@ impl SemaAnalyzer {
                 StmtView::DerefAssign { target, value } => {
                     checker.check(table, BorrowCheckOp::CheckDerefAssign { target: target, span: sp }, report);
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    check_float_var_assign(table, checker, target, value, sp, report);
                     check_mut_escape_store(table, target, value, sp, checker, report, true);
                     merge_deref_mut_origins(table, target, value, checker);
                 }
@@ -541,6 +564,10 @@ impl SemaAnalyzer {
                 }
                 StmtView::Return(value) => {
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    let ret_ty = CURRENT_FN_RET_TY.with(|c| c.get());
+                    if let Some(val_ty) = infer_concrete_ty(table, checker, value) {
+                        check_float_pair_strict(table, ret_ty, val_ty, sp, "return statement", report);
+                    }
                     check_mut_escape_return(table, value, sp, checker, report);
                     if let Some(idx_root) = extract_index_root(table, value) {
                         if match checker.query(table, BorrowQuery::InferExprType(value)) { BorrowQueryResult::Type(t) => t, _ => None }.is_some_and(|t| {

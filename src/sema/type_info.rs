@@ -142,9 +142,11 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         return bk == BorrowKind::Shared;
     }
     if ty.is_integer()
+        || ty.is_float()
         || matches!(
             ty,
             TypeId::BOOL
+                | TypeId::CHAR
                 | TypeId::UNIT
                 | TypeId::STR
                 | TypeId::BYTES
@@ -240,6 +242,12 @@ fn infer_expr_type_depth(
         }
         ExprView::Cast { ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
+        ExprView::FloatLit { is_f64, .. } => {
+            Some(if is_f64 { TypeId::F64 } else { TypeId::F32 })
+        }
+        ExprView::UnaryNeg(inner) => {
+            infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
+        }
         ExprView::BoolLit(_) => Some(TypeId::BOOL),
         ExprView::StrLit(_) => Some(TypeId::STR),
         ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
@@ -299,7 +307,7 @@ fn infer_expr_type_depth(
             .iter()
             .position(|e| e.name == enum_name)
             .map(|i| TypeId::enum_type(i as u32)),
-        ExprView::Binary { op, lhs, .. } => {
+        ExprView::Binary { op, lhs, rhs } => {
             if matches!(
                 op,
                 BinaryOp::Eq
@@ -315,8 +323,14 @@ fn infer_expr_type_depth(
             ) {
                 Some(TypeId::BOOL)
             } else {
-                infer_expr_type_depth(table, var_types, var_structs, var_enums, lhs, depth + 1)
-                    .or(Some(TypeId::I32))
+                let lty =
+                    infer_expr_type_depth(table, var_types, var_structs, var_enums, lhs, depth + 1)
+                        .filter(|&t| t != TypeId::UNKNOWN);
+                lty.or_else(|| {
+                    infer_expr_type_depth(table, var_types, var_structs, var_enums, rhs, depth + 1)
+                        .filter(|&t| t != TypeId::UNKNOWN)
+                })
+                .or(Some(TypeId::I32))
             }
         }
         ExprView::ArrayIndex { base, .. } => {
@@ -372,6 +386,10 @@ fn infer_expr_type_depth(
                 }
                 "String::as_str" => Some(TypeId::STR),
                 "String::as_bytes" => Some(TypeId::BYTES),
+                "f32::abs" | "f32::sqrt" | "f32::from_bits" => Some(TypeId::F32),
+                "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
+                "f32::to_bits" => Some(TypeId::U32),
+                "f64::to_bits" => Some(TypeId::U64),
                 "__rux_str_trim" => {
                     let args = table.pod.expr_list(list_start, arg_count);
                     if let Some(&arg0) = args.first() {

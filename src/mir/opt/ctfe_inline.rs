@@ -4,6 +4,7 @@
 //! on constant-argument call sites (including recursive pure functions such as `fib_rec(10)`),
 //! and register-safe leaf-function inlining before re-running intraprocedural fixed-point optimization.
 
+use super::float_fold::{float_op_gp_dst, float_op_max_vreg};
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
 use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
@@ -34,7 +35,10 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
         );
         if inlined_count > 0 {
             let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize(&new_insts);
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_floats(
+                &new_insts,
+                &mut module.functions[caller_idx].float_consts,
+            );
             new_stats.raw_inst_count = prev_raw;
             new_stats.inlined_calls += inlined_count;
             module.functions[caller_idx].insts = opt_insts;
@@ -55,7 +59,10 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
         );
         if ctfe_hits > 0 {
             let prev_stats: MirOptStats = module.functions[caller_idx].opt_stats.clone();
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize(&folded_insts);
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_floats(
+                &folded_insts,
+                &mut module.functions[caller_idx].float_consts,
+            );
             new_stats.raw_inst_count = prev_stats.raw_inst_count;
             new_stats.inlined_calls = prev_stats.inlined_calls;
             new_stats.const_eval_calls = prev_stats.const_eval_calls + ctfe_hits;
@@ -89,7 +96,8 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::PtrOp(_)
                 | MirInst::VecOp(_)
                 | MirInst::LoadByteSlice { .. }
-                | MirInst::SliceLoadByte { .. } => false,
+                | MirInst::SliceLoadByte { .. }
+                | MirInst::FloatOp(_) => false,
                 MirInst::Call {
                     callee_idx,
                     ptr_arg_mask,
@@ -133,6 +141,7 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::StackLoad { .. }
                 | MirInst::StackStore { .. }
+                | MirInst::FloatOp(_)
         )
     })
 }
@@ -233,7 +242,8 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 max_l = max_l.max(target_label);
             }
             MirInst::Label(l) | MirInst::Jump(l) => max_l = max_l.max(l),
-            MirInst::PrintStr { .. } | MirInst::FloatOp(_) => {}
+            MirInst::PrintStr { .. } => {}
+            MirInst::FloatOp(fop) => max_r = max_r.max(float_op_max_vreg(fop)),
         }
     }
     (max_r, max_l)
@@ -457,6 +467,12 @@ fn fold_ctfe_calls(
             | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
             | MirInst::SysCall { dst, .. } => {
                 consts.remove(&dst);
+                out.push(inst);
+            }
+            MirInst::FloatOp(fop) => {
+                if let Some(dst) = float_op_gp_dst(fop) {
+                    consts.remove(&dst);
+                }
                 out.push(inst);
             }
             _ => out.push(inst),

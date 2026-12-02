@@ -3,8 +3,11 @@
 //! Executes platform-independent three-address MIR with deterministic two's-complement 32-bit
 //! arithmetic, packed 32-bit byte slices, and zero-libc OS intrinsics.
 
+mod float_vm;
+
 use crate::core::BinaryOp;
 use crate::mir::{MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use float_vm::{float_max_vreg, VmRegFile};
 use std::collections::HashMap;
 use std::fs;
 
@@ -532,7 +535,7 @@ impl MirVm {
         let mut heap = VmHeapState::default();
         let mut vm_stack: Vec<i32> = Vec::new();
         let args64: Vec<i64> = args.iter().map(|&a| a as i64).collect();
-        let ret = Self::eval_fn(
+        let (ret, _, _, _) = Self::eval_fn(
             module,
             module.entry_index,
             &args64,
@@ -786,9 +789,9 @@ impl MirVm {
         vm_stack: &mut Vec<i32>,
         stdout: &mut String,
         depth: usize,
-    ) -> i32 {
+    ) -> (i32, u64, bool, bool) {
         if depth > 512 {
-            return 0;
+            return (0, 0, false, false);
         }
         let mf = &module.functions[fn_idx];
         let max_vreg = mf
@@ -865,15 +868,13 @@ impl MirVm {
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => m.max(src as usize),
-                MirInst::PrintStr { .. }
-                | MirInst::Label(_)
-                | MirInst::Jump(_)
-                | MirInst::FloatOp(_) => m,
+                MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => m,
+                MirInst::FloatOp(fop) => m.max(float_max_vreg(fop)),
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
         vm_stack.resize(frame_base + stack_cap, 0);
-        let mut regs = vec![0i32; max_vreg + 1];
+        let mut rf = VmRegFile::new(max_vreg + 1);
         let mut labels: HashMap<u16, usize> = HashMap::new();
         for (i, &inst) in mf.insts.iter().enumerate() {
             if let MirInst::Label(l) = inst {
@@ -886,34 +887,36 @@ impl MirVm {
         while pc < mf.insts.len() && steps < 2_000_000 {
             steps += 1;
             match mf.insts[pc] {
-                MirInst::LoadImm { dst, imm } => regs[dst as usize] = imm,
+                MirInst::LoadImm { dst, imm } => rf.set_gp32(dst, imm),
                 MirInst::LoadParam { dst, param_idx } => {
-                    regs[dst as usize] = args.get(param_idx as usize).copied().unwrap_or(0) as i32;
+                    let raw = args.get(param_idx as usize).copied().unwrap_or(0);
+                    rf.set_gp64(dst, raw);
                 }
                 MirInst::LoadByteSlice { dst, str_idx } => {
-                    regs[dst as usize] = fn_slice_handles[fn_idx]
+                    let val = fn_slice_handles[fn_idx]
                         .get(str_idx as usize)
                         .copied()
                         .unwrap_or(0);
+                    rf.set_gp32(dst, val);
                 }
                 MirInst::SliceLen { dst, src } => {
-                    regs[dst as usize] = ((regs[src as usize] as u32) & 0xFFFF) as i32;
+                    rf.set_gp32(dst, ((rf.regs[src as usize] as u32) & 0xFFFF) as i32);
                 }
                 MirInst::SliceLoadByte { dst, slice, index } => {
-                    let packed = regs[slice as usize] as u32;
+                    let packed = rf.regs[slice as usize] as u32;
                     let len = packed & 0xFFFF;
-                    let idx = regs[index as usize];
+                    let idx = rf.regs[index as usize];
                     if idx < 0 || (idx as u32) >= len {
-                        regs[dst as usize] = 0;
+                        rf.set_gp32(dst, 0);
                     } else {
                         let off = ((packed >> 16) as usize) + (idx as usize);
-                        regs[dst as usize] = rodata.get(off).copied().unwrap_or(0) as i32;
+                        rf.set_gp32(dst, rodata.get(off).copied().unwrap_or(0) as i32);
                     }
                 }
-                MirInst::MoveReg { dst, src } => regs[dst as usize] = regs[src as usize],
+                MirInst::MoveReg { dst, src } => rf.copy_reg(dst, src),
                 MirInst::BinOp { op, dst, lhs, rhs } => {
-                    regs[dst as usize] =
-                        Self::eval_binop(op, regs[lhs as usize], regs[rhs as usize]);
+                    let v = Self::eval_binop(op, rf.regs[lhs as usize], rf.regs[rhs as usize]);
+                    rf.set_gp32(dst, v);
                 }
                 MirInst::StackLoad {
                     dst,
@@ -922,12 +925,12 @@ impl MirVm {
                     has_index,
                 } => {
                     let off = if has_index {
-                        regs[index_reg as usize].max(0) as usize
+                        rf.regs[index_reg as usize].max(0) as usize
                     } else {
                         0
                     };
                     let slot = (base_slot as usize + off).min(stack_cap - 1);
-                    regs[dst as usize] = vm_stack[frame_base + slot];
+                    rf.set_gp32(dst, vm_stack[frame_base + slot]);
                 }
                 MirInst::StackStore {
                     base_slot,
@@ -936,12 +939,12 @@ impl MirVm {
                     src,
                 } => {
                     let off = if has_index {
-                        regs[index_reg as usize].max(0) as usize
+                        rf.regs[index_reg as usize].max(0) as usize
                     } else {
                         0
                     };
                     let slot = (base_slot as usize + off).min(stack_cap - 1);
-                    vm_stack[frame_base + slot] = regs[src as usize];
+                    vm_stack[frame_base + slot] = rf.regs[src as usize];
                 }
                 MirInst::Call {
                     dst,
@@ -967,7 +970,12 @@ impl MirVm {
                                 sub[i] = (lo | hi) as i64;
                             }
                         } else {
-                            sub[i] = regs[cargs[i] as usize] as i64;
+                            let vr = cargs[i] as usize;
+                            sub[i] = if rf.is_fp[vr] {
+                                rf.fp_regs[vr] as i64
+                            } else {
+                                rf.read_i64(cargs[i])
+                            };
                         }
                     }
                     let cname = mf
@@ -976,7 +984,7 @@ impl MirVm {
                         .map(|s| s.as_str())
                         .unwrap_or("");
                     if let Some(target_fn_idx) = Self::resolve_callee_index(module, cname) {
-                        regs[dst as usize] = Self::eval_fn(
+                        let (ri, ru, r_fp, r_64) = Self::eval_fn(
                             module,
                             target_fn_idx,
                             &sub[..cnt],
@@ -989,20 +997,28 @@ impl MirVm {
                             stdout,
                             depth + 1,
                         );
+                        if r_fp {
+                            rf.set_fp(dst, ru);
+                        } else if r_64 {
+                            rf.set_gp64(dst, ru as i64);
+                        } else {
+                            rf.set_gp32(dst, ri);
+                        }
                     } else {
-                        regs[dst as usize] = sub[..cnt].iter().map(|&x| x as i32).sum();
+                        rf.set_gp32(dst, sub[..cnt].iter().map(|&x| x as i32).sum());
                     }
                 }
                 MirInst::SysCall { dst, op } => {
-                    regs[dst as usize] = Self::eval_sys_intrinsic(
+                    let v = Self::eval_sys_intrinsic(
                         mf,
                         op,
-                        &mut regs,
+                        &mut rf.regs,
                         &mut vm_stack[frame_base..frame_base + stack_cap],
                         rodata,
                         heap,
                         cli_args,
                     );
+                    rf.set_gp32(dst, v);
                 }
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::LoadParamPtr {
@@ -1075,7 +1091,7 @@ impl MirVm {
                         has_index,
                     } => {
                         let off = if has_index {
-                            regs[index_reg as usize].max(0) as usize
+                            rf.regs[index_reg as usize].max(0) as usize
                         } else {
                             0
                         };
@@ -1095,7 +1111,7 @@ impl MirVm {
                         let lo = vm_stack[sp];
                         let hi = vm_stack[sp + 1];
                         let dyn_words = if has_index {
-                            regs[index_reg as usize].max(0) as i32
+                            rf.regs[index_reg as usize].max(0) as i32
                         } else {
                             0
                         };
@@ -1121,7 +1137,7 @@ impl MirVm {
                         let vb = frame_base + (vec_slot as usize).min(stack_cap.saturating_sub(4));
                         let cur_len = vm_stack[vb + 2].max(0) as usize;
                         let vid = vm_stack[vb];
-                        let idx = regs[index_reg as usize];
+                        let idx = rf.regs[index_reg as usize];
                         let ps = frame_base + (ptr_slot as usize).min(stack_cap - 2);
                         if idx >= 0 && (idx as usize) < cur_len && heap.check_live(vid) {
                             let byte_off =
@@ -1140,10 +1156,10 @@ impl MirVm {
                         .get(fn_idx)
                         .map(|v| v.as_slice())
                         .unwrap_or(&[]);
-                    heap.exec_vec_op(vop, &mut regs, frame_slice, rodata, str_spans, stdout);
+                    heap.exec_vec_op(vop, &mut rf.regs, frame_slice, rodata, str_spans, stdout);
                 }
                 MirInst::PrintInt { src, newline } => {
-                    stdout.push_str(&regs[src as usize].to_string());
+                    stdout.push_str(&rf.regs[src as usize].to_string());
                     if newline {
                         stdout.push('\n');
                     }
@@ -1167,7 +1183,7 @@ impl MirVm {
                     cond_reg,
                     target_label,
                 } => {
-                    if regs[cond_reg as usize] == 0 {
+                    if rf.regs[cond_reg as usize] == 0 {
                         if let Some(&t) = labels.get(&target_label) {
                             pc = t;
                             continue;
@@ -1175,15 +1191,31 @@ impl MirVm {
                     }
                 }
                 MirInst::Ret { src } => {
-                    let ret = regs[src as usize];
+                    let s = src as usize;
+                    let ret = if rf.is_fp[s] {
+                        (rf.fp_regs[s] as i32, rf.fp_regs[s], true, false)
+                    } else if rf.has_gp64[s] {
+                        (rf.regs[s], rf.gp64_regs[s] as u64, false, true)
+                    } else {
+                        (rf.regs[s], rf.regs[s] as i64 as u64, false, false)
+                    };
                     vm_stack.truncate(frame_base);
                     return ret;
                 }
-                MirInst::FloatOp(_) => {}
+                MirInst::FloatOp(fop) => {
+                    let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];
+                    rf.exec_float_op(fop, &mf.float_consts, args, frame_slice, stdout);
+                }
             }
             pc += 1;
         }
-        let ret = regs[0];
+        let ret = if rf.is_fp[0] {
+            (rf.fp_regs[0] as i32, rf.fp_regs[0], true, false)
+        } else if rf.has_gp64[0] {
+            (rf.regs[0], rf.gp64_regs[0] as u64, false, true)
+        } else {
+            (rf.regs[0], rf.regs[0] as i64 as u64, false, false)
+        };
         vm_stack.truncate(frame_base);
         ret
     }

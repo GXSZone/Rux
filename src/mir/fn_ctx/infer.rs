@@ -542,7 +542,8 @@ impl<'a> FnLowerer<'a> {
                     } else if self.is_slice_handle_expr(eid) {
                         Some(TypeId::STR)
                     } else {
-                        None
+                        self.infer_expr_scalar_ty(eid, 0)
+                            .filter(|t| t.strip_ref().is_float())
                     };
                     if let Some(t) = cand {
                         let is_ph = matches!(t.classify(), TypeKind::Enum(ei) if self.table.enums.get(ei).is_some_and(|e| matches!(self.table.symbols.resolve(e.name), "Option" | "Result")));
@@ -1121,6 +1122,127 @@ impl<'a> FnLowerer<'a> {
                 .unwrap_or(false),
             TypeKind::Array(elem, _) => self.agg_contains_str_like(elem, depth + 1),
             _ => false,
+        }
+    }
+
+    pub(in crate::mir) fn infer_expr_scalar_ty(&self, eid: ExprId, depth: usize) -> Option<TypeId> {
+        if eid == ExprId::NONE || depth >= 16 {
+            return None;
+        }
+        let (view, _) = self.table.pod.expr_node(eid)?;
+        match view {
+            ExprView::FloatLit { is_f64, .. } => {
+                Some(if is_f64 { TypeId::F64 } else { TypeId::F32 })
+            }
+            ExprView::BoolLit(_) => Some(TypeId::BOOL),
+            ExprView::UnaryNeg(inner) => self.infer_expr_scalar_ty(inner, depth + 1),
+            ExprView::Cast { ty, .. } => Some(ty),
+            ExprView::Var(sym) => self
+                .var_tys
+                .get(&sym)
+                .copied()
+                .or_else(|| self.agg_vars.get(&sym).map(|&(_, t)| t))
+                .or_else(|| self.mut_ptr_vars.get(&sym).map(|&(_, t)| t))
+                .or_else(|| self.enum_payload_tys.get(&sym).copied()),
+            ExprView::Deref(inner) => self
+                .infer_expr_scalar_ty(inner, depth + 1)
+                .map(|t| t.strip_ref()),
+            ExprView::FieldAccess { base, field } => {
+                let bty = self.infer_expr_scalar_ty(base, depth + 1)?.strip_ref();
+                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
+            }
+            ExprView::BorrowField { base, field, .. } => {
+                let bty = self
+                    .var_tys
+                    .get(&base)
+                    .copied()
+                    .or_else(|| self.agg_vars.get(&base).map(|&(_, t)| t))?
+                    .strip_ref();
+                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
+            }
+            ExprView::ArrayIndex { base, .. } => {
+                let bty = self
+                    .var_tys
+                    .get(&base)
+                    .copied()
+                    .or_else(|| self.agg_vars.get(&base).map(|&(_, t)| t))
+                    .or_else(|| self.mut_ptr_vars.get(&base).map(|&(_, t)| t))?
+                    .strip_ref();
+                match bty.classify() {
+                    TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
+                    TypeKind::ArrayI32(_) => Some(TypeId::I32),
+                    _ => None,
+                }
+            }
+            ExprView::SliceIndex { base, .. } => {
+                let bty = self
+                    .infer_expr_scalar_ty(base, depth + 1)
+                    .or_else(|| self.infer_expr_agg_info(base).map(|(t, _)| t))?
+                    .strip_ref();
+                match bty.classify() {
+                    TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
+                    TypeKind::ArrayI32(_) => Some(TypeId::I32),
+                    _ => None,
+                }
+            }
+            ExprView::Call { callee, .. } => match self.table.symbols.resolve(callee) {
+                "f32::abs" | "f32::sqrt" | "f32::from_bits" => Some(TypeId::F32),
+                "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
+                "f32::to_bits" => Some(TypeId::U32),
+                "f64::to_bits" => Some(TypeId::U64),
+                _ => self
+                    .resolve_ast_callee(callee)
+                    .map(|(ctable, _, f)| fn_effective_return_ty(ctable, f)),
+            },
+            ExprView::Binary { op, lhs, rhs } => {
+                if matches!(
+                    op,
+                    crate::core::BinaryOp::Eq
+                        | crate::core::BinaryOp::Ne
+                        | crate::core::BinaryOp::Lt
+                        | crate::core::BinaryOp::Le
+                        | crate::core::BinaryOp::Gt
+                        | crate::core::BinaryOp::Ge
+                        | crate::core::BinaryOp::ULt
+                        | crate::core::BinaryOp::ULe
+                        | crate::core::BinaryOp::UGt
+                        | crate::core::BinaryOp::UGe
+                ) {
+                    Some(TypeId::BOOL)
+                } else {
+                    self.infer_expr_scalar_ty(lhs, depth + 1)
+                        .or_else(|| self.infer_expr_scalar_ty(rhs, depth + 1))
+                }
+            }
+            ExprView::Block { tail, .. } => self.infer_expr_scalar_ty(tail, depth + 1),
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => self.infer_expr_scalar_ty(then_expr, depth + 1).or_else(|| {
+                if has_else {
+                    self.infer_expr_scalar_ty(else_expr, depth + 1)
+                } else {
+                    None
+                }
+            }),
+            ExprView::Match {
+                arm_start,
+                arm_count,
+                ..
+            } => {
+                let arms = self.table.pod.match_arms(arm_start, arm_count);
+                for arm in arms {
+                    if let Some(t) = self.infer_expr_scalar_ty(arm.body, depth + 1) {
+                        if t != TypeId::UNKNOWN {
+                            return Some(t);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 }

@@ -8,7 +8,7 @@ use super::super::agg_help::{
     strip_mut_ref_target,
 };
 use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
-use super::super::ir::{MirInst, MirPtrOp, MirVecOp, MAX_CALL_ARGS};
+use super::super::ir::{MirFloatOp, MirInst, MirPtrOp, MirVecOp, MAX_CALL_ARGS};
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn eval_temp_agg_borrowed_slot(
@@ -282,9 +282,14 @@ impl<'a> FnLowerer<'a> {
                     continue;
                 }
             }
-            if pty == TypeId::MUT_REF_I32 && i < MAX_CALL_ARGS {
+            if pty.borrow_kind() == Some(BorrowKind::Mutable)
+                && !self.is_agg_ty(strip_mut_ref_target(pty))
+                && i < MAX_CALL_ARGS
+            {
+                let bare_ty = strip_mut_ref_target(pty);
+                let slots = self.scalar_slot_count(bare_ty);
                 let ptr_slot = self.alloc_agg(2);
-                let local_base = self.alloc_agg(1);
+                let local_base = self.alloc_agg(slots);
                 self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                     ptr_slot,
                     param_idx: i as u8,
@@ -292,10 +297,10 @@ impl<'a> FnLowerer<'a> {
                 self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
                     dst_slot: local_base,
                     ptr_slot,
-                    slot_count: 1,
+                    slot_count: slots,
                 }));
                 self.ptr_origins.insert(psym, PtrOrigin::AggSlot(local_base));
-                self.mut_ref_param_writebacks.push((ptr_slot, local_base, 1));
+                self.mut_ref_param_writebacks.push((ptr_slot, local_base, slots));
                 continue;
             }
             let eff_pty = if pty.borrow_kind() == Some(BorrowKind::Mutable) {
@@ -339,14 +344,37 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             let r = self.alloc_reg();
-            self.var_regs.insert(psym, r);
-            if pty == TypeId::STR || pty == TypeId::BYTES {
-                self.slice_vars.insert(psym);
+            let bare_pty = pty.strip_ref();
+            if bare_pty.is_float() {
+                let is_f64 = bare_pty.is_f64();
+                self.insts.push(MirInst::FloatOp(MirFloatOp::LoadParam {
+                    dst: r,
+                    param_idx: i as u8,
+                    is_f64,
+                }));
+                if self.addr_taken_scalars.contains(&psym) || self.reassigned_vars.contains(&psym) {
+                    let sslot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+                    self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                        base_slot: sslot,
+                        index_reg: 0,
+                        has_index: false,
+                        src: r,
+                        is_f64,
+                    }));
+                    self.scalar_addr_slots.insert(psym, sslot);
+                } else {
+                    self.var_regs.insert(psym, r);
+                }
+            } else {
+                self.var_regs.insert(psym, r);
+                if pty == TypeId::STR || pty == TypeId::BYTES {
+                    self.slice_vars.insert(psym);
+                }
+                self.insts.push(MirInst::LoadParam {
+                    dst: r,
+                    param_idx: i as u8,
+                });
             }
-            self.insts.push(MirInst::LoadParam {
-                dst: r,
-                param_idx: i as u8,
-            });
         }
     }
 
@@ -571,7 +599,11 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
 
-                    if raw_pty == TypeId::MUT_REF_I32 {
+                    if raw_pty.borrow_kind() == Some(BorrowKind::Mutable)
+                        && !self.is_agg_ty(strip_mut_ref_target(raw_pty))
+                    {
+                        let bare_pty = strip_mut_ref_target(raw_pty);
+                        let pslots = self.scalar_slot_count(bare_pty);
                         if let Some(orig) = self.resolve_elem_borrow_path(arg_eid) {
                             let slot = orig.target_slot;
                             if orig.is_mutable || param_is_mut_borrow {
@@ -628,29 +660,21 @@ impl<'a> FnLowerer<'a> {
                                                     (self.eval_expr_cb)(self, arg_eid)
                                                 }),
                                         };
-                                        let tmp = self.alloc_agg(1);
-                                        self.insts.push(MirInst::StackStore {
-                                            base_slot: tmp,
-                                            index_reg: 0,
-                                            has_index: false,
-                                            src: cur_r,
-                                        });
+                                        let tmp = self.alloc_agg(pslots);
+                                        self.emit_scalar_stack_store(tmp, 0, false, cur_r, bare_pty);
                                         ptr_arg_mask |= 1u16 << i;
                                         args[i] = tmp;
-                                        scalar_mut_writebacks.push((target, tmp, po));
+                                        if !bare_pty.is_float() {
+                                            scalar_mut_writebacks.push((target, tmp, po));
+                                        }
                                         continue;
                                     }
                                 }
                             }
                             _ => {
                                 let vr = (self.eval_expr_cb)(self, arg_eid);
-                                let tmp = self.alloc_agg(1);
-                                self.insts.push(MirInst::StackStore {
-                                    base_slot: tmp,
-                                    index_reg: 0,
-                                    has_index: false,
-                                    src: vr,
-                                });
+                                let tmp = self.alloc_agg(pslots);
+                                self.emit_scalar_stack_store(tmp, 0, false, vr, bare_pty);
                                 ptr_arg_mask |= 1u16 << i;
                                 args[i] = tmp;
                                 continue;
@@ -824,6 +848,15 @@ impl<'a> FnLowerer<'a> {
                 if let Some(res) = self.drop_resource_for_ty(sret_tmp, local_ty) {
                     self.emit_drop_resource(res, 0);
                 }
+            }
+        }
+        if let Some((_, _, f)) = callee_info {
+            let rty = f.return_ty.strip_ref();
+            if rty.is_float() {
+                let slots = self.scalar_slot_count(rty);
+                let tmp = self.alloc_agg(slots);
+                self.emit_scalar_stack_store(tmp, 0, false, d, rty);
+                return self.emit_scalar_stack_load(tmp, 0, false, rty);
             }
         }
         d

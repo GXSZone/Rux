@@ -20,12 +20,8 @@ impl<'a> FnLowerer<'a> {
         }
         if let Some(&sslot) = self.scalar_addr_slots.get(&target) {
             let vr = (self.eval_expr_cb)(self, value);
-            self.insts.push(MirInst::StackStore {
-                base_slot: sslot,
-                index_reg: 0,
-                has_index: false,
-                src: vr,
-            });
+            let vty = self.var_tys.get(&target).copied().unwrap_or(TypeId::I32);
+            self.emit_scalar_stack_store(sslot, 0, false, vr, vty);
             return vr;
         }
         if let Some(&(bslot, sty)) = self.agg_vars.get(&target) {
@@ -103,6 +99,19 @@ impl<'a> FnLowerer<'a> {
             return last;
         }
         let vr = (self.eval_expr_cb)(self, value);
+        if let Some(vty) = self
+            .var_tys
+            .get(&target)
+            .copied()
+            .filter(|t| t.strip_ref().is_float())
+        {
+            let slots = self.scalar_slot_count(vty);
+            let sslot = self.alloc_agg(slots);
+            self.emit_scalar_stack_store(sslot, 0, false, vr, vty);
+            self.var_regs.remove(&target);
+            self.scalar_addr_slots.insert(target, sslot);
+            return vr;
+        }
         let dr = self.get_or_alloc_var(target);
         if dr != vr {
             self.insts.push(MirInst::MoveReg { dst: dr, src: vr });
@@ -190,12 +199,7 @@ impl<'a> FnLowerer<'a> {
             return last;
         }
         let vr = (self.eval_expr_cb)(self, value);
-        self.insts.push(MirInst::StackStore {
-            base_slot: field_start,
-            index_reg: 0,
-            has_index: false,
-            src: vr,
-        });
+        self.emit_scalar_stack_store(field_start, 0, false, vr, fty);
         if self.elem_borrow_origins.contains_key(&root_sym) {
             self.emit_elem_borrow_writeback_for_sym(root_sym);
         }
@@ -284,17 +288,13 @@ impl<'a> FnLowerer<'a> {
             return last;
         }
         let vr = (self.eval_expr_cb)(self, value);
-        let tmp = self.alloc_agg(1);
-        self.insts.push(MirInst::StackStore {
-            base_slot: tmp,
-            index_reg: 0,
-            has_index: false,
-            src: vr,
-        });
+        let fslots = self.scalar_slot_count(fty);
+        let tmp = self.alloc_agg(fslots);
+        self.emit_scalar_stack_store(tmp, 0, false, vr, fty);
         self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
             ptr_slot,
             src_slot: tmp,
-            slot_count: 1,
+            slot_count: fslots,
         }));
         vr
     }
@@ -360,12 +360,7 @@ impl<'a> FnLowerer<'a> {
                 r
             } else {
                 let vr = (self.eval_expr_cb)(self, value);
-                self.insts.push(MirInst::StackStore {
-                    base_slot: field_start,
-                    index_reg: 0,
-                    has_index: false,
-                    src: vr,
-                });
+                self.emit_scalar_stack_store(field_start, 0, false, vr, fty);
                 vr
             };
             self.emit_elem_borrow_writeback(&orig);
@@ -534,6 +529,12 @@ impl<'a> FnLowerer<'a> {
         value: ExprId,
     ) -> u16 {
         let stride = self.vec_elem_stride(elem_ty);
+        if elem_ty.strip_ref().is_float() {
+            let slot_off = self.compute_stack_array_slot_off(index_reg, stride);
+            let vr = (self.eval_expr_cb)(self, value);
+            self.emit_scalar_stack_store(arr_slot, slot_off, true, vr, elem_ty);
+            return vr;
+        }
         if stride > 1 || self.is_agg_ty(elem_ty) || elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
             let tmp = self.alloc_agg(stride);
             let is_borrowed_val = elem_ty.is_explicit_ref()
@@ -608,6 +609,7 @@ impl<'a> FnLowerer<'a> {
         if stride > 1
             || self.is_agg_ty(elem_ty)
             || elem_ty.borrow_kind() == Some(BorrowKind::Mutable)
+            || elem_ty.strip_ref().is_float()
         {
             let tmp = self.alloc_agg(stride);
             let is_borrowed_val = elem_ty.is_explicit_ref()
@@ -729,24 +731,20 @@ impl<'a> FnLowerer<'a> {
                 return last;
             }
         }
+        let val_ty = self
+            .var_tys
+            .get(&target)
+            .map(|t| t.strip_ref())
+            .or_else(|| self.infer_expr_scalar_ty(value, 0))
+            .unwrap_or(TypeId::I32);
         let vr = (self.eval_expr_cb)(self, value);
         if let Some(&sslot) = self.scalar_addr_slots.get(&target) {
-            self.insts.push(MirInst::StackStore {
-                base_slot: sslot,
-                index_reg: 0,
-                has_index: false,
-                src: vr,
-            });
+            self.emit_scalar_stack_store(sslot, 0, false, vr, val_ty);
             return vr;
         }
         match self.ptr_origins.get(&target).copied() {
             Some(PtrOrigin::AggSlot(slot)) => {
-                self.insts.push(MirInst::StackStore {
-                    base_slot: slot,
-                    index_reg: 0,
-                    has_index: false,
-                    src: vr,
-                });
+                self.emit_scalar_stack_store(slot, 0, false, vr, val_ty);
             }
             Some(PtrOrigin::VReg(dr)) => {
                 self.insts.push(MirInst::MoveReg { dst: dr, src: vr });
@@ -769,7 +767,7 @@ impl<'a> FnLowerer<'a> {
         field: SymbolId,
     ) -> Option<u16> {
         let (ptr_slot, sty) = self.resolve_indirect_target(base)?;
-        let (fslot, _) = resolve_struct_field_layout(self.table, self.all_modules, sty, field);
+        let (fslot, fty) = resolve_struct_field_layout(self.table, self.all_modules, sty, field);
         let eff_ptr = if fslot > 0 {
             let p = self.alloc_agg(2);
             self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetPtr {
@@ -783,20 +781,14 @@ impl<'a> FnLowerer<'a> {
         } else {
             ptr_slot
         };
-        let tmp = self.alloc_agg(1);
+        let fslots = self.scalar_slot_count(fty);
+        let tmp = self.alloc_agg(fslots);
         self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
             dst_slot: tmp,
             ptr_slot: eff_ptr,
-            slot_count: 1,
+            slot_count: fslots,
         }));
-        let d = self.alloc_reg();
-        self.insts.push(MirInst::StackLoad {
-            dst: d,
-            base_slot: tmp,
-            index_reg: 0,
-            has_index: false,
-        });
-        Some(d)
+        Some(self.emit_scalar_stack_load(tmp, 0, false, fty))
     }
 
     pub(in crate::mir::lower) fn lower_indirect_scalar_index(
@@ -813,22 +805,44 @@ impl<'a> FnLowerer<'a> {
             ptr_slot,
             slot_count: slots,
         }));
-        let d = self.alloc_reg();
-        if matches!(bty.classify(), TypeKind::Vec(_)) {
-            self.insts.push(MirInst::VecOp(MirVecOp::Get {
-                dst: d,
-                base_slot: tmp,
-                index_reg: ir,
-            }));
-        } else {
-            self.insts.push(MirInst::StackLoad {
-                dst: d,
-                base_slot: tmp,
-                index_reg: ir,
-                has_index: true,
-            });
+        match bty.classify() {
+            TypeKind::Vec(elem_ty) => {
+                if elem_ty.strip_ref().is_float() {
+                    let stride = self.vec_elem_stride(elem_ty);
+                    let etmp = self.alloc_agg(stride);
+                    self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
+                        dst_slot: etmp,
+                        base_slot: tmp,
+                        index_reg: ir,
+                        stride_slots: stride,
+                    }));
+                    Some(self.emit_scalar_stack_load(etmp, 0, false, elem_ty))
+                } else {
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                        dst: d,
+                        base_slot: tmp,
+                        index_reg: ir,
+                    }));
+                    Some(d)
+                }
+            }
+            TypeKind::Array(elem_ty, _) if elem_ty.strip_ref().is_float() => {
+                let stride = self.vec_elem_stride(elem_ty);
+                let slot_off = self.compute_stack_array_slot_off(ir, stride);
+                Some(self.emit_scalar_stack_load(tmp, slot_off, true, elem_ty))
+            }
+            _ => {
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::StackLoad {
+                    dst: d,
+                    base_slot: tmp,
+                    index_reg: ir,
+                    has_index: true,
+                });
+                Some(d)
+            }
         }
-        Some(d)
     }
 
     pub(in crate::mir::lower) fn lower_indirect_scalar_deref(&mut self, inner: ExprId) -> Option<u16> {
@@ -846,19 +860,13 @@ impl<'a> FnLowerer<'a> {
             ptr_slot = deref_p;
             target_ty = strip_mut_ref_target(target_ty);
         }
-        let tmp = self.alloc_agg(1);
+        let tslots = self.scalar_slot_count(target_ty);
+        let tmp = self.alloc_agg(tslots);
         self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
             dst_slot: tmp,
             ptr_slot,
-            slot_count: 1,
+            slot_count: tslots,
         }));
-        let d = self.alloc_reg();
-        self.insts.push(MirInst::StackLoad {
-            dst: d,
-            base_slot: tmp,
-            index_reg: 0,
-            has_index: false,
-        });
-        Some(d)
+        Some(self.emit_scalar_stack_load(tmp, 0, false, target_ty))
     }
 }

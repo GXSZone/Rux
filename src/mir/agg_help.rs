@@ -316,6 +316,9 @@ pub(super) fn map_callee_agg_type(
             let mapped_bare = map_callee_agg_type(local_table, ctable, bare)
                 .map(|(t, _)| t)
                 .unwrap_or(bare);
+            if !ty_is_agg(local_table, mapped_bare) {
+                return None;
+            }
             let wrapped = TypeId::ref_of_elem(mapped_bare, bk);
             let slots = if bk == BorrowKind::Mutable {
                 2
@@ -368,7 +371,7 @@ pub(super) fn map_callee_agg_type(
             let local_elem = map_callee_agg_type(local_table, ctable, elem)
                 .map(|(t, _)| t)
                 .unwrap_or(elem);
-            if n > 1 || ty_is_agg(local_table, local_elem) {
+            if n > 1 || local_elem.strip_ref().is_float() || ty_is_agg(local_table, local_elem) {
                 let slots = (n.max(1) as u16).saturating_mul(elem_stride(local_table, local_elem));
                 Some((TypeId::array_of(local_elem, n as u32), slots))
             } else {
@@ -397,11 +400,18 @@ pub(super) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId) -> boo
     false
 }
 
-pub(super) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
+pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
     if ty == TypeId::MUT_REF_I32 {
         return false;
     }
-    if ty.borrow_kind() == Some(BorrowKind::Mutable) || is_str_like_ty(ty) {
+    if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+        let bare = strip_mut_ref_target(ty);
+        if bare.is_float() || bare.is_integer() || matches!(bare, TypeId::BOOL | TypeId::CHAR) {
+            return false;
+        }
+        return true;
+    }
+    if is_str_like_ty(ty) {
         return true;
     }
     match ty.classify() {
@@ -413,7 +423,10 @@ pub(super) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
             .unwrap_or(false),
         TypeKind::ArrayI32(n) => n > 1,
         TypeKind::Array(elem, n) => {
-            n > 1 || elem.borrow_kind() == Some(BorrowKind::Mutable) || ty_is_agg(table, elem)
+            n > 1
+                || elem.borrow_kind() == Some(BorrowKind::Mutable)
+                || elem.strip_ref().is_float()
+                || ty_is_agg(table, elem)
         }
         _ => false,
     }
@@ -455,7 +468,10 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
             .unwrap_or(2),
         TypeKind::ArrayI32(n) => n.max(1) as u16,
         TypeKind::Array(elem, n) => (n.max(1) as u16).saturating_mul(elem_stride(table, elem)),
-        _ => 2,
+        TypeKind::Primitive(_) if ty.strip_ref().is_f64() => 2,
+        TypeKind::Primitive(_) => 1,
+        TypeKind::Vec(_) => 4,
+        TypeKind::Map(_, _) => 6,
     }
 }
 
@@ -470,6 +486,7 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
         TypeKind::Vec(_) => 4,
         TypeKind::Map(_, _) => 6,
         TypeKind::Primitive(_) if is_str_like_ty(elem_ty) => 4,
+        TypeKind::Primitive(_) if elem_ty.strip_ref().is_f64() => 2,
         TypeKind::Primitive(_) => 1,
     }
 }

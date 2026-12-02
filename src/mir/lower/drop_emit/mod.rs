@@ -13,7 +13,7 @@ use crate::mir::ir::{MirInst, MirVecOp, MAX_CALL_ARGS};
 use crate::mir::rt::{RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
-    fn compute_stack_array_slot_off(&mut self, index_reg: u16, stride: u16) -> u16 {
+    pub(in crate::mir::lower) fn compute_stack_array_slot_off(&mut self, index_reg: u16, stride: u16) -> u16 {
         if stride <= 1 {
             index_reg
         } else {

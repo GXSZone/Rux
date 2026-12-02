@@ -3,7 +3,7 @@
 //! Parameterized solely by `(IsaKind, has_calls)` with loop back-edge live-range extension.
 
 use crate::core::IsaKind;
-use crate::mir::{MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{FloatCvtKind, MirFloatOp, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,16 +90,151 @@ impl LinearScanRegAlloc {
                     )
                     | MirInst::PrintInt { .. }
                     | MirInst::PrintStr { .. }
+                    | MirInst::FloatOp(MirFloatOp::Print { .. })
             )
         });
-        let pool_size = match (isa, has_calls) {
+        let gp_pool_size = match (isa, has_calls) {
             (IsaKind::X86_64, false) => 7,
             (IsaKind::X86_64, true) => 5,
             (IsaKind::AArch64, false) => 10,
             (IsaKind::AArch64, true) => 6,
         };
+        let fp_pool_size = match (isa, has_calls) {
+            (IsaKind::X86_64, false) => 12,
+            (IsaKind::X86_64, true) => 10,
+            (IsaKind::AArch64, false) => 21,
+            (IsaKind::AArch64, true) => 8,
+        };
 
-        let mut intervals = Self::live_intervals(mir);
+        let fp_vregs = Self::collect_fp_vregs(mir);
+        let (gp_intervals, fp_intervals) = Self::live_intervals(mir, &fp_vregs);
+
+        let (locations, used_pool_indices, spill_slots, phys_assigned_count, spilled_count) =
+            Self::scan_pool(gp_intervals, gp_pool_size);
+        let (fp_locations, used_fp_pool_indices, fp_spill_slots, _, _) =
+            Self::scan_pool(fp_intervals, fp_pool_size);
+
+        RegAllocPlan {
+            has_calls,
+            locations,
+            used_pool_indices,
+            spill_slots,
+            phys_assigned_count,
+            spilled_count,
+            fp_locations,
+            used_fp_pool_indices,
+            fp_spill_slots,
+            fp_vregs,
+        }
+    }
+
+    fn cvt_dst_float_kind(kind: FloatCvtKind) -> Option<bool> {
+        match kind {
+            FloatCvtKind::I32ToF32
+            | FloatCvtKind::U32ToF32
+            | FloatCvtKind::I64ToF32
+            | FloatCvtKind::U64ToF32
+            | FloatCvtKind::F64ToF32
+            | FloatCvtKind::F32FromBits => Some(false),
+            FloatCvtKind::I32ToF64
+            | FloatCvtKind::U32ToF64
+            | FloatCvtKind::I64ToF64
+            | FloatCvtKind::U64ToF64
+            | FloatCvtKind::F32ToF64
+            | FloatCvtKind::F64FromBits => Some(true),
+            FloatCvtKind::F32ToI32
+            | FloatCvtKind::F64ToI32
+            | FloatCvtKind::F32ToU32
+            | FloatCvtKind::F64ToU32
+            | FloatCvtKind::F32ToI64
+            | FloatCvtKind::F64ToI64
+            | FloatCvtKind::F32ToU64
+            | FloatCvtKind::F64ToU64
+            | FloatCvtKind::F32ToBits
+            | FloatCvtKind::F64ToBits => None,
+        }
+    }
+
+    fn cvt_src_float_kind(kind: FloatCvtKind) -> Option<bool> {
+        match kind {
+            FloatCvtKind::F32ToI32
+            | FloatCvtKind::F32ToU32
+            | FloatCvtKind::F32ToI64
+            | FloatCvtKind::F32ToU64
+            | FloatCvtKind::F32ToF64
+            | FloatCvtKind::F32ToBits => Some(false),
+            FloatCvtKind::F64ToI32
+            | FloatCvtKind::F64ToU32
+            | FloatCvtKind::F64ToI64
+            | FloatCvtKind::F64ToU64
+            | FloatCvtKind::F64ToF32
+            | FloatCvtKind::F64ToBits => Some(true),
+            FloatCvtKind::I32ToF32
+            | FloatCvtKind::U32ToF32
+            | FloatCvtKind::I64ToF32
+            | FloatCvtKind::U64ToF32
+            | FloatCvtKind::I32ToF64
+            | FloatCvtKind::U32ToF64
+            | FloatCvtKind::I64ToF64
+            | FloatCvtKind::U64ToF64
+            | FloatCvtKind::F32FromBits
+            | FloatCvtKind::F64FromBits => None,
+        }
+    }
+
+    fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
+        let mut fp_vregs = HashMap::new();
+        for &inst in mir {
+            if let MirInst::FloatOp(fop) = inst {
+                match fop {
+                    MirFloatOp::LoadConst { dst, is_f64, .. }
+                    | MirFloatOp::LoadParam { dst, is_f64, .. }
+                    | MirFloatOp::StackLoad { dst, is_f64, .. } => {
+                        fp_vregs.entry(dst).or_insert(is_f64);
+                    }
+                    MirFloatOp::Neg { dst, src, is_f64 } => {
+                        fp_vregs.entry(dst).or_insert(is_f64);
+                        fp_vregs.entry(src).or_insert(is_f64);
+                    }
+                    MirFloatOp::Bin {
+                        dst,
+                        lhs,
+                        rhs,
+                        is_f64,
+                        ..
+                    } => {
+                        fp_vregs.entry(dst).or_insert(is_f64);
+                        fp_vregs.entry(lhs).or_insert(is_f64);
+                        fp_vregs.entry(rhs).or_insert(is_f64);
+                    }
+                    MirFloatOp::Cmp {
+                        lhs, rhs, is_f64, ..
+                    } => {
+                        fp_vregs.entry(lhs).or_insert(is_f64);
+                        fp_vregs.entry(rhs).or_insert(is_f64);
+                    }
+                    MirFloatOp::StackStore { src, is_f64, .. }
+                    | MirFloatOp::Print { src, is_f64, .. } => {
+                        fp_vregs.entry(src).or_insert(is_f64);
+                    }
+                    MirFloatOp::Cvt { kind, dst, src } => {
+                        if let Some(is_f64) = Self::cvt_dst_float_kind(kind) {
+                            fp_vregs.entry(dst).or_insert(is_f64);
+                        }
+                        if let Some(is_f64) = Self::cvt_src_float_kind(kind) {
+                            fp_vregs.entry(src).or_insert(is_f64);
+                        }
+                    }
+                }
+            }
+        }
+        fp_vregs
+    }
+
+    fn scan_pool(
+        mut intervals: Vec<LiveInterval>,
+        pool_size: usize,
+    ) -> (HashMap<u16, RegLocation>, Vec<u8>, usize, usize, usize) {
         intervals.sort_by_key(|iv| (iv.start, iv.vreg));
 
         let mut free_regs: Vec<u8> = (0..pool_size as u8).rev().collect();
@@ -158,22 +293,46 @@ impl LinearScanRegAlloc {
             .filter(|&i| (used_mask & (1u32 << i)) != 0)
             .collect();
 
-        RegAllocPlan {
-            has_calls,
+        (
             locations,
             used_pool_indices,
-            spill_slots: next_spill as usize,
+            next_spill as usize,
             phys_assigned_count,
             spilled_count,
-            fp_locations: HashMap::new(),
-            used_fp_pool_indices: Vec::new(),
-            fp_spill_slots: 0,
-            fp_vregs: HashMap::new(),
-        }
+        )
     }
 
-    fn live_intervals(mir: &[MirInst]) -> Vec<LiveInterval> {
-        let mut bounds: HashMap<u16, (usize, usize)> = HashMap::new();
+    fn extend_loop_intervals(
+        bounds: HashMap<u16, (usize, usize)>,
+        loops: &[(usize, usize)],
+    ) -> Vec<LiveInterval> {
+        let mut out: Vec<LiveInterval> = bounds
+            .into_iter()
+            .map(|(vreg, (start, end))| LiveInterval { vreg, start, end })
+            .collect();
+        for iv in &mut out {
+            loop {
+                let mut ext = false;
+                for &(ls, le) in loops {
+                    if iv.start <= ls && iv.end >= ls && iv.end < le {
+                        iv.end = le;
+                        ext = true;
+                    }
+                }
+                if !ext {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn live_intervals(
+        mir: &[MirInst],
+        fp_vregs: &HashMap<u16, bool>,
+    ) -> (Vec<LiveInterval>, Vec<LiveInterval>) {
+        let mut gp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
+        let mut fp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
         let mut lbl_pos = HashMap::new();
         let mut loops = Vec::new();
 
@@ -183,9 +342,8 @@ impl LinearScanRegAlloc {
             }
         }
 
-        let mut touch = |r: u16, p: usize| {
-            bounds
-                .entry(r)
+        let touch_in = |map: &mut HashMap<u16, (usize, usize)>, r: u16, p: usize| {
+            map.entry(r)
                 .and_modify(|(s, e)| {
                     if p < *s {
                         *s = p;
@@ -195,6 +353,13 @@ impl LinearScanRegAlloc {
                     }
                 })
                 .or_insert((p, p));
+        };
+        let mut touch = |r: u16, p: usize| {
+            if fp_vregs.contains_key(&r) {
+                touch_in(&mut fp_bounds, r, p);
+            } else {
+                touch_in(&mut gp_bounds, r, p);
+            }
         };
 
         for (i, &inst) in mir.iter().enumerate() {
@@ -327,28 +492,205 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
-                MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::FloatOp(_) => {}
+                MirInst::PrintStr { .. } | MirInst::Label(_) => {}
+                MirInst::FloatOp(fop) => match fop {
+                    MirFloatOp::LoadConst { dst, .. } | MirFloatOp::LoadParam { dst, .. } => {
+                        touch(dst, i);
+                    }
+                    MirFloatOp::Bin { dst, lhs, rhs, .. } => {
+                        touch(lhs, i);
+                        touch(rhs, i);
+                        touch(dst, i);
+                    }
+                    MirFloatOp::Neg { dst, src, .. } => {
+                        touch(src, i);
+                        touch(dst, i);
+                    }
+                    MirFloatOp::StackLoad {
+                        dst,
+                        index_reg,
+                        has_index,
+                        ..
+                    } => {
+                        if has_index {
+                            touch(index_reg, i);
+                        }
+                        touch(dst, i);
+                    }
+                    MirFloatOp::StackStore {
+                        index_reg,
+                        has_index,
+                        src,
+                        ..
+                    } => {
+                        if has_index {
+                            touch(index_reg, i);
+                        }
+                        touch(src, i);
+                    }
+                    MirFloatOp::Cmp { dst, lhs, rhs, .. } => {
+                        touch(lhs, i);
+                        touch(rhs, i);
+                        touch(dst, i);
+                    }
+                    MirFloatOp::Cvt { dst, src, .. } => {
+                        touch(src, i);
+                        touch(dst, i);
+                    }
+                    MirFloatOp::Print { src, .. } => {
+                        touch(src, i);
+                    }
+                },
             }
         }
 
-        let mut out: Vec<LiveInterval> = bounds
-            .into_iter()
-            .map(|(vreg, (start, end))| LiveInterval { vreg, start, end })
-            .collect();
-        for iv in &mut out {
-            loop {
-                let mut ext = false;
-                for &(ls, le) in &loops {
-                    if iv.start <= ls && iv.end >= ls && iv.end < le {
-                        iv.end = le;
-                        ext = true;
-                    }
-                }
-                if !ext {
-                    break;
-                }
-            }
+        (
+            Self::extend_loop_intervals(gp_bounds, &loops),
+            Self::extend_loop_intervals(fp_bounds, &loops),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{FloatBinOp, FloatCmpOp};
+
+    #[test]
+    fn test_a1_dual_regalloc_separates_gp_and_fp_pools_and_print_has_calls() {
+        let mir = vec![
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 1,
+                pool_idx: 0,
+                is_f64: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadParam {
+                dst: 2,
+                param_idx: 1,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F32ToF64,
+                dst: 3,
+                src: 1,
+            }),
+            MirInst::FloatOp(MirFloatOp::Bin {
+                op: FloatBinOp::Add,
+                is_f64: true,
+                dst: 4,
+                lhs: 2,
+                rhs: 3,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cmp {
+                op: FloatCmpOp::Lt,
+                is_f64: true,
+                dst: 5,
+                lhs: 4,
+                rhs: 2,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64ToI32,
+                dst: 6,
+                src: 4,
+            }),
+            MirInst::FloatOp(MirFloatOp::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: true,
+                src: 4,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Print {
+                src: 4,
+                is_f64: true,
+                newline: true,
+            }),
+            MirInst::Ret { src: 6 },
+        ];
+
+        let plan = LinearScanRegAlloc::allocate(&mir, IsaKind::X86_64);
+        assert!(plan.has_calls, "Print must mark function non-leaf");
+        assert_eq!(plan.vreg_float_kind(1), Some(false));
+        assert_eq!(plan.vreg_float_kind(2), Some(true));
+        assert_eq!(plan.vreg_float_kind(3), Some(true));
+        assert_eq!(plan.vreg_float_kind(4), Some(true));
+        assert_eq!(plan.vreg_float_kind(5), None);
+        assert_eq!(plan.vreg_float_kind(6), None);
+        assert_eq!(plan.vreg_float_kind(0), None);
+
+        for fp_r in [1u16, 2, 3, 4] {
+            assert!(!plan.locations.contains_key(&fp_r));
+            assert!(plan.fp_locations.contains_key(&fp_r));
         }
-        out
+        for gp_r in [0u16, 5, 6] {
+            assert!(plan.locations.contains_key(&gp_r));
+            assert!(!plan.fp_locations.contains_key(&gp_r));
+        }
+        let mut sorted = plan.used_fp_pool_indices.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(plan.used_fp_pool_indices, sorted);
+    }
+
+    #[test]
+    fn test_a1_dual_regalloc_fp_pool_limits_and_independent_spills() {
+        let build_pressure = |count: u16, with_print: bool| {
+            let mut mir = Vec::new();
+            for i in 0..count {
+                mir.push(MirInst::FloatOp(MirFloatOp::LoadConst {
+                    dst: i,
+                    pool_idx: 0,
+                    is_f64: true,
+                }));
+            }
+            let acc_start = count;
+            mir.push(MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: acc_start,
+                pool_idx: 0,
+                is_f64: true,
+            }));
+            for i in 0..count {
+                let dst = acc_start + 1 + i;
+                mir.push(MirInst::FloatOp(MirFloatOp::Bin {
+                    op: FloatBinOp::Add,
+                    is_f64: true,
+                    dst,
+                    lhs: acc_start + i,
+                    rhs: i,
+                }));
+            }
+            let last = acc_start + count;
+            if with_print {
+                mir.push(MirInst::FloatOp(MirFloatOp::Print {
+                    src: last,
+                    is_f64: true,
+                    newline: true,
+                }));
+            }
+            mir.push(MirInst::Ret { src: last });
+            mir
+        };
+
+        let x64_leaf = LinearScanRegAlloc::allocate(&build_pressure(14, false), IsaKind::X86_64);
+        assert!(!x64_leaf.has_calls);
+        assert!(x64_leaf.used_fp_pool_indices.len() <= 12);
+        assert!(x64_leaf.fp_spill_slots > 0);
+        assert_eq!(x64_leaf.spill_slots, 0);
+
+        let x64_call = LinearScanRegAlloc::allocate(&build_pressure(12, true), IsaKind::X86_64);
+        assert!(x64_call.has_calls);
+        assert!(x64_call.used_fp_pool_indices.len() <= 10);
+        assert!(x64_call.fp_spill_slots > 0);
+
+        let a64_leaf = LinearScanRegAlloc::allocate(&build_pressure(23, false), IsaKind::AArch64);
+        assert!(!a64_leaf.has_calls);
+        assert!(a64_leaf.used_fp_pool_indices.len() <= 21);
+        assert!(a64_leaf.fp_spill_slots > 0);
+
+        let a64_call = LinearScanRegAlloc::allocate(&build_pressure(10, true), IsaKind::AArch64);
+        assert!(a64_call.has_calls);
+        assert!(a64_call.used_fp_pool_indices.len() <= 8);
+        assert!(a64_call.fp_spill_slots > 0);
     }
 }

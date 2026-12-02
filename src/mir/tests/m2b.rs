@@ -583,3 +583,116 @@ fn test_m2b_assert_fail_sets_line_returns_101_and_cleans_raii_zero_leak() {
     assert_eq!(a0.live_allocs, 0);
     assert_eq!(a2.live_allocs, 0);
 }
+
+#[test]
+fn test_a1_mir_lower_and_vm_floats_structs_arrays_vecs_methods_o0_and_o2() {
+    use crate::core::pod_ast::{StructDef, StructFieldDef};
+
+    let mut t = AstTable::default();
+    let c_two = t.cold.intern_float(2.0f64.to_bits());
+    let c_nine = t.cold.intern_float(9.0f64.to_bits());
+    let c_neg_half = t.cold.intern_float((-0.5f32).to_bits() as u64);
+
+    // Struct with mixed i32 (1 slot) + f64 (2 slots) + f32 (1 slot) = 4 slots.
+    let s_sym = t.symbols.intern("Sample");
+    let f_id = t.symbols.intern("id");
+    let f_val = t.symbols.intern("val");
+    let f_w = t.symbols.intern("w");
+    let sty = TypeId::struct_type(t.structs.len() as u32);
+    t.structs.push(StructDef {
+        name: s_sym,
+        name_span: sp(),
+        fields: vec![
+            StructFieldDef { name: f_id, ty: TypeId::I32, offset_bytes: 0, slot_index: 0, span: sp() },
+            StructFieldDef { name: f_val, ty: TypeId::F64, offset_bytes: 4, slot_index: 1, span: sp() },
+            StructFieldDef { name: f_w, ty: TypeId::F32, offset_bytes: 12, slot_index: 3, span: sp() },
+        ],
+        size_bytes: 16,
+        align_bytes: 4,
+        total_slots: 4,
+        is_copy: true,
+        span: sp(),
+    });
+
+    // Helper fn taking (tag: i32, x: f64) -> f64 (checks param_idx=1 global index)
+    let p_tag = t.symbols.intern("tag");
+    let p_x = t.symbols.intern("x");
+    let e_tag = t.pod.push_expr(ExprView::Var(p_tag), sp());
+    let e_px = t.pod.push_expr(ExprView::Var(p_x), sp());
+    let e_tag_f = t.pod.push_expr(ExprView::Cast { expr: e_tag, ty: TypeId::F64 }, sp());
+    let e_fn_sum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_px, rhs: e_tag_f }, sp());
+    push_fn(
+        &mut t,
+        "add_tag_f64",
+        vec![(p_tag, TypeId::I32, None), (p_x, TypeId::F64, None)],
+        TypeId::F64,
+        vec![(StmtView::Return(e_fn_sum), sp())],
+    );
+
+    let e_l2 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: c_two }, sp());
+    let e_l9 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: c_nine }, sp());
+    let e_lf32 = t.pod.push_expr(ExprView::FloatLit { is_f64: false, pool_idx: c_neg_half }, sp());
+    let e_abs32 = call(&mut t, "f32::abs", &[e_lf32]); // 0.5f32
+    let e_bits32 = call(&mut t, "f32::to_bits", &[e_abs32]);
+    let e_round32 = call(&mut t, "f32::from_bits", &[e_bits32]);
+    let e_sqrt9 = call(&mut t, "f64::sqrt", &[e_l9]); // 3.0
+    let e_c1 = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_call = call(&mut t, "add_tag_f64", &[e_c1, e_sqrt9]); // 4.0
+
+    let (sls, sll) = t.pod.push_expr_list(&[e_c1, e_call, e_round32]);
+    let e_sinit = t.pod.push_expr(ExprView::StructInit { struct_name: s_sym, list_start: sls, list_len: sll }, sp());
+    let sv = t.symbols.intern("sv");
+    let e_sv = t.pod.push_expr(ExprView::Var(sv), sp());
+    let e_sv_val = t.pod.push_expr(ExprView::FieldAccess { base: e_sv, field: f_val }, sp());
+    let e_sv_w = t.pod.push_expr(ExprView::FieldAccess { base: e_sv, field: f_w }, sp());
+
+    // Vec<f64> and [f64; 2]
+    let v64 = t.symbols.intern("v64");
+    let e_vnew = call(&mut t, "Vec::new", &[]);
+    let e_v64 = t.pod.push_expr(ExprView::Var(v64), sp());
+    let e_vpush = call(&mut t, "Vec::push", &[e_v64, e_sv_val]);
+    let e_idx0 = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let e_vget0 = t.pod.push_expr(ExprView::ArrayIndex { base: v64, index: e_idx0 }, sp());
+
+    let (als, all) = t.pod.push_expr_list(&[e_l2, e_vget0]);
+    let e_alit = t.pod.push_expr(ExprView::ArrayLit { list_start: als, list_len: all }, sp());
+    let arr64 = t.symbols.intern("arr64");
+    let e_idx1 = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_aget1 = t.pod.push_expr(ExprView::ArrayIndex { base: arr64, index: e_idx1 }, sp());
+    let e_neg_w = t.pod.push_expr(ExprView::UnaryNeg(e_sv_w), sp());
+    let e_w64 = t.pod.push_expr(ExprView::Cast { expr: e_neg_w, ty: TypeId::F64 }, sp());
+    let e_final_f = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_aget1, rhs: e_w64 }, sp()); // 4.0 + (-0.5) = 3.5
+    let e_ten = t.pod.push_expr(ExprView::IntLit(10), sp());
+    let e_ten_f = t.pod.push_expr(ExprView::Cast { expr: e_ten, ty: TypeId::F64 }, sp());
+    let e_scaled = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Mul, lhs: e_final_f, rhs: e_ten_f }, sp()); // 35.0
+    let e_ret_i = t.pod.push_expr(ExprView::Cast { expr: e_scaled, ty: TypeId::I32 }, sp());
+    let e_c5 = t.pod.push_expr(ExprView::IntLit(5), sp());
+    let e_neg5 = t.pod.push_expr(ExprView::UnaryNeg(e_c5), sp()); // -5
+    let e_sum_ret = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_ret_i, rhs: e_neg5 }, sp()); // 30
+
+    push_fn(
+        &mut t,
+        "main",
+        vec![],
+        TypeId::I32,
+        vec![
+            (StmtView::Let { name: sv, mutable: false, ty: sty, init: e_sinit }, sp()),
+            (StmtView::Let { name: v64, mutable: true, ty: TypeId::vec_of(TypeId::F64), init: e_vnew }, sp()),
+            (StmtView::Expr(e_vpush), sp()),
+            (StmtView::Let { name: arr64, mutable: false, ty: TypeId::array_of(TypeId::F64, 2), init: e_alit }, sp()),
+            (StmtView::Print { value: e_final_f, newline: true }, sp()),
+            (StmtView::Return(e_sum_ret), sp()),
+        ],
+    );
+
+    let m0 = MirLowerer::lower_module(&t, OptLevel::O0);
+    let m2 = MirLowerer::lower_module(&t, OptLevel::O2);
+    let (r0, out0, a0) = MirVm::execute_audited(&m0, &[]).expect("O0");
+    let (r2, out2, a2) = MirVm::execute_audited(&m2, &[]).expect("O2");
+    assert_eq!(r0, 30);
+    assert_eq!(r2, 30);
+    assert_eq!(out0, "3.5\n");
+    assert_eq!(out2, "3.5\n");
+    assert_eq!(a0.live_allocs, 0);
+    assert_eq!(a2.live_allocs, 0);
+}

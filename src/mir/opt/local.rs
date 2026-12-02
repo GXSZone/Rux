@@ -5,6 +5,10 @@
 //! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
+use super::float_fold::{
+    float_op_dst, float_op_gp_dst, float_op_has_side_effect, float_op_max_vreg, float_op_uses,
+    pass_float_const_fold, rewrite_float_op_gp_uses,
+};
 use super::passes::{pass_canonical_renumber, pass_jump_threading, pass_local_cse};
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
@@ -63,6 +67,21 @@ pub struct MirOptimizer;
 impl MirOptimizer {
     /// Runs intraprocedural fixed-point optimization over a single function's MIR stream.
     pub fn optimize(mir: &[MirInst]) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, None)
+    }
+
+    /// Runs fixed-point optimization including IEEE-754 constant folding against `float_consts`.
+    pub fn optimize_with_floats(
+        mir: &[MirInst],
+        float_consts: &mut Vec<u64>,
+    ) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, Some(float_consts))
+    }
+
+    fn optimize_impl(
+        mir: &[MirInst],
+        mut float_consts: Option<&mut Vec<u64>>,
+    ) -> (Vec<MirInst>, MirOptStats) {
         let mut stats = MirOptStats {
             raw_inst_count: mir.len(),
             ..Default::default()
@@ -72,6 +91,9 @@ impl MirOptimizer {
             stats.passes_run += 1;
             let prev = cur.clone();
             cur = Self::pass_const_copy_algebraic(&cur, &mut stats);
+            if let Some(fc) = float_consts.as_deref_mut() {
+                cur = pass_float_const_fold(&cur, fc, &mut stats);
+            }
             cur = pass_local_cse(&cur, &mut stats);
             cur = pass_jump_threading(&cur, &mut stats);
             cur = Self::pass_unreachable_and_labels(&cur, &mut stats);
@@ -166,6 +188,7 @@ impl MirOptimizer {
                     | MirVecOp::AllocZero { .. }
                     | MirVecOp::Free { .. } => {}
                 },
+                MirInst::FloatOp(fop) => max_r = max_r.max(float_op_max_vreg(fop)),
                 _ => {}
             }
         }
@@ -753,7 +776,13 @@ impl MirOptimizer {
                     slot_regs.clear();
                     slot_consts.clear();
                 }
-                MirInst::FloatOp(_) => out.push(inst),
+                MirInst::FloatOp(fop) => {
+                    let rewritten = rewrite_float_op_gp_uses(fop, &mut |r| resolve(r, &copies));
+                    if let Some(dst) = float_op_gp_dst(rewritten) {
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                    }
+                    out.push(MirInst::FloatOp(rewritten));
+                }
             }
         }
         out
@@ -958,8 +987,19 @@ impl MirOptimizer {
                     MirInst::PrintInt { src, .. } => im.insert(src),
                     MirInst::PrintStr { .. }
                     | MirInst::Label(_)
-                    | MirInst::Jump(_)
-                    | MirInst::FloatOp(_) => {}
+                    | MirInst::Jump(_) => {}
+                    MirInst::FloatOp(fop) => {
+                        if let Some(dst) = float_op_dst(fop) {
+                            im.remove(dst);
+                        }
+                        let (u1, u2) = float_op_uses(fop);
+                        if let Some(r1) = u1 {
+                            im.insert(r1);
+                        }
+                        if let Some(r2) = u2 {
+                            im.insert(r2);
+                        }
+                    }
                     MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
                     MirInst::Ret { src } => im.insert(src),
                 }
@@ -987,6 +1027,10 @@ impl MirOptimizer {
                 | MirInst::BinOp { dst, .. }
                 | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
                 | MirInst::StackLoad { dst, .. } => !live_out[i].contains(dst),
+                MirInst::FloatOp(fop) => {
+                    !float_op_has_side_effect(fop)
+                        && float_op_dst(fop).is_some_and(|dst| !live_out[i].contains(dst))
+                }
                 _ => false,
             };
             if dead {
@@ -1259,5 +1303,49 @@ mod tests {
 
         let m2 = MirLowerer::lower_module(&t, OptLevel::O2);
         assert_eq!(m2.functions[0].insts, m2.functions[1].insts);
+    }
+
+    #[test]
+    fn test_a1_opt_folds_float_consts_preserves_neg_zero_nan_and_side_effects() {
+        use crate::mir::{FloatBinOp, FloatCmpOp, MirFloatOp};
+        let neg_zero_bits = (-0.0f64).to_bits();
+        let nan_bits = f64::NAN.to_bits();
+        let two_bits = 2.0f64.to_bits();
+        let mut pool = vec![neg_zero_bits, nan_bits, two_bits];
+
+        // 1) Pure constant expressions: -0.0 + (-0.0) == -0.0, NaN != NaN == 1, Print/StackStore kept, dead bin removed
+        let mir = vec![
+            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 10, pool_idx: 0, is_f64: true }),
+            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 11, pool_idx: 0, is_f64: true }),
+            MirInst::FloatOp(MirFloatOp::Bin { op: FloatBinOp::Add, is_f64: true, dst: 12, lhs: 10, rhs: 11 }),
+            // Dead op (should be DCE'd)
+            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 13, pool_idx: 2, is_f64: true }),
+            MirInst::FloatOp(MirFloatOp::Bin { op: FloatBinOp::Mul, is_f64: true, dst: 14, lhs: 13, rhs: 13 }),
+            // NaN comparison
+            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 15, pool_idx: 1, is_f64: true }),
+            MirInst::FloatOp(MirFloatOp::Cmp { op: FloatCmpOp::Ne, is_f64: true, dst: 16, lhs: 15, rhs: 15 }),
+            // Side effects preserved
+            MirInst::FloatOp(MirFloatOp::Print { src: 12, is_f64: true, newline: false }),
+            MirInst::FloatOp(MirFloatOp::StackStore { base_slot: 0, index_reg: 0, has_index: false, src: 12, is_f64: true }),
+            MirInst::Ret { src: 16 },
+        ];
+
+        let (opt, stats) = MirOptimizer::optimize_with_floats(&mir, &mut pool);
+        assert!(stats.constants_folded >= 2);
+        assert!(stats.dead_insts_removed >= 2);
+        // Must contain Print, StackStore, Ret with LoadImm 1 (NaN != NaN) and LoadConst for -0.0
+        assert!(opt.iter().any(|i| matches!(i, MirInst::FloatOp(MirFloatOp::Print { .. }))));
+        assert!(opt.iter().any(|i| matches!(i, MirInst::FloatOp(MirFloatOp::StackStore { .. }))));
+        assert!(opt.iter().any(|i| matches!(i, MirInst::LoadImm { imm: 1, .. })));
+        let loaded_neg_zero = opt.iter().find_map(|i| match *i {
+            MirInst::FloatOp(MirFloatOp::LoadConst { pool_idx, is_f64: true, .. }) => Some(pool[pool_idx as usize]),
+            _ => None,
+        });
+        assert_eq!(loaded_neg_zero, Some(neg_zero_bits));
+        // Canonical renumbering starts at vreg 0.
+        assert!(opt.iter().all(|i| match *i {
+            MirInst::FloatOp(MirFloatOp::LoadConst { dst, .. }) => dst < 5,
+            _ => true,
+        }));
     }
 }

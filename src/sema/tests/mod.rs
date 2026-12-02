@@ -7,6 +7,7 @@ use crate::core::pod_ast::{
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
 use crate::sema::{SemaAnalyzer, SemaReport};
 
+mod a1_float;
 mod m2b;
 mod r10_generics_arrays;
 mod r12_r16_pattern_mut;

@@ -116,6 +116,11 @@ impl<'a> FnLowerer<'a> {
         dest_base: u16,
         dest_ty: TypeId,
     ) -> u16 {
+        if dest_ty.strip_ref().is_float() && !dest_ty.is_explicit_ref() {
+            let vr = (self.eval_expr_cb)(self, expr_id);
+            self.emit_scalar_stack_store(dest_base, 0, false, vr, dest_ty);
+            return vr;
+        }
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
         };
@@ -229,12 +234,7 @@ impl<'a> FnLowerer<'a> {
                         }
                     } else {
                         let vr = (self.eval_expr_cb)(self, eid);
-                        self.insts.push(MirInst::StackStore {
-                            base_slot: dest_base + off,
-                            index_reg: 0,
-                            has_index: false,
-                            src: vr,
-                        });
+                        self.emit_scalar_stack_store(dest_base + off, 0, false, vr, fty);
                         last_r = vr;
                     }
                 }
@@ -276,12 +276,7 @@ impl<'a> FnLowerer<'a> {
                         );
                     } else {
                         let vr = (self.eval_expr_cb)(self, eid);
-                        self.insts.push(MirInst::StackStore {
-                            base_slot: elem_dest,
-                            index_reg: 0,
-                            has_index: false,
-                            src: vr,
-                        });
+                        self.emit_scalar_stack_store(elem_dest, 0, false, vr, elem_ty);
                         last_r = vr;
                     }
                 }
@@ -380,14 +375,12 @@ impl<'a> FnLowerer<'a> {
                             self.emit_store_mut_ptr(eid, dest_base + slot_off);
                             slot_off = slot_off.saturating_add(2);
                         } else {
+                            let val_ty = raw_decl_pty
+                                .or_else(|| self.infer_expr_scalar_ty(eid, 0))
+                                .unwrap_or(TypeId::I32);
                             let pr = (self.eval_expr_cb)(self, eid);
-                            self.insts.push(MirInst::StackStore {
-                                base_slot: dest_base + slot_off,
-                                index_reg: 0,
-                                has_index: false,
-                                src: pr,
-                            });
-                            slot_off = slot_off.saturating_add(1);
+                            self.emit_scalar_stack_store(dest_base + slot_off, 0, false, pr, val_ty);
+                            slot_off = slot_off.saturating_add(self.scalar_slot_count(val_ty));
                         }
                     }
                 }

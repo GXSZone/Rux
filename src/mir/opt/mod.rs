@@ -1,6 +1,7 @@
 //! # DP4 mir::opt — Fixed-Point MIR Optimizer & Module CTFE/Inlining
 
 mod ctfe_inline;
+mod float_fold;
 mod local;
 mod passes;
 

@@ -2,6 +2,9 @@
 //! renumbering passes for [`super::opt::MirOptimizer`].
 
 use crate::core::BinaryOp;
+use super::float_fold::{
+    float_op_dst, float_op_gp_dst, remap_float_op_vregs, rewrite_float_op_gp_uses,
+};
 use crate::mir::{MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
 
@@ -495,7 +498,13 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                     target_label,
                 });
             }
-            MirInst::FloatOp(_) => out.push(inst),
+            MirInst::FloatOp(fop) => {
+                let rewritten = rewrite_float_op_gp_uses(fop, &mut |r| canon(r, &alias));
+                if let Some(dst) = float_op_gp_dst(rewritten).or_else(|| float_op_dst(rewritten)) {
+                    kill_reg(dst, &mut expr_map, &mut alias);
+                }
+                out.push(MirInst::FloatOp(rewritten));
+            }
         }
     }
     out
@@ -750,7 +759,7 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
                 target_label: map_l(target_label),
             },
             MirInst::Ret { src } => MirInst::Ret { src: map_v(src) },
-            MirInst::FloatOp(fop) => MirInst::FloatOp(fop),
+            MirInst::FloatOp(fop) => MirInst::FloatOp(remap_float_op_vregs(fop, &mut map_v)),
         };
         out.push(mapped);
     }

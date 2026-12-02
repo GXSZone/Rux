@@ -6,7 +6,7 @@ use crate::core::{ExprId, TypeId, TypeKind};
 use super::super::agg_help::{is_str_like_ty, resolve_nested_agg_slot};
 use super::super::drop_lower::DropScopeTracker;
 use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
+use super::super::ir::{MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
 use super::super::rt::{MapEmitOp, RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
@@ -397,6 +397,18 @@ impl<'a> FnLowerer<'a> {
             return sreg;
         }
         let vr = (self.eval_expr_cb)(self, value);
+        if let Some(ft) = self
+            .infer_expr_scalar_ty(value, 0)
+            .map(|t| t.strip_ref())
+            .filter(|t| t.is_float())
+        {
+            self.insts.push(MirInst::FloatOp(MirFloatOp::Print {
+                src: vr,
+                is_f64: ft.is_f64(),
+                newline,
+            }));
+            return vr;
+        }
         self.emit_print_int_for_expr(value, vr, newline);
         vr
     }

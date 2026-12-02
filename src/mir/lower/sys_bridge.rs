@@ -2,18 +2,542 @@
 //! and `SysIntrinsic` (`FsReadAll`, `CliArgCount`, `CliArgAt`, `AssertFail`).
 
 use crate::core::pod_ast::ExprView;
-use crate::core::{BinaryOp, ExprId, TypeId, TypeKind};
-use super::super::agg_help::{
-    fn_effective_return_ty, is_str_like_ty, resolve_struct_field_layout,
-};
+use crate::core::{BinaryOp, ExprId, TypeId};
+use super::super::agg_help::is_str_like_ty;
 use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{MirInst, MirVecOp, SysIntrinsic};
+use super::super::ir::{
+    FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirVecOp, SysIntrinsic,
+};
 use super::super::rt::RtEmitOp;
 
 impl<'a> FnLowerer<'a> {
-    /// Lowers `ExprView::Cast` by masking `U8`/`U16` and passing through wider/signed integers.
+    #[inline]
+    fn float_const_bits(val: f64, is_f64: bool) -> u64 {
+        if is_f64 {
+            val.to_bits()
+        } else {
+            (val as f32).to_bits() as u64
+        }
+    }
+
+    #[inline]
+    pub(super) fn emit_float_const(&mut self, bits: u64, is_f64: bool) -> u16 {
+        let pool_idx = self.intern_float_bits(bits);
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::LoadConst {
+            dst,
+            pool_idx,
+            is_f64,
+        }));
+        dst
+    }
+
+    fn emit_float_var_init(&mut self, bits: u64, is_f64: bool) -> u16 {
+        let slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+        let r = self.emit_float_const(bits, is_f64);
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: slot,
+            index_reg: 0,
+            has_index: false,
+            src: r,
+            is_f64,
+        }));
+        slot
+    }
+
+    fn emit_float_scale_loop(
+        &mut self,
+        v_slot: u16,
+        s_slot: u16,
+        is_f64: bool,
+        ge_cmp: bool,
+        thresh: f64,
+        v_mul: f64,
+        s_mul: f64,
+    ) {
+        let l_head = self.alloc_label();
+        let l_exit = self.alloc_label();
+        let thresh_r = self.emit_float_const(Self::float_const_bits(thresh, is_f64), is_f64);
+        let v_mul_r = self.emit_float_const(Self::float_const_bits(v_mul, is_f64), is_f64);
+        let s_mul_r = self.emit_float_const(Self::float_const_bits(s_mul, is_f64), is_f64);
+        let cmp_op = if ge_cmp { FloatCmpOp::Ge } else { FloatCmpOp::Lt };
+        self.insts.push(MirInst::Label(l_head));
+        let cur_v = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: cur_v,
+            base_slot: v_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let cond = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Cmp {
+            op: cmp_op,
+            is_f64,
+            dst: cond,
+            lhs: cur_v,
+            rhs: thresh_r,
+        }));
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: cond,
+            target_label: l_exit,
+        });
+        let next_v = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Mul,
+            is_f64,
+            dst: next_v,
+            lhs: cur_v,
+            rhs: v_mul_r,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: v_slot,
+            index_reg: 0,
+            has_index: false,
+            src: next_v,
+            is_f64,
+        }));
+        let cur_s = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: cur_s,
+            base_slot: s_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let next_s = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Mul,
+            is_f64,
+            dst: next_s,
+            lhs: cur_s,
+            rhs: s_mul_r,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: s_slot,
+            index_reg: 0,
+            has_index: false,
+            src: next_s,
+            is_f64,
+        }));
+        self.insts.push(MirInst::Jump(l_head));
+        self.insts.push(MirInst::Label(l_exit));
+    }
+
+    fn lower_float_abs(&mut self, src: u16, is_f64: bool) -> u16 {
+        let z = self.emit_float_const(0u64, is_f64);
+        let is_neg = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Cmp {
+            op: FloatCmpOp::Lt,
+            is_f64,
+            dst: is_neg,
+            lhs: src,
+            rhs: z,
+        }));
+        let slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+        let l_nonneg = self.alloc_label();
+        let l_done = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_neg,
+            target_label: l_nonneg,
+        });
+        let neg_r = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Neg {
+            is_f64,
+            dst: neg_r,
+            src,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: slot,
+            index_reg: 0,
+            has_index: false,
+            src: neg_r,
+            is_f64,
+        }));
+        self.insts.push(MirInst::Jump(l_done));
+        self.insts.push(MirInst::Label(l_nonneg));
+        // Adding +0.0 converts -0.0 to +0.0 while preserving +inf and NaN.
+        let pos_r = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Add,
+            is_f64,
+            dst: pos_r,
+            lhs: src,
+            rhs: z,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: slot,
+            index_reg: 0,
+            has_index: false,
+            src: pos_r,
+            is_f64,
+        }));
+        self.insts.push(MirInst::Label(l_done));
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst,
+            base_slot: slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        dst
+    }
+
+    fn lower_float_sqrt(&mut self, src: u16, is_f64: bool) -> u16 {
+        let z = self.emit_float_const(0u64, is_f64);
+        let res_slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+        let l_check_pos = self.alloc_label();
+        let l_nan = self.alloc_label();
+        let l_ret_src = self.alloc_label();
+        let l_done = self.alloc_label();
+
+        let is_zero = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Cmp {
+            op: FloatCmpOp::Eq,
+            is_f64,
+            dst: is_zero,
+            lhs: src,
+            rhs: z,
+        }));
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_zero,
+            target_label: l_check_pos,
+        });
+        self.insts.push(MirInst::Jump(l_ret_src));
+
+        self.insts.push(MirInst::Label(l_check_pos));
+        let is_pos = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Cmp {
+            op: FloatCmpOp::Gt,
+            is_f64,
+            dst: is_pos,
+            lhs: src,
+            rhs: z,
+        }));
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_pos,
+            target_label: l_nan,
+        });
+
+        let diff = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Sub,
+            is_f64,
+            dst: diff,
+            lhs: src,
+            rhs: src,
+        }));
+        let is_fin = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Cmp {
+            op: FloatCmpOp::Eq,
+            is_f64,
+            dst: is_fin,
+            lhs: diff,
+            rhs: z,
+        }));
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: is_fin,
+            target_label: l_ret_src,
+        });
+
+        let v_slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: v_slot,
+            index_reg: 0,
+            has_index: false,
+            src,
+            is_f64,
+        }));
+        let s_slot = self.emit_float_var_init(Self::float_const_bits(1.0, is_f64), is_f64);
+
+        const BIG: f64 = 16777216.0;
+        const INV_BIG: f64 = 1.0 / 16777216.0;
+        const BIG_ROOT: f64 = 4096.0;
+        const INV_BIG_ROOT: f64 = 1.0 / 4096.0;
+        self.emit_float_scale_loop(v_slot, s_slot, is_f64, true, BIG, INV_BIG, BIG_ROOT);
+        self.emit_float_scale_loop(v_slot, s_slot, is_f64, true, 4.0, 0.25, 2.0);
+        self.emit_float_scale_loop(v_slot, s_slot, is_f64, false, INV_BIG, BIG, INV_BIG_ROOT);
+        self.emit_float_scale_loop(v_slot, s_slot, is_f64, false, 1.0, 4.0, 0.5);
+
+        let v_norm = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: v_norm,
+            base_slot: v_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let half = self.emit_float_const(Self::float_const_bits(0.5, is_f64), is_f64);
+        let one = self.emit_float_const(Self::float_const_bits(1.0, is_f64), is_f64);
+        let v_plus_1 = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Add,
+            is_f64,
+            dst: v_plus_1,
+            lhs: v_norm,
+            rhs: one,
+        }));
+        let g0 = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Mul,
+            is_f64,
+            dst: g0,
+            lhs: half,
+            rhs: v_plus_1,
+        }));
+        let g_slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: g_slot,
+            index_reg: 0,
+            has_index: false,
+            src: g0,
+            is_f64,
+        }));
+
+        let cnt_slot = self.alloc_agg(1);
+        let eight = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: eight, imm: 8 });
+        self.insts.push(MirInst::StackStore {
+            base_slot: cnt_slot,
+            index_reg: 0,
+            has_index: false,
+            src: eight,
+        });
+        let one_i = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: one_i, imm: 1 });
+        let l_iter = self.alloc_label();
+        let l_iter_done = self.alloc_label();
+        self.insts.push(MirInst::Label(l_iter));
+        let cur_cnt = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: cur_cnt,
+            base_slot: cnt_slot,
+            index_reg: 0,
+            has_index: false,
+        });
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: cur_cnt,
+            target_label: l_iter_done,
+        });
+        let cur_g = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: cur_g,
+            base_slot: g_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let q = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Div,
+            is_f64,
+            dst: q,
+            lhs: v_norm,
+            rhs: cur_g,
+        }));
+        let sum = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Add,
+            is_f64,
+            dst: sum,
+            lhs: cur_g,
+            rhs: q,
+        }));
+        let next_g = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Mul,
+            is_f64,
+            dst: next_g,
+            lhs: half,
+            rhs: sum,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: g_slot,
+            index_reg: 0,
+            has_index: false,
+            src: next_g,
+            is_f64,
+        }));
+        let next_cnt = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Sub,
+            dst: next_cnt,
+            lhs: cur_cnt,
+            rhs: one_i,
+        });
+        self.insts.push(MirInst::StackStore {
+            base_slot: cnt_slot,
+            index_reg: 0,
+            has_index: false,
+            src: next_cnt,
+        });
+        self.insts.push(MirInst::Jump(l_iter));
+        self.insts.push(MirInst::Label(l_iter_done));
+
+        let g_fin = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: g_fin,
+            base_slot: g_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let s_fin = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst: s_fin,
+            base_slot: s_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        let scaled = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Mul,
+            is_f64,
+            dst: scaled,
+            lhs: g_fin,
+            rhs: s_fin,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: res_slot,
+            index_reg: 0,
+            has_index: false,
+            src: scaled,
+            is_f64,
+        }));
+        self.insts.push(MirInst::Jump(l_done));
+
+        self.insts.push(MirInst::Label(l_nan));
+        let nan_r = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::Bin {
+            op: FloatBinOp::Div,
+            is_f64,
+            dst: nan_r,
+            lhs: z,
+            rhs: z,
+        }));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: res_slot,
+            index_reg: 0,
+            has_index: false,
+            src: nan_r,
+            is_f64,
+        }));
+        self.insts.push(MirInst::Jump(l_done));
+
+        self.insts.push(MirInst::Label(l_ret_src));
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+            base_slot: res_slot,
+            index_reg: 0,
+            has_index: false,
+            src,
+            is_f64,
+        }));
+
+        self.insts.push(MirInst::Label(l_done));
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+            dst,
+            base_slot: res_slot,
+            index_reg: 0,
+            has_index: false,
+            is_f64,
+        }));
+        dst
+    }
+
+    pub(super) fn try_lower_float_call(
+        &mut self,
+        callee_name: &str,
+        args: &[ExprId],
+    ) -> Option<u16> {
+        if args.is_empty() {
+            return None;
+        }
+        match callee_name {
+            "f32::abs" | "f64::abs" => {
+                let is_f64 = callee_name.starts_with("f64");
+                let src = (self.eval_expr_cb)(self, args[0]);
+                Some(self.lower_float_abs(src, is_f64))
+            }
+            "f32::sqrt" | "f64::sqrt" => {
+                let is_f64 = callee_name.starts_with("f64");
+                let src = (self.eval_expr_cb)(self, args[0]);
+                Some(self.lower_float_sqrt(src, is_f64))
+            }
+            "f32::to_bits" | "f64::to_bits" | "f32::from_bits" | "f64::from_bits" => {
+                let kind = match callee_name {
+                    "f32::to_bits" => FloatCvtKind::F32ToBits,
+                    "f64::to_bits" => FloatCvtKind::F64ToBits,
+                    "f32::from_bits" => FloatCvtKind::F32FromBits,
+                    _ => FloatCvtKind::F64FromBits,
+                };
+                let src = (self.eval_expr_cb)(self, args[0]);
+                let dst = self.alloc_reg();
+                self.insts
+                    .push(MirInst::FloatOp(MirFloatOp::Cvt { kind, dst, src }));
+                Some(dst)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lowers `ExprView::Cast`, covering scalar integer/float conversions and `U8`/`U16` masks.
     pub(super) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
+        let src_ty = self.infer_expr_scalar_ty(expr, 0).map(|t| t.strip_ref());
         let src = (self.eval_expr_cb)(self, expr);
+        if ty.is_float() || src_ty.is_some_and(|t| t.is_float()) {
+            let st = src_ty.unwrap_or(TypeId::I32);
+            if st == ty {
+                return src;
+            }
+            let kind = match (st, ty) {
+                (TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::ISIZE, TypeId::F32) => {
+                    Some(FloatCvtKind::I32ToF32)
+                }
+                (TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::ISIZE, TypeId::F64) => {
+                    Some(FloatCvtKind::I32ToF64)
+                }
+                (
+                    TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::USIZE | TypeId::BOOL | TypeId::CHAR,
+                    TypeId::F32,
+                ) => Some(FloatCvtKind::U32ToF32),
+                (
+                    TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::USIZE | TypeId::BOOL | TypeId::CHAR,
+                    TypeId::F64,
+                ) => Some(FloatCvtKind::U32ToF64),
+                (TypeId::I64, TypeId::F32) => Some(FloatCvtKind::I64ToF32),
+                (TypeId::I64, TypeId::F64) => Some(FloatCvtKind::I64ToF64),
+                (TypeId::U64, TypeId::F32) => Some(FloatCvtKind::U64ToF32),
+                (TypeId::U64, TypeId::F64) => Some(FloatCvtKind::U64ToF64),
+                (TypeId::F32, TypeId::F64) => Some(FloatCvtKind::F32ToF64),
+                (TypeId::F64, TypeId::F32) => Some(FloatCvtKind::F64ToF32),
+                (TypeId::F32, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::ISIZE) => {
+                    Some(FloatCvtKind::F32ToI32)
+                }
+                (TypeId::F64, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::ISIZE) => {
+                    Some(FloatCvtKind::F64ToI32)
+                }
+                (TypeId::F32, TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::USIZE) => {
+                    Some(FloatCvtKind::F32ToU32)
+                }
+                (TypeId::F64, TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::USIZE) => {
+                    Some(FloatCvtKind::F64ToU32)
+                }
+                (TypeId::F32, TypeId::I64) => Some(FloatCvtKind::F32ToI64),
+                (TypeId::F64, TypeId::I64) => Some(FloatCvtKind::F64ToI64),
+                (TypeId::F32, TypeId::U64) => Some(FloatCvtKind::F32ToU64),
+                (TypeId::F64, TypeId::U64) => Some(FloatCvtKind::F64ToU64),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let dst = self.alloc_reg();
+                self.insts
+                    .push(MirInst::FloatOp(MirFloatOp::Cvt { kind, dst, src }));
+                return dst;
+            }
+        }
         let mask_imm = if ty == TypeId::U8 {
             Some(0xFF)
         } else if ty == TypeId::U16 {
@@ -197,84 +721,6 @@ impl<'a> FnLowerer<'a> {
             BinaryOp::Ge => BinaryOp::UGe,
             BinaryOp::Shr => BinaryOp::UShr,
             other => other,
-        }
-    }
-
-    pub(super) fn infer_expr_scalar_ty(&self, eid: ExprId, depth: usize) -> Option<TypeId> {
-        if eid == ExprId::NONE || depth >= 16 {
-            return None;
-        }
-        let (view, _) = self.table.pod.expr_node(eid)?;
-        match view {
-            ExprView::Cast { ty, .. } => Some(ty),
-            ExprView::Var(sym) => self
-                .var_tys
-                .get(&sym)
-                .copied()
-                .or_else(|| self.agg_vars.get(&sym).map(|&(_, t)| t))
-                .or_else(|| self.enum_payload_tys.get(&sym).copied()),
-            ExprView::Deref(inner) => self
-                .infer_expr_scalar_ty(inner, depth + 1)
-                .map(|t| t.strip_ref()),
-            ExprView::FieldAccess { base, field } => {
-                let bty = self.infer_expr_scalar_ty(base, depth + 1)?.strip_ref();
-                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
-            }
-            ExprView::BorrowField { base, field, .. } => {
-                let bty = self
-                    .var_tys
-                    .get(&base)
-                    .copied()
-                    .or_else(|| self.agg_vars.get(&base).map(|&(_, t)| t))?
-                    .strip_ref();
-                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
-            }
-            ExprView::ArrayIndex { base, .. } => {
-                let bty = self
-                    .var_tys
-                    .get(&base)
-                    .copied()
-                    .or_else(|| self.agg_vars.get(&base).map(|&(_, t)| t))?
-                    .strip_ref();
-                match bty.classify() {
-                    TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
-                    TypeKind::ArrayI32(_) => Some(TypeId::I32),
-                    _ => None,
-                }
-            }
-            ExprView::SliceIndex { base, .. } => {
-                let bty = self.infer_expr_scalar_ty(base, depth + 1)?.strip_ref();
-                match bty.classify() {
-                    TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
-                    TypeKind::ArrayI32(_) => Some(TypeId::I32),
-                    _ => None,
-                }
-            }
-            ExprView::Call { callee, .. } => self
-                .resolve_ast_callee(callee)
-                .map(|(ctable, _, f)| fn_effective_return_ty(ctable, f)),
-            ExprView::Binary { op, lhs, .. } => {
-                if matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::ULt
-                        | BinaryOp::ULe
-                        | BinaryOp::UGt
-                        | BinaryOp::UGe
-                ) {
-                    Some(TypeId::BOOL)
-                } else {
-                    self.infer_expr_scalar_ty(lhs, depth + 1)
-                }
-            }
-            ExprView::Block { tail, .. } => self.infer_expr_scalar_ty(tail, depth + 1),
-            ExprView::If { then_expr, .. } => self.infer_expr_scalar_ty(then_expr, depth + 1),
-            _ => None,
         }
     }
 

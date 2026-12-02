@@ -372,3 +372,52 @@
         let (ret, _, _) = MirVm::execute_audited(&mf_ok, &[]).unwrap();
         assert_eq!(ret, 119);
     }
+
+#[test]
+fn test_a1_vm_ieee754_ops_saturating_casts_and_display() {
+    use crate::mir::{FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp};
+    let pool = vec![
+        (-0.0f64).to_bits(),
+        2.5f64.to_bits(),
+        1e30f64.to_bits(),
+        (-1e30f64).to_bits(),
+        f64::NAN.to_bits(),
+        (-1.5f32).to_bits() as u64,
+    ];
+    let insts = vec![
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 1, pool_idx: 0, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 2, pool_idx: 1, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 3, pool_idx: 2, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 4, pool_idx: 3, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 5, pool_idx: 4, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::LoadConst { dst: 6, pool_idx: 5, is_f64: false }),
+        MirInst::FloatOp(MirFloatOp::Print { src: 1, is_f64: true, newline: true }),
+        MirInst::FloatOp(MirFloatOp::Print { src: 2, is_f64: true, newline: true }),
+        MirInst::FloatOp(MirFloatOp::Bin { op: FloatBinOp::Rem, is_f64: true, dst: 7, lhs: 2, rhs: 2 }),
+        MirInst::FloatOp(MirFloatOp::Print { src: 7, is_f64: true, newline: true }),
+        MirInst::FloatOp(MirFloatOp::StackStore { base_slot: 0, index_reg: 0, has_index: false, src: 2, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::StackLoad { dst: 8, base_slot: 0, index_reg: 0, has_index: false, is_f64: true }),
+        MirInst::FloatOp(MirFloatOp::Cmp { op: FloatCmpOp::Eq, is_f64: true, dst: 9, lhs: 8, rhs: 2 }),
+        MirInst::PrintInt { src: 9, newline: true },
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::F64ToI32, dst: 10, src: 5 }),
+        MirInst::PrintInt { src: 10, newline: true },
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::F64ToI32, dst: 11, src: 3 }),
+        MirInst::PrintInt { src: 11, newline: true },
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::F64ToI32, dst: 12, src: 4 }),
+        MirInst::PrintInt { src: 12, newline: true },
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::F32ToU32, dst: 13, src: 6 }),
+        MirInst::PrintInt { src: 13, newline: true },
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::F64ToI64, dst: 14, src: 3 }),
+        MirInst::FloatOp(MirFloatOp::Cvt { kind: FloatCvtKind::I64ToF64, dst: 15, src: 14 }),
+        MirInst::FloatOp(MirFloatOp::Cmp { op: FloatCmpOp::Gt, is_f64: true, dst: 16, lhs: 15, rhs: 1 }),
+        MirInst::Ret { src: 16 },
+    ];
+    let mut mf = wrap_main(insts);
+    mf.functions[0].float_consts = pool;
+    let (ret, out, _) = MirVm::execute_audited(&mf, &[]).unwrap();
+    assert_eq!(ret, 1);
+    assert_eq!(
+        out,
+        format!("-0\n2.5\n0\n1\n0\n{}\n{}\n0\n", i32::MAX, i32::MIN)
+    );
+}

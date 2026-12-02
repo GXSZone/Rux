@@ -8,7 +8,7 @@ use super::super::agg_help::{
 };
 use super::super::drop_lower::{DropResource, DropScopeTracker};
 use super::super::fn_ctx::{FnLowerer, PtrOrigin, SavedSymBinding};
-use super::super::ir::MirInst;
+use super::super::ir::{MirFloatOp, MirInst};
 use super::super::rt::RtEmitOp;
 use std::collections::{HashMap, HashSet};
 
@@ -595,16 +595,29 @@ impl<'a> FnLowerer<'a> {
                                         } else {
                                             self.slice_vars.remove(&name);
                                         }
-                                        if self.addr_taken_scalars.contains(&name) {
-                                            let sslot = self.alloc_agg(1);
-                                            self.insts.push(MirInst::StackStore {
-                                                base_slot: sslot,
-                                                index_reg: 0,
-                                                has_index: false,
-                                                src: ir,
-                                            });
+                                        let eff_scalar_ty = if ty != TypeId::UNKNOWN {
+                                            ty
+                                        } else {
+                                            self.var_tys.get(&name).copied().unwrap_or(TypeId::I32)
+                                        };
+                                        let is_float_scalar = eff_scalar_ty.strip_ref().is_float();
+                                        if self.addr_taken_scalars.contains(&name)
+                                            || (is_float_scalar && self.reassigned_vars.contains(&name))
+                                        {
+                                            let slots = self.scalar_slot_count(eff_scalar_ty);
+                                            let sslot = self.alloc_agg(slots);
+                                            self.emit_scalar_stack_store(
+                                                sslot,
+                                                0,
+                                                false,
+                                                ir,
+                                                eff_scalar_ty,
+                                            );
                                             self.var_regs.remove(&name);
                                             self.scalar_addr_slots.insert(name, sslot);
+                                        } else if is_float_scalar {
+                                            self.scalar_addr_slots.remove(&name);
+                                            self.var_regs.insert(name, ir);
                                         } else {
                                             self.scalar_addr_slots.remove(&name);
                                             let vr = self.alloc_reg();
@@ -738,15 +751,9 @@ impl<'a> FnLowerer<'a> {
                             self.register_var_drops_with_flags(dest, dst_base, sty);
                         }
                     } else {
+                        let src_ty = self.var_tys.get(&source).copied().unwrap_or(TypeId::I32);
                         let sr = if let Some(sslot) = self.scalar_addr_slots.get(&source).copied() {
-                            let r = self.alloc_reg();
-                            self.insts.push(MirInst::StackLoad {
-                                dst: r,
-                                base_slot: sslot,
-                                index_reg: 0,
-                                has_index: false,
-                            });
-                            r
+                            self.emit_scalar_stack_load(sslot, 0, false, src_ty)
                         } else {
                             self.var_regs.get(&source).copied().unwrap_or(0)
                         };
@@ -757,16 +764,20 @@ impl<'a> FnLowerer<'a> {
                         self.dyn_slice_vars.remove(&dest);
                         self.ptr_origins.remove(&dest);
                         self.mut_ptr_vars.remove(&dest);
-                        if self.addr_taken_scalars.contains(&dest) {
-                            let sslot = self.alloc_agg(1);
-                            self.insts.push(MirInst::StackStore {
-                                base_slot: sslot,
-                                index_reg: 0,
-                                has_index: false,
-                                src: sr,
-                            });
+                        self.var_tys.insert(dest, src_ty);
+                        let is_float_scalar = src_ty.strip_ref().is_float();
+                        if self.addr_taken_scalars.contains(&dest)
+                            || (is_float_scalar && self.reassigned_vars.contains(&dest))
+                        {
+                            let slots = self.scalar_slot_count(src_ty);
+                            let sslot = self.alloc_agg(slots);
+                            self.emit_scalar_stack_store(sslot, 0, false, sr, src_ty);
                             self.var_regs.remove(&dest);
                             self.scalar_addr_slots.insert(dest, sslot);
+                            last = sr;
+                        } else if is_float_scalar {
+                            self.scalar_addr_slots.remove(&dest);
+                            self.var_regs.insert(dest, sr);
                             last = sr;
                         } else {
                             self.scalar_addr_slots.remove(&dest);
@@ -875,6 +886,16 @@ impl<'a> FnLowerer<'a> {
                                     moved_ret_sym = Some(rsym);
                                 }
                             }
+                        } else if let Some((fslot, is_f64)) = inline_target.float_ret {
+                            let r = self.lower_expr(e);
+                            self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                                base_slot: fslot,
+                                index_reg: 0,
+                                has_index: false,
+                                src: r,
+                                is_f64,
+                            }));
+                            last = r;
                         } else {
                             let r = self.lower_expr(e);
                             self.insts.push(MirInst::MoveReg {

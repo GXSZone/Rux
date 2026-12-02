@@ -8,11 +8,12 @@ use super::super::agg_help::{
 };
 use super::super::drop_lower::{emit_set_drop_flag, DropResource, DropScopeTracker};
 use super::super::fn_ctx::{FnLowerer, PtrOrigin};
-use super::super::ir::{MirInst, MirPtrOp};
+use super::super::ir::{MirFloatOp, MirInst, MirPtrOp};
 
 struct SavedArmBind {
     sym: SymbolId,
     var_reg: Option<u16>,
+    var_ty: Option<TypeId>,
     agg_var: Option<(u16, TypeId)>,
     agg_var_slots: Option<u16>,
     enum_payload_ty: Option<TypeId>,
@@ -65,11 +66,26 @@ impl<'a> FnLowerer<'a> {
         let arms = self.table.pod.match_arms(arm_start, arm_count).to_vec();
         let arm_refs = self.table.pod.match_arm_ref_masks(arm_start, arm_count).to_vec();
         let any_arm_has_ref = arm_refs.iter().any(|&r| r != 0);
-        let result_reg = self.alloc_reg();
-        self.insts.push(MirInst::LoadImm {
-            dst: result_reg,
-            imm: 0,
-        });
+        let float_res = if dest_agg.is_none() {
+            arms.iter().find_map(|arm| {
+                self.infer_expr_scalar_ty(arm.body, 0)
+                    .map(|t| t.strip_ref())
+                    .filter(|t| t.is_float())
+                    .map(|t| {
+                        let is_f64 = t.is_f64();
+                        (self.alloc_agg(if is_f64 { 2 } else { 1 }), is_f64)
+                    })
+            })
+        } else {
+            None
+        };
+        let result_reg = if float_res.is_some() {
+            0
+        } else {
+            let r = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: r, imm: 0 });
+            r
+        };
         if arms.is_empty() {
             return result_reg;
         }
@@ -176,6 +192,15 @@ impl<'a> FnLowerer<'a> {
                 saw_wildcard = true;
                 if let Some((dbase, dty)) = dest_agg {
                     let _ = (self.eval_agg_cb)(self, arm.body, dbase, dty);
+                } else if let Some((fslot, is_f64)) = float_res {
+                    let body_r = (self.eval_expr_cb)(self, arm.body);
+                    self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                        base_slot: fslot,
+                        index_reg: 0,
+                        has_index: false,
+                        src: body_r,
+                        is_f64,
+                    }));
                 } else {
                     let body_r = (self.eval_expr_cb)(self, arm.body);
                     self.insts.push(MirInst::MoveReg {
@@ -295,6 +320,7 @@ impl<'a> FnLowerer<'a> {
                         shadowed.push(SavedArmBind {
                             sym: bsym,
                             var_reg: self.var_regs.get(&bsym).copied(),
+                            var_ty: self.var_tys.get(&bsym).copied(),
                             agg_var: self.agg_vars.get(&bsym).copied(),
                             agg_var_slots: self.agg_var_slots.get(&bsym).copied(),
                             enum_payload_ty: self.enum_payload_tys.get(&bsym).copied(),
@@ -370,13 +396,8 @@ impl<'a> FnLowerer<'a> {
                             }
                             self.var_scope_depths.remove(&bsym);
                             self.dyn_slice_vars.remove(&bsym);
-                            let pr = self.alloc_reg();
-                            self.insts.push(MirInst::StackLoad {
-                                dst: pr,
-                                base_slot: bslot + slot_off,
-                                index_reg: 0,
-                                has_index: false,
-                            });
+                            self.var_tys.insert(bsym, pty);
+                            let pr = self.emit_scalar_stack_load(bslot + slot_off, 0, false, pty);
                             self.var_regs.insert(bsym, pr);
                             if matches!(pty.strip_ref(), TypeId::STR | TypeId::BYTES) {
                                 self.slice_vars.insert(bsym);
@@ -552,6 +573,15 @@ impl<'a> FnLowerer<'a> {
 
             if let Some((dbase, dty)) = dest_agg {
                 let _ = (self.eval_agg_cb)(self, arm.body, dbase, dty);
+            } else if let Some((fslot, is_f64)) = float_res {
+                let body_r = (self.eval_expr_cb)(self, arm.body);
+                self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                    base_slot: fslot,
+                    index_reg: 0,
+                    has_index: false,
+                    src: body_r,
+                    is_f64,
+                }));
             } else {
                 let body_r = (self.eval_expr_cb)(self, arm.body);
                 self.insts.push(MirInst::MoveReg {
@@ -565,6 +595,11 @@ impl<'a> FnLowerer<'a> {
                     self.var_regs.insert(saved.sym, old_r);
                 } else {
                     self.var_regs.remove(&saved.sym);
+                }
+                if let Some(old_vt) = saved.var_ty {
+                    self.var_tys.insert(saved.sym, old_vt);
+                } else {
+                    self.var_tys.remove(&saved.sym);
                 }
                 if let Some(old_agg) = saved.agg_var {
                     self.agg_vars.insert(saved.sym, old_agg);
@@ -624,7 +659,19 @@ impl<'a> FnLowerer<'a> {
         }
         self.drop_tracker = DropScopeTracker::reconcile_multi_branch(snap_before, &arm_snaps);
         self.insts.push(MirInst::Label(done_lbl));
-        result_reg
+        if let Some((fslot, is_f64)) = float_res {
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+                dst,
+                base_slot: fslot,
+                index_reg: 0,
+                has_index: false,
+                is_f64,
+            }));
+            dst
+        } else {
+            result_reg
+        }
     }
 
     pub(super) fn lower_try_expr(&mut self, inner: ExprId) -> u16 {
@@ -732,13 +779,7 @@ impl<'a> FnLowerer<'a> {
             }
             0
         } else {
-            let r = self.alloc_reg();
-            self.insts.push(MirInst::StackLoad {
-                dst: r,
-                base_slot: slot + 1,
-                index_reg: 0,
-                has_index: false,
-            });
+            let r = self.emit_scalar_stack_load(slot + 1, 0, false, ok_pty);
             if local_sym.is_none() && temp_owned {
                 self.emit_drop_temp_enum_slot(slot, enum_ty, fallback_pty);
             }

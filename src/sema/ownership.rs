@@ -59,6 +59,14 @@ pub(super) fn is_builtin_callee(cname: &str) -> bool {
                 | "fs::metadata_len"
                 | "env::args"
                 | "process::exit"
+                | "f32::abs"
+                | "f32::sqrt"
+                | "f32::to_bits"
+                | "f32::from_bits"
+                | "f64::abs"
+                | "f64::sqrt"
+                | "f64::to_bits"
+                | "f64::from_bits"
         )
 }
 
@@ -217,6 +225,7 @@ fn scan_expr(
             checker.flow(FlowOp::RecordUse(base, stmt_idx, anchor));
         }
         ExprView::Deref(t)
+        | ExprView::UnaryNeg(t)
         | ExprView::FieldAccess { base: t, .. }
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
@@ -385,6 +394,8 @@ fn is_known_local_or_builtin_type_prefix(table: &AstTable, pfx: &str) -> bool {
             | "u64"
             | "usize"
             | "isize"
+            | "f32"
+            | "f64"
             | "bool"
     ) || table
         .structs

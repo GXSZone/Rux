@@ -138,6 +138,7 @@ impl<'a> FnLowerer<'a> {
             shadowed_regs: Vec::new(),
             strings: Vec::new(),
             callees: Vec::new(),
+            float_consts: table.cold.float_consts.clone(),
             loop_stack: Vec::new(),
             drop_tracker: DropScopeTracker::default(),
             var_scope_depths: HashMap::new(),
@@ -215,7 +216,7 @@ impl<'a> FnLowerer<'a> {
                     ..Default::default()
                 },
             ),
-            OptLevel::O2 => MirOptimizer::optimize(&low.insts),
+            OptLevel::O2 => MirOptimizer::optimize_with_floats(&low.insts, &mut low.float_consts),
         };
 
         MirFunction {
@@ -224,7 +225,7 @@ impl<'a> FnLowerer<'a> {
             agg_slots: low.peak_agg.max(low.next_agg as usize),
             strings: low.strings,
             callees: low.callees,
-            float_consts: table.cold.float_consts.clone(),
+            float_consts: low.float_consts,
             insts,
             opt_stats,
         }

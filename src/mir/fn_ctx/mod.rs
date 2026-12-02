@@ -12,10 +12,10 @@ use super::agg_help::{
     is_str_like_ty, map_callee_agg_type, resolve_ast_callee,
     resolve_enum_discriminant as help_resolve_enum_disc, resolve_nested_agg_slot,
     resolve_struct_field_layout, resolve_struct_field_slot,
-    resolve_vec_slot_and_elem as help_resolve_vec_slot,
+    resolve_vec_slot_and_elem as help_resolve_vec_slot, ty_is_agg as help_ty_is_agg,
 };
 use super::drop_lower::{DropResource, DropScopeTracker};
-use super::ir::MirInst;
+use super::ir::{MirFloatOp, MirInst};
 use super::rt::{
     resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapEmitOp, MapLayout,
     MirEmitView, RtEmitOp,
@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(in crate::mir) struct SavedSymBinding {
     var_reg: Option<u16>,
+    var_ty: Option<TypeId>,
     agg_var: Option<(u16, TypeId)>,
     agg_var_slots: Option<u16>,
     enum_payload_ty: Option<TypeId>,
@@ -49,6 +50,7 @@ pub(in crate::mir) struct InlineRetTarget {
     pub(in crate::mir) ret_reg: u16,
     pub(in crate::mir) exit_label: u16,
     pub(in crate::mir) dest_agg: Option<(u16, TypeId)>,
+    pub(in crate::mir) float_ret: Option<(u16, bool)>,
 }
 
 pub(in crate::mir) enum InlineBoundParam {
@@ -110,6 +112,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) shadowed_regs: Vec<u16>,
     pub(in crate::mir) strings: Vec<String>,
     pub(in crate::mir) callees: Vec<String>,
+    pub(in crate::mir) float_consts: Vec<u64>,
     pub(in crate::mir) loop_stack: Vec<(u16, u16, usize)>,
     pub(in crate::mir) drop_tracker: DropScopeTracker,
     pub(in crate::mir) var_scope_depths: HashMap<SymbolId, usize>,
@@ -145,6 +148,82 @@ impl<'a> FnLowerer<'a> {
         let r = self.next_reg;
         self.next_reg = self.next_reg.saturating_add(1);
         r
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn intern_float_bits(&mut self, bits: u64) -> u32 {
+        if let Some(pos) = self.float_consts.iter().position(|&b| b == bits) {
+            return pos as u32;
+        }
+        let idx = self.float_consts.len() as u32;
+        self.float_consts.push(bits);
+        idx
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn scalar_slot_count(&self, ty: TypeId) -> u16 {
+        if ty.strip_ref().is_f64() {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_scalar_stack_load(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+        ty: TypeId,
+    ) -> u16 {
+        let dst = self.alloc_reg();
+        let bare = ty.strip_ref();
+        if bare.is_float() {
+            self.insts.push(MirInst::FloatOp(MirFloatOp::StackLoad {
+                dst,
+                base_slot,
+                index_reg,
+                has_index,
+                is_f64: bare.is_f64(),
+            }));
+        } else {
+            self.insts.push(MirInst::StackLoad {
+                dst,
+                base_slot,
+                index_reg,
+                has_index,
+            });
+        }
+        dst
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_scalar_stack_store(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+        src: u16,
+        ty: TypeId,
+    ) {
+        let bare = ty.strip_ref();
+        if bare.is_float() {
+            self.insts.push(MirInst::FloatOp(MirFloatOp::StackStore {
+                base_slot,
+                index_reg,
+                has_index,
+                src,
+                is_f64: bare.is_f64(),
+            }));
+        } else {
+            self.insts.push(MirInst::StackStore {
+                base_slot,
+                index_reg,
+                has_index,
+                src,
+            });
+        }
     }
 
     #[inline(always)]
@@ -366,26 +445,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn is_agg_ty(&self, ty: TypeId) -> bool {
-        if ty == TypeId::MUT_REF_I32 {
-            return false;
-        }
-        if ty.borrow_kind() == Some(BorrowKind::Mutable) || is_str_like_ty(ty) {
-            return true;
-        }
-        match ty.classify() {
-            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
-            TypeKind::Enum(eidx) => self
-                .table
-                .enums
-                .get(eidx)
-                .map(|e| e.max_payload_slots > 0)
-                .unwrap_or(false),
-            TypeKind::ArrayI32(n) => n > 1,
-            TypeKind::Array(elem, n) => {
-                n > 1 || elem.borrow_kind() == Some(BorrowKind::Mutable) || self.is_agg_ty(elem)
-            }
-            _ => false,
-        }
+        help_ty_is_agg(self.table, ty)
     }
 
     pub(in crate::mir) fn is_dyn_subslice_expr(&self, expr_id: ExprId) -> bool {
@@ -544,6 +604,7 @@ impl<'a> FnLowerer<'a> {
                 .collect();
             let prev = SavedSymBinding {
                 var_reg: self.var_regs.get(&name).copied(),
+                var_ty: self.var_tys.get(&name).copied(),
                 agg_var: self.agg_vars.get(&name).copied(),
                 agg_var_slots: self.agg_var_slots.get(&name).copied(),
                 enum_payload_ty: self.enum_payload_tys.get(&name).copied(),
@@ -579,6 +640,11 @@ impl<'a> FnLowerer<'a> {
                 self.var_regs.insert(sym, r);
             } else {
                 self.var_regs.remove(&sym);
+            }
+            if let Some(vt) = saved.var_ty {
+                self.var_tys.insert(sym, vt);
+            } else {
+                self.var_tys.remove(&sym);
             }
             if let Some(agg) = saved.agg_var {
                 self.agg_vars.insert(sym, agg);
