@@ -29,6 +29,9 @@ pub enum RelocTarget {
     RuntimeOsAllocPage,
     RuntimeVecGrow,
     RuntimeVecFree,
+    RuntimeFsReadAll,
+    RuntimeCliArgs,
+    RuntimeAssertFail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

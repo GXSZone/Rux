@@ -601,4 +601,146 @@ pub(super) fn emit_while_let_loop(
     ));
 }
 
+pub(super) fn emit_cli_args_collect(
+    table: &mut AstTable,
+    pending_stmts: &mut Vec<(StmtView, Span)>,
+    vec_vars: &mut HashMap<SymbolId, TypeId>,
+    synth_counter: &mut u32,
+    sp: Span,
+) -> ExprId {
+    let mut next_sym = |prefix: &str| {
+        let id = *synth_counter;
+        *synth_counter += 1;
+        table.symbols.intern(&format!("__{}_{}", prefix, id))
+    };
+    let vec_sym = next_sym("cli_args");
+    let idx_sym = next_sym("cli_i");
+    let len_sym = next_sym("cli_n");
+    let item_sym = next_sym("cli_s");
+
+    let vec_new = table.symbols.intern("Vec::new");
+    let init_vec = table.pod.push_expr(
+        ExprView::Call {
+            callee: vec_new,
+            list_start: 0,
+            arg_count: 0,
+        },
+        sp,
+    );
+    pending_stmts.push((
+        StmtView::Let {
+            name: vec_sym,
+            mutable: true,
+            ty: TypeId::vec_of(TypeId::STRING),
+            init: init_vec,
+        },
+        sp,
+    ));
+    vec_vars.insert(vec_sym, TypeId::STRING);
+
+    let argc_sym = table.symbols.intern("__rux_cli_argc");
+    let argc_call = table.pod.push_expr(
+        ExprView::Call {
+            callee: argc_sym,
+            list_start: 0,
+            arg_count: 0,
+        },
+        sp,
+    );
+    pending_stmts.push((
+        StmtView::Let {
+            name: len_sym,
+            mutable: false,
+            ty: TypeId::I32,
+            init: argc_call,
+        },
+        sp,
+    ));
+
+    let zero = table.pod.push_expr(ExprView::IntLit(0), sp);
+    pending_stmts.push((
+        StmtView::Let {
+            name: idx_sym,
+            mutable: true,
+            ty: TypeId::I32,
+            init: zero,
+        },
+        sp,
+    ));
+
+    let idx_cond = table.pod.push_expr(ExprView::Var(idx_sym), sp);
+    let len_cond = table.pod.push_expr(ExprView::Var(len_sym), sp);
+    let cond = table.pod.push_expr(
+        ExprView::Binary {
+            op: BinaryOp::Lt,
+            lhs: idx_cond,
+            rhs: len_cond,
+        },
+        sp,
+    );
+
+    let idx_arg = table.pod.push_expr(ExprView::Var(idx_sym), sp);
+    let cli_at = table.symbols.intern("__rux_cli_arg");
+    let (ls, ac) = table.pod.push_expr_list(&[idx_arg]);
+    let arg_call = table.pod.push_expr(
+        ExprView::Call {
+            callee: cli_at,
+            list_start: ls,
+            arg_count: ac,
+        },
+        sp,
+    );
+    let vec_v = table.pod.push_expr(ExprView::Var(vec_sym), sp);
+    let item_v = table.pod.push_expr(ExprView::Var(item_sym), sp);
+    let push_sym = table.symbols.intern("Vec::push");
+    let (pls, pac) = table.pod.push_expr_list(&[vec_v, item_v]);
+    let push_call = table.pod.push_expr(
+        ExprView::Call {
+            callee: push_sym,
+            list_start: pls,
+            arg_count: pac,
+        },
+        sp,
+    );
+    let idx_inc = table.pod.push_expr(ExprView::Var(idx_sym), sp);
+    let one = table.pod.push_expr(ExprView::IntLit(1), sp);
+    let next_idx = table.pod.push_expr(
+        ExprView::Binary {
+            op: BinaryOp::Add,
+            lhs: idx_inc,
+            rhs: one,
+        },
+        sp,
+    );
+    let body = [
+        (
+            StmtView::Let {
+                name: item_sym,
+                mutable: false,
+                ty: TypeId::STRING,
+                init: arg_call,
+            },
+            sp,
+        ),
+        (StmtView::Expr(push_call), sp),
+        (
+            StmtView::Assign {
+                target: idx_sym,
+                value: next_idx,
+            },
+            sp,
+        ),
+    ];
+    let (body_start, body_len) = table.pod.push_stmts(&body);
+    pending_stmts.push((
+        StmtView::While {
+            cond,
+            body_start,
+            body_len,
+        },
+        sp,
+    ));
+    table.pod.push_expr(ExprView::Var(vec_sym), sp)
+}
+
 

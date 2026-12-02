@@ -260,6 +260,7 @@ impl JitExecutor {
             os_alloc_page_fn: os_pg as usize,
             vec_grow_fn: vg as usize,
             vec_free_fn: vf as usize,
+            ..HostRuntimeCallbacks::default()
         }
     }
 

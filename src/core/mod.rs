@@ -6,6 +6,7 @@
 pub mod hash;
 pub mod mmap;
 pub mod pod_ast;
+mod pod_hash;
 pub mod slab_arena;
 
 use std::collections::HashMap;
@@ -370,6 +371,13 @@ pub enum BinaryOp {
     BitXor = 13,
     Shl = 14,
     Shr = 15,
+    UDiv = 16,
+    URem = 17,
+    ULt = 18,
+    ULe = 19,
+    UGt = 20,
+    UGe = 21,
+    UShr = 22,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

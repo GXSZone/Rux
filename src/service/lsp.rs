@@ -265,7 +265,16 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         ExprView::ByteStrLit(_) | ExprView::SubSlice { .. } => TypeId::BYTES,
         ExprView::Var(sym) => sym_types.get(&sym).copied().unwrap_or(TypeId::I32),
         ExprView::Binary { op, lhs, .. } => match op {
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => TypeId::BOOL,
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::ULt
+            | BinaryOp::ULe
+            | BinaryOp::UGt
+            | BinaryOp::UGe => TypeId::BOOL,
             _ => infer_expr_type(ast, lhs, sym_types),
         },
         ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. } => match kind {
@@ -306,6 +315,7 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
                 infer_expr_type(ast, tail, sym_types)
             }
         }
+        ExprView::Cast { ty, .. } => ty,
         ExprView::Tombstone => TypeId::UNKNOWN,
     }
 }

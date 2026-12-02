@@ -190,7 +190,12 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
             match op {
                 SysIntrinsic::FsReadByte { index_reg, .. } => on_read(index_reg),
                 SysIntrinsic::OsAllocPage { size_reg } => on_read(size_reg),
-                SysIntrinsic::FsWrite { .. } | SysIntrinsic::FsSize { .. } => {}
+                SysIntrinsic::CliArgAt { idx_reg, .. } => on_read(idx_reg),
+                SysIntrinsic::FsWrite { .. }
+                | SysIntrinsic::FsSize { .. }
+                | SysIntrinsic::FsReadAll { .. }
+                | SysIntrinsic::CliArgCount { .. }
+                | SysIntrinsic::AssertFail { .. } => {}
             }
             on_def(dst);
         }
@@ -951,6 +956,15 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                         };
                         code.extend_from_slice(&[0x39, 0xC8, 0x0F, setcc, 0xC0, 0x0F, 0xB6, 0xC0]);
                     }
+                    BinaryOp::UDiv
+                    | BinaryOp::URem
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe
+                    | BinaryOp::UShr => {
+                        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (Contract 13 placeholder)
+                    }
                 }
                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
             }
@@ -1141,6 +1155,12 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                             addr_load_offset: None,
                             aux_addr_load_offset: None,
                         });
+                    }
+                    SysIntrinsic::FsReadAll { .. }
+                    | SysIntrinsic::CliArgCount { .. }
+                    | SysIntrinsic::CliArgAt { .. }
+                    | SysIntrinsic::AssertFail { .. } => {
+                        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (Contract 13 placeholder)
                     }
                 }
                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);

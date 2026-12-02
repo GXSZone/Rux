@@ -5,6 +5,7 @@
 //! Submodule DAG: `diagnostic` -> `type_info` -> `borrow_scope` -> `borrow` -> `ownership` -> `mod`.
 
 pub mod borrow;
+mod borrow_cast;
 mod borrow_path;
 mod borrow_scope;
 pub mod diagnostic;
@@ -14,14 +15,19 @@ mod type_info;
 pub mod view_mask;
 
 #[cfg(test)]
+#[path = "tests/tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "tests/tests_r3.rs"]
 mod tests_r3;
 #[cfg(test)]
+#[path = "tests/tests_r7.rs"]
 mod tests_r7;
 #[cfg(test)]
+#[path = "tests/tests_r10.rs"]
 mod tests_r10;
 #[cfg(test)]
+#[path = "tests/tests_r16.rs"]
 mod tests_r16;
 
 pub use diagnostic::{

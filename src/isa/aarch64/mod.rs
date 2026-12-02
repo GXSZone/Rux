@@ -449,7 +449,12 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
             match op {
                 SysIntrinsic::FsReadByte { index_reg, .. } => on_read(index_reg),
                 SysIntrinsic::OsAllocPage { size_reg } => on_read(size_reg),
-                SysIntrinsic::FsWrite { .. } | SysIntrinsic::FsSize { .. } => {}
+                SysIntrinsic::CliArgAt { idx_reg, .. } => on_read(idx_reg),
+                SysIntrinsic::FsWrite { .. }
+                | SysIntrinsic::FsSize { .. }
+                | SysIntrinsic::FsReadAll { .. }
+                | SysIntrinsic::CliArgCount { .. }
+                | SysIntrinsic::AssertFail { .. } => {}
             }
             on_def(dst);
         }
@@ -992,6 +997,15 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                     BinaryOp::BitXor => push_inst(&mut code, enc_eor_w(rd, rl, rr)),
                     BinaryOp::Shl => push_inst(&mut code, enc_lslv_w(rd, rl, rr)),
                     BinaryOp::Shr => push_inst(&mut code, enc_asrv_w(rd, rl, rr)),
+                    BinaryOp::UDiv
+                    | BinaryOp::URem
+                    | BinaryOp::ULt
+                    | BinaryOp::ULe
+                    | BinaryOp::UGt
+                    | BinaryOp::UGe
+                    | BinaryOp::UShr => {
+                        push_inst(&mut code, enc_movz_w(rd, 0, 0)); // Contract 13 placeholder
+                    }
                     BinaryOp::Eq
                     | BinaryOp::Ne
                     | BinaryOp::Lt
@@ -1205,6 +1219,12 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                             addr_load_offset: None,
                             aux_addr_load_offset: None,
                         });
+                    }
+                    SysIntrinsic::FsReadAll { .. }
+                    | SysIntrinsic::CliArgCount { .. }
+                    | SysIntrinsic::CliArgAt { .. }
+                    | SysIntrinsic::AssertFail { .. } => {
+                        push_inst(&mut code, enc_movz_w(0, 0, 0)); // Contract 13 placeholder
                     }
                 }
                 write_vreg_from(&mut code, dst, 0);

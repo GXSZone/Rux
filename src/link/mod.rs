@@ -64,7 +64,7 @@ pub struct IatPatch {
 }
 
 /// Host function pointers injected into in-memory JIT runtime trampolines.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct HostRuntimeCallbacks {
     pub print_i32_fn: usize,
     pub print_str_fn: usize,
@@ -74,6 +74,10 @@ pub struct HostRuntimeCallbacks {
     pub os_alloc_page_fn: usize,
     pub vec_grow_fn: usize,
     pub vec_free_fn: usize,
+    pub fs_read_all_fn: usize,
+    pub cli_argc_fn: usize,
+    pub cli_arg_at_fn: usize,
+    pub test_fail_fn: usize,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -51,6 +51,9 @@ enum CanonicalTarget {
     RuntimeOsAllocPage,
     RuntimeVecGrow,
     RuntimeVecFree,
+    RuntimeFsReadAll,
+    RuntimeCliArgs,
+    RuntimeAssertFail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,12 +171,7 @@ impl StaticLinker {
         let callbacks = HostRuntimeCallbacks {
             print_i32_fn: host_print_i32_fn as usize,
             print_str_fn: host_print_str_fn as usize,
-            fs_write_fn: 0,
-            fs_size_fn: 0,
-            fs_read_byte_fn: 0,
-            os_alloc_page_fn: 0,
-            vec_grow_fn: 0,
-            vec_free_fn: 0,
+            ..HostRuntimeCallbacks::default()
         };
         Self::link_host_jit(mir_mod, opt, callbacks)
     }
@@ -487,6 +485,15 @@ impl StaticLinker {
                             rt.print_str()?,
                         )?;
                     }
+
+                    RelocTarget::RuntimeFsReadAll
+                    | RelocTarget::RuntimeCliArgs
+                    | RelocTarget::RuntimeAssertFail => {
+                        return Err(format!(
+                            "Contract 13 runtime stub {:?} not yet synthesized in Wave 0",
+                            reloc.target
+                        ));
+                    }
                 }
             }
         }
@@ -519,6 +526,9 @@ impl StaticLinker {
         let mut os_alloc_page = false;
         let mut vec_grow = false;
         let mut vec_free = false;
+        let mut fs_read_all = false;
+        let mut cli_args = false;
+        let mut assert_fail = false;
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() {
@@ -536,6 +546,9 @@ impl StaticLinker {
                     RelocTarget::RuntimeOsAllocPage => os_alloc_page = true,
                     RelocTarget::RuntimeVecGrow => vec_grow = true,
                     RelocTarget::RuntimeVecFree => vec_free = true,
+                    RelocTarget::RuntimeFsReadAll => fs_read_all = true,
+                    RelocTarget::RuntimeCliArgs => cli_args = true,
+                    RelocTarget::RuntimeAssertFail => assert_fail = true,
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
@@ -552,6 +565,9 @@ impl StaticLinker {
             os_alloc_page,
             vec_grow,
             vec_free,
+            fs_read_all,
+            cli_args,
+            assert_fail,
         )
     }
 
@@ -772,6 +788,9 @@ impl StaticLinker {
                 RelocTarget::RuntimeOsAllocPage => CanonicalTarget::RuntimeOsAllocPage,
                 RelocTarget::RuntimeVecGrow => CanonicalTarget::RuntimeVecGrow,
                 RelocTarget::RuntimeVecFree => CanonicalTarget::RuntimeVecFree,
+                RelocTarget::RuntimeFsReadAll => CanonicalTarget::RuntimeFsReadAll,
+                RelocTarget::RuntimeCliArgs => CanonicalTarget::RuntimeCliArgs,
+                RelocTarget::RuntimeAssertFail => CanonicalTarget::RuntimeAssertFail,
             };
             out.push(CanonicalReloc {
                 call_offset: reloc.call_offset,
@@ -862,6 +881,9 @@ impl StaticLinker {
                 CanonicalTarget::RuntimeOsAllocPage => mix(&[13]),
                 CanonicalTarget::RuntimeVecGrow => mix(&[14]),
                 CanonicalTarget::RuntimeVecFree => mix(&[15]),
+                CanonicalTarget::RuntimeFsReadAll => mix(&[16]),
+                CanonicalTarget::RuntimeCliArgs => mix(&[17]),
+                CanonicalTarget::RuntimeAssertFail => mix(&[18]),
             }
         }
         h

@@ -27,10 +27,14 @@ pub(super) struct RuntimeNeeds {
     os_alloc_page: bool,
     vec_grow: bool,
     vec_free: bool,
+    fs_read_all: bool,
+    cli_args: bool,
+    assert_fail: bool,
 }
 
 impl RuntimeNeeds {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(super) const fn new(
         console_io: bool,
         fs_write: bool,
@@ -39,6 +43,9 @@ impl RuntimeNeeds {
         os_alloc_page: bool,
         vec_grow: bool,
         vec_free: bool,
+        fs_read_all: bool,
+        cli_args: bool,
+        assert_fail: bool,
     ) -> Self {
         Self {
             console_io,
@@ -48,6 +55,9 @@ impl RuntimeNeeds {
             os_alloc_page,
             vec_grow,
             vec_free,
+            fs_read_all,
+            cli_args,
+            assert_fail,
         }
     }
 
@@ -64,6 +74,9 @@ impl RuntimeNeeds {
             || self.os_alloc_page
             || self.vec_grow
             || self.vec_free
+            || self.fs_read_all
+            || self.cli_args
+            || self.assert_fail
     }
 }
 

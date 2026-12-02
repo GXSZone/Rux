@@ -569,6 +569,19 @@ impl MirVm {
             BinaryOp::Le => i32::from(l <= r),
             BinaryOp::Gt => i32::from(l > r),
             BinaryOp::Ge => i32::from(l >= r),
+            BinaryOp::UDiv => {
+                let ru = r as u32;
+                if ru == 0 { 0 } else { (l as u32).wrapping_div(ru) as i32 }
+            }
+            BinaryOp::URem => {
+                let ru = r as u32;
+                if ru == 0 { 0 } else { (l as u32).wrapping_rem(ru) as i32 }
+            }
+            BinaryOp::ULt => i32::from((l as u32) < (r as u32)),
+            BinaryOp::ULe => i32::from((l as u32) <= (r as u32)),
+            BinaryOp::UGt => i32::from((l as u32) > (r as u32)),
+            BinaryOp::UGe => i32::from((l as u32) >= (r as u32)),
+            BinaryOp::UShr => (l as u32).wrapping_shr((r as u32) & 31) as i32,
         }
     }
 
@@ -619,6 +632,10 @@ impl MirVm {
                     ((req as usize + 4095) & !4095) as i32
                 }
             }
+            SysIntrinsic::FsReadAll { .. }
+            | SysIntrinsic::CliArgCount { .. }
+            | SysIntrinsic::CliArgAt { .. }
+            | SysIntrinsic::AssertFail { .. } => 0,
         }
     }
 

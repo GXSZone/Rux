@@ -39,6 +39,18 @@ pub enum SysIntrinsic {
     FsReadByte { path_str: u16, index_reg: u16 },
     /// `os_alloc_page(bytes) -> i32` (allocates, probes, and releases anonymous OS pages; returns aligned size or `-1`)
     OsAllocPage { size_reg: u16 },
+    /// `fs_read_all(path_slot) -> Result<String|Vec<u8>, i32>` (writes to `dst_vec_slot` 4-slot descriptor)
+    FsReadAll {
+        path_slot: u16,
+        dst_vec_slot: u16,
+        is_string: bool,
+    },
+    /// `cli_argc() -> i32`
+    CliArgCount { dst: u16 },
+    /// `cli_arg(idx_reg) -> String` (writes to `dst_str_slot` 4-slot descriptor)
+    CliArgAt { idx_reg: u16, dst_str_slot: u16 },
+    /// `__rux_assert_fail(line: u32)` (exits 101 in standalone or sets test-failed flag in VM/JIT)
+    AssertFail { line: u32 },
 }
 
 /// Zero-CRT OS page-backed `Vec<T>` & `String` operations over a 4-slot (16-byte) stack descriptor:

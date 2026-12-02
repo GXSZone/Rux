@@ -106,7 +106,8 @@ pub(super) fn expr_may_have_side_effect(table: &AstTable, id: ExprId, depth: usi
         ExprView::Deref(e)
         | ExprView::FieldAccess { base: e, .. }
         | ExprView::ArrayIndex { index: e, .. }
-        | ExprView::SliceLen(e) => expr_may_have_side_effect(table, e, depth + 1),
+        | ExprView::SliceLen(e)
+        | ExprView::Cast { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
         ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
             expr_may_have_side_effect(table, lhs, depth + 1)
                 || expr_may_have_side_effect(table, rhs, depth + 1)
