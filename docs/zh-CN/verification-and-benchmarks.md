@@ -8,12 +8,11 @@ Rux 将语义正确性与架构公理约束落实为可执行测试契约，而�
 
 ## 1. 自动化测试矩阵
 
-运行 `cargo test` 将在四个测试目标中执行 **23 项自动化测试**：
+运行 `cargo test` 将在多个测试目标中执行全套单元测试、架构守卫与端到端集成测试：
 
-### 1.1 单元测试（`src/lib.rs` — `verify::tests`，2 项）
+### 1.1 单元测试（`src/lib.rs`）
 
-- `generator_is_deterministic_and_passes_frontend_verification`：验证给定 `(seed, case_idx)` 下 SplitMix64 生成的程序完全确定且通过前端词法、解析与 Polonius NLL 检查。
-- `four_way_differential_suite_converges_across_all_profiles`：跨全部 4 类模糊测试画像执行四路差分收敛验证。
+- 覆盖 `core`、`syntax`、`sema`、`mir`（含 `tests_r12`）、`isa`、`link`、`emit`、`service` 以及 `verify::tests`（`generator_is_deterministic_and_passes_frontend_verification`、`four_way_differential_suite_converges_across_all_profiles`）。
 
 ### 1.2 架构公理守卫套件（`tests/axiom_guard_test.rs`，4 项）
 
@@ -41,9 +40,16 @@ Rux 将语义正确性与架构公理约束落实为可执行测试契约，而�
 - `test_8_high_vreg_u16_and_8_param_abi_parity`：验证超出 256 虚拟寄存器上限的 `u16` 大规模 MIR 与 8 参数寄存器/栈联合调用约定在 `MirVm`、`HostJit`、`Arm64VerifierVm` 及官方 `rustc -O` 下的一致性。
 - `test_9_generic_vec_struct_and_zero_crt_string_parity`：验证多槽 `Vec<Struct>` / `Vec<Enum>` 存储（`PushSlots`/`GetSlots`/`SetSlots` 与泛型 `pop()`）及零 CRT 匿名页倍增 `String`（`String::from`、`push_str`、`push`、`as_bytes`、`println!("{}", s)`）与 `rustc -O` 逐字节对拍。
 - `test_10_user_generics_monomorphization_and_closures_parity`：验证用户泛型 `struct`/`enum`/`impl<T>` 单态化（`Box<T>`、`Pair<A, B>`、`Outcome<T>`）、`::<T>` turbofish、多层嵌套字段（`p.second.x`）与零开销局部标量捕获闭包与 `rustc -O` 黄金对拍。
-- `test_11_telemetry_engine_full_stack_golden_parity`：对全栈多模块 Cargo 工程 [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml)（`crate::codec::{...}`、泛型、闭包、`Vec<PacketRecord>`、零 CRT `String`、`Option`/`Result` + `?`、静态 `trait` 与 16 位 View-Mask 分离借用）执行六路全链路验证，包括 `rux build --opt`（`6,144 B`）与 `rustc -O`（`128,000 B`）真机对拍。
+- `test_11_telemetry_engine_full_stack_golden_parity`：对全栈多模块 Cargo 工程 [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml)（`crate::codec::{...}`、泛型、闭包、`Vec<PacketRecord>`、零 CRT `String`、`Option`/`Result` + `?`、静态 `trait` 与 16 位 View-Mask 分离借用）执行六路全链路验证，包括 `rux build --opt`（`5,120 B`）与 `rustc -O`（`128,000 B`）真机对拍。
 - `test_12_raii_drop_loop_reclamation_and_zero_leak`：执行 1,000 次循环创建 6,000+ 次匿名页局部 `Vec<i32>`、`String` 与 `HashMap`，覆盖独立 `{ ... }` 块作用域、`continue`、`break`、`?` 早退、`return` 所有权移出及同名覆写；断言产生 `MirVecOp::Free`、JIT 执行后活跃匿名分配 `host_jit_live_alloc_count() < 32`（零页泄漏）、`Arm64VerifierVm` 页复用稳定且与 `rustc -O` 逐字节一致。
 - `test_13_zero_crt_hashmap_all_types_and_borrow_checks`：验证活跃 `HashMap::get(&k)` 借用期间调用 `insert` 触发 Polonius `E0502`，并完整对拍 `with_capacity`、`insert` 返回旧值、`get(&k).copied()`、`Some(&v)`、`contains_key`、`remove` 墓碑不断链、600+ 条目跨页 rehash、`HashMap<i32, Struct>`（含 `items[&1].score` 与 `if let Some(it) = ...`）、`HashMap<String, i32>` 与 `clear()` 的六方 `rustc -O` 逐字节等价。
+- `test_14_r18_nested_ref_17_cases_and_zero_leak_e2e` 与 `test_15_r19_nested_ref_all_5_fixes_5way_parity`：深度嵌套引用、闭包与多返回值五路对拍验证。
+
+### 1.5 跨层引用、M2-B 与 M3 工具链套件
+
+- **`tests/e2e_v2_ref_elem_test.rs`**：覆盖容器元素可变借用（`&mut items[0].vals`）、单态化 `Option`/`Result` 与多变体枚举 Drop、`ExprView::Block` + 8 绑定 match 分支、16 参数 ABI、通用聚合 `sret` 与 `E0308` 枚举族检查的五路对拍。
+- **`tests/e2e_v2_m2b_test.rs`**：覆盖无符号类型与 `0x`/`0b`/`0o` 字面量（`UDiv`、`URem`、`ULt`..`UGe`、`UShr` 与截断/符号扩展 `as` 强转）、零 CRT `std::fs::read_to_string` / `std::fs::read` + CLI 参数以及 `assert!` / `assert_eq!` / `assert_ne!` 零泄漏失败捕获的五路对拍。
+- **`tests/e2e_v3_toolchain_test.rs`**：覆盖 `rux check` / `run` / `test` 严格 0 字节写盘审计、`target/.ruxcache`（`RUXCACH1`）跨进程缓存命中、`--max-cache` 淘汰与孤儿 GC、`--no-cache` 隔离、`rux test` 单文件与单包测试、`rux cache`、`rux clean` 与 `rux bloat`。
 
 ---
 
@@ -71,36 +77,25 @@ cargo run --release -- fuzz --cases 200 --seed 0x5255585F46555A5A
 - **Rust 工具链**：`rustc 1.95.0 (59807616e 2026-04-14)` / `cargo 1.95.0 (f2d3ce0bd 2026-03-21)`
 - **Rux 构建配置**：`rux 0.1.0`，通过 `cargo build --release` 构建（`opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`panic = "abort"`）
 
-### 3.2 独立可执行文件体积与编译耗时对比
+### 3.2 独立可执行文件体积对比
 
-| 工程 / 编译器与模式 | Win64 `.exe` 体积 | 进程内构建 / 编译耗时 | 对比优势 |
+| 工程 / 编译器与模式 | Win64 `.exe` 体积 | 链接后代码+数据 | 对比 `rustc -O` 体积比 |
 | :--- | :---: | :---: | :---: |
-| `rustc -O samples/showcase.rs` | `125,440 B` | `197.5 ms` | 基准 |
-| `rux build samples/showcase.rs --opt` | `2,048 B` | `1.02 ms` | 体积缩小 **61.3 倍** / 编译快 **193.4 倍** |
-| `rustc -O samples/telemetry_engine/src/main.rs`（全栈 Cargo 工程） | `128,000 B` | `237.5 ms` | 基准 |
-| `rux build samples/telemetry_engine --opt`（全栈 Cargo 工程） | `6,144 B` | `2.69 ms` | 体积缩小 **20.8 倍** / 编译快 **88.4 倍** |
-| `rustc -O samples/rpn_calc/src/main.rs`（多模块 Cargo 工程） | `129,024 B` | `432.1 ms` | 基准 |
-| `rux build samples/rpn_calc --opt`（多模块 Cargo 工程） | `12,800 B` | `6.78 ms` | 体积缩小 **10.1 倍** / 编译快 **63.7 倍** |
-
-其他内置示例的独立 Win64 `.exe` 体积与 JIT 实测耗时（`--opt`）：
-
-| 示例 | Win64 `.exe` 体积 | 宿主机 JIT（`rux run --opt`）编译 / 执行 |
-| :--- | :---: | :---: |
-| `samples/demo.rs` | `2,048 B` | `627.6 µs` / `3.3 µs` |
-| `samples/showcase.rs` | `2,048 B` | `1.16 ms` / `4.6 µs` |
-| `samples/self_lexer.rs` | `4,096 B` | `2.82 ms` / `14.0 µs` |
-| `samples/telemetry_engine`（全栈 Cargo 工程） | `6,144 B` | `5.08 ms` / `66.9 µs` |
-| `samples/rpn_calc`（多模块 Cargo 工程） | `12,800 B` | `15.31 ms` / `57.8 µs` |
-| `samples/view_borrow_killer.rs` | `2,048 B` | `823.9 µs` / `10.2 µs` |
+| `rustc -O samples/showcase.rs` | `125,440 B` | — | 基准 |
+| `rux build samples/showcase.rs --opt` | `2,048 B` | `640 B` | 体积缩小 **61.3 倍** |
+| `rustc -O samples/telemetry_engine/src/main.rs`（全栈 Cargo 工程） | `128,000 B` | — | 基准 |
+| `rux build samples/telemetry_engine --opt`（全栈 Cargo 工程） | `5,120 B` | `3,565 B` | 体积缩小 **25.0 倍** |
+| `rustc -O samples/rpn_calc/src/main.rs`（多模块 Cargo 工程） | `129,024 B` | — | 基准 |
+| `rux build samples/rpn_calc --opt`（多模块 Cargo 工程） | `11,264 B` | `9,989 B` | 体积缩小 **11.5 倍** |
 
 ### 3.3 四大目标平台产物体积（`rux inspect`）
 
 | 目标三元组 | `samples/showcase.rs`（体积 / 代码+数据） | `samples/telemetry_engine`（体积 / 代码+数据） | `samples/rpn_calc`（体积 / 代码+数据） | 说明 |
 | :--- | :---: | :---: | :---: | :--- |
-| `x86_64-windows` | `2,048 B` / `644 B` | `6,144 B` / `4,537 B` | `12,800 B` / `11,115 B` | PE32+ `.text` + `.idata`（`-O2` 可达函数裁剪） |
-| `x86_64-linux` | `937 B` / `623 B` | `4,856 B` / `4,542 B` | `11,431 B` / `11,117 B` | 静态 ELF64 |
-| `aarch64-linux` | `997 B` / `649 B` | `4,670 B` / `4,322 B` | `10,310 B` / `9,962 B` | 静态 ELF64（经 `Arm64VerifierVm` 验证） |
-| `aarch64-macos` | `16,640 B` / `649 B` | `16,640 B` / `4,322 B` | `16,640 B` / `9,962 B` | Apple Silicon 16 KiB 页对齐 + SHA-256 ad-hoc 签名 |
+| `x86_64-windows` | `2,048 B` / `640 B` | `5,120 B` / `3,565 B` | `11,264 B` / `9,989 B` | PE32+ `.text` + 动态按需裁剪 `.idata`（`-O2` 可达函数裁剪） |
+| `x86_64-linux` | `933 B` / `619 B` | `3,871 B` / `3,557 B` | `10,343 B` / `10,029 B` | 静态 ELF64 |
+| `aarch64-linux` | `989 B` / `641 B` | `3,906 B` / `3,558 B` | `9,398 B` / `9,050 B` | 静态 ELF64（经 `Arm64VerifierVm` 验证） |
+| `aarch64-macos` | `16,640 B` / `641 B` | `16,640 B` / `3,558 B` | `16,640 B` / `9,050 B` | Apple Silicon 16 KiB 页对齐 + SHA-256 ad-hoc 签名 |
 
 ### 3.4 模糊测试、无锁 Slab 与增量水位线压测
 

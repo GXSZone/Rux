@@ -6,6 +6,33 @@ All notable changes to **Rux** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During the `0.x` initial development phase, public library APIs and CLI output formats may evolve between minor releases.
 
+## [Unreleased]
+
+### Added
+
+- **Zero-Garbage Pipeline & Quota-Controlled `.ruxcache` (`src/service/`, `src/main.rs`)**:
+  - Enforced strict zero-disk-write boundary for `rux check`, `rux run`, and `rux test` (zero `.o`, `.rmeta`, `.pdb`, `.lib`, `.exp`, or temporary test binaries; read-only `mmap` cache lookup only when `--no-cache` is omitted). `rux build` outputs only the single target executable plus atomic `target/.ruxcache` updates (unless `--no-cache` is passed).
+  - Implemented `RUXCACH1` single-file aligned binary cache (`RuxCacheHeader` 64 B + `CacheTocEntry` 112 B + 8-byte aligned `.ruxast` + compact LE `ObjectCode`), featuring a **4 MiB** default quota, `--max-cache <size>`, `--no-cache`, automatic orphan GC, and oldest-generation eviction.
+  - Added new toolchain subcommands: `rux test` (in-memory W^X JIT runner for `#[test]` and `#[cfg(test)] mod tests` with `assert!`/`assert_eq!`/`assert_ne!` and RAII zero-leak auditing), `rux cache`, `rux clean`, and `rux bloat <path>` (byte-exact breakdown of functions, zero-CRT runtime stubs, string pool, and headers vs. `rustc -O` and `cargo target/`).
+- **Zero-Bloat Language Capabilities (`src/core/`, `src/syntax/`, `src/sema/`, `src/mir/`)**:
+  - **Single-layer fused iterators**: `.iter()`, `.copied()`, `.enumerate()`, `.map(...)`, `.filter(...)`, `.fold(...)`, `.sum()`, `.count()`, `.collect::<Vec<_>>()`, and `for (k, v) in &map` lower directly to compact native loops without adapter structs.
+  - **2-Tuples `(A, B)`**: Tuple literals, destructuring `let (a, b) = ...;`, `.0`/`.1` field access, and multi-return values.
+  - **Zero-vtable `format!(...)` & String/Slice Ops**: Compile-time `format!` concatenation, `trim()`, `starts_with()`, `parse::<i32>()`, and unified 4-slot `[ptr_lo, ptr_hi, len, cap]` `&str`/`&[u8]`/`String` layout with `cap == 0` static `.rodata` views (`InitStaticStr`).
+  - **Unsigned Integers & `as` Casts**: Added `u8`, `u16`, `u32`, `u64`, `usize`, `isize` (`BinaryOp::{UDiv, URem, ULt, ULe, UGt, UGe, UShr}`) with `0x`/`0b`/`0o` literals and truncating/sign-extending `as` casts.
+  - **User `impl Drop for Struct` RAII**: Integrated custom destructors into `DropScopeTracker` alongside recursive struct/enum/array field cleanup.
+  - **POD & ABI Expansions**: Added `ExprView::Block` (`PodExpr` tag 22, still `16 B`), `StmtView::PathFieldAssign` (`PodStmt` tag 14, still `16 B`), up to **8** bindings per `MatchArm`, user generic `fn<T>` monomorphization, typed `[T; N]` arrays, **16-argument** `MirInst::Call` ABI (`E0401` guard), and generalized non-inline aggregate `sret` ABI (`src/mir/lower/sret.rs`).
+- **4-OS Zero-CRT `std::fs` & CLI Arguments (`src/mir/`, `src/isa/`, `src/link/`, `src/emit/`)**:
+  - Added `SysIntrinsic::{FsReadAll, CliArgCount, CliArgAt, AssertFail}` across Win64, Linux x86_64, Linux AArch64, macOS AArch64, Host JIT, `Arm64VerifierVm`, and `MirVm`, enabling `std::fs::read_to_string`, `std::fs::read`, and runtime CLI arguments without CRT.
+  - Added `MirVm::execute_audited` and `JitExecutor::execute_audited` heap/page leak auditing and `Arm64VerifierVm::execute_with_report`.
+
+### Changed
+
+- **Binary Size Reductions & Linker/Optimizer Improvements (`src/mir/opt.rs`, `src/link/`, `src/emit/pe.rs`)**:
+  - Dynamic Win64 PE IAT trimming emits only `KERNEL32.dll` import slots and Hint/Name strings actually referenced by `LinkedImage`.
+  - Descending constant-pool suffix merging in `StaticLinker::append_string_pool` and relocation/string-aware Identical Code Folding (ICF).
+  - Redundant `StackLoad` elimination, local block CSE, and canonical vreg/label renumbering in `MirOptimizer`.
+  - Measured Win64 `.exe` sizes improved to: `showcase.rs = 2,048 B`, `telemetry_engine = 5,120 B` (down from `6,144 B`, **25.0x** smaller than `rustc -O`), and `rpn_calc = 11,264 B` (down from `12,800 B`, **11.5x** smaller than `rustc -O`).
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

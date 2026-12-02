@@ -12,16 +12,26 @@ Rux 同时提供独立命令行工具（`rux`，`src/main.rs`）与零依赖 Rus
 
 | 子命令 | 语法 | 用途 |
 | :--- | :--- | :--- |
-| `run` | `rux run <file.rs\|dir> [--opt] [--args <a> <b>]` | 编译、链接并在宿主机 W^X JIT 上直接运行（宿主机 JIT 不可用时自动回退至 `MirVm`） |
-| `build` | `rux build <file.rs\|dir> [--opt] [--target <triple>] [--args <a> <b>] [--out <path>] [--max-memory <size>]` | 编译、链接并生成零 CRT 独立原生可执行文件 |
-| `check` | `rux check <file.rs\|dir>` | 执行语法解析、View-Mask 推导、`match` 穷尽性与 Polonius NLL 借用检查 |
+| `run` | `rux run <file.rs\|dir> [--opt] [--args <a> <b>] [--max-cache <size>] [--no-cache]` | 编译、链接并在宿主机 W^X JIT 上直接运行，**0 字节写盘**（未传 `--no-cache` 时只读查找 `target/.ruxcache`） |
+| `build` | `rux build <file.rs\|dir> [--opt] [--target <triple>] [--args <a> <b>] [--out <path>] [--max-memory <size>] [--max-cache <size>] [--no-cache]` | 编译、链接并**仅输出**唯一零 CRT 独立可执行文件（未传 `--no-cache` 时原子更新 `target/.ruxcache`） |
+| `check` | `rux check <file.rs\|dir> [--max-cache <size>] [--no-cache]` | 执行语法解析、View-Mask 推导、`match` 穷尽性与 Polonius NLL 借用检查，**0 字节写盘** |
+| `test` | `rux test [<file.rs\|dir>] [--max-cache <size>] [--no-cache]` | 识别单文件或 `src/` + `tests/` 中的 `#[test]` 与 `#[cfg(test)] mod tests`，纯内存 W^X JIT 执行（`assert*!` + RAII 零泄漏审计），**0 字节写盘** |
+| `cache` | `rux cache` | 展示 `target/.ruxcache` 状态（存在性、占用字节与配额、TOC 条目数、代数序列） |
+| `clean` | `rux clean` | 清理 `target/.ruxcache` 与 `target/` 下的构建产物 |
+| `bloat` | `rux bloat <file.rs\|dir>` | 按字节精确解剖二进制布局（函数、`runtime_stub_bytes`、`rodata_bytes`、容器头/IAT），并对比 `rustc -O` 与 `cargo target/` 磁盘占用 |
 | `inspect` | `rux inspect <file.rs\|dir>` | 输出 POD 节点体积、View-Mask / 分离借用计数、MIR `O0 → O2` 统计、内联/CTFE 命中、物理寄存器数以及四大平台独立二进制体积 |
 | `fuzz` | `rux fuzz [--cases <n>] [--seed <u64\|0x...>]` | 运行确定性四路差分模糊测试（`--cases` 默认 `100`，`--seed` 默认 `0x5255585F46555A5A`） |
 | `lsp` | `rux lsp` | 启动基于 `stdio` 的零依赖 JSON-RPC 2.0 Rust LSP 服务器 |
 | `bench` | `rux bench [--max-memory <size>]` | 运行 8 线程无锁 `ConcurrentPodArena` 基准与 120 模块增量水位线 + OS `mmap` 基准（默认预算 `48K`） |
 
-### 1.1 通用参数与约定
+### 1.1 通用参数与零垃圾写盘边界
 
+- **零垃圾写盘边界**：
+  - `rux check`、`rux run`、`rux test` **绝不写盘**（不生成 `.o`、`.rmeta`、`.pdb`、`.lib`、`.exp`、临时测试可执行文件或写入 `target/.ruxcache`）。未指定 `--no-cache` 且存在合法 `target/.ruxcache` 时允许只读 `mmap` 查找；指定 `--no-cache` 时连只读缓存也不访问。
+  - `rux build` **仅输出**唯一目标可执行文件（0 伴生文件），未传 `--no-cache` 时通过内存缓冲单文件原子写入并 GC `target/.ruxcache`。
+- **缓存配额参数（`--max-cache <size>`、`--no-cache`）**：
+  - `--max-cache` 设置 `target/.ruxcache` 容量上限（默认 **4 MiB** / `4 * 1024 * 1024` 字节；支持 `B`、`K`/`KB`、`M`/`MB`、`G`/`GB`）。
+  - `--no-cache` 完全绕过 `.ruxcache` 读写。
 - **优化级别选项**：`--opt`、`--release` 与 `-O2` 等价，均启用 `OptLevel::O2`（默认 `OptLevel::O0`）。
 - **目标平台三元组（`--target`）**：
   - `x86_64-windows`（别名：`win64`、`windows`）→ 默认扩展名 `.exe`
@@ -44,13 +54,20 @@ Rux 同时提供独立命令行工具（`rux`，`src/main.rs`）与零依赖 Rus
    - `<base_dir>/<mod_name>.rs`
    - `<base_dir>/<mod_name>/mod.rs`
    - `<base_dir>/<entry_stem>/<mod_name>.rs`（当 `entry_stem` 非 `main`、`lib`、`mod` 时）
-3. `rux build` 未指定 `--out` 时，默认输出至 `target/<stem><target.default_ext()>`。
+3. 对项目目录执行 `rux test` 时，还会同步扫描 `tests/*.rs` 与 `src/` 模块中的 `#[test]` 函数。
+4. `rux build` 未指定 `--out` 时，默认输出至 `target/<stem><target.default_ext()>`。
 
 ---
 
-## 2. 增量编译数据库与内存水位线治理（`src/service/db.rs`）
+## 2. 增量编译数据库、`target/.ruxcache`（`RUXCACH1`）与内存治理（`src/service/`）
 
-`IncrementalDatabase` 负责在可选严格内存预算下编排多模块增量编译：
+`IncrementalDatabase`（`src/service/db.rs`）负责在可选严格内存预算下编排多模块增量编译，并与持久化单文件容器 `target/.ruxcache` 协同：
+
+- **对齐单文件 `RUXCACH1` 二进制格式**：
+  - `RuxCacheHeader`（**64 B**，`#[repr(C)]`）：`magic = *b"RUXCACH1"`、`version = 1`、`toc_count`、`max_bytes`（默认 `4 MiB`）、`toc_offset`、`generation_seq`、`header_checksum`（FNV-1a）。
+  - `CacheTocEntry`（**112 B**，`#[repr(C)]`）：`module_key_hash`、`source_hash`、`interface_hash`、`deps_interface_hash`、内联 64 B `FunctionSignature`、8 字节对齐 `ruxast_offset`/`ruxast_len`、`obj_offset`/`obj_len`、`last_gen`、`flags`。
+  - 载荷区直接存放 8 字节对齐 `.ruxast`（`RUXAST01` + 可选 `AstAux`）与紧凑小端 `ObjectCode`，零 `serde` 开销。
+  - **孤儿 GC 与定额淘汰**：每次 `rux build` 在内存重打包时自动丢弃当前可达 DAG 未引用的孤儿条目与过期哈希；若超过 `max_bytes` 则按最旧 `last_gen` 淘汰（或优先剥离重 `obj` 载荷）直至总大小 `<= max_bytes`。
 
 - **多线程 DAG 并发解析**：`set_module_sources_parallel` 利用 `std::thread::scope` 并发解析多模块源码（记入 `DbMetrics::parallel_parses`）。
 - **常驻 64 B 单缓存行摘要**：即便在内存紧张触发热 AST 淘汰时，每个模块仍仅需保留 64 字节 `FunctionSignature`、64 位 `interface_hash` 与依赖边列表。

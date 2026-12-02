@@ -8,12 +8,11 @@ Rux treats correctness and architectural discipline as executable test contracts
 
 ## 1. Automated Test Suite Matrix
 
-Running `cargo test` executes **23 automated tests** across four targets:
+Running `cargo test` executes unit tests, architectural guards, and multi-tier end-to-end integration suites across the following targets:
 
-### 1.1 Unit Tests (`src/lib.rs` — `verify::tests`, 2 tests)
+### 1.1 Unit Tests (`src/lib.rs`)
 
-- `generator_is_deterministic_and_passes_frontend_verification`: Verifies SplitMix64 program generation is bit-reproducible for a given `(seed, case_idx)` and passes syntax + Polonius NLL checking.
-- `four_way_differential_suite_converges_across_all_profiles`: Executes multi-profile differential fuzzing across all 4 internal substrates.
+- Covers `core`, `syntax`, `sema`, `mir` (including `tests_r12`), `isa`, `link`, `emit`, `service`, and `verify::tests` (`generator_is_deterministic_and_passes_frontend_verification`, `four_way_differential_suite_converges_across_all_profiles`).
 
 ### 1.2 Architectural Guard Suite (`tests/axiom_guard_test.rs`, 4 tests)
 
@@ -41,9 +40,16 @@ Running `cargo test` executes **23 automated tests** across four targets:
 - `test_8_high_vreg_u16_and_8_param_abi_parity`: Verifies `u16` virtual register scaling beyond 256 vregs and 8-parameter stack/register calling conventions across `MirVm`, `HostJit`, `Arm64VerifierVm`, and `rustc -O`.
 - `test_9_generic_vec_struct_and_zero_crt_string_parity`: Verifies multi-slot `Vec<Struct>` / `Vec<Enum>` storage (including `PushSlots`/`GetSlots`/`SetSlots` and generic `pop()`) and zero-CRT OS-paged `String` (`String::from`, `push_str`, `push`, `as_bytes`, `println!("{}", s)`) bit-for-bit against `rustc -O`.
 - `test_10_user_generics_monomorphization_and_closures_parity`: Verifies user generic `struct`/`enum`/`impl<T>` monomorphization (`Box<T>`, `Pair<A, B>`, `Outcome<T>`), turbofish `::<T>`, nested struct fields (`p.second.x`), and zero-overhead local-scalar-capturing closures against `rustc -O`.
-- `test_11_telemetry_engine_full_stack_golden_parity`: Exercises the full-stack multi-module Cargo crate [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml) (`crate::codec::{...}`, generics, closures, `Vec<PacketRecord>`, zero-CRT `String`, `Option`/`Result` + `?`, static `trait`, 16-bit View-Mask disjoint borrows) across 6 execution targets including `rux build --opt` (`6,144 B`) and official `rustc -O` (`128,000 B`).
+- `test_11_telemetry_engine_full_stack_golden_parity`: Exercises the full-stack multi-module Cargo crate [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml) (`crate::codec::{...}`, generics, closures, `Vec<PacketRecord>`, zero-CRT `String`, `Option`/`Result` + `?`, static `trait`, 16-bit View-Mask disjoint borrows) across 6 execution targets including `rux build --opt` (`5,120 B`) and official `rustc -O` (`128,000 B`).
 - `test_12_raii_drop_loop_reclamation_and_zero_leak`: Runs a 1,000-iteration loop creating over 6,000 local anonymous-page `Vec<i32>`, `String`, and `HashMap` allocations across nested `{ ... }` blocks, `continue`, `break`, early `?` returns, ownership-transfer `return`, and variable overwrites; asserts `MirVecOp::Free` generation, `host_jit_live_alloc_count() < 32` (zero page leak), `Arm64VerifierVm` page-recycling stability, and byte-exact `rustc -O` output parity.
 - `test_13_zero_crt_hashmap_all_types_and_borrow_checks`: Verifies Polonius `E0502` on mutating `HashMap` while a `get(&k)` borrow is active, then cross-checks `with_capacity`, `insert` old-value returns, `get(&k).copied()`, `Some(&v)`, `contains_key`, tombstone `remove`, >600-entry cross-page rehash, `HashMap<i32, Struct>` (`items[&1].score` + `if let Some(it) = ...`), `HashMap<String, i32>`, and `clear()` bit-for-bit against `rustc -O`.
+- `test_14_r18_nested_ref_17_cases_and_zero_leak_e2e` & `test_15_r19_nested_ref_all_5_fixes_5way_parity`: Deep nested-reference, closure, and multi-return parity checks.
+
+### 1.5 Cross-Layer Reference, M2-B & M3 Toolchain Suites
+
+- **`tests/e2e_v2_ref_elem_test.rs`**: Mutable container element borrows (`&mut items[0].vals`), monomorphized `Option`/`Result` + multi-variant enum drops, `ExprView::Block` + 8-binding match arms, 16-argument ABI, generalized aggregate `sret`, and `E0308` enum family checks across 5-way parity.
+- **`tests/e2e_v2_m2b_test.rs`**: Unsigned types & `0x`/`0b`/`0o` literals (`UDiv`, `URem`, `ULt`..`UGe`, `UShr`, truncating/sign-extending `as` casts), zero-CRT `std::fs::read_to_string` / `std::fs::read` + CLI arguments, and `assert!` / `assert_eq!` / `assert_ne!` zero-leak failure capture across 5-way parity.
+- **`tests/e2e_v3_toolchain_test.rs`**: Strict 0-byte disk write audits for `rux check` / `run` / `test`, `target/.ruxcache` (`RUXCACH1`) cross-process cache hits, `--max-cache` eviction, orphan GC, `--no-cache` isolation, `rux test` single-file & single-package execution, `rux cache`, `rux clean`, and `rux bloat`.
 
 ---
 
@@ -71,36 +77,25 @@ cargo run --release -- fuzz --cases 200 --seed 0x5255585F46555A5A
 - **Toolchain**: `rustc 1.95.0 (59807616e 2026-04-14)` / `cargo 1.95.0 (f2d3ce0bd 2026-03-21)`
 - **Rux Build**: `rux 0.1.0` compiled with `cargo build --release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`)
 
-### 3.2 Standalone Executable Size & Compile Time Comparison
+### 3.2 Standalone Executable Size Comparison
 
-| Project / Compiler & Mode | Win64 `.exe` Size | In-Process Build / Compile Time | Speedup / Size Ratio |
+| Project / Compiler & Mode | Win64 `.exe` Size | Linked Code+Data | Size Ratio vs. `rustc -O` |
 | :--- | :---: | :---: | :---: |
-| `rustc -O samples/showcase.rs` | `125,440 B` | `197.5 ms` | baseline |
-| `rux build samples/showcase.rs --opt` | `2,048 B` | `1.02 ms` | **61.3x** smaller / **193.4x** faster |
-| `rustc -O samples/telemetry_engine/src/main.rs` (full-stack crate) | `128,000 B` | `237.5 ms` | baseline |
-| `rux build samples/telemetry_engine --opt` (full-stack crate) | `6,144 B` | `2.69 ms` | **20.8x** smaller / **88.4x** faster |
-| `rustc -O samples/rpn_calc/src/main.rs` (multi-module Cargo crate) | `129,024 B` | `432.1 ms` | baseline |
-| `rux build samples/rpn_calc --opt` (multi-module Cargo crate) | `12,800 B` | `6.78 ms` | **10.1x** smaller / **63.7x** faster |
-
-Additional sample standalone Win64 `.exe` sizes and Host JIT timings (`rux run --opt`):
-
-| Sample | Win64 `.exe` Size | Host JIT (`rux run --opt`) Compile / Exec |
-| :--- | :---: | :---: |
-| `samples/demo.rs` | `2,048 B` | `627.6 µs` / `3.3 µs` |
-| `samples/showcase.rs` | `2,048 B` | `1.16 ms` / `4.6 µs` |
-| `samples/self_lexer.rs` | `4,096 B` | `2.82 ms` / `14.0 µs` |
-| `samples/telemetry_engine` (full-stack Cargo crate) | `6,144 B` | `5.08 ms` / `66.9 µs` |
-| `samples/rpn_calc` (multi-module Cargo crate) | `12,800 B` | `15.31 ms` / `57.8 µs` |
-| `samples/view_borrow_killer.rs` | `2,048 B` | `823.9 µs` / `10.2 µs` |
+| `rustc -O samples/showcase.rs` | `125,440 B` | — | baseline |
+| `rux build samples/showcase.rs --opt` | `2,048 B` | `640 B` | **61.3x** smaller |
+| `rustc -O samples/telemetry_engine/src/main.rs` (full-stack crate) | `128,000 B` | — | baseline |
+| `rux build samples/telemetry_engine --opt` (full-stack crate) | `5,120 B` | `3,565 B` | **25.0x** smaller |
+| `rustc -O samples/rpn_calc/src/main.rs` (multi-module Cargo crate) | `129,024 B` | — | baseline |
+| `rux build samples/rpn_calc --opt` (multi-module Cargo crate) | `11,264 B` | `9,989 B` | **11.5x** smaller |
 
 ### 3.3 Cross-Target Binary Sizes (`rux inspect`)
 
 | Target Triple | `samples/showcase.rs` (Size / Code+Data) | `samples/telemetry_engine` (Size / Code+Data) | `samples/rpn_calc` (Size / Code+Data) | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| `x86_64-windows` | `2,048 B` / `644 B` | `6,144 B` / `4,537 B` | `12,800 B` / `11,115 B` | PE32+ `.text` + `.idata` (`-O2` reachable-fn GC) |
-| `x86_64-linux` | `937 B` / `623 B` | `4,856 B` / `4,542 B` | `11,431 B` / `11,117 B` | Static ELF64 |
-| `aarch64-linux` | `997 B` / `649 B` | `4,670 B` / `4,322 B` | `10,310 B` / `9,962 B` | Static ELF64 (verified on `Arm64VerifierVm`) |
-| `aarch64-macos` | `16,640 B` / `649 B` | `16,640 B` / `4,322 B` | `16,640 B` / `9,962 B` | 16 KiB Apple Silicon page alignment + SHA-256 ad-hoc signature |
+| `x86_64-windows` | `2,048 B` / `640 B` | `5,120 B` / `3,565 B` | `11,264 B` / `9,989 B` | PE32+ `.text` + dynamically trimmed `.idata` (`-O2` reachable-fn GC) |
+| `x86_64-linux` | `933 B` / `619 B` | `3,871 B` / `3,557 B` | `10,343 B` / `10,029 B` | Static ELF64 |
+| `aarch64-linux` | `989 B` / `641 B` | `3,906 B` / `3,558 B` | `9,398 B` / `9,050 B` | Static ELF64 (verified on `Arm64VerifierVm`) |
+| `aarch64-macos` | `16,640 B` / `641 B` | `16,640 B` / `3,558 B` | `16,640 B` / `9,050 B` | 16 KiB Apple Silicon page alignment + SHA-256 ad-hoc signature |
 
 ### 3.4 Fuzzing, Lock-Free Slab & Incremental Watermark Benchmarks
 

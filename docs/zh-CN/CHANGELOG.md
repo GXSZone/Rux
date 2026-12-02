@@ -6,6 +6,33 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。在 `0.x` 早期演进阶段，公开库 API 与 CLI 输出格式可能随次版本调整。
 
+## [未发布]
+
+### 新增
+
+- **零垃圾构建管线与定额自清洁缓存（`src/service/`、`src/main.rs`）**：
+  - 严格落实零写盘边界：`rux check`、`rux run`、`rux test` 全程在内存与宿主机 W^X JIT 中完成，绝不生成 `.o`、`.rmeta`、`.pdb`、`.lib`、`.exp` 或临时测试可执行文件（未传 `--no-cache` 时仅允许只读 `mmap` 查找已存在的 `target/.ruxcache`）；`rux build` 仅输出唯一目标可执行文件，并在未传 `--no-cache` 时原子更新 `target/.ruxcache`。
+  - 实现 `RUXCACH1` 单文件对齐缓存容器（64 B `RuxCacheHeader` + 112 B `CacheTocEntry` + 8 B 对齐 `.ruxast` + 紧凑小端 `ObjectCode`），默认总上限 **4 MiB**，支持 `--max-cache <size>`、`--no-cache`、自动孤儿条目 GC 与最旧代淘汰。
+  - 新增工具链子命令：`rux test`（原生识别 `#[test]` 与 `#[cfg(test)] mod tests`，支持 `assert!`/`assert_eq!`/`assert_ne!`，纯内存 W^X JIT 执行并校验 RAII 零泄漏）、`rux cache`、`rux clean` 与 `rux bloat <path>`（按字节剖析函数、零 CRT 运行时桩、字符串池、容器头部占比，并对比 `rustc -O` 与 `cargo target/`）。
+- **零膨胀语言能力扩展（`src/core/`、`src/syntax/`、`src/sema/`、`src/mir/`）**：
+  - **单层循环融合迭代器**：支持 `.iter()`、`.copied()`、`.enumerate()`、`.map(...)`、`.filter(...)`、`.fold(...)`、`.sum()`、`.count()`、`.collect::<Vec<_>>()` 及 `for (k, v) in &map`，直接在前端/MIR 融合为紧凑原生循环，零适配器膨胀。
+  - **二元组 `(A, B)`**：支持元组字面量、解构 `let (a, b) = ...;`、`.0`/`.1` 访问与多返回值。
+  - **编译期零虚表 `format!(...)` 与字符串操作**：支持 `format!` 零虚表拼接、`trim()`、`starts_with()`、`parse::<i32>()`，以及统一 4 槽 `[ptr_lo, ptr_hi, len, cap]` `&str`/`&[u8]`/`String` 布局与 `cap == 0` 只读 `.rodata` 视图（`InitStaticStr`）。
+  - **无符号整数与 `as` 强转**：新增 `u8`、`u16`、`u32`、`u64`、`usize`、`isize`（`BinaryOp::{UDiv, URem, ULt, ULe, UGt, UGe, UShr}`）、`0x`/`0b`/`0o` 字面量及截断/扩展 `as` 转换。
+  - **用户结构体 `impl Drop for Struct` RAII**：将自定义析构接入 `DropScopeTracker`，支持与结构体/枚举/定长数组字段的递归确定性回收。
+  - **POD 与 ABI 扩展**：新增 `ExprView::Block`（`PodExpr` tag 22，保持 `16 B`）与 `StmtView::PathFieldAssign`（`PodStmt` tag 14，保持 `16 B`），`MatchArm` 绑定上限提升至 **8** 个，支持泛型 `fn<T>` 单态化、通用定长数组 `[T; N]`、**16 参数** `MirInst::Call` ABI（超限触发 `E0401`）及通用非内联聚合 `sret` ABI（`src/mir/lower/sret.rs`）。
+- **四平台零 CRT `std::fs` 与 CLI 参数支持（`src/mir/`、`src/isa/`、`src/link/`、`src/emit/`）**：
+  - 在 Win64、Linux x86_64、Linux AArch64、macOS AArch64、Host JIT、`Arm64VerifierVm` 与 `MirVm` 全链路贯通 `SysIntrinsic::{FsReadAll, CliArgCount, CliArgAt, AssertFail}`，提供零 CRT `std::fs::read_to_string`、`std::fs::read` 与运行时命令行参数。
+  - 新增 `MirVm::execute_audited`、`JitExecutor::execute_audited` 与 `Arm64VerifierVm::execute_with_report` 实时内存零泄漏审计。
+
+### 变更
+
+- **二进制体积压缩与优化器/链接器增强（`src/mir/opt.rs`、`src/link/`、`src/emit/pe.rs`）**：
+  - Win64 PE 动态 IAT 裁剪：仅发射 `LinkedImage` 实际引用到的 `KERNEL32.dll` 导入函数槽位与名称字符串。
+  - `StaticLinker::append_string_pool` 实现只读常量池降序后缀合并，并扩展支持重定位/字符串感知的同构代码折叠（ICF）。
+  - `MirOptimizer` 新增冗余 `StackLoad` 消除、局部块 CSE 与规范化 vreg/label 重编号。
+  - 三大样本 Win64 `.exe` 实测体积进一步压缩：`showcase.rs = 2,048 B`、`telemetry_engine = 5,120 B`（较 `6,144 B` 再降，比 `rustc -O` 小 **25.0 倍**）、`rpn_calc = 11,264 B`（较 `12,800 B` 再降，比 `rustc -O` 小 **11.5 倍**）。
+
 ## [0.1.0] - 2026-11-30
 
 ### 新增

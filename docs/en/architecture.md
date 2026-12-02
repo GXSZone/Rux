@@ -19,13 +19,13 @@ Rux is partitioned into nine physical domains under `src/`:
 | ID | Functional Requirement ($FR_i$) | Physical Domain ($DP_i$) | Allowed `crate::` Dependencies | Forbidden Dependencies |
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | 16 B `#[repr(C)]` `PodExpr`/`PodStmt`, 64 B `FunctionSignature`, `AstTable::interface_hash()`, lock-free `ConcurrentPodArena`, read-only OS `mmap`, SHA-256 & FNV-1a | `crate::core` | None (pure leaf) | All upper domains |
-| **2** | 64-bit SWAR zero-copy lexing and standard `.rs` acyclic DAG parser (`generics`, closures, compile-time `println!` lowering) | `crate::syntax` | `core` | `sema`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
+| **2** | 64-bit SWAR zero-copy lexing and standard `.rs` acyclic DAG parser (`generics`, single-layer fused iterators, closures, `format!`/`println!` lowering) | `crate::syntax` | `core` | `sema`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
 | **3** | Polonius NLL `BitSet256` split-field borrow checking, 16-bit inter-procedural View-Mask summary engine, exhaustive `match`, causal diagnostics & `CodeFix` | `crate::sema` | `core` | `syntax`, `mir`, `isa`, `link`, `emit`, `service`, `verify` |
-| **4** | Cross-module `u16` three-address MIR lowering (`ir`, `lower`, `vec_str`), leaf inlining, bounded CTFE, `RegBitSet` DCE optimizer, linear-scan regalloc, `MirVm` | `crate::mir` | `core` | `syntax`, `sema`, `isa`, `link`, `emit`, `service`, `verify` |
-| **5** | Pure-function ISA encoders (`x86_64` \| `aarch64` diagonally isolated) and in-memory `Arm64VerifierVm` | `crate::isa` | `core`, `mir` | `syntax`, `sema`, `link`, `emit`, `service`, `verify` (and zero cross-ISA imports) |
-| **6** | Unified static relocation, multi-module object linking, exact ICF, read-only byte-slice pool, and zero-CRT runtime synthesis | `crate::link` | `core`, `mir`, `isa` | `syntax`, `sema`, `emit`, `service`, `verify` |
-| **7a** | Dynamic CLI startup stubs, executable container packaging (`pe` \| `elf` \| `macho`), and host W^X `jit` (all four diagonally isolated) | `crate::emit` | `core`, `link` | `syntax`, `sema`, `mir`, `isa`, `service`, `verify` (and zero sibling emitter imports) |
-| **7b** | Multi-threaded DAG parsing, cross-module `interface_hash` early cutoff database, LRU watermark governance, and JSON-RPC 2.0 `LspServer` | `crate::service` | `core`, `syntax`, `sema`, `mir`, `isa`, `link` | `emit`, `verify` |
+| **4** | Cross-module `u16` three-address MIR lowering (`ir`, `lower`, `opt`, `regalloc`, `vm`), `StackLoad`/CSE elim, `DropScopeTracker` (`impl Drop`), `SysIntrinsic`, `MirVm::execute_audited` | `crate::mir` | `core` | `syntax`, `sema`, `isa`, `link`, `emit`, `service`, `verify` |
+| **5** | Pure-function ISA encoders (`x86_64` \| `aarch64` diagonally isolated, 16-arg ABI) and in-memory `Arm64VerifierVm` | `crate::isa` | `core`, `mir` | `syntax`, `sema`, `link`, `emit`, `service`, `verify` (and zero cross-ISA imports) |
+| **6** | Unified static relocation, multi-module object linking, expanded ICF, suffix-merged rodata string pool, `ImageLayoutStats`, and 4-OS zero-CRT runtime synthesis | `crate::link` | `core`, `mir`, `isa` | `syntax`, `sema`, `emit`, `service`, `verify` |
+| **7a** | Dynamic Win64 IAT trimming, executable container packaging (`pe` \| `elf` \| `macho`), and host W^X `jit` (`execute_audited`) (all four diagonally isolated) | `crate::emit` | `core`, `link` | `syntax`, `sema`, `mir`, `isa`, `service`, `verify` (and zero sibling emitter imports) |
+| **7b** | Multi-threaded DAG parsing, cross-module `interface_hash` early cutoff, `target/.ruxcache` (`RUXCACH1` 4 MiB quota + orphan GC), LRU watermark governance, and JSON-RPC 2.0 `LspServer` | `crate::service` | `core`, `syntax`, `sema`, `mir`, `isa`, `link` | `emit`, `verify` |
 | **8** | Deterministic SplitMix64 4-way differential fuzzing engine (`DifferentialFuzzer`) | `crate::verify` | `core`, `syntax`, `sema`, `mir`, `isa`, `link`, `emit` | `service` |
 
 ---
@@ -95,8 +95,8 @@ All AST expressions and statements are stored in contiguous Structure-of-Arrays 
 | Type | Exact Size | Representation | Role |
 | :--- | :---: | :--- | :--- |
 | `Span` | `8 B` | `{ start: u32, end: u32 }` | Byte-offset source range stored in parallel arrays |
-| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 22 `ExprView` variants (including `SubSlice` and `Try`) with zero padding |
-| `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all 13 `StmtView` variants (`if`/`else` blocks stored contiguously) |
+| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all `ExprView` variants (including `SubSlice`, `Try`, and `Block` at tag 22) with zero padding |
+| `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | Encodes all `StmtView` variants (including `PathFieldAssign` at tag 14; `if`/`else` blocks stored contiguously) |
 | `FunctionSignature` | `64 B` | `#[repr(C)]` digest (exact 64 B CPU cache line) | Always-resident module summary embedding `name_hash`, `semantic_hash`, `return_ty`, `param_types: [u32; 4]`, counts, span, `extra_param_digest: u32`, `self_read_mask: u16`, `self_write_mask: u16`, `param_count: u8`, `is_generic: u8`, `_reserved: u16` |
 
 `AstTable` holds the module-level declaration contract (`imports`, `consts`, `structs`, `enums`, `traits`, `trait_impls`, `functions`, `symbols`, and `pod: PodPool`) and computes:

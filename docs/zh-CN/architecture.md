@@ -19,13 +19,13 @@ Rux 在 `src/` 目录下划分为 9 个物理域：
 | 编号 | 功能需求（$FR_i$） | 物理域模块（$DP_i$） | 允许依赖的下层域 | 严禁依赖 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | 16 B `#[repr(C)]` `PodExpr`/`PodStmt`、64 B 单缓存行 `FunctionSignature`、`AstTable::interface_hash()`、无锁 `ConcurrentPodArena`、只读 OS `mmap`、SHA-256 与 FNV-1a | `crate::core` | 无（纯叶子基座） | 所有上层域 |
-| **2** | 64-bit SWAR 零拷贝词法扫描与标准 `.rs` 无环 DAG 解析（含泛型单态化、闭包脱糖与编译期 `println!` 拆解） | `crate::syntax` | `core` | `sema`、`mir`、`isa`、`link`、`emit`、`service`、`verify` |
+| **2** | 64-bit SWAR 零拷贝词法扫描与标准 `.rs` 无环 DAG 解析（含泛型单态化、单层融合迭代器、闭包与 `format!`/`println!` 拆解） | `crate::syntax` | `core` | `sema`、`mir`、`isa`、`link`、`emit`、`service`、`verify` |
 | **3** | Polonius NLL `BitSet256` 字段级分离借用检查、16 位跨方法 View-Mask 推导、`match` 穷尽性、三点因果诊断与 `CodeFix` | `crate::sema` | `core` | `syntax`、`mir`、`isa`、`link`、`emit`、`service`、`verify` |
-| **4** | 跨模块 `u16` 三地址 MIR 降级（`ir`、`lower`、`vec_str`）、叶函数内联、有界 CTFE、`RegBitSet` 动态 DCE 优化器、线性扫描寄存器分配与 `MirVm` | `crate::mir` | `core` | `syntax`、`sema`、`isa`、`link`、`emit`、`service`、`verify` |
-| **5** | 纯函数指令集编码器（`x86_64` \| `aarch64` 对角隔离）与内存级 `Arm64VerifierVm` | `crate::isa` | `core`、`mir` | `syntax`、`sema`、`link`、`emit`、`service`、`verify`（且双架构严禁互引） |
-| **6** | 统一静态重定位、多模块增量对象链接、精确 ICF 折叠、只读切片池与零 CRT 原生运行时合成 | `crate::link` | `core`、`mir`、`isa` | `syntax`、`sema`、`emit`、`service`、`verify` |
-| **7a** | 动态 CLI 启动桩、独立可执行文件容器封装（`pe` \| `elf` \| `macho`）与宿主机 W^X `jit`（四子模块对角隔离） | `crate::emit` | `core`、`link` | `syntax`、`sema`、`mir`、`isa`、`service`、`verify`（且四发射器严禁互引） |
-| **7b** | 多线程 DAG 并发解析、基于 `interface_hash` 的跨模块 Early Cutoff 增量数据库、LRU 水位线治理与 JSON-RPC 2.0 `LspServer` | `crate::service` | `core`、`syntax`、`sema`、`mir`、`isa`、`link` | `emit`、`verify` |
+| **4** | 跨模块 `u16` 三地址 MIR 降级（`ir`、`lower`、`opt`、`regalloc`、`vm`）、`StackLoad`/局部 CSE 消除、`DropScopeTracker`（含 `impl Drop`）、`SysIntrinsic`、`MirVm::execute_audited` | `crate::mir` | `core` | `syntax`、`sema`、`isa`、`link`、`emit`、`service`、`verify` |
+| **5** | 纯函数指令集编码器（`x86_64` \| `aarch64` 对角隔离、16 参数 ABI）与内存级 `Arm64VerifierVm` | `crate::isa` | `core`、`mir` | `syntax`、`sema`、`link`、`emit`、`service`、`verify`（且双架构严禁互引） |
+| **6** | 统一静态重定位、多模块增量对象链接、扩展 ICF 折叠、后缀合并只读字符串池、`ImageLayoutStats` 与四平台零 CRT 原生运行时合成 | `crate::link` | `core`、`mir`、`isa` | `syntax`、`sema`、`emit`、`service`、`verify` |
+| **7a** | 动态 Win64 IAT 裁剪、独立可执行文件容器封装（`pe` \| `elf` \| `macho`）与宿主机 W^X `jit`（`execute_audited`）（四子模块对角隔离） | `crate::emit` | `core`、`link` | `syntax`、`sema`、`mir`、`isa`、`service`、`verify`（且四发射器严禁互引） |
+| **7b** | 多线程 DAG 并发解析、基于 `interface_hash` 的跨模块 Early Cutoff 增量数据库、`target/.ruxcache`（`RUXCACH1` 4 MiB 配额与孤儿 GC）、LRU 水位线治理与 JSON-RPC 2.0 `LspServer` | `crate::service` | `core`、`syntax`、`sema`、`mir`、`isa`、`link` | `emit`、`verify` |
 | **8** | 基于 SplitMix64 的确定性四路差分模糊测试引擎（`DifferentialFuzzer`） | `crate::verify` | `core`、`syntax`、`sema`、`mir`、`isa`、`link`、`emit` | `service` |
 
 ---
@@ -95,8 +95,8 @@ flowchart TD
 | 数据类型 | 精确尺寸 | 内存表示 | 职责 |
 | :--- | :---: | :--- | :--- |
 | `Span` | `8 B` | `{ start: u32, end: u32 }` | 并行数组存储的源码字节区间 |
-| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | 零填充编码全部 22 种 `ExprView` 变体（含 `SubSlice` 与 `Try`） |
-| `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | 编码全部 13 种 `StmtView` 变体（`if`/`else` 分支语句连续存放） |
+| `PodExpr` | `16 B` | `{ tag: u8, sub: u8, aux: u16, a: u32, b: u32, c: u32 }` | 零填充编码全部 `ExprView` 变体（含 `SubSlice`、`Try` 与 tag 22 `Block`） |
+| `PodStmt` | `16 B` | `{ tag: u8, flags: u8, aux: u16, a: u32, b: u32, c: u32 }` | 编码全部 `StmtView` 变体（含 tag 14 `PathFieldAssign`；`if`/`else` 分支语句连续存放） |
 | `FunctionSignature` | `64 B` | `#[repr(C)]` 摘要（恰占 1 条 64 B CPU 缓存行） | 常驻模块摘要，内嵌 `name_hash`、`semantic_hash`、`return_ty`、`param_types: [u32; 4]`、节点计数、源码区间、`extra_param_digest: u32`、`self_read_mask: u16`、`self_write_mask: u16`、`param_count: u8`、`is_generic: u8`、`_reserved: u16` |
 
 `AstTable` 承载模块级声明契约（`imports`、`consts`、`structs`、`enums`、`traits`、`trait_impls`、`functions`、`symbols` 与 `pod: PodPool`），并提供：
