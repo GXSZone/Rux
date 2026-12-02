@@ -474,7 +474,9 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Star => Some("*"),
         TokenKind::StarEq => Some("*="),
         TokenKind::Slash => Some("/"),
+        TokenKind::SlashEq => Some("/="),
         TokenKind::Percent => Some("%"),
+        TokenKind::PercentEq => Some("%="),
         TokenKind::Amp => Some("&"),
         TokenKind::AmpAmp => Some("&&"),
         TokenKind::Pipe => Some("|"),
@@ -496,6 +498,7 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Ident
         | TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
+        | TokenKind::FloatLit(_, _)
         | TokenKind::StrLit
         | TokenKind::ByteStrLit => None,
     }
@@ -640,6 +643,7 @@ fn is_word_like(kind: TokenKind, lex: &str) -> bool {
         TokenKind::Ident => lex != "$" && !lex.is_empty(),
         TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
+        | TokenKind::FloatLit(_, _)
         | TokenKind::StrLit
         | TokenKind::ByteStrLit => true,
         _ => false,
@@ -722,7 +726,9 @@ fn is_spaced_operator(kind: TokenKind) -> bool {
             | TokenKind::MinusEq
             | TokenKind::StarEq
             | TokenKind::Slash
+            | TokenKind::SlashEq
             | TokenKind::Percent
+            | TokenKind::PercentEq
             | TokenKind::LtEq
             | TokenKind::GtEq
             | TokenKind::AmpAmp
@@ -751,6 +757,8 @@ fn would_fuse_tokens(a: &str, b: &str) -> bool {
             | ('=', '>')
             | ('+', '=')
             | ('*', '=')
+            | ('/', '=')
+            | ('%', '=')
             | ('!', '=')
             | ('<', '=')
             | ('<', '<')

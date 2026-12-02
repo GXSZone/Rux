@@ -542,6 +542,40 @@ fn decode_opt_usize(cur: &mut ByteCursor<'_>) -> Result<Option<usize>, String> {
     }
 }
 
+fn encode_reg_locations(buf: &mut Vec<u8>, map: &std::collections::HashMap<u16, RegLocation>) {
+    buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for (&vreg, &loc) in map {
+        buf.extend_from_slice(&vreg.to_le_bytes());
+        match loc {
+            RegLocation::Phys(r) => {
+                buf.push(0);
+                buf.push(r);
+            }
+            RegLocation::Spill(slot) => {
+                buf.push(1);
+                buf.extend_from_slice(&slot.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn decode_reg_locations(
+    cur: &mut ByteCursor<'_>,
+) -> Result<std::collections::HashMap<u16, RegLocation>, String> {
+    let loc_count = cur.read_u32()? as usize;
+    let mut locations = std::collections::HashMap::with_capacity(loc_count);
+    for _ in 0..loc_count {
+        let vreg = cur.read_u16()?;
+        let loc = match cur.read_u8()? {
+            0 => RegLocation::Phys(cur.read_u8()?),
+            1 => RegLocation::Spill(cur.read_u16()?),
+            t => return Err(format!("Unknown RegLocation tag {}", t)),
+        };
+        locations.insert(vreg, loc);
+    }
+    Ok(locations)
+}
+
 pub fn encode_object_bundle(entry_fn_offset: usize, objects: &[ObjectCode]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(&(entry_fn_offset as u32).to_le_bytes());
@@ -570,19 +604,15 @@ pub fn encode_object_bundle(entry_fn_offset: usize, objects: &[ObjectCode]) -> V
         buf.extend_from_slice(&(obj.regalloc.spilled_count as u32).to_le_bytes());
         buf.extend_from_slice(&(obj.regalloc.used_pool_indices.len() as u32).to_le_bytes());
         buf.extend_from_slice(&obj.regalloc.used_pool_indices);
-        buf.extend_from_slice(&(obj.regalloc.locations.len() as u32).to_le_bytes());
-        for (&vreg, &loc) in &obj.regalloc.locations {
+        encode_reg_locations(&mut buf, &obj.regalloc.locations);
+        buf.extend_from_slice(&(obj.regalloc.fp_spill_slots as u32).to_le_bytes());
+        buf.extend_from_slice(&(obj.regalloc.used_fp_pool_indices.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&obj.regalloc.used_fp_pool_indices);
+        encode_reg_locations(&mut buf, &obj.regalloc.fp_locations);
+        buf.extend_from_slice(&(obj.regalloc.fp_vregs.len() as u32).to_le_bytes());
+        for (&vreg, &is_f64) in &obj.regalloc.fp_vregs {
             buf.extend_from_slice(&vreg.to_le_bytes());
-            match loc {
-                RegLocation::Phys(r) => {
-                    buf.push(0);
-                    buf.push(r);
-                }
-                RegLocation::Spill(slot) => {
-                    buf.push(1);
-                    buf.extend_from_slice(&slot.to_le_bytes());
-                }
-            }
+            buf.push(u8::from(is_f64));
         }
     }
     buf
@@ -626,16 +656,17 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
         let spilled_count = cur.read_u32()? as usize;
         let used_len = cur.read_u32()? as usize;
         let used_pool_indices = cur.read_bytes(used_len)?.to_vec();
-        let loc_count = cur.read_u32()? as usize;
-        let mut locations = std::collections::HashMap::with_capacity(loc_count);
-        for _ in 0..loc_count {
+        let locations = decode_reg_locations(&mut cur)?;
+        let fp_spill_slots = cur.read_u32()? as usize;
+        let used_fp_len = cur.read_u32()? as usize;
+        let used_fp_pool_indices = cur.read_bytes(used_fp_len)?.to_vec();
+        let fp_locations = decode_reg_locations(&mut cur)?;
+        let fp_vreg_count = cur.read_u32()? as usize;
+        let mut fp_vregs = std::collections::HashMap::with_capacity(fp_vreg_count);
+        for _ in 0..fp_vreg_count {
             let vreg = cur.read_u16()?;
-            let loc = match cur.read_u8()? {
-                0 => RegLocation::Phys(cur.read_u8()?),
-                1 => RegLocation::Spill(cur.read_u16()?),
-                t => return Err(format!("Unknown RegLocation tag {}", t)),
-            };
-            locations.insert(vreg, loc);
+            let is_f64 = cur.read_u8()? != 0;
+            fp_vregs.insert(vreg, is_f64);
         }
 
         objects.push(ObjectCode {
@@ -650,7 +681,10 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 spill_slots,
                 phys_assigned_count,
                 spilled_count,
-                ..Default::default()
+                fp_locations,
+                used_fp_pool_indices,
+                fp_spill_slots,
+                fp_vregs,
             },
         });
     }

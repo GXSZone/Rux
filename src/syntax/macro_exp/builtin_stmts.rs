@@ -33,6 +33,7 @@ impl<'a> PodParser<'a> {
             view,
             ExprView::Tombstone
                 | ExprView::IntLit(_)
+                | ExprView::FloatLit { .. }
                 | ExprView::BoolLit(_)
                 | ExprView::StrLit(_)
                 | ExprView::ByteStrLit(_)

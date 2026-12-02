@@ -216,7 +216,11 @@ impl<'a> Cursor<'a> {
         if self.eat_kind(TokenKind::Minus) {
             if matches!(
                 self.peek_kind(),
-                Some(TokenKind::IntLit(_) | TokenKind::TypedIntLit(_, _))
+                Some(
+                    TokenKind::IntLit(_)
+                        | TokenKind::TypedIntLit(_, _)
+                        | TokenKind::FloatLit(_, _)
+                )
             ) && !is_lifetime_lexeme(self.peek_lex())
             {
                 self.advance();
@@ -229,6 +233,7 @@ impl<'a> Cursor<'a> {
             Some(
                 TokenKind::IntLit(_)
                 | TokenKind::TypedIntLit(_, _)
+                | TokenKind::FloatLit(_, _)
                 | TokenKind::StrLit
                 | TokenKind::ByteStrLit
                 | TokenKind::KwTrue
