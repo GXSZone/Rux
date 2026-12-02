@@ -43,6 +43,7 @@ pub enum TypeKind {
     Primitive(&'static str),
     Struct(usize),
     ArrayI32(usize),
+    Array(TypeId, usize),
     Enum(usize),
     Vec(TypeId),
     Map(TypeId, TypeId),
@@ -97,6 +98,15 @@ impl TypeId {
         TypeId(Self::ARRAY_I32_BASE + len)
     }
 
+    #[inline]
+    pub fn array_of(elem: TypeId, len: u32) -> TypeId {
+        if elem == TypeId::I32 {
+            Self::array_i32(len)
+        } else {
+            TypeId(Self::INTERNED_TAG | type_arena::intern_array(elem.0, len))
+        }
+    }
+
     #[inline(always)]
     pub const fn enum_type(idx: u32) -> TypeId {
         TypeId(Self::ENUM_BASE + idx)
@@ -121,33 +131,105 @@ impl TypeId {
     }
 
     #[inline]
-    pub fn classify(self) -> TypeKind {
+    pub fn ref_of_elem(inner: TypeId, kind: BorrowKind) -> TypeId {
+        if matches!(inner, Self::STR | Self::BYTES) && kind == BorrowKind::Shared {
+            return inner;
+        }
+        if inner == Self::I32 {
+            return match kind {
+                BorrowKind::Shared => Self::REF_I32,
+                BorrowKind::Mutable => Self::MUT_REF_I32,
+            };
+        }
+        TypeId(Self::INTERNED_TAG | type_arena::intern_ref(inner.0, kind as u8))
+    }
+
+    #[inline]
+    pub fn borrow_kind(self) -> Option<BorrowKind> {
         if (self.0 & Self::INTERNED_TAG) != 0 {
             let idx = (self.0 & !Self::INTERNED_TAG) as usize;
             return match type_arena::lookup(idx) {
-                Some((false, elem, _)) => TypeKind::Vec(TypeId(elem)),
-                Some((true, k, v)) => TypeKind::Map(TypeId(k), TypeId(v)),
-                None => TypeKind::Primitive("Custom"),
+                Some((3, _, _)) => Some(BorrowKind::Shared),
+                Some((4, _, _)) => Some(BorrowKind::Mutable),
+                _ => None,
             };
         }
-        if self.0 >= Self::MAP_BASE && self.0 < Self::MAP_END {
-            let encoded = self.0 - Self::MAP_BASE;
+        match self {
+            Self::REF_I32 | Self::STR | Self::BYTES => Some(BorrowKind::Shared),
+            Self::MUT_REF_I32 => Some(BorrowKind::Mutable),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_explicit_ref(self) -> bool {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            return matches!(type_arena::lookup(idx), Some((3 | 4, _, _)));
+        }
+        matches!(self, Self::REF_I32 | Self::MUT_REF_I32)
+    }
+
+    #[inline]
+    pub fn strip_one_ref(self) -> TypeId {
+        if self == Self::REF_I32 || self == Self::MUT_REF_I32 {
+            return Self::I32;
+        }
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            if let Some((3 | 4, inner, _)) = type_arena::lookup(idx) {
+                return TypeId(inner);
+            }
+        }
+        self
+    }
+
+    #[inline]
+    pub fn strip_ref(self) -> TypeId {
+        let mut cur = self;
+        for _ in 0..16 {
+            if (cur.0 & Self::INTERNED_TAG) != 0 {
+                let idx = (cur.0 & !Self::INTERNED_TAG) as usize;
+                if let Some((3 | 4, inner, _)) = type_arena::lookup(idx) {
+                    cur = TypeId(inner);
+                    continue;
+                }
+            }
+            break;
+        }
+        cur
+    }
+
+    #[inline]
+    pub fn classify(self) -> TypeKind {
+        let target = self.strip_ref();
+        if (target.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (target.0 & !Self::INTERNED_TAG) as usize;
+            return match type_arena::lookup(idx) {
+                Some((0, elem, _)) => TypeKind::Vec(TypeId(elem)),
+                Some((1, k, v)) => TypeKind::Map(TypeId(k), TypeId(v)),
+                Some((2, elem, len)) => TypeKind::Array(TypeId(elem), len as usize),
+                _ => TypeKind::Primitive("Custom"),
+            };
+        }
+        if target.0 >= Self::MAP_BASE && target.0 < Self::MAP_END {
+            let encoded = target.0 - Self::MAP_BASE;
             TypeKind::Map(
                 TypeId(encoded / Self::MAP_STRIDE),
                 TypeId(encoded % Self::MAP_STRIDE),
             )
-        } else if self.0 >= Self::MAP_END {
+        } else if target.0 >= Self::MAP_END {
             TypeKind::Primitive("Custom")
-        } else if self.0 >= Self::VEC_BASE {
-            TypeKind::Vec(TypeId(self.0 - Self::VEC_BASE))
-        } else if self.0 >= Self::ENUM_BASE {
-            TypeKind::Enum((self.0 - Self::ENUM_BASE) as usize)
-        } else if self.0 >= Self::ARRAY_I32_BASE && self.0 < Self::ENUM_BASE {
-            TypeKind::ArrayI32((self.0 - Self::ARRAY_I32_BASE) as usize)
-        } else if self.0 >= Self::STRUCT_BASE && self.0 < Self::ARRAY_I32_BASE {
-            TypeKind::Struct((self.0 - Self::STRUCT_BASE) as usize)
+        } else if target.0 >= Self::VEC_BASE {
+            TypeKind::Vec(TypeId(target.0 - Self::VEC_BASE))
+        } else if target.0 >= Self::ENUM_BASE {
+            TypeKind::Enum((target.0 - Self::ENUM_BASE) as usize)
+        } else if target.0 >= Self::ARRAY_I32_BASE && target.0 < Self::ENUM_BASE {
+            TypeKind::ArrayI32((target.0 - Self::ARRAY_I32_BASE) as usize)
+        } else if target.0 >= Self::STRUCT_BASE && target.0 < Self::ARRAY_I32_BASE {
+            TypeKind::Struct((target.0 - Self::STRUCT_BASE) as usize)
         } else {
-            let label = match self.0 {
+            let label = match target.0 {
                 0 => "?",
                 1 => "()",
                 2 => "i32",
@@ -178,7 +260,7 @@ mod type_arena {
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     struct RawEntry {
-        is_map: bool,
+        kind: u8,
         first: u32,
         second: u32,
     }
@@ -216,7 +298,7 @@ mod type_arena {
 
     pub(super) fn intern_vec(elem: u32) -> u32 {
         intern(RawEntry {
-            is_map: false,
+            kind: 0,
             first: elem,
             second: 0,
         })
@@ -224,18 +306,34 @@ mod type_arena {
 
     pub(super) fn intern_map(key: u32, val: u32) -> u32 {
         intern(RawEntry {
-            is_map: true,
+            kind: 1,
             first: key,
             second: val,
         })
     }
 
-    pub(super) fn lookup(idx: usize) -> Option<(bool, u32, u32)> {
+    pub(super) fn intern_array(elem: u32, len: u32) -> u32 {
+        intern(RawEntry {
+            kind: 2,
+            first: elem,
+            second: len,
+        })
+    }
+
+    pub(super) fn intern_ref(inner: u32, bor: u8) -> u32 {
+        intern(RawEntry {
+            kind: if bor == 1 { 4 } else { 3 },
+            first: inner,
+            second: 0,
+        })
+    }
+
+    pub(super) fn lookup(idx: usize) -> Option<(u8, u32, u32)> {
         let guard = arena().read().unwrap_or_else(|e| e.into_inner());
         guard
             .entries
             .get(idx)
-            .map(|e| (e.is_map, e.first, e.second))
+            .map(|e| (e.kind, e.first, e.second))
     }
 }
 
@@ -496,9 +594,22 @@ mod tests {
         let vec_big_map = TypeId::vec_of(big_map);
         let deep = TypeId::map_of(vec_big_map, nested_map);
         let deep_again = TypeId::map_of(TypeId::vec_of(TypeId::map_of(TypeId::struct_type(1048), TypeId::STRING)), nested_map);
-        assert_eq!(deep, deep_again);
+        assert_eq!(deep_again, deep);
         assert_eq!(deep.classify(), TypeKind::Map(vec_big_map, nested_map));
         assert_eq!(vec_big_map.classify(), TypeKind::Vec(big_map));
         assert_eq!(big_map.classify(), TypeKind::Map(TypeId::struct_type(1048), TypeId::STRING));
+
+        let arr_i32 = TypeId::array_of(TypeId::I32, 4);
+        assert_eq!(arr_i32, TypeId::array_i32(4));
+        assert_eq!(arr_i32.classify(), TypeKind::ArrayI32(4));
+
+        let arr_str = TypeId::array_of(TypeId::STR, 3);
+        let arr_str_again = TypeId::array_of(TypeId::STR, 3);
+        assert_eq!(arr_str, arr_str_again);
+        assert_eq!(arr_str.classify(), TypeKind::Array(TypeId::STR, 3));
+
+        let arr_bytes = TypeId::array_of(TypeId::BYTES, 2);
+        assert_eq!(arr_bytes.classify(), TypeKind::Array(TypeId::BYTES, 2));
+        assert_ne!(arr_str, arr_bytes);
     }
 }

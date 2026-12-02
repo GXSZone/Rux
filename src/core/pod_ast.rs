@@ -143,6 +143,11 @@ pub enum ExprView {
         end: ExprId,
     },
     Try(ExprId),
+    Block {
+        stmt_start: u32,
+        stmt_len: u16,
+        tail: ExprId,
+    },
 }
 
 impl PodExpr {
@@ -279,6 +284,18 @@ impl PodExpr {
                 b: 0,
                 c: 0,
             },
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => Self {
+                tag: 22,
+                sub: 0,
+                aux: stmt_len,
+                a: stmt_start,
+                b: tail.0,
+                c: 0,
+            },
         }
     }
 
@@ -355,6 +372,11 @@ impl PodExpr {
                 end: ExprId(self.c),
             },
             21 => ExprView::Try(ExprId(self.a)),
+            22 => ExprView::Block {
+                stmt_start: self.a,
+                stmt_len: self.aux,
+                tail: ExprId(self.b),
+            },
             _ => ExprView::Tombstone,
         }
     }
@@ -431,6 +453,10 @@ pub enum StmtView {
     Continue,
     Return(ExprId),
     Expr(ExprId),
+    PathFieldAssign {
+        target_expr: ExprId,
+        value: ExprId,
+    },
 }
 
 impl PodStmt {
@@ -555,6 +581,14 @@ impl PodStmt {
                 b: 0,
                 c: 0,
             },
+            StmtView::PathFieldAssign { target_expr, value } => Self {
+                tag: 14,
+                flags: 0,
+                aux: 0,
+                a: target_expr.0,
+                b: value.0,
+                c: 0,
+            },
         }
     }
 
@@ -607,6 +641,10 @@ impl PodStmt {
             10 => StmtView::Return(ExprId(self.a)),
             12 => StmtView::Break,
             13 => StmtView::Continue,
+            14 => StmtView::PathFieldAssign {
+                target_expr: ExprId(self.a),
+                value: ExprId(self.b),
+            },
             _ => StmtView::Expr(ExprId(self.a)),
         }
     }
@@ -692,12 +730,14 @@ pub struct TraitImplDef {
     pub span: Span,
 }
 
+pub const MAX_MATCH_BINDINGS: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchArm {
     pub enum_name: SymbolId,
     pub variant_name: SymbolId,
     pub is_wildcard: bool,
-    pub bindings: [SymbolId; 2],
+    pub bindings: [SymbolId; MAX_MATCH_BINDINGS],
     pub binding_count: u8,
     pub body: ExprId,
     pub span: Span,
@@ -776,6 +816,8 @@ pub struct PodPool {
     stmt_spans: Vec<Span>,
     expr_lists: Vec<ExprId>,
     match_arms: Vec<MatchArm>,
+    arm_mut_masks: Vec<u8>,
+    arm_ref_masks: Vec<u8>,
 }
 
 impl Default for PodPool {
@@ -787,6 +829,8 @@ impl Default for PodPool {
             stmt_spans: Vec::with_capacity(64),
             expr_lists: Vec::with_capacity(32),
             match_arms: Vec::with_capacity(16),
+            arm_mut_masks: Vec::with_capacity(16),
+            arm_ref_masks: Vec::with_capacity(16),
         }
     }
 }
@@ -809,6 +853,33 @@ impl PodPool {
     pub fn push_match_arms(&mut self, arms: &[MatchArm]) -> (u32, u16) {
         let start = self.match_arms.len() as u32;
         self.match_arms.extend_from_slice(arms);
+        self.arm_mut_masks.resize(self.match_arms.len(), 0);
+        self.arm_ref_masks.resize(self.match_arms.len(), 0);
+        (start, arms.len().min(u16::MAX as usize) as u16)
+    }
+
+    pub fn push_match_arms_with_muts(&mut self, arms: &[MatchArm], mut_masks: &[u8]) -> (u32, u16) {
+        let start = self.match_arms.len() as u32;
+        self.match_arms.extend_from_slice(arms);
+        for i in 0..arms.len() {
+            self.arm_mut_masks.push(mut_masks.get(i).copied().unwrap_or(0));
+        }
+        self.arm_ref_masks.resize(self.match_arms.len(), 0);
+        (start, arms.len().min(u16::MAX as usize) as u16)
+    }
+
+    pub fn push_match_arms_with_muts_and_refs(
+        &mut self,
+        arms: &[MatchArm],
+        mut_masks: &[u8],
+        ref_masks: &[u8],
+    ) -> (u32, u16) {
+        let start = self.match_arms.len() as u32;
+        self.match_arms.extend_from_slice(arms);
+        for i in 0..arms.len() {
+            self.arm_mut_masks.push(mut_masks.get(i).copied().unwrap_or(0));
+            self.arm_ref_masks.push(ref_masks.get(i).copied().unwrap_or(0));
+        }
         (start, arms.len().min(u16::MAX as usize) as u16)
     }
 
@@ -844,6 +915,28 @@ impl PodPool {
     }
 
     #[inline(always)]
+    pub fn match_arm_mut_masks(&self, start: u32, len: u16) -> &[u8] {
+        let s = start as usize;
+        let e = (s + len as usize).min(self.arm_mut_masks.len());
+        if s >= e {
+            &[]
+        } else {
+            &self.arm_mut_masks[s..e]
+        }
+    }
+
+    #[inline(always)]
+    pub fn match_arm_ref_masks(&self, start: u32, len: u16) -> &[u8] {
+        let s = start as usize;
+        let e = (s + len as usize).min(self.arm_ref_masks.len());
+        if s >= e {
+            &[]
+        } else {
+            &self.arm_ref_masks[s..e]
+        }
+    }
+
+    #[inline(always)]
     pub fn stmt_node(&self, id: StmtId) -> Option<(StmtView, Span)> {
         let idx = id.0 as usize;
         let pod = *self.stmts.get(idx)?;
@@ -866,6 +959,10 @@ impl PodPool {
             self.expr_lists.shrink_to_fit();
             self.match_arms.clear();
             self.match_arms.shrink_to_fit();
+            self.arm_mut_masks.clear();
+            self.arm_mut_masks.shrink_to_fit();
+            self.arm_ref_masks.clear();
+            self.arm_ref_masks.shrink_to_fit();
             let after = self.heap_bytes();
             return (0, 0, before.saturating_sub(after));
         }
@@ -884,6 +981,8 @@ impl PodPool {
             + self.stmt_spans.capacity() * std::mem::size_of::<Span>()
             + self.expr_lists.capacity() * std::mem::size_of::<ExprId>()
             + self.match_arms.capacity() * std::mem::size_of::<MatchArm>()
+            + self.arm_mut_masks.capacity()
+            + self.arm_ref_masks.capacity()
     }
 
     fn append_semantic_stream(&self, out: &mut Vec<u8>) {
@@ -893,10 +992,12 @@ impl PodPool {
         for &st in &self.stmts {
             st.write_semantic_bytes(out);
         }
-        for arm in &self.match_arms {
+        for (idx, arm) in self.match_arms.iter().enumerate() {
             out.extend_from_slice(&arm.enum_name.0.to_le_bytes());
             out.extend_from_slice(&arm.variant_name.0.to_le_bytes());
             out.push(u8::from(arm.is_wildcard));
+            out.push(self.arm_mut_masks.get(idx).copied().unwrap_or(0));
+            out.push(self.arm_ref_masks.get(idx).copied().unwrap_or(0));
             out.extend_from_slice(&arm.body.0.to_le_bytes());
         }
     }
@@ -1065,6 +1166,10 @@ pub struct AstTable {
     pub pod: PodPool,
     pub fn_attrs: Vec<FnAttrFlags>,
     pub struct_has_drop: Vec<bool>,
+    pub struct_field_borrows: Vec<Vec<Option<BorrowKind>>>,
+    pub fn_param_borrows: Vec<Vec<Option<BorrowKind>>>,
+    pub fn_param_muts: Vec<Vec<bool>>,
+    pub fn_ret_borrows: Vec<Option<BorrowKind>>,
 }
 
 impl AstTable {
@@ -1091,6 +1196,49 @@ impl AstTable {
     }
 
     #[inline]
+    pub fn param_borrow(&self, fn_idx: usize, param_idx: usize) -> Option<BorrowKind> {
+        self.fn_param_borrows
+            .get(fn_idx)
+            .and_then(|v| v.get(param_idx))
+            .copied()
+            .flatten()
+    }
+
+    pub fn set_fn_param_borrows(&mut self, fn_idx: usize, borrows: Vec<Option<BorrowKind>>) {
+        if self.fn_param_borrows.len() <= fn_idx {
+            self.fn_param_borrows.resize_with(fn_idx + 1, Vec::new);
+        }
+        self.fn_param_borrows[fn_idx] = borrows;
+    }
+
+    #[inline]
+    pub fn param_is_mut(&self, fn_idx: usize, param_idx: usize) -> Option<bool> {
+        self.fn_param_muts
+            .get(fn_idx)
+            .and_then(|v| v.get(param_idx))
+            .copied()
+    }
+
+    pub fn set_fn_param_muts(&mut self, fn_idx: usize, muts: Vec<bool>) {
+        if self.fn_param_muts.len() <= fn_idx {
+            self.fn_param_muts.resize_with(fn_idx + 1, Vec::new);
+        }
+        self.fn_param_muts[fn_idx] = muts;
+    }
+
+    #[inline]
+    pub fn ret_borrow(&self, fn_idx: usize) -> Option<BorrowKind> {
+        self.fn_ret_borrows.get(fn_idx).copied().flatten()
+    }
+
+    pub fn set_fn_ret_borrow(&mut self, fn_idx: usize, borrow: Option<BorrowKind>) {
+        if self.fn_ret_borrows.len() <= fn_idx {
+            self.fn_ret_borrows.resize(fn_idx + 1, None);
+        }
+        self.fn_ret_borrows[fn_idx] = borrow;
+    }
+
+    #[inline]
     pub fn struct_has_drop(&self, struct_idx: usize) -> bool {
         self.struct_has_drop.get(struct_idx).copied().unwrap_or(false)
     }
@@ -1102,7 +1250,35 @@ impl AstTable {
         self.struct_has_drop[struct_idx] = has_drop;
     }
 
+    #[inline]
+    pub fn struct_field_borrow(&self, struct_idx: usize, field_idx: usize) -> Option<BorrowKind> {
+        self.struct_field_borrows
+            .get(struct_idx)
+            .and_then(|v| v.get(field_idx))
+            .copied()
+            .flatten()
+    }
+
+    pub fn set_struct_field_borrows(
+        &mut self,
+        struct_idx: usize,
+        borrows: Vec<Option<BorrowKind>>,
+    ) {
+        if self.struct_field_borrows.len() <= struct_idx {
+            self.struct_field_borrows.resize_with(struct_idx + 1, Vec::new);
+        }
+        self.struct_field_borrows[struct_idx] = borrows;
+    }
+
     pub fn format_type(&self, ty: TypeId) -> String {
+        let stripped = ty.strip_ref();
+        if stripped != ty {
+            let pfx = match ty.borrow_kind() {
+                Some(BorrowKind::Mutable) => "&mut ",
+                _ => "&",
+            };
+            return format!("{}{}", pfx, self.format_type(stripped));
+        }
         match ty.classify() {
             TypeKind::Struct(idx) => self
                 .structs
@@ -1115,6 +1291,7 @@ impl AstTable {
                 .map(|def| self.symbols.resolve(def.name).to_string())
                 .unwrap_or_else(|| "Enum".to_string()),
             TypeKind::ArrayI32(len) => format!("[i32; {}]", len),
+            TypeKind::Array(elem, len) => format!("[{}; {}]", self.format_type(elem), len),
             TypeKind::Vec(elem) => format!("Vec<{}>", self.format_type(elem)),
             TypeKind::Map(k, v) => format!("HashMap<{}, {}>", self.format_type(k), self.format_type(v)),
             TypeKind::Primitive(label) => label.to_string(),
@@ -1171,6 +1348,14 @@ impl AstTable {
         for (idx, sdef) in self.structs.iter().enumerate() {
             self.write_struct_bytes(&mut buf, sdef);
             buf.push(u8::from(self.struct_has_drop(idx)));
+            for fi in 0..sdef.fields.len() {
+                let bcode = match self.struct_field_borrow(idx, fi) {
+                    Some(BorrowKind::Shared) => 1u8,
+                    Some(BorrowKind::Mutable) => 2u8,
+                    None => 0u8,
+                };
+                buf.push(bcode);
+            }
         }
         buf.push(b'E');
         for edef in &self.enums {
@@ -1186,7 +1371,7 @@ impl AstTable {
         }
         buf.push(b'F');
         for (idx, func) in self.functions.iter().enumerate() {
-            self.write_fn_header_bytes(&mut buf, func, self.fn_attrs(idx));
+            self.write_fn_header_bytes(&mut buf, idx, func, self.fn_attrs(idx));
         }
         fnv1a_64(&buf)
     }
@@ -1214,13 +1399,12 @@ impl AstTable {
         let mut max_span_end = first_fn.span.end;
         for (idx, func) in self.functions.iter().enumerate() {
             max_span_end = max_span_end.max(func.span.end);
-            self.write_fn_header_bytes(&mut buf, func, self.fn_attrs(idx));
+            self.write_fn_header_bytes(&mut buf, idx, func, self.fn_attrs(idx));
             let mut fn_stmts = HashSet::new();
             let mut fn_exprs = HashSet::new();
             self.hash_fn_stmts(
                 func.stmt_start,
                 func.stmt_len,
-                0,
                 &mut fn_stmts,
                 &mut fn_exprs,
                 &mut buf,
@@ -1273,177 +1457,244 @@ impl AstTable {
 
     fn hash_fn_expr(
         &self,
-        expr_id: ExprId,
-        depth: usize,
+        root_expr: ExprId,
+        visited_stmts: &mut HashSet<u32>,
         visited_exprs: &mut HashSet<u32>,
         out: &mut Vec<u8>,
     ) {
-        if expr_id == ExprId::NONE || depth > 128 {
-            out.push(0xFF);
-            return;
+        enum HashWork {
+            Expr(ExprId),
+            MatchArmMeta {
+                enum_name: SymbolId,
+                variant_name: SymbolId,
+                is_wildcard: bool,
+                binding_count: u8,
+                mut_mask: u8,
+                ref_mask: u8,
+                bindings: [SymbolId; MAX_MATCH_BINDINGS],
+                body: ExprId,
+            },
         }
-        let Some((view, _)) = self.pod.expr_node(expr_id) else {
-            out.push(0xFE);
-            return;
-        };
-        visited_exprs.insert(expr_id.0);
-        match view {
-            ExprView::Tombstone => out.push(0),
-            ExprView::IntLit(v) => {
-                out.push(1);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            ExprView::BoolLit(v) => {
-                out.push(2);
-                out.push(u8::from(v));
-            }
-            ExprView::StrLit(s) => {
-                out.push(3);
-                self.write_sym_bytes(out, s);
-            }
-            ExprView::Var(s) => {
-                out.push(4);
-                self.write_sym_bytes(out, s);
-            }
-            ExprView::Binary { op, lhs, rhs } => {
-                out.push(5);
-                out.push(op as u8);
-                self.hash_fn_expr(lhs, depth + 1, visited_exprs, out);
-                self.hash_fn_expr(rhs, depth + 1, visited_exprs, out);
-            }
-            ExprView::Borrow { kind, target } => {
-                out.push(6);
-                out.push(kind as u8);
-                self.write_sym_bytes(out, target);
-            }
-            ExprView::BorrowField { kind, base, field } => {
-                out.push(7);
-                out.push(kind as u8);
-                self.write_sym_bytes(out, base);
-                self.write_sym_bytes(out, field);
-            }
-            ExprView::Deref(inner) => {
-                out.push(8);
-                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
-            }
-            ExprView::FieldAccess { base, field } => {
-                out.push(9);
-                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
-                self.write_sym_bytes(out, field);
-            }
-            ExprView::ArrayIndex { base, index } => {
-                out.push(10);
-                self.write_sym_bytes(out, base);
-                self.hash_fn_expr(index, depth + 1, visited_exprs, out);
-            }
-            ExprView::StructInit {
-                struct_name,
-                list_start,
-                list_len,
-            } => {
-                out.push(11);
-                self.write_sym_bytes(out, struct_name);
-                let items = self.pod.expr_list(list_start, list_len);
-                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                for &item in items {
-                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
-                }
-            }
-            ExprView::ArrayLit {
-                list_start,
-                list_len,
-            } => {
-                out.push(12);
-                let items = self.pod.expr_list(list_start, list_len);
-                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                for &item in items {
-                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
-                }
-            }
-            ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            } => {
-                out.push(13);
-                self.write_sym_bytes(out, callee);
-                let items = self.pod.expr_list(list_start, arg_count);
-                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                for &item in items {
-                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
-                }
-            }
-            ExprView::If {
-                cond,
-                then_expr,
-                else_expr,
-                has_else,
-            } => {
-                out.push(14);
-                out.push(u8::from(has_else));
-                self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
-                self.hash_fn_expr(then_expr, depth + 1, visited_exprs, out);
-                if has_else {
-                    self.hash_fn_expr(else_expr, depth + 1, visited_exprs, out);
-                }
-            }
-            ExprView::ByteStrLit(s) => {
-                out.push(15);
-                self.write_sym_bytes(out, s);
-            }
-            ExprView::SliceLen(inner) => {
-                out.push(16);
-                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
-            }
-            ExprView::SliceIndex { base, index } => {
-                out.push(17);
-                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
-                self.hash_fn_expr(index, depth + 1, visited_exprs, out);
-            }
-            ExprView::EnumInit {
-                enum_name,
-                variant,
-                list_start,
-                payload_len,
-            } => {
-                out.push(18);
-                self.write_sym_bytes(out, enum_name);
-                self.write_sym_bytes(out, variant);
-                let items = self.pod.expr_list(list_start, payload_len as u16);
-                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                for &item in items {
-                    self.hash_fn_expr(item, depth + 1, visited_exprs, out);
-                }
-            }
-            ExprView::Match {
-                scrutinee,
-                arm_start,
-                arm_count,
-            } => {
-                out.push(19);
-                self.hash_fn_expr(scrutinee, depth + 1, visited_exprs, out);
-                let arms = self.pod.match_arms(arm_start, arm_count);
-                out.extend_from_slice(&(arms.len() as u32).to_le_bytes());
-                for arm in arms {
-                    self.write_sym_bytes(out, arm.enum_name);
-                    self.write_sym_bytes(out, arm.variant_name);
-                    out.push(u8::from(arm.is_wildcard));
-                    out.push(arm.binding_count);
-                    for i in 0..(arm.binding_count as usize).min(2) {
-                        self.write_sym_bytes(out, arm.bindings[i]);
+
+        let mut stack = Vec::with_capacity(16);
+        stack.push(HashWork::Expr(root_expr));
+        while let Some(item) = stack.pop() {
+            let expr_id = match item {
+                HashWork::Expr(eid) => eid,
+                HashWork::MatchArmMeta {
+                    enum_name,
+                    variant_name,
+                    is_wildcard,
+                    binding_count,
+                    mut_mask,
+                    ref_mask,
+                    bindings,
+                    body,
+                } => {
+                    self.write_sym_bytes(out, enum_name);
+                    self.write_sym_bytes(out, variant_name);
+                    out.push(u8::from(is_wildcard));
+                    out.push(binding_count);
+                    out.push(mut_mask);
+                    out.push(ref_mask);
+                    for i in 0..(binding_count as usize).min(MAX_MATCH_BINDINGS) {
+                        if bindings[i] == SymbolId::NONE {
+                            out.push(0);
+                        } else {
+                            out.push(1);
+                            self.write_sym_bytes(out, bindings[i]);
+                        }
                     }
-                    self.hash_fn_expr(arm.body, depth + 1, visited_exprs, out);
+                    stack.push(HashWork::Expr(body));
+                    continue;
                 }
+            };
+            if expr_id == ExprId::NONE {
+                out.push(0xFF);
+                continue;
             }
-            ExprView::SubSlice { base, start, end } => {
-                out.push(20);
-                self.hash_fn_expr(base, depth + 1, visited_exprs, out);
-                self.hash_fn_expr(start, depth + 1, visited_exprs, out);
-                self.hash_fn_expr(end, depth + 1, visited_exprs, out);
-            }
-            ExprView::Try(inner) => {
-                out.push(21);
-                self.hash_fn_expr(inner, depth + 1, visited_exprs, out);
+            let Some((view, _)) = self.pod.expr_node(expr_id) else {
+                out.push(0xFE);
+                continue;
+            };
+            visited_exprs.insert(expr_id.0);
+            match view {
+                ExprView::Tombstone => out.push(0),
+                ExprView::IntLit(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                ExprView::BoolLit(v) => {
+                    out.push(2);
+                    out.push(u8::from(v));
+                }
+                ExprView::StrLit(s) => {
+                    out.push(3);
+                    self.write_sym_bytes(out, s);
+                }
+                ExprView::Var(s) => {
+                    out.push(4);
+                    self.write_sym_bytes(out, s);
+                }
+                ExprView::Binary { op, lhs, rhs } => {
+                    out.push(5);
+                    out.push(op as u8);
+                    stack.push(HashWork::Expr(rhs));
+                    stack.push(HashWork::Expr(lhs));
+                }
+                ExprView::Borrow { kind, target } => {
+                    out.push(6);
+                    out.push(kind as u8);
+                    self.write_sym_bytes(out, target);
+                }
+                ExprView::BorrowField { kind, base, field } => {
+                    out.push(7);
+                    out.push(kind as u8);
+                    self.write_sym_bytes(out, base);
+                    self.write_sym_bytes(out, field);
+                }
+                ExprView::Deref(inner) => {
+                    out.push(8);
+                    stack.push(HashWork::Expr(inner));
+                }
+                ExprView::FieldAccess { base, field } => {
+                    out.push(9);
+                    self.write_sym_bytes(out, field);
+                    stack.push(HashWork::Expr(base));
+                }
+                ExprView::ArrayIndex { base, index } => {
+                    out.push(10);
+                    self.write_sym_bytes(out, base);
+                    stack.push(HashWork::Expr(index));
+                }
+                ExprView::StructInit {
+                    struct_name,
+                    list_start,
+                    list_len,
+                } => {
+                    out.push(11);
+                    self.write_sym_bytes(out, struct_name);
+                    let items = self.pod.expr_list(list_start, list_len);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                }
+                ExprView::ArrayLit {
+                    list_start,
+                    list_len,
+                } => {
+                    out.push(12);
+                    let items = self.pod.expr_list(list_start, list_len);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                }
+                ExprView::Call {
+                    callee,
+                    list_start,
+                    arg_count,
+                } => {
+                    out.push(13);
+                    self.write_sym_bytes(out, callee);
+                    let items = self.pod.expr_list(list_start, arg_count);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                }
+                ExprView::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                    has_else,
+                } => {
+                    out.push(14);
+                    out.push(u8::from(has_else));
+                    if has_else {
+                        stack.push(HashWork::Expr(else_expr));
+                    }
+                    stack.push(HashWork::Expr(then_expr));
+                    stack.push(HashWork::Expr(cond));
+                }
+                ExprView::ByteStrLit(s) => {
+                    out.push(15);
+                    self.write_sym_bytes(out, s);
+                }
+                ExprView::SliceLen(inner) => {
+                    out.push(16);
+                    stack.push(HashWork::Expr(inner));
+                }
+                ExprView::SliceIndex { base, index } => {
+                    out.push(17);
+                    stack.push(HashWork::Expr(index));
+                    stack.push(HashWork::Expr(base));
+                }
+                ExprView::EnumInit {
+                    enum_name,
+                    variant,
+                    list_start,
+                    payload_len,
+                } => {
+                    out.push(18);
+                    self.write_sym_bytes(out, enum_name);
+                    self.write_sym_bytes(out, variant);
+                    let items = self.pod.expr_list(list_start, payload_len as u16);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                }
+                ExprView::Match {
+                    scrutinee,
+                    arm_start,
+                    arm_count,
+                } => {
+                    out.push(19);
+                    let arms = self.pod.match_arms(arm_start, arm_count);
+                    let arm_muts = self.pod.match_arm_mut_masks(arm_start, arm_count);
+                    let arm_refs = self.pod.match_arm_ref_masks(arm_start, arm_count);
+                    out.extend_from_slice(&(arms.len() as u32).to_le_bytes());
+                    for (idx, arm) in arms.iter().enumerate().rev() {
+                        stack.push(HashWork::MatchArmMeta {
+                            enum_name: arm.enum_name,
+                            variant_name: arm.variant_name,
+                            is_wildcard: arm.is_wildcard,
+                            binding_count: arm.binding_count,
+                            mut_mask: arm_muts.get(idx).copied().unwrap_or(0),
+                            ref_mask: arm_refs.get(idx).copied().unwrap_or(0),
+                            bindings: arm.bindings,
+                            body: arm.body,
+                        });
+                    }
+                    stack.push(HashWork::Expr(scrutinee));
+                }
+                ExprView::SubSlice { base, start, end } => {
+                    out.push(20);
+                    stack.push(HashWork::Expr(end));
+                    stack.push(HashWork::Expr(start));
+                    stack.push(HashWork::Expr(base));
+                }
+                ExprView::Try(inner) => {
+                    out.push(21);
+                    stack.push(HashWork::Expr(inner));
+                }
+                ExprView::Block {
+                    stmt_start,
+                    stmt_len,
+                    tail,
+                } => {
+                    out.push(22);
+                    self.hash_fn_stmts(
+                        stmt_start,
+                        stmt_len as u32,
+                        visited_stmts,
+                        visited_exprs,
+                        out,
+                    );
+                    stack.push(HashWork::Expr(tail));
+                }
             }
         }
     }
@@ -1452,121 +1703,119 @@ impl AstTable {
         &self,
         start: u32,
         len: u32,
-        depth: usize,
         visited_stmts: &mut HashSet<u32>,
         visited_exprs: &mut HashSet<u32>,
         out: &mut Vec<u8>,
     ) {
-        if depth > 128 {
-            return;
+        enum StmtHashWork {
+            Slice { start: u32, len: u32 },
+            SliceIter { cur: u32, remaining: u32 },
         }
-        out.extend_from_slice(&len.to_le_bytes());
-        for offset in 0..len {
-            let sid = start.saturating_add(offset);
-            if !visited_stmts.insert(sid) {
-                continue;
-            }
-            let Some((stmt, _)) = self.pod.stmt_node(StmtId(sid)) else {
-                break;
-            };
-            match stmt {
-                StmtView::Let {
-                    name,
-                    mutable,
-                    ty,
-                    init,
-                } => {
-                    out.push(1);
-                    out.push(u8::from(mutable));
-                    out.extend_from_slice(&ty.0.to_le_bytes());
-                    self.write_sym_bytes(out, name);
-                    self.hash_fn_expr(init, depth + 1, visited_exprs, out);
-                }
-                StmtView::Assign { target, value } => {
-                    out.push(2);
-                    self.write_sym_bytes(out, target);
-                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
-                }
-                StmtView::FieldAssign { base, field, value } => {
-                    out.push(3);
-                    self.write_sym_bytes(out, base);
-                    self.write_sym_bytes(out, field);
-                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
-                }
-                StmtView::IndexAssign { base, index, value } => {
-                    out.push(4);
-                    self.write_sym_bytes(out, base);
-                    self.hash_fn_expr(index, depth + 1, visited_exprs, out);
-                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
-                }
-                StmtView::DerefAssign { target, value } => {
-                    out.push(5);
-                    self.write_sym_bytes(out, target);
-                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
-                }
-                StmtView::Move { source, dest } => {
-                    out.push(6);
-                    self.write_sym_bytes(out, source);
-                    self.write_sym_bytes(out, dest);
-                }
-                StmtView::While {
-                    cond,
-                    body_start,
-                    body_len,
-                } => {
-                    out.push(7);
-                    self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
-                    self.hash_fn_stmts(
-                        body_start,
-                        body_len,
-                        depth + 1,
-                        visited_stmts,
-                        visited_exprs,
-                        out,
-                    );
-                }
-                StmtView::IfStmt {
-                    cond,
-                    then_start,
-                    then_len,
-                    else_len,
-                } => {
-                    out.push(8);
-                    self.hash_fn_expr(cond, depth + 1, visited_exprs, out);
-                    self.hash_fn_stmts(
-                        then_start,
-                        then_len as u32,
-                        depth + 1,
-                        visited_stmts,
-                        visited_exprs,
-                        out,
-                    );
-                    if else_len > 0 {
-                        self.hash_fn_stmts(
-                            then_start.saturating_add(then_len as u32),
-                            else_len as u32,
-                            depth + 1,
-                            visited_stmts,
-                            visited_exprs,
-                            out,
-                        );
+
+        let mut stack = vec![StmtHashWork::Slice { start, len }];
+        while let Some(work) = stack.pop() {
+            match work {
+                StmtHashWork::Slice { start, len } => {
+                    out.extend_from_slice(&len.to_le_bytes());
+                    if len > 0 {
+                        stack.push(StmtHashWork::SliceIter {
+                            cur: start,
+                            remaining: len,
+                        });
                     }
                 }
-                StmtView::Print { value, newline } => {
-                    out.push(9);
-                    out.push(u8::from(newline));
-                    self.hash_fn_expr(value, depth + 1, visited_exprs, out);
+                StmtHashWork::SliceIter { cur, remaining } => {
+                    let Some((stmt, _)) = self.pod.stmt_node(StmtId(cur)) else {
+                        continue;
+                    };
+                    if remaining > 1 {
+                        stack.push(StmtHashWork::SliceIter {
+                            cur: cur.saturating_add(1),
+                            remaining: remaining - 1,
+                        });
+                    }
+                    if !visited_stmts.insert(cur) {
+                        continue;
+                    }
+                    match stmt {
+                        StmtView::Let { name, mutable, ty, init } => {
+                            out.push(1);
+                            out.push(u8::from(mutable));
+                            out.extend_from_slice(&ty.0.to_le_bytes());
+                            self.write_sym_bytes(out, name);
+                            self.hash_fn_expr(init, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::Assign { target, value } => {
+                            out.push(2);
+                            self.write_sym_bytes(out, target);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::FieldAssign { base, field, value } => {
+                            out.push(3);
+                            self.write_sym_bytes(out, base);
+                            self.write_sym_bytes(out, field);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::IndexAssign { base, index, value } => {
+                            out.push(4);
+                            self.write_sym_bytes(out, base);
+                            self.hash_fn_expr(index, visited_stmts, visited_exprs, out);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::DerefAssign { target, value } => {
+                            out.push(5);
+                            self.write_sym_bytes(out, target);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::Move { source, dest } => {
+                            out.push(6);
+                            self.write_sym_bytes(out, source);
+                            self.write_sym_bytes(out, dest);
+                        }
+                        StmtView::While { cond, body_start, body_len } => {
+                            out.push(7);
+                            self.hash_fn_expr(cond, visited_stmts, visited_exprs, out);
+                            stack.push(StmtHashWork::Slice {
+                                start: body_start,
+                                len: body_len,
+                            });
+                        }
+                        StmtView::IfStmt { cond, then_start, then_len, else_len } => {
+                            out.push(8);
+                            self.hash_fn_expr(cond, visited_stmts, visited_exprs, out);
+                            if else_len > 0 {
+                                stack.push(StmtHashWork::Slice {
+                                    start: then_start.saturating_add(then_len as u32),
+                                    len: else_len as u32,
+                                });
+                            }
+                            stack.push(StmtHashWork::Slice {
+                                start: then_start,
+                                len: then_len as u32,
+                            });
+                        }
+                        StmtView::Print { value, newline } => {
+                            out.push(9);
+                            out.push(u8::from(newline));
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::Return(e) => {
+                            out.push(10);
+                            self.hash_fn_expr(e, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::Expr(e) => {
+                            out.push(11);
+                            self.hash_fn_expr(e, visited_stmts, visited_exprs, out);
+                        }
+                        StmtView::Break => out.push(12),
+                        StmtView::Continue => out.push(13),
+                        StmtView::PathFieldAssign { target_expr, value } => {
+                            out.push(14);
+                            self.hash_fn_expr(target_expr, visited_stmts, visited_exprs, out);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
+                    }
                 }
-                StmtView::Return(e) => {
-                    out.push(10);
-                    self.hash_fn_expr(e, depth + 1, visited_exprs, out);
-                }
-                StmtView::Expr(e) => {
-                    out.push(11);
-                    self.hash_fn_expr(e, depth + 1, visited_exprs, out);
-                }
-                StmtView::Break => out.push(12),
-                StmtView::Continue => out.push(13),
             }
         }
     }
@@ -1587,13 +1836,12 @@ impl AstTable {
         let attrs = fn_idx.map(|i| self.fn_attrs(i)).unwrap_or_default();
 
         let mut buf = Vec::with_capacity((func.stmt_len as usize) * 32 + 64);
-        self.write_fn_header_bytes(&mut buf, func, attrs);
+        self.write_fn_header_bytes(&mut buf, fn_idx.unwrap_or(usize::MAX), func, attrs);
         let mut visited_stmts = HashSet::new();
         let mut visited_exprs = HashSet::new();
         self.hash_fn_stmts(
             func.stmt_start,
             func.stmt_len,
-            0,
             &mut visited_stmts,
             &mut visited_exprs,
             &mut buf,
@@ -1626,7 +1874,13 @@ impl AstTable {
         }
     }
 
-    fn write_fn_header_bytes(&self, out: &mut Vec<u8>, func: &FunctionDef, attrs: FnAttrFlags) {
+    fn write_fn_header_bytes(
+        &self,
+        out: &mut Vec<u8>,
+        fn_idx: usize,
+        func: &FunctionDef,
+        attrs: FnAttrFlags,
+    ) {
         self.write_sym_bytes(out, func.name);
         out.extend_from_slice(&func.return_ty.0.to_le_bytes());
         out.push(u8::from(func.is_generic));
@@ -1646,9 +1900,16 @@ impl AstTable {
         }
         out.extend_from_slice(&func.self_read_mask.to_le_bytes());
         out.extend_from_slice(&func.self_write_mask.to_le_bytes());
-        for &(psym, pty) in &func.params {
+        for (p_idx, &(psym, pty)) in func.params.iter().enumerate() {
             self.write_sym_bytes(out, psym);
             out.extend_from_slice(&pty.0.to_le_bytes());
+            let bcode = match self.param_borrow(fn_idx, p_idx) {
+                Some(BorrowKind::Shared) => 1u8,
+                Some(BorrowKind::Mutable) => 2u8,
+                None => 0u8,
+            };
+            out.push(bcode);
+            out.push(u8::from(self.param_is_mut(fn_idx, p_idx).unwrap_or(false)));
         }
     }
 
@@ -1677,127 +1938,5 @@ impl AstTable {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_pod_strict_sizes_and_ruxast_validation() {
-        assert_eq!(std::mem::size_of::<PodExpr>(), 16);
-        assert_eq!(std::mem::size_of::<PodStmt>(), 16);
-        assert_eq!(std::mem::size_of::<Span>(), 8);
-        assert_eq!(std::mem::size_of::<FunctionSignature>(), 64);
-
-        let mut pool = PodPool::default();
-        let e = pool.push_expr(ExprView::IntLit(7), Span::new(0, 1));
-        pool.push_stmts(&[(StmtView::Return(e), Span::new(0, 8))]);
-        let valid = pool.encode_ruxast_snapshot();
-        assert!(validate_ruxast_bytes(&valid).is_ok());
-
-        let mut bad_non_mono = valid.clone();
-        bad_non_mono[24..32].copy_from_slice(&16u64.to_le_bytes());
-        assert!(validate_ruxast_bytes(&bad_non_mono).is_err());
-
-        let mut bad_oob = valid.clone();
-        bad_oob[8..12].copy_from_slice(&9999u32.to_le_bytes());
-        assert!(validate_ruxast_bytes(&bad_oob).is_err());
-    }
-
-    #[test]
-    fn test_interface_hash_and_single_fn_signature_isolation() {
-        let mut table = AstTable::default();
-        let f1_name = table.symbols.intern("alpha");
-        let f2_name = table.symbols.intern("beta");
-
-        let e1 = table.pod.push_expr(ExprView::IntLit(1), Span::new(0, 1));
-        let (s1, l1) = table.pod.push_stmts(&[(StmtView::Return(e1), Span::new(0, 2))]);
-        let e2 = table.pod.push_expr(ExprView::IntLit(2), Span::new(3, 4));
-        let (s2, l2) = table.pod.push_stmts(&[(StmtView::Return(e2), Span::new(3, 5))]);
-
-        table.functions.push(FunctionDef {
-            name: f1_name,
-            name_span: Span::new(0, 5),
-            params: vec![],
-            return_ty: TypeId::I32,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start: s1,
-            stmt_len: l1,
-            span: Span::new(0, 5),
-        });
-        table.functions.push(FunctionDef {
-            name: f2_name,
-            name_span: Span::new(6, 10),
-            params: vec![],
-            return_ty: TypeId::I32,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start: s2,
-            stmt_len: l2,
-            span: Span::new(6, 10),
-        });
-
-        let sig1_before = table.signature("mod", Some(&table.functions[0]));
-        let mod_sig_before = table.signature("mod", None);
-        let iface_before = table.interface_hash();
-
-        // Mutate beta's body without touching alpha:
-        // - alpha's single-fn signature must remain identical.
-        // - whole-module signature(None) MUST change so IncrementalDatabase does not falsely early-cutoff.
-        let e2_new = table.pod.push_expr(ExprView::IntLit(999), Span::new(3, 6));
-        let (s2_new, l2_new) = table.pod.push_stmts(&[(StmtView::Return(e2_new), Span::new(3, 7))]);
-        table.functions[1].stmt_start = s2_new;
-        table.functions[1].stmt_len = l2_new;
-        let sig1_after = table.signature("mod", Some(&table.functions[0]));
-        let mod_sig_after = table.signature("mod", None);
-        assert_eq!(sig1_before.semantic_hash, sig1_after.semantic_hash);
-        assert_eq!(sig1_before.expr_count, 1);
-        assert_eq!(sig1_before.stmt_count, 1);
-        assert_ne!(mod_sig_before.semantic_hash, mod_sig_after.semantic_hash);
-        assert_eq!(mod_sig_after.expr_count, 2);
-        assert_eq!(mod_sig_after.stmt_count, 2);
-
-        // Mutate receiver_struct and receiver_borrow: interface_hash and fn signature must reflect them.
-        table.functions[0].receiver_struct = Some(0);
-        table.functions[0].receiver_borrow = Some(BorrowKind::Shared);
-        let iface_recv_shared = table.interface_hash();
-        let sig1_recv_shared = table.signature("mod", Some(&table.functions[0]));
-        assert_ne!(iface_before, iface_recv_shared);
-        assert_ne!(sig1_after.semantic_hash, sig1_recv_shared.semantic_hash);
-
-        table.functions[0].receiver_borrow = Some(BorrowKind::Mutable);
-        let iface_recv_mut = table.interface_hash();
-        let sig1_recv_mut = table.signature("mod", Some(&table.functions[0]));
-        assert_ne!(iface_recv_shared, iface_recv_mut);
-        assert_ne!(sig1_recv_shared.semantic_hash, sig1_recv_mut.semantic_hash);
-
-        // Mutate constants, trait_impls, and fn_attrs: interface_hash must change.
-        let cname = table.symbols.intern("MAX");
-        table.constants.push(ConstDef { name: cname, value: 10, span: Span::new(0, 1) });
-        let iface_const = table.interface_hash();
-        assert_ne!(iface_before, iface_const);
-
-        let drop_sym = table.symbols.intern("Drop");
-        let st_sym = table.symbols.intern("Boxed");
-        table.trait_impls.push(TraitImplDef {
-            trait_name: drop_sym,
-            struct_name: st_sym,
-            implemented_methods: vec![],
-            span: Span::new(0, 1),
-        });
-        let iface_impl = table.interface_hash();
-        assert_ne!(iface_const, iface_impl);
-
-        table.set_fn_attrs(0, FnAttrFlags { is_test: true, is_cfg_test: true });
-        let iface_test = table.interface_hash();
-        assert_ne!(iface_impl, iface_test);
-        let sig1_test = table.signature("mod", Some(&table.functions[0]));
-        assert!(sig1_test.is_test_fn());
-        assert!(sig1_test.is_cfg_test_fn());
-    }
-}
+#[path = "pod_ast_tests.rs"]
+mod tests;

@@ -109,9 +109,15 @@ pub struct SwarLexer<'a> {
 
 impl<'a> SwarLexer<'a> {
     pub fn tokenize(source: &'a str) -> Vec<Token> {
+        let bytes = source.as_bytes();
+        let start_pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
         let mut lx = Self {
-            src: source.as_bytes(),
-            pos: 0,
+            src: bytes,
+            pos: start_pos,
         };
         let mut out = Vec::with_capacity(source.len() / 3 + 8);
         loop {
@@ -397,8 +403,37 @@ impl<'a> SwarLexer<'a> {
                     _ => TokenKind::Ident,
                 }
             }
-            _ => TokenKind::Ident,
+            _ => {
+                if b >= 0x80 {
+                    while self.pos < self.src.len() && (self.src[self.pos] & 0xC0) == 0x80 {
+                        self.pos += 1;
+                    }
+                }
+                TokenKind::Ident
+            }
         };
         Token::new(kind, Span::new(start as u32, self.pos as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lexer_skips_utf8_bom_without_panic() {
+        let bom_src = "\u{feff}fn main() -> i32 {\n    let x: i32 = 42;\n    return x;\n}\n";
+        let tokens = SwarLexer::tokenize(bom_src);
+        assert_eq!(tokens[0].kind, TokenKind::KwFn);
+        assert_eq!(tokens[0].lexeme(bom_src), "fn");
+        assert_eq!(tokens[1].kind, TokenKind::Ident);
+        assert_eq!(tokens[1].lexeme(bom_src), "main");
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::Eof);
+
+        let only_bom = "\u{feff}";
+        let eof_tokens = SwarLexer::tokenize(only_bom);
+        assert_eq!(eof_tokens.len(), 1);
+        assert_eq!(eof_tokens[0].kind, TokenKind::Eof);
+        assert_eq!(eof_tokens[0].lexeme(only_bom), "");
     }
 }

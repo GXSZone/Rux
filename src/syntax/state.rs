@@ -1,15 +1,32 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
-use crate::core::pod_ast::{AstTable, EnumDef, StructDef};
-use crate::core::{ExprId, Span, SymbolId, TypeId};
-use crate::syntax::generics::{ClosureBinding, GenericTemplate};
+use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::syntax::generics::{ClosureBinding, GenericFnTemplate, GenericTemplate};
 use crate::syntax::lexer::{Token, TokenKind};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingForIterChain {
+    pub(super) coll_expr: ExprId,
+    pub(super) elem_ty: TypeId,
+    pub(super) enum_idx_sym: Option<SymbolId>,
+    pub(super) stages_raw: Vec<(u8, SymbolId, ExprId, TypeId)>,
+    pub(super) is_slice: bool,
+    pub(super) array_len: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
     pub span: Span,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedAttrFlags {
+    pub(super) derive_copy: bool,
+    pub(super) is_test: bool,
+    pub(super) is_cfg_test: bool,
 }
 
 pub struct PodParser<'a> {
@@ -20,25 +37,53 @@ pub struct PodParser<'a> {
     pub(super) errors: Vec<ParseError>,
     pub(super) const_values: HashMap<SymbolId, i32>,
     pub(super) std_fn_aliases: HashMap<String, &'static str>,
+    pub(super) use_aliases: HashMap<String, String>,
+    pub(super) inline_mods: HashSet<String>,
+    pub(super) mod_stack: Vec<String>,
+    pub(super) in_cfg_test_mod: bool,
+    pub(super) mod_local_fns: HashMap<String, String>,
+    pub(super) mod_local_structs: HashMap<String, usize>,
+    pub(super) mod_local_enums: HashMap<String, usize>,
     pub(super) current_impl: Option<(usize, SymbolId, String)>,
     pub(super) current_return_ty: TypeId,
     pub(super) slice_vars: HashSet<SymbolId>,
+    pub(super) str_vars: HashSet<SymbolId>,
+    pub(super) array_vars: HashMap<SymbolId, u32>,
     pub(super) vec_vars: HashMap<SymbolId, TypeId>,
+    pub(super) untyped_vec_vars: HashSet<SymbolId>,
+    pub(super) untyped_vec_links: HashMap<SymbolId, (ExprId, Vec<SymbolId>)>,
+    pub(super) untyped_push_links: HashMap<SymbolId, Vec<(ExprId, Vec<SymbolId>)>>,
+    pub(super) inferred_let_vars: HashSet<SymbolId>,
     pub(super) map_vars: HashMap<SymbolId, (TypeId, TypeId)>,
     pub(super) string_vars: HashSet<SymbolId>,
     pub(super) bytes_alias_str: HashMap<SymbolId, SymbolId>,
     pub(super) result_vars: HashSet<SymbolId>,
     pub(super) local_structs: HashMap<SymbolId, usize>,
     pub(super) local_enums: HashMap<SymbolId, usize>,
+    pub(super) ref_params: HashSet<SymbolId>,
+    pub(super) ref_param_kinds: HashMap<SymbolId, BorrowKind>,
     pub(super) generic_templates: HashMap<String, GenericTemplate>,
+    pub(super) generic_fn_templates: HashMap<String, GenericFnTemplate>,
     pub(super) monomorphized_types: HashSet<String>,
+    pub(super) monomorphized_fns: HashSet<String>,
+    pub(super) monomorphized_origins: HashMap<String, (String, Vec<String>)>,
+    pub(super) active_generic_params: HashSet<String>,
+    pub(super) current_fn_name: Option<SymbolId>,
     pub(super) expected_struct_name: Option<String>,
     pub(super) pending_close_gt: bool,
     pub(super) closure_vars: HashMap<SymbolId, ClosureBinding>,
     pub(super) last_closure_expr: Option<(ExprId, ClosureBinding)>,
     pub(super) scoped_scalars: HashSet<SymbolId>,
+    pub(super) scalar_var_types: HashMap<SymbolId, TypeId>,
+    pub(super) match_type_hints: HashMap<ExprId, TypeId>,
+    pub(super) pending_stmts: Vec<(StmtView, Span)>,
+    pub(super) in_expr_block: bool,
+    pub(super) allow_for_iter: bool,
+    pub(super) pending_for_iter: Option<PendingForIterChain>,
     pub(super) synth_counter: u32,
     pub(super) parse_mono_items: fn(&mut PodParser<'_>),
+    pub(super) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
+    pub(super) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
 }
 
 impl<'a> PodParser<'a> {
@@ -46,6 +91,8 @@ impl<'a> PodParser<'a> {
         source: &'a str,
         tokens: Vec<Token>,
         parse_mono_items: fn(&mut PodParser<'_>),
+        parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
+        parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
     ) -> Self {
         Self {
             source,
@@ -55,25 +102,53 @@ impl<'a> PodParser<'a> {
             errors: Vec::new(),
             const_values: HashMap::new(),
             std_fn_aliases: HashMap::new(),
+            use_aliases: HashMap::new(),
+            inline_mods: HashSet::new(),
+            mod_stack: Vec::new(),
+            in_cfg_test_mod: false,
+            mod_local_fns: HashMap::new(),
+            mod_local_structs: HashMap::new(),
+            mod_local_enums: HashMap::new(),
             current_impl: None,
             current_return_ty: TypeId::UNIT,
             slice_vars: HashSet::new(),
+            str_vars: HashSet::new(),
+            array_vars: HashMap::new(),
             vec_vars: HashMap::new(),
+            untyped_vec_vars: HashSet::new(),
+            untyped_vec_links: HashMap::new(),
+            untyped_push_links: HashMap::new(),
+            inferred_let_vars: HashSet::new(),
             map_vars: HashMap::new(),
             string_vars: HashSet::new(),
             bytes_alias_str: HashMap::new(),
             result_vars: HashSet::new(),
             local_structs: HashMap::new(),
             local_enums: HashMap::new(),
+            ref_params: HashSet::new(),
+            ref_param_kinds: HashMap::new(),
             generic_templates: HashMap::new(),
+            generic_fn_templates: HashMap::new(),
             monomorphized_types: HashSet::new(),
+            monomorphized_fns: HashSet::new(),
+            monomorphized_origins: HashMap::new(),
+            active_generic_params: HashSet::new(),
+            current_fn_name: None,
             expected_struct_name: None,
             pending_close_gt: false,
             closure_vars: HashMap::new(),
             last_closure_expr: None,
             scoped_scalars: HashSet::new(),
+            scalar_var_types: HashMap::new(),
+            match_type_hints: HashMap::new(),
+            pending_stmts: Vec::new(),
+            in_expr_block: false,
+            allow_for_iter: false,
+            pending_for_iter: None,
             synth_counter: 0,
             parse_mono_items,
+            parse_stmt_block,
+            parse_expr_hook,
         }
     }
 
@@ -138,12 +213,113 @@ impl<'a> PodParser<'a> {
             .unwrap_or_default()
     }
 
+    pub(super) fn qualify_in_mod(&self, raw: &str) -> String {
+        if self.mod_stack.is_empty() {
+            raw.to_string()
+        } else {
+            format!("{}::{}", self.mod_stack.join("::"), raw)
+        }
+    }
+
+    pub(super) fn resolve_module_path(&self, segs: &[String]) -> Vec<String> {
+        if segs.is_empty() {
+            return Vec::new();
+        }
+        if segs[0] == "crate" {
+            return segs[1..].to_vec();
+        }
+        if segs[0] == "self" {
+            let mut out = self.mod_stack.clone();
+            out.extend_from_slice(&segs[1..]);
+            return out;
+        }
+        if segs[0] == "super" {
+            let mut up = 0usize;
+            while up < segs.len() && segs[up] == "super" {
+                up += 1;
+            }
+            let keep = self.mod_stack.len().saturating_sub(up);
+            let mut out = self.mod_stack[..keep].to_vec();
+            out.extend_from_slice(&segs[up..]);
+            return out;
+        }
+        segs.to_vec()
+    }
+
     pub(super) fn lookup_struct(&self, sym: SymbolId) -> Option<(usize, &StructDef)> {
         self.table.structs.iter().enumerate().find(|(_, d)| d.name == sym)
     }
 
     pub(super) fn lookup_enum(&self, sym: SymbolId) -> Option<(usize, &EnumDef)> {
         self.table.enums.iter().enumerate().find(|(_, d)| d.name == sym)
+    }
+
+    pub(super) fn lookup_struct_by_name(&self, name: &str) -> Option<(usize, &StructDef)> {
+        if let Some(&idx) = self.mod_local_structs.get(name) {
+            return self.table.structs.get(idx).map(|d| (idx, d));
+        }
+        if let Some(aliased) = self.use_aliases.get(name) {
+            if let Some(found) = self
+                .table
+                .structs
+                .iter()
+                .enumerate()
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
+            {
+                return Some(found);
+            }
+        }
+        if !self.mod_stack.is_empty() {
+            let qual = self.qualify_in_mod(name);
+            if let Some(found) = self
+                .table
+                .structs
+                .iter()
+                .enumerate()
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
+            {
+                return Some(found);
+            }
+        }
+        self.table
+            .structs
+            .iter()
+            .enumerate()
+            .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
+    }
+
+    pub(super) fn lookup_enum_by_name(&self, name: &str) -> Option<(usize, &EnumDef)> {
+        if let Some(&idx) = self.mod_local_enums.get(name) {
+            return self.table.enums.get(idx).map(|d| (idx, d));
+        }
+        if let Some(aliased) = self.use_aliases.get(name) {
+            if let Some(found) = self
+                .table
+                .enums
+                .iter()
+                .enumerate()
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
+            {
+                return Some(found);
+            }
+        }
+        if !self.mod_stack.is_empty() {
+            let qual = self.qualify_in_mod(name);
+            if let Some(found) = self
+                .table
+                .enums
+                .iter()
+                .enumerate()
+                .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
+            {
+                return Some(found);
+            }
+        }
+        self.table
+            .enums
+            .iter()
+            .enumerate()
+            .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
     }
 
     pub(super) fn skip_visibility(&mut self) {
@@ -161,34 +337,346 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    /// Parses `#[...]` or `#![...]` attributes and returns `true` if `derive(... Copy ...)` is present.
-    pub(super) fn parse_attribute_has_copy(&mut self) -> bool {
+    /// Parses `#[...]` or `#![...]` attributes and extracts `Copy`, `test`, and `cfg(test)` flags.
+    pub(super) fn parse_attribute_flags(&mut self) -> ParsedAttrFlags {
         self.advance(); // `#`
         if self.peek().kind == TokenKind::Bang {
             self.advance(); // `#!`
         }
-        let mut has_copy = false;
+        let mut flags = ParsedAttrFlags::default();
         if self.peek().kind == TokenKind::LBracket {
             self.advance();
             let mut depth = 1usize;
+            let mut paren_depth = 0usize;
             let mut in_derive = false;
+            let mut in_cfg = false;
+            let mut not_depth: Option<usize> = None;
+            let mut top_idents: Vec<String> = Vec::new();
             while !self.is_eof() && depth > 0 {
                 let tok = self.advance();
                 match tok.kind {
                     TokenKind::LBracket => depth += 1,
                     TokenKind::RBracket => depth -= 1,
-                    TokenKind::Ident => {
+                    TokenKind::LParen if depth == 1 => {
+                        paren_depth += 1;
+                    }
+                    TokenKind::RParen if depth == 1 => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        if not_depth.is_some_and(|nd| paren_depth < nd) {
+                            not_depth = None;
+                        }
+                        if paren_depth == 0 {
+                            in_derive = false;
+                            in_cfg = false;
+                            not_depth = None;
+                        }
+                    }
+                    TokenKind::Ident if depth == 1 => {
                         let lx = tok.lexeme(self.source);
-                        if lx == "derive" {
-                            in_derive = true;
+                        if paren_depth == 0 {
+                            top_idents.push(lx.to_string());
+                            if lx == "derive" {
+                                in_derive = true;
+                            } else if lx == "cfg" {
+                                in_cfg = true;
+                            }
                         } else if in_derive && lx == "Copy" {
-                            has_copy = true;
+                            flags.derive_copy = true;
+                        } else if in_cfg && lx == "not" {
+                            not_depth = Some(paren_depth + 1);
+                        } else if in_cfg && lx == "test" && not_depth.is_none() {
+                            flags.is_cfg_test = true;
                         }
                     }
                     _ => {}
                 }
             }
+            if top_idents.last().map(|s| s.as_str()) == Some("test") && !in_cfg && !in_derive {
+                flags.is_test = true;
+            }
         }
-        has_copy
+        flags
+    }
+
+    pub(super) fn collect_expr_untyped_arg_roots(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        if expr == ExprId::NONE || depth >= 16 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr) else {
+            return;
+        };
+        match view {
+            ExprView::Var(sym)
+            | ExprView::Borrow { target: sym, .. }
+            | ExprView::BorrowField { base: sym, .. } => {
+                if (self.untyped_vec_vars.contains(&sym)
+                    || self.untyped_vec_links.contains_key(&sym)
+                    || self.untyped_push_links.contains_key(&sym))
+                    && !out.contains(&sym)
+                {
+                    out.push(sym);
+                }
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            ExprView::ArrayIndex { base: sym, .. } => {
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+                if let Some(entries) = self.untyped_push_links.get(&sym) {
+                    for (_, linked) in entries {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::FieldAccess { base, .. }
+            | ExprView::SliceIndex { base, .. }
+            | ExprView::Deref(base) => {
+                self.collect_expr_untyped_arg_roots(base, out, depth + 1);
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            }
+            | ExprView::StructInit {
+                list_start,
+                list_len,
+                ..
+            } => {
+                for &elem in self.table.pod.expr_list(list_start, list_len) {
+                    self.collect_expr_untyped_arg_roots(elem, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn record_untyped_push_link(&mut self, recv: ExprId, arg: ExprId) {
+        let mut arg_roots = Vec::new();
+        self.collect_expr_untyped_arg_roots(arg, &mut arg_roots, 0);
+        if arg_roots.is_empty() {
+            return;
+        }
+        let mut cur = recv;
+        let mut recv_sym = None;
+        for _ in 0..8 {
+            match self.table.pod.expr_node(cur).map(|(v, _)| v) {
+                Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
+                    recv_sym = Some(sym);
+                    break;
+                }
+                Some(ExprView::Deref(inner)) => cur = inner,
+                _ => break,
+            }
+        }
+        if let Some(rsym) = recv_sym {
+            if self.untyped_vec_vars.contains(&rsym) || self.inferred_let_vars.contains(&rsym) {
+                self.untyped_push_links
+                    .entry(rsym)
+                    .or_default()
+                    .push((arg, arg_roots));
+            }
+        }
+    }
+
+    fn collect_expr_target_vec_syms(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        if expr == ExprId::NONE || depth >= 16 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr) else {
+            return;
+        };
+        match view {
+            ExprView::Var(sym)
+            | ExprView::Borrow { target: sym, .. }
+            | ExprView::BorrowField { base: sym, .. } => {
+                if !out.contains(&sym) {
+                    out.push(sym);
+                }
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            ExprView::ArrayIndex { base: sym, .. } => {
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+                if let Some(entries) = self.untyped_push_links.get(&sym) {
+                    for (_, linked) in entries {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::SliceIndex { base, .. } => {
+                let mut inner = Vec::new();
+                self.collect_expr_target_vec_syms(base, &mut inner, depth + 1);
+                for sym in inner {
+                    if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    if let Some(entries) = self.untyped_push_links.get(&sym) {
+                        for (_, linked) in entries {
+                            for &r in linked {
+                                if !out.contains(&r) {
+                                    out.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::FieldAccess { base, .. } | ExprView::Deref(base) => {
+                self.collect_expr_target_vec_syms(base, out, depth + 1);
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            }
+            | ExprView::StructInit {
+                list_start,
+                list_len,
+                ..
+            } => {
+                for &elem in self.table.pod.expr_list(list_start, list_len) {
+                    self.collect_expr_target_vec_syms(elem, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn collect_expr_untyped_vec_roots(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        let mut syms = Vec::new();
+        self.collect_expr_target_vec_syms(expr, &mut syms, depth);
+        for s in syms {
+            if self.untyped_vec_vars.contains(&s) && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+
+    pub(super) fn backpatch_untyped_vec_vars(
+        &mut self,
+        targets: &[SymbolId],
+        elem_ty: TypeId,
+        resolve_ty: fn(&PodParser<'a>, ExprId) -> Option<TypeId>,
+        resolve_elem_ty: fn(&PodParser<'a>, ExprId) -> Option<TypeId>,
+    ) {
+        let mut updated = Vec::new();
+        for &vsym in targets {
+            if self.untyped_vec_vars.remove(&vsym) {
+                self.vec_vars.insert(vsym, elem_ty);
+                updated.push(vsym);
+            }
+        }
+        if updated.is_empty() {
+            return;
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            let link_entries: Vec<(SymbolId, ExprId, Vec<SymbolId>)> = self
+                .untyped_vec_links
+                .iter()
+                .map(|(&sym, &(init, ref roots))| (sym, init, roots.clone()))
+                .collect();
+            for (sym, init, roots) in link_entries {
+                if !self.inferred_let_vars.contains(&sym)
+                    || !roots.iter().any(|r| updated.contains(r))
+                {
+                    continue;
+                }
+                if let Some(new_ty) = resolve_ty(self, init).filter(|&t| t != TypeId::UNKNOWN) {
+                    if self.vec_vars.contains_key(&sym) {
+                        if let TypeKind::Vec(e) = new_ty.classify() {
+                            if self.vec_vars.get(&sym) != Some(&e) {
+                                self.vec_vars.insert(sym, e);
+                                if !updated.contains(&sym) {
+                                    updated.push(sym);
+                                }
+                                changed = true;
+                            }
+                        }
+                    } else if self.scalar_var_types.get(&sym) != Some(&new_ty) {
+                        self.scalar_var_types.insert(sym, new_ty);
+                        if !updated.contains(&sym) {
+                            updated.push(sym);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            let push_entries: Vec<(SymbolId, ExprId, Vec<SymbolId>)> = self
+                .untyped_push_links
+                .iter()
+                .flat_map(|(&sym, entries)| {
+                    entries
+                        .iter()
+                        .map(move |(arg, roots)| (sym, *arg, roots.clone()))
+                })
+                .collect();
+            for (sym, arg, roots) in push_entries {
+                if !roots.iter().any(|r| updated.contains(r)) {
+                    continue;
+                }
+                if let Some(elem_t) = resolve_elem_ty(self, arg).filter(|&t| t != TypeId::UNKNOWN)
+                {
+                    self.untyped_vec_vars.remove(&sym);
+                    if self.vec_vars.get(&sym) != Some(&elem_t) {
+                        self.vec_vars.insert(sym, elem_t);
+                        if !updated.contains(&sym) {
+                            updated.push(sym);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 }

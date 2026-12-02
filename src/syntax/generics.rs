@@ -3,8 +3,19 @@
 
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
-use crate::syntax::lexer::{Token, TokenKind};
+use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub(super) struct GenericFnTemplate {
+    pub(super) name: String,
+    pub(super) mod_prefix: Option<String>,
+    pub(super) impl_struct: Option<(usize, String)>,
+    pub(super) is_cfg_test: bool,
+    pub(super) type_params: Vec<String>,
+    pub(super) param_type_tokens: Vec<Vec<(bool, String)>>,
+    pub(super) fn_tokens: Vec<(bool, String)>,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct GenericImplTemplate {
@@ -38,9 +49,35 @@ pub(super) fn snapshot_body_tokens(
 ) -> Vec<(bool, String)> {
     let limit = end_tok.min(tokens.len().saturating_sub(1));
     let mut out = Vec::with_capacity(limit.saturating_sub(start_tok) + 1);
-    for tok in &tokens[start_tok..=limit] {
+    let mut idx = start_tok;
+    while idx <= limit {
+        let tok = tokens[idx];
+        let lx = tok.lexeme(source);
+        if matches!(tok.kind, TokenKind::IntLit(_)) && lx.starts_with('\'') && !lx.ends_with('\'') {
+            let mut merged = lx.to_string();
+            let mut last_end = tok.span.end;
+            let mut j = idx + 1;
+            while j <= limit {
+                let nxt = tokens[j];
+                if nxt.span.start != last_end {
+                    break;
+                }
+                let nlx = nxt.lexeme(source);
+                if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    merged.push_str(nlx);
+                    last_end = nxt.span.end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push((false, merged));
+            idx = j;
+            continue;
+        }
         let is_ident = tok.kind == TokenKind::Ident;
-        out.push((is_ident, tok.lexeme(source).to_string()));
+        out.push((is_ident, lx.to_string()));
+        idx += 1;
     }
     out
 }
@@ -166,6 +203,324 @@ fn skip_balanced_angles_lexeme(tokens: &[(bool, String)], lt_idx: usize) -> usiz
     i
 }
 
+pub(super) fn canonicalize_type_str(raw: &str) -> String {
+    let toks = tokenize_type_str_raw(raw);
+    if toks.is_empty() {
+        return raw.trim().to_string();
+    }
+    join_type_tokens(&toks)
+}
+
+fn tokenize_type_str_raw(raw: &str) -> Vec<String> {
+    let toks = SwarLexer::tokenize(raw);
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = toks[i];
+        if tok.kind == TokenKind::Eof {
+            break;
+        }
+        let lx = tok.lexeme(raw);
+        if tok.kind == TokenKind::Amp {
+            out.push("&".to_string());
+            i += 1;
+            if i < toks.len() {
+                let lt = toks[i];
+                let llx = lt.lexeme(raw);
+                if matches!(lt.kind, TokenKind::IntLit(_))
+                    && llx.starts_with('\'')
+                    && !llx.ends_with('\'')
+                {
+                    let mut last_end = lt.span.end;
+                    i += 1;
+                    while i < toks.len() {
+                        let nxt = toks[i];
+                        if nxt.span.start != last_end {
+                            break;
+                        }
+                        let nlx = nxt.lexeme(raw);
+                        if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            last_end = nxt.span.end;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(lx.to_string());
+        i += 1;
+    }
+    out
+}
+
+fn tokenize_type_str_split(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in tokenize_type_str_raw(raw) {
+        if t == ">>" {
+            out.push(">".to_string());
+            out.push(">".to_string());
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn join_type_tokens(toks: &[String]) -> String {
+    if toks.is_empty() {
+        return "i32".to_string();
+    }
+    let mut out = String::new();
+    for (idx, tok) in toks.iter().enumerate() {
+        if idx > 0 {
+            let prev = toks[idx - 1].as_str();
+            if matches!(prev, "mut" | "," | ";" | ":") {
+                out.push(' ');
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn split_shr_pats(tokens: &[(bool, String)]) -> Vec<(bool, String)> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let (is_id, ref lx) = tokens[i];
+        if lx == ">>" {
+            out.push((false, ">".to_string()));
+            out.push((false, ">".to_string()));
+            i += 1;
+        } else if lx == "&" {
+            out.push((false, "&".to_string()));
+            i += 1;
+            if i < tokens.len()
+                && !tokens[i].0
+                && tokens[i].1.starts_with('\'')
+                && !tokens[i].1.ends_with('\'')
+            {
+                i += 1;
+            }
+        } else {
+            out.push((is_id, lx.clone()));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn split_top_level_commas_pat(tokens: &[(bool, String)]) -> Vec<&[(bool, String)]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    for (i, (_, lx)) in tokens.iter().enumerate() {
+        match lx.as_str() {
+            "<" => angle += 1,
+            ">" => angle = angle.saturating_sub(1),
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => brack += 1,
+            "]" => brack = brack.saturating_sub(1),
+            "," if angle == 0 && paren == 0 && brack == 0 => {
+                parts.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn split_top_level_commas_str(tokens: &[String]) -> Vec<&[String]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    for (i, lx) in tokens.iter().enumerate() {
+        match lx.as_str() {
+            "<" => angle += 1,
+            ">" => angle = angle.saturating_sub(1),
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => brack += 1,
+            "]" => brack = brack.saturating_sub(1),
+            "," if angle == 0 && paren == 0 && brack == 0 => {
+                parts.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn unify_pattern(
+    pat: &[(bool, String)],
+    arg: &[String],
+    tp_set: &HashSet<String>,
+    bindings: &mut HashMap<String, String>,
+) {
+    if pat.is_empty() || arg.is_empty() {
+        return;
+    }
+    if pat.len() == 1 && pat[0].0 && tp_set.contains(&pat[0].1) {
+        let joined = join_type_tokens(arg);
+        let key = &pat[0].1;
+        match bindings.get(key) {
+            None => {
+                bindings.insert(key.clone(), joined);
+            }
+            Some(prev) if prev == "i32" && joined != "i32" => {
+                bindings.insert(key.clone(), joined);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if pat.len() >= 2 && pat[0].1 == "&" && pat[1].1 == "mut" {
+        if arg.len() >= 2 && arg[0] == "&" && arg[1] == "mut" {
+            unify_pattern(&pat[2..], &arg[2..], tp_set, bindings);
+        }
+        return;
+    }
+    if pat[0].1 == "&" {
+        if arg.len() >= 2 && arg[0] == "&" && arg[1] == "mut" {
+            unify_pattern(&pat[1..], &arg[2..], tp_set, bindings);
+        } else if arg[0] == "&" {
+            unify_pattern(&pat[1..], &arg[1..], tp_set, bindings);
+        }
+        return;
+    }
+    if pat.len() >= 2
+        && pat[0].1 == "("
+        && pat.last().map(|t| t.1.as_str()) == Some(")")
+        && arg.len() >= 2
+        && arg[0] == "("
+        && arg.last().map(|s| s.as_str()) == Some(")")
+    {
+        let p_parts = split_top_level_commas_pat(&pat[1..pat.len() - 1]);
+        let a_parts = split_top_level_commas_str(&arg[1..arg.len() - 1]);
+        for (pp, ap) in p_parts.iter().zip(a_parts.iter()) {
+            unify_pattern(pp, ap, tp_set, bindings);
+        }
+        return;
+    }
+    if pat.len() >= 2
+        && pat[0].1 == "["
+        && pat.last().map(|t| t.1.as_str()) == Some("]")
+        && arg.len() >= 2
+        && arg[0] == "["
+        && arg.last().map(|s| s.as_str()) == Some("]")
+    {
+        let p_semi = pat.iter().position(|t| t.1 == ";");
+        let a_semi = arg.iter().position(|s| s == ";");
+        if let (Some(ps), Some(as_)) = (p_semi, a_semi) {
+            unify_pattern(&pat[1..ps], &arg[1..as_], tp_set, bindings);
+        }
+        return;
+    }
+    if pat.len() >= 4
+        && pat[1].1 == "<"
+        && pat.last().map(|t| t.1.as_str()) == Some(">")
+        && arg.len() >= 4
+        && arg[0] == pat[0].1
+        && arg[1] == "<"
+        && arg.last().map(|s| s.as_str()) == Some(">")
+    {
+        let p_parts = split_top_level_commas_pat(&pat[2..pat.len() - 1]);
+        let a_parts = split_top_level_commas_str(&arg[2..arg.len() - 1]);
+        for (pp, ap) in p_parts.iter().zip(a_parts.iter()) {
+            unify_pattern(pp, ap, tp_set, bindings);
+        }
+    }
+}
+
+pub(super) fn unify_generic_type_args(
+    tmpl: &GenericFnTemplate,
+    explicit_targs: &[String],
+    arg_type_srcs: &[String],
+) -> Vec<String> {
+    let tp_set: HashSet<String> = tmpl.type_params.iter().cloned().collect();
+    let mut bindings: HashMap<String, String> = HashMap::new();
+    for (idx, targ) in explicit_targs.iter().enumerate() {
+        let ct = canonicalize_type_str(targ);
+        if ct != "_" && !ct.is_empty() {
+            if let Some(tp) = tmpl.type_params.get(idx) {
+                bindings.insert(tp.clone(), ct);
+            }
+        }
+    }
+    for (pat_raw, arg_src) in tmpl.param_type_tokens.iter().zip(arg_type_srcs.iter()) {
+        let pat = split_shr_pats(pat_raw);
+        let arg_toks = tokenize_type_str_split(arg_src);
+        unify_pattern(&pat, &arg_toks, &tp_set, &mut bindings);
+    }
+    tmpl.type_params
+        .iter()
+        .map(|tp| bindings.get(tp).cloned().unwrap_or_else(|| "i32".to_string()))
+        .collect()
+}
+
+pub(super) fn build_monomorphized_fn_source(
+    tmpl: &GenericFnTemplate,
+    type_args: &[String],
+    mangled_short: &str,
+) -> String {
+    let mut subs: HashMap<String, String> = HashMap::new();
+    for (idx, param) in tmpl.type_params.iter().enumerate() {
+        let arg = type_args
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| "i32".to_string());
+        subs.insert(param.clone(), arg);
+    }
+    let mut out = String::with_capacity(512);
+    if tmpl.is_cfg_test {
+        out.push_str("#[cfg(test)]\n");
+    }
+    let tokens = &tmpl.fn_tokens;
+    if tokens.len() < 2 {
+        return out;
+    }
+    out.push_str("fn ");
+    out.push_str(mangled_short);
+    out.push(' ');
+    let mut i = 2usize;
+    if i < tokens.len() && tokens[i].1 == "<" {
+        i = skip_balanced_angles_lexeme(tokens, i);
+    }
+    while i < tokens.len() {
+        let (is_ident, ref lx) = tokens[i];
+        let prev_lx = if i > 0 { tokens[i - 1].1.as_str() } else { "" };
+        if is_ident && prev_lx != "." && prev_lx != "let" {
+            if let Some(rep) = subs.get(lx) {
+                out.push_str(rep);
+            } else {
+                out.push_str(lx);
+            }
+        } else {
+            out.push_str(lx);
+        }
+        out.push(' ');
+        i += 1;
+    }
+    out.push('\n');
+    out
+}
+
 /// Scans closure AST statements for free scalar variables declared in the enclosing function.
 pub(super) fn collect_closure_free_vars(
     table: &AstTable,
@@ -209,6 +564,10 @@ fn scan_stmt_free(
                 out.push(base);
             }
             scan_expr_free(table, index, scoped_scalars, bound, seen_out, out);
+            scan_expr_free(table, value, scoped_scalars, bound, seen_out, out);
+        }
+        StmtView::PathFieldAssign { target_expr, value } => {
+            scan_expr_free(table, target_expr, scoped_scalars, bound, seen_out, out);
             scan_expr_free(table, value, scoped_scalars, bound, seen_out, out);
         }
         StmtView::While { cond, body_start, body_len } => {
@@ -331,13 +690,30 @@ fn scan_expr_free(
             let arms = table.pod.match_arms(arm_start, arm_count).to_vec();
             for arm in arms {
                 let mut sub = bound.clone();
-                for bi in 0..(arm.binding_count as usize).min(2) {
+                for bi in 0..(arm.binding_count as usize).min(arm.bindings.len()) {
                     if arm.bindings[bi] != SymbolId::NONE {
                         sub.insert(arm.bindings[bi]);
                     }
                 }
                 scan_expr_free(table, arm.body, scoped_scalars, &sub, seen_out, out);
             }
+        }
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            let mut sub = bound.clone();
+            scan_stmt_slice_free(
+                table,
+                stmt_start as usize,
+                stmt_len as usize,
+                scoped_scalars,
+                &mut sub,
+                seen_out,
+                out,
+            );
+            scan_expr_free(table, tail, scoped_scalars, &sub, seen_out, out);
         }
         ExprView::ArrayLit { list_start, list_len } => {
             let list = table.pod.expr_list(list_start, list_len).to_vec();

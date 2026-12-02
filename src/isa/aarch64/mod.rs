@@ -9,7 +9,7 @@ pub use verifier::Arm64VerifierVm;
 use crate::core::{BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
-use crate::mir::{MirFunction, MirInst, MirVecOp, SysIntrinsic};
+use crate::mir::{MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
 
 /// Leaf-function register pool (10 registers): `w12..w15` (caller-saved) + `w19..w24` (callee-saved).
@@ -233,6 +233,22 @@ const fn enc_ldr_x_sp(rt: u8, slot8: u16) -> u32 {
 }
 
 #[inline(always)]
+const fn enc_str_x_uoff(rt: u8, rn_sp: u8, slot8: u16) -> u32 {
+    0xF900_0000
+        | (((slot8 as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+const fn enc_ldr_x_uoff(rt: u8, rn_sp: u8, slot8: u16) -> u32 {
+    0xF940_0000
+        | (((slot8 as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
 const fn enc_str_w_uoff(rt: u8, rn_sp: u8, slot4: u16) -> u32 {
     0xB900_0000
         | (((slot4 as u32) & 0x0FFF) << 10)
@@ -401,13 +417,34 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
             dst,
             args,
             arg_count,
+            ptr_arg_mask,
             ..
         } => {
-            for &a in args.iter().take(arg_count.min(8) as usize) {
-                on_read(a);
+            for (idx, &a) in args
+                .iter()
+                .take((arg_count as usize).min(MAX_CALL_ARGS))
+                .enumerate()
+            {
+                if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                    on_read(a);
+                }
             }
             on_def(dst);
         }
+        MirInst::PtrOp(pop) => match pop {
+            MirPtrOp::AddrOfSlot {
+                index_reg,
+                has_index: true,
+                ..
+            }
+            | MirPtrOp::OffsetPtr {
+                index_reg,
+                has_index: true,
+                ..
+            }
+            | MirPtrOp::AddrOfVecElem { index_reg, .. } => on_read(index_reg),
+            _ => {}
+        },
         MirInst::SysCall { dst, op } => {
             match op {
                 SysIntrinsic::FsReadByte { index_reg, .. } => on_read(index_reg),
@@ -418,6 +455,7 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
         }
         MirInst::VecOp(vop) => match vop {
             MirVecOp::Init { .. }
+            | MirVecOp::InitStaticStr { .. }
             | MirVecOp::PopOption { .. }
             | MirVecOp::PushSlots { .. }
             | MirVecOp::PrintDynStr { .. }
@@ -580,6 +618,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
             ) => Some((base_slot as usize + 4).max(other as usize + stride_slots.max(1) as usize)),
             MirInst::VecOp(
                 MirVecOp::Init { base_slot }
+                | MirVecOp::InitStaticStr { base_slot, .. }
                 | MirVecOp::Push { base_slot, .. }
                 | MirVecOp::Get { base_slot, .. }
                 | MirVecOp::Set { base_slot, .. }
@@ -589,17 +628,64 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 | MirVecOp::AllocZero { base_slot, .. }
                 | MirVecOp::Free { base_slot, .. },
             ) => Some(base_slot as usize + 4),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot, .. }) => {
+                Some(ptr_slot as usize + 2)
+            }
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot,
+                ptr_slot,
+                slot_count,
+            }) => Some((ptr_slot as usize + 2).max(dst_slot as usize + slot_count as usize)),
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot,
+                src_slot,
+                slot_count,
+            }) => Some((ptr_slot as usize + 2).max(src_slot as usize + slot_count as usize)),
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot,
+                base_slot,
+                ..
+            }) => Some((ptr_slot as usize + 2).max(base_slot as usize + 1)),
+            MirInst::PtrOp(MirPtrOp::OffsetPtr {
+                dst_ptr_slot,
+                src_ptr_slot,
+                ..
+            }) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(MirPtrOp::AddrOfVecElem {
+                ptr_slot,
+                vec_slot,
+                ..
+            }) => Some((ptr_slot as usize + 2).max(vec_slot as usize + 4)),
             _ => None,
         })
         .max()
         .unwrap_or(0);
     let agg_slots = mf.agg_slots.max(min_agg_slots);
 
+    let has_stack_params = mf.insts.iter().any(|inst| match *inst {
+        MirInst::LoadParam { param_idx, .. }
+        | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. }) => param_idx >= 8,
+        _ => false,
+    });
+    let max_call_args = mf
+        .insts
+        .iter()
+        .filter_map(|inst| match *inst {
+            MirInst::Call { arg_count, .. } => Some((arg_count as usize).min(MAX_CALL_ARGS)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let extra_out_slots = max_call_args.saturating_sub(8);
+    let _ = has_stack_params;
+
     let save_lr = plan.has_calls;
     let saved_reg_count = usize::from(save_lr) + saved_callee_regs.len();
-    let spill_word_base = saved_reg_count * 2;
+    let out_word_base = extra_out_slots * 2;
+    let spill_word_base = out_word_base + saved_reg_count * 2;
     let agg_word_base = spill_word_base + plan.spill_slots;
-    let raw_frame_bytes = saved_reg_count * 8 + (plan.spill_slots + agg_slots) * 4;
+    let raw_frame_bytes =
+        (out_word_base + saved_reg_count * 2 + plan.spill_slots + agg_slots) * 4;
     let frame_bytes = (raw_frame_bytes + 15) & !15;
 
     let mut code = Vec::with_capacity(mf.insts.len() * 8 + 32);
@@ -609,7 +695,7 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
 
     if frame_bytes > 0 {
         emit_sp_sub(&mut code, frame_bytes);
-        let mut slot8 = 0u16;
+        let mut slot8 = extra_out_slots as u16;
         if save_lr {
             push_inst(&mut code, enc_str_x_sp(30, slot8));
             slot8 += 1;
@@ -697,15 +783,35 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
         }
     }
 
+    let emit_agg_addr_x = |code: &mut Vec<u8>, rd: u8, slot: u16| {
+        let mut rem = (agg_word_base + (slot as usize)) * 4;
+        if rem < 4096 {
+            push_inst(code, enc_add_x_from_sp_imm12(rd, rem as u16));
+        } else {
+            push_inst(code, enc_add_x_from_sp_imm12(rd, 0));
+            while rem > 0 {
+                let step = rem.min(4092);
+                push_inst(
+                    code,
+                    0x9100_0000
+                        | (((step as u32) & 0x0FFF) << 10)
+                        | ((rd as u32) << 5)
+                        | (rd as u32),
+                );
+                rem -= step;
+            }
+        }
+    };
+
     let emit_epilogue_and_ret = |code: &mut Vec<u8>| {
         if frame_bytes > 0 {
-            let mut slot8 = u16::from(save_lr);
+            let mut slot8 = (extra_out_slots + usize::from(save_lr)) as u16;
             for &creg in &saved_callee_regs {
                 push_inst(code, enc_ldr_x_sp(creg, slot8));
                 slot8 += 1;
             }
             if save_lr {
-                push_inst(code, enc_ldr_x_sp(30, 0));
+                push_inst(code, enc_ldr_x_sp(30, extra_out_slots as u16));
             }
             emit_sp_add(code, frame_bytes);
         }
@@ -784,6 +890,18 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
             MirInst::LoadParam { dst, param_idx } => {
                 if param_idx < 8 {
                     write_vreg_from(&mut code, dst, param_idx);
+                } else if (param_idx as usize) < MAX_CALL_ARGS {
+                    let word_idx = (frame_bytes / 4) + ((param_idx as usize) - 8) * 2;
+                    match plan.loc_of(dst) {
+                        RegLocation::Phys(idx) => {
+                            emit_ldr_sp_word(&mut code, phys_of(idx), word_idx);
+                        }
+                        RegLocation::Spill(s) => {
+                            // Use SCRATCH2 to avoid clobbering by emit_str_sp_word when word_idx >= 4096.
+                            emit_ldr_sp_word(&mut code, SCRATCH2, word_idx);
+                            emit_str_sp_word(&mut code, SCRATCH2, spill_word_base + (s as usize));
+                        }
+                    }
                 } else {
                     match plan.loc_of(dst) {
                         RegLocation::Phys(idx) => {
@@ -978,10 +1096,32 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 callee_idx,
                 args,
                 arg_count,
+                ptr_arg_mask,
+                deref_arg_mask,
             } => {
-                let cnt = (arg_count as usize).min(8);
-                for i in 0..cnt {
-                    read_vreg_into(&mut code, args[i], i as u8);
+                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
+                for i in 8..cnt {
+                    let slot8 = (i - 8) as u16;
+                    if (ptr_arg_mask & (1u16 << i)) != 0 {
+                        emit_agg_addr_x(&mut code, SCRATCH0, args[i]);
+                        if (deref_arg_mask & (1u16 << i)) != 0 {
+                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH0, SCRATCH0, 0));
+                        }
+                        push_inst(&mut code, enc_str_x_sp(SCRATCH0, slot8));
+                    } else {
+                        let r = read_vreg(&mut code, args[i], SCRATCH0);
+                        push_inst(&mut code, enc_str_w_uoff(r, 31, slot8 * 2));
+                    }
+                }
+                for i in 0..cnt.min(8) {
+                    if (ptr_arg_mask & (1u16 << i)) != 0 {
+                        emit_agg_addr_x(&mut code, i as u8, args[i]);
+                        if (deref_arg_mask & (1u16 << i)) != 0 {
+                            push_inst(&mut code, enc_ldr_x_uoff(i as u8, i as u8, 0));
+                        }
+                    } else {
+                        read_vreg_into(&mut code, args[i], i as u8);
+                    }
                 }
                 let call_offset = code.len();
                 push_inst(&mut code, enc_bl(0));
@@ -1071,25 +1211,6 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
             }
 
             MirInst::VecOp(vop) => {
-                let emit_agg_addr_x = |code: &mut Vec<u8>, rd: u8, slot: u16| {
-                    let mut rem = (agg_word_base + (slot as usize)) * 4;
-                    if rem < 4096 {
-                        push_inst(code, enc_add_x_from_sp_imm12(rd, rem as u16));
-                    } else {
-                        push_inst(code, enc_add_x_from_sp_imm12(rd, 0));
-                        while rem > 0 {
-                            let step = rem.min(4092);
-                            push_inst(
-                                code,
-                                0x9100_0000
-                                    | (((step as u32) & 0x0FFF) << 10)
-                                    | ((rd as u32) << 5)
-                                    | (rd as u32),
-                            );
-                            rem -= step;
-                        }
-                    }
-                };
                 let orr_x_lsl32 = |rd: u8, lo: u8, hi: u8| -> u32 {
                     0xAA00_8000
                         | (((hi as u32) & 0x1F) << 16)
@@ -1104,6 +1225,32 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                         emit_str_sp_word(&mut code, 31, w + 1);
                         emit_str_sp_word(&mut code, 31, w + 2);
                         emit_str_sp_word(&mut code, 31, w + 3);
+                    }
+                    MirVecOp::InitStaticStr { base_slot, str_idx } => {
+                        let adr_off = code.len();
+                        push_inst(&mut code, enc_adr_x(SCRATCH0, 0));
+                        relocs.push(CodeReloc {
+                            call_offset: adr_off,
+                            target: RelocTarget::RodataAddr { str_idx },
+                            addr_load_offset: Some(adr_off),
+                            aux_addr_load_offset: None,
+                        });
+                        emit_agg_addr_x(&mut code, SCRATCH1, base_slot);
+                        push_inst(&mut code, enc_str_w_uoff(SCRATCH0, SCRATCH1, 0));
+                        // lsr x11, x9, #32 (`UBFM X11, X9, #32, #63`)
+                        push_inst(
+                            &mut code,
+                            0xD360_FC00 | ((SCRATCH0 as u32) << 5) | (SCRATCH2 as u32),
+                        );
+                        push_inst(&mut code, enc_str_w_uoff(SCRATCH2, SCRATCH1, 1));
+                        let str_len = mf
+                            .strings
+                            .get(str_idx as usize)
+                            .map(|s| s.len())
+                            .unwrap_or(0) as i32;
+                        emit_load_imm_w(&mut code, SCRATCH0, str_len);
+                        push_inst(&mut code, enc_str_w_uoff(SCRATCH0, SCRATCH1, 2));
+                        push_inst(&mut code, enc_str_w_uoff(31, SCRATCH1, 3));
                     }
                     MirVecOp::Get {
                         dst,
@@ -1485,6 +1632,153 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
                 read_vreg_into(&mut code, src, 0);
                 emit_epilogue_and_ret(&mut code);
             }
+
+            MirInst::PtrOp(pop) => match pop {
+                MirPtrOp::LoadParamPtr {
+                    ptr_slot,
+                    param_idx,
+                } => {
+                    emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                    if param_idx < 8 {
+                        push_inst(&mut code, enc_str_x_uoff(param_idx, SCRATCH0, 0));
+                    } else if (param_idx as usize) < MAX_CALL_ARGS {
+                        let stack_byte_off = frame_bytes + ((param_idx as usize) - 8) * 8;
+                        if stack_byte_off < 4096 * 8 && stack_byte_off % 8 == 0 {
+                            push_inst(
+                                &mut code,
+                                enc_ldr_x_sp(SCRATCH1, (stack_byte_off / 8) as u16),
+                            );
+                        } else {
+                            emit_load_imm_w(&mut code, SCRATCH1, stack_byte_off as i32);
+                            push_inst(&mut code, enc_add_x_from_sp_imm12(SCRATCH2, 0));
+                            push_inst(&mut code, enc_add_x_lsl(SCRATCH2, SCRATCH2, SCRATCH1, 0));
+                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH2, 0));
+                        }
+                        push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+                    } else {
+                        push_inst(&mut code, enc_str_x_uoff(31, SCRATCH0, 0));
+                    }
+                }
+                MirPtrOp::CopyFromPtr {
+                    dst_slot,
+                    ptr_slot,
+                    slot_count,
+                } => {
+                    emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                    for k in 0..slot_count {
+                        if k < 4096 {
+                            push_inst(&mut code, enc_ldr_w_uoff(SCRATCH2, SCRATCH1, k));
+                        } else {
+                            emit_load_imm_w(&mut code, SCRATCH2, (k as i32) * 4);
+                            push_inst(&mut code, enc_add_x_lsl(SCRATCH2, SCRATCH1, SCRATCH2, 0));
+                            push_inst(&mut code, enc_ldr_w_uoff(SCRATCH2, SCRATCH2, 0));
+                        }
+                        let dst_word = agg_word_base + dst_slot as usize + k as usize;
+                        emit_str_sp_word(&mut code, SCRATCH2, dst_word);
+                        if dst_word >= 4096 && k + 1 < slot_count {
+                            emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                        }
+                    }
+                }
+                MirPtrOp::CopyToPtr {
+                    ptr_slot,
+                    src_slot,
+                    slot_count,
+                } => {
+                    emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                    for k in 0..slot_count {
+                        let src_word = agg_word_base + src_slot as usize + k as usize;
+                        emit_ldr_sp_word(&mut code, SCRATCH2, src_word);
+                        if src_word >= 4096 {
+                            emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                        }
+                        if k < 4096 {
+                            push_inst(&mut code, enc_str_w_uoff(SCRATCH2, SCRATCH1, k));
+                        } else {
+                            emit_load_imm_w(&mut code, SCRATCH0, (k as i32) * 4);
+                            push_inst(&mut code, enc_add_x_lsl(SCRATCH0, SCRATCH1, SCRATCH0, 0));
+                            push_inst(&mut code, enc_str_w_uoff(SCRATCH2, SCRATCH0, 0));
+                        }
+                    }
+                }
+                MirPtrOp::AddrOfSlot {
+                    ptr_slot,
+                    base_slot,
+                    index_reg,
+                    has_index,
+                } => {
+                    if has_index {
+                        read_vreg_into(&mut code, index_reg, SCRATCH2);
+                        push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
+                        push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
+                    }
+                    emit_agg_addr_x(&mut code, SCRATCH1, base_slot);
+                    if has_index {
+                        push_inst(&mut code, enc_add_x_lsl(SCRATCH1, SCRATCH1, SCRATCH2, 2));
+                    }
+                    emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+                }
+                MirPtrOp::OffsetPtr {
+                    dst_ptr_slot,
+                    src_ptr_slot,
+                    word_offset,
+                    index_reg,
+                    has_index,
+                } => {
+                    if has_index {
+                        read_vreg_into(&mut code, index_reg, SCRATCH2);
+                        push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
+                        push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
+                    }
+                    emit_agg_addr_x(&mut code, SCRATCH0, src_ptr_slot);
+                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                    let mut rem = (word_offset as usize) * 4;
+                    while rem > 0 {
+                        let step = rem.min(4092);
+                        push_inst(
+                            &mut code,
+                            0x9100_0000
+                                | (((step as u32) & 0x0FFF) << 10)
+                                | ((SCRATCH1 as u32) << 5)
+                                | (SCRATCH1 as u32),
+                        );
+                        rem -= step;
+                    }
+                    if has_index {
+                        push_inst(&mut code, enc_add_x_lsl(SCRATCH1, SCRATCH1, SCRATCH2, 2));
+                    }
+                    emit_agg_addr_x(&mut code, SCRATCH0, dst_ptr_slot);
+                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+                }
+                MirPtrOp::AddrOfVecElem {
+                    ptr_slot,
+                    vec_slot,
+                    index_reg,
+                    stride_slots,
+                } => {
+                    read_vreg_into(&mut code, index_reg, SCRATCH2);
+                    push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
+                    push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
+                    emit_agg_addr_x(&mut code, SCRATCH0, vec_slot);
+                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
+                    emit_load_imm_w(&mut code, SCRATCH0, (stride_slots.max(1) as i32) * 4);
+                    push_inst(
+                        &mut code,
+                        0x9B20_0000
+                            | ((SCRATCH0 as u32) << 16)
+                            | ((SCRATCH1 as u32) << 10)
+                            | ((SCRATCH2 as u32) << 5)
+                            | (SCRATCH1 as u32),
+                    );
+                    emit_agg_addr_x(&mut code, SCRATCH0, ptr_slot);
+                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+                }
+            },
         }
         pc += 1;
     }
@@ -1517,56 +1811,4 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::SymbolId;
-    use crate::mir::MirOptStats;
-
-    fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
-        MirFunction {
-            name_sym: SymbolId(0),
-            symbol_name: "test_fn".to_string(),
-            agg_slots: 4,
-            strings: Vec::new(),
-            callees: Vec::new(),
-            insts,
-            opt_stats: MirOptStats::default(),
-        }
-    }
-
-    #[test]
-    fn test_o0_plan_detects_alloc_zero_and_free_calls_and_saves_lr() {
-        let alloc_fn = make_test_fn(vec![
-            MirInst::VecOp(MirVecOp::AllocZero {
-                base_slot: 0,
-                stride_slots: 1,
-            }),
-            MirInst::LoadImm { dst: 0, imm: 0 },
-            MirInst::Ret { src: 0 },
-        ]);
-        let free_fn = make_test_fn(vec![
-            MirInst::VecOp(MirVecOp::Free {
-                base_slot: 0,
-                elem_bytes: 4,
-            }),
-            MirInst::LoadImm { dst: 0, imm: 0 },
-            MirInst::Ret { src: 0 },
-        ]);
-        let leaf_fn = make_test_fn(vec![
-            MirInst::LoadImm { dst: 0, imm: 7 },
-            MirInst::Ret { src: 0 },
-        ]);
-
-        assert!(build_o0_plan(&alloc_fn.insts).has_calls);
-        assert!(build_o0_plan(&free_fn.insts).has_calls);
-        assert!(!build_o0_plan(&leaf_fn.insts).has_calls);
-
-        let obj_alloc = emit_object(&alloc_fn, false);
-        let obj_free = emit_object(&free_fn, false);
-        assert!(obj_alloc.regalloc.has_calls);
-        assert!(obj_free.regalloc.has_calls);
-        // Instruction 0 is `SUB SP, SP, #frame`; instruction 1 must save LR (`STR X30, [SP]`).
-        assert_eq!(&obj_alloc.code[4..8], &enc_str_x_sp(30, 0).to_le_bytes());
-        assert_eq!(&obj_free.code[4..8], &enc_str_x_sp(30, 0).to_le_bytes());
-    }
-}
+mod tests;

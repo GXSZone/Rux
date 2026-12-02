@@ -753,13 +753,18 @@ pub(super) fn emit_win64_vec_free(
 ) -> usize {
     const L_DONE: u8 = 0;
     let mut s = X64Stub::new();
-    s.emit(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
-    s.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-    s.jcc8(0x74, L_DONE); // jz .done
     s.emit(&[
+        0x48, 0x8B, 0x01, // mov rax, [rcx]
+        0x44, 0x8B, 0x41, 0x0C, // mov r8d, [rcx + 12] (cap)
         0x31, 0xD2, // xor edx, edx (also serves as VirtualFree dwSize = 0)
         0x48, 0x89, 0x11, // mov [rcx], rdx
         0x48, 0x89, 0x51, 0x08, // mov [rcx + 8], rdx
+        0x48, 0x85, 0xC0, // test rax, rax
+    ]);
+    s.jcc8(0x74, L_DONE); // jz .done
+    s.emit(&[0x45, 0x85, 0xC0]); // test r8d, r8d
+    s.jcc8(0x74, L_DONE); // jz .done
+    s.emit(&[
         0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
         0x48, 0x89, 0xC1, // mov rcx, rax
         0x41, 0xB8, 0x00, 0x80, 0x00, 0x00, // mov r8d, MEM_RELEASE

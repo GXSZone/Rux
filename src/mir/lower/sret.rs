@@ -1,0 +1,662 @@
+//! Generalized aggregate `sret` ABI and non-inline call lowering methods
+//! for [`super::super::fn_ctx::FnLowerer`].
+
+use crate::core::pod_ast::{ExprView, FunctionDef};
+use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
+use super::super::agg_help::{fn_uses_agg_sret, is_str_like_ty, resolve_nested_agg_slot};
+use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
+use super::super::ir::{MirInst, MirPtrOp, MAX_CALL_ARGS};
+use super::strip_mut_ref_target;
+
+impl<'a> FnLowerer<'a> {
+    pub(super) fn eval_temp_agg_borrowed_slot_arr(
+        &mut self,
+        expr_id: ExprId,
+    ) -> Option<(u16, TypeId)> {
+        self.eval_temp_agg_borrowed_slot(expr_id)
+    }
+
+    pub(super) fn emit_mut_ref_param_writebacks(&mut self) {
+        if self.mut_ref_param_writebacks.is_empty() {
+            return;
+        }
+        let wbs = self.mut_ref_param_writebacks.clone();
+        for (ptr_slot, local_base, slot_count) in wbs {
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot,
+                src_slot: local_base,
+                slot_count,
+            }));
+        }
+    }
+
+    pub(super) fn bind_fn_params_on_entry(&mut self, func: &FunctionDef) {
+        let fn_idx = self
+            .table
+            .functions
+            .iter()
+            .position(|f| std::ptr::eq(f, func))
+            .or_else(|| {
+                self.table
+                    .functions
+                    .iter()
+                    .position(|f| f.name == func.name && f.stmt_start == func.stmt_start)
+            });
+        let is_drop_fn = self.table.symbols.resolve(func.name).ends_with("::drop");
+        for (i, &(psym, pty)) in func.params.iter().enumerate() {
+            let param_borrow = fn_idx.and_then(|idx| self.table.param_borrow(idx, i));
+            let is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
+                || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                || (i == 0
+                    && func.receiver_struct.is_some()
+                    && func.receiver_borrow == Some(BorrowKind::Mutable));
+            let is_borrowed = param_borrow.is_some()
+                || pty.is_explicit_ref()
+                || matches!(pty, TypeId::STR | TypeId::BYTES)
+                || (i == 0
+                    && func.receiver_struct.is_some()
+                    && (func.receiver_borrow.is_some() || is_drop_fn));
+            if is_mut_borrow && i < MAX_CALL_ARGS && self.escaping_mut_params.contains(&psym) {
+                let ptr_slot = self.alloc_agg(2);
+                self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                    ptr_slot,
+                    param_idx: i as u8,
+                }));
+                let bare_ty = if i == 0 {
+                    func.receiver_struct
+                        .map(|sidx| TypeId::struct_type(sidx as u32))
+                        .unwrap_or_else(|| strip_mut_ref_target(pty))
+                } else {
+                    strip_mut_ref_target(pty)
+                };
+                self.mut_ptr_vars.insert(psym, (ptr_slot, bare_ty));
+                continue;
+            }
+            if i == 0 {
+                if let Some(sidx) = func.receiver_struct {
+                    let slots = self
+                        .table
+                        .structs
+                        .get(sidx)
+                        .map(|s| s.total_slots as u16)
+                        .unwrap_or(1)
+                        .max(1);
+                    let rty = TypeId::struct_type(sidx as u32);
+                    let base = if i < MAX_CALL_ARGS {
+                        let ptr_slot = self.alloc_agg(2);
+                        let local_base = self.alloc_agg(slots);
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                            ptr_slot,
+                            param_idx: i as u8,
+                        }));
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                            dst_slot: local_base,
+                            ptr_slot,
+                            slot_count: slots,
+                        }));
+                        if is_mut_borrow {
+                            self.mut_ref_param_writebacks
+                                .push((ptr_slot, local_base, slots));
+                        }
+                        local_base
+                    } else {
+                        self.alloc_agg(slots)
+                    };
+                    self.agg_vars.insert(psym, (base, rty));
+                    self.agg_var_slots.insert(psym, slots);
+                    if func.receiver_borrow.is_some() || is_drop_fn {
+                        self.ref_agg_vars.insert(psym);
+                    } else {
+                        self.var_scope_depths.insert(psym, 0);
+                        self.register_var_drops_with_flags(psym, base, rty);
+                    }
+                    continue;
+                }
+            }
+            if pty == TypeId::MUT_REF_I32 && i < MAX_CALL_ARGS {
+                let ptr_slot = self.alloc_agg(2);
+                let local_base = self.alloc_agg(1);
+                self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                    ptr_slot,
+                    param_idx: i as u8,
+                }));
+                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                    dst_slot: local_base,
+                    ptr_slot,
+                    slot_count: 1,
+                }));
+                self.ptr_origins.insert(psym, PtrOrigin::AggSlot(local_base));
+                self.mut_ref_param_writebacks.push((ptr_slot, local_base, 1));
+                continue;
+            }
+            let eff_pty = if pty.borrow_kind() == Some(BorrowKind::Mutable) {
+                strip_mut_ref_target(pty)
+            } else {
+                pty
+            };
+            if self.is_agg_ty(eff_pty) {
+                let slots = self.agg_type_slots(eff_pty).max(1);
+                let base = if i < MAX_CALL_ARGS {
+                    let ptr_slot = self.alloc_agg(2);
+                    let local_base = self.alloc_agg(slots);
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                        ptr_slot,
+                        param_idx: i as u8,
+                    }));
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                        dst_slot: local_base,
+                        ptr_slot,
+                        slot_count: slots,
+                    }));
+                    if is_mut_borrow {
+                        self.mut_ref_param_writebacks
+                            .push((ptr_slot, local_base, slots));
+                    }
+                    local_base
+                } else {
+                    self.alloc_agg(slots)
+                };
+                self.agg_vars.insert(psym, (base, eff_pty));
+                self.agg_var_slots.insert(psym, slots);
+                if is_borrowed {
+                    self.ref_agg_vars.insert(psym);
+                    if is_str_like_ty(eff_pty) {
+                        self.dyn_slice_vars.insert(psym);
+                    }
+                } else {
+                    self.var_scope_depths.insert(psym, 0);
+                    self.register_var_drops_with_flags(psym, base, eff_pty);
+                }
+                continue;
+            }
+            let r = self.alloc_reg();
+            self.var_regs.insert(psym, r);
+            if pty == TypeId::STR || pty == TypeId::BYTES {
+                self.slice_vars.insert(psym);
+            }
+            self.insts.push(MirInst::LoadParam {
+                dst: r,
+                param_idx: i as u8,
+            });
+        }
+    }
+
+    pub(super) fn emit_sret_entry_load(&mut self, func: &FunctionDef) {
+        if self.is_main_fn {
+            return;
+        }
+        if let Some((ret_ty, ret_slots)) = fn_uses_agg_sret(self.table, self.all_modules, func) {
+            let ptr_slot = self.alloc_agg(2);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot,
+                param_idx: func.params.len() as u8,
+            }));
+            self.sret_target = Some((ptr_slot, ret_ty, ret_slots));
+        }
+    }
+
+    pub(super) fn emit_sret_return_expr(&mut self, expr: ExprId, is_tail: bool) -> Option<u16> {
+        let (ptr_slot, ret_ty, ret_slots) = self.sret_target?;
+        let moved_ret_sym = match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::Var(s))
+                if self.agg_vars.contains_key(&s)
+                    && !self.ref_agg_vars.contains(&s)
+                    && !self.dyn_slice_vars.contains(&s)
+                    && !self
+                        .agg_vars
+                        .get(&s)
+                        .is_some_and(|&(_, sty)| self.is_expr_var_copy_mir(s, sty)) =>
+            {
+                Some(s)
+            }
+            _ => None,
+        };
+        let sret_local = self.alloc_agg(ret_slots);
+        let r = self.lower_owned_agg_into_slots(expr, sret_local, ret_ty);
+        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+            ptr_slot,
+            src_slot: sret_local,
+            slot_count: ret_slots,
+        }));
+        if !is_tail {
+            self.emit_drops_from_excluding(0, moved_ret_sym);
+            self.emit_mut_ref_param_writebacks();
+            self.insts.push(MirInst::Ret { src: r });
+        }
+        Some(r)
+    }
+
+    pub(super) fn emit_sret_fallback_zero(&mut self) {
+        let Some((ptr_slot, _ret_ty, ret_slots)) = self.sret_target else {
+            return;
+        };
+        let sret_local = self.alloc_agg(ret_slots);
+        let zr = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+        for off in 0..ret_slots {
+            self.insts.push(MirInst::StackStore {
+                base_slot: sret_local + off,
+                index_reg: 0,
+                has_index: false,
+                src: zr,
+            });
+        }
+        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+            ptr_slot,
+            src_slot: sret_local,
+            slot_count: ret_slots,
+        }));
+    }
+
+    pub(super) fn copy_try_err_to_ret(
+        &mut self,
+        src_slot: u16,
+        dst_slot: u16,
+        enum_ty: TypeId,
+        enum_slots: u16,
+        ret_ty: TypeId,
+        ret_slots: u16,
+        is_borrowed_copy: bool,
+    ) {
+        let copy_slots = enum_slots.min(ret_slots);
+        let _ = self.copy_agg_slots(src_slot, dst_slot, copy_slots);
+        if !is_borrowed_copy {
+            return;
+        }
+        let err_fields: Vec<(u16, TypeId)> = [ret_ty, enum_ty]
+            .into_iter()
+            .find_map(|ty| {
+                let TypeKind::Enum(eidx) = ty.classify() else {
+                    return None;
+                };
+                let edef = self.table.enums.get(eidx)?;
+                let err_var = edef.variants.iter().find(|v| {
+                    self.table.symbols.resolve(v.name) == "Err" || v.discriminant == 0
+                })?;
+                let mut off = 1u16;
+                let mut fields = Vec::new();
+                for &pty in &err_var.payload_types {
+                    let step = self.vec_elem_stride(pty);
+                    if self.agg_contains_str_like(pty, 0)
+                        && off.saturating_add(self.agg_type_slots(pty)) <= copy_slots
+                    {
+                        fields.push((off, pty));
+                    }
+                    off = off.saturating_add(step);
+                }
+                if fields.is_empty() {
+                    None
+                } else {
+                    Some(fields)
+                }
+            })
+            .unwrap_or_default();
+        for (off, pty) in err_fields {
+            self.copy_agg_with_str_clone(src_slot + off, dst_slot + off, pty, 0);
+        }
+    }
+
+    pub(super) fn emit_sret_try_err_return(
+        &mut self,
+        slot: u16,
+        enum_ty: TypeId,
+        enum_slots: u16,
+        local_sym: Option<SymbolId>,
+        is_borrowed_copy: bool,
+        tag_r: u16,
+    ) -> bool {
+        let Some((ptr_slot, ret_ty, ret_slots)) = self.sret_target else {
+            return false;
+        };
+        let sret_local = self.alloc_agg(ret_slots);
+        let zr = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+        for off in 0..ret_slots {
+            self.insts.push(MirInst::StackStore {
+                base_slot: sret_local + off,
+                index_reg: 0,
+                has_index: false,
+                src: zr,
+            });
+        }
+        self.copy_try_err_to_ret(
+            slot,
+            sret_local,
+            enum_ty,
+            enum_slots,
+            ret_ty,
+            ret_slots,
+            is_borrowed_copy,
+        );
+        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+            ptr_slot,
+            src_slot: sret_local,
+            slot_count: ret_slots,
+        }));
+        if local_sym.is_some_and(|s| !self.ref_agg_vars.contains(&s)) {
+            self.emit_drops_from_excluding(0, local_sym);
+        } else {
+            self.emit_drops_from(0);
+        }
+        self.emit_mut_ref_param_writebacks();
+        self.insts.push(MirInst::Ret { src: tag_r });
+        true
+    }
+
+    pub(super) fn lower_noninline_call(
+        &mut self,
+        callee_name: &str,
+        callee: SymbolId,
+        exprs: &[ExprId],
+        sret_dest: Option<u16>,
+    ) -> u16 {
+        let callee_info = self.resolve_ast_callee(callee);
+        let callee_fn_idx = callee_info.and_then(|(ctable, _, f)| {
+            ctable
+                .functions
+                .iter()
+                .position(|cand| std::ptr::eq(cand, f))
+                .or_else(|| {
+                    ctable
+                        .functions
+                        .iter()
+                        .position(|cand| cand.name == f.name && cand.stmt_start == f.stmt_start)
+                })
+        });
+        let cnt = exprs.len().min(MAX_CALL_ARGS);
+        let mut args = [0u16; MAX_CALL_ARGS];
+        let mut ptr_arg_mask = 0u16;
+        let mut deref_arg_mask = 0u16;
+        let mut call_writebacks: Vec<ElemBorrowOrigin> = Vec::new();
+        let mut scalar_mut_writebacks: Vec<(SymbolId, u16, Option<PtrOrigin>)> = Vec::new();
+
+        for i in 0..cnt {
+            let arg_eid = exprs[i];
+            let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
+            if let Some((ctable, _, f)) = callee_info {
+                if let Some(&(_, raw_pty)) = f.params.get(i) {
+                    let pty = self
+                        .map_callee_agg_type(ctable, raw_pty)
+                        .map(|(t, _)| t)
+                        .unwrap_or(raw_pty);
+                    let param_borrow = callee_fn_idx.and_then(|idx| ctable.param_borrow(idx, i));
+                    let param_is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
+                        || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                        || (i == 0 && f.receiver_borrow == Some(BorrowKind::Mutable));
+                    let is_drop_fn = ctable.symbols.resolve(f.name).ends_with("::drop");
+                    let param_is_borrowed = param_borrow.is_some()
+                        || pty.is_explicit_ref()
+                        || matches!(pty, TypeId::STR | TypeId::BYTES)
+                        || (i == 0
+                            && f.receiver_struct.is_some()
+                            && (f.receiver_borrow.is_some() || is_drop_fn));
+                    let param_is_agg =
+                        self.is_agg_ty(pty) || (i == 0 && f.receiver_struct.is_some());
+
+                    if param_is_mut_borrow {
+                        if let Some((ptr_slot, _)) = self.resolve_indirect_target(arg_eid) {
+                            ptr_arg_mask |= 1u16 << i;
+                            deref_arg_mask |= 1u16 << i;
+                            args[i] = ptr_slot;
+                            continue;
+                        }
+                    }
+
+                    if raw_pty == TypeId::MUT_REF_I32 {
+                        if let Some(orig) = self.resolve_elem_borrow_path(arg_eid) {
+                            let slot = orig.target_slot;
+                            if orig.is_mutable || param_is_mut_borrow {
+                                call_writebacks.push(orig);
+                            }
+                            ptr_arg_mask |= 1u16 << i;
+                            args[i] = slot;
+                            continue;
+                        }
+                        if let Some((slot, _)) = resolve_nested_agg_slot(
+                            self.table,
+                            self.all_modules,
+                            &self.agg_vars,
+                            arg_eid,
+                        ) {
+                            if let Some(root_sym) = self.root_var_sym_with_borrow(arg_eid) {
+                                if let Some(orig) = self.elem_borrow_origins.get(&root_sym) {
+                                    if orig.is_mutable || param_is_mut_borrow {
+                                        call_writebacks.push(orig.clone());
+                                    }
+                                }
+                            }
+                            ptr_arg_mask |= 1u16 << i;
+                            args[i] = slot;
+                            continue;
+                        }
+                        match arg_view {
+                            Some(ExprView::Borrow { target, .. })
+                            | Some(ExprView::Var(target)) => {
+                                if let Some(orig) = self.elem_borrow_origins.get(&target) {
+                                    if orig.is_mutable || param_is_mut_borrow {
+                                        call_writebacks.push(orig.clone());
+                                    }
+                                }
+                                if let Some(&sslot) = self.scalar_addr_slots.get(&target) {
+                                    ptr_arg_mask |= 1u16 << i;
+                                    args[i] = sslot;
+                                    continue;
+                                }
+                                match self.ptr_origins.get(&target).copied() {
+                                    Some(PtrOrigin::AggSlot(slot)) => {
+                                        ptr_arg_mask |= 1u16 << i;
+                                        args[i] = slot;
+                                        continue;
+                                    }
+                                    po => {
+                                        let cur_r = match po {
+                                            Some(PtrOrigin::VReg(vr)) => vr,
+                                            _ => self
+                                                .var_regs
+                                                .get(&target)
+                                                .copied()
+                                                .unwrap_or_else(|| {
+                                                    (self.eval_expr_cb)(self, arg_eid)
+                                                }),
+                                        };
+                                        let tmp = self.alloc_agg(1);
+                                        self.insts.push(MirInst::StackStore {
+                                            base_slot: tmp,
+                                            index_reg: 0,
+                                            has_index: false,
+                                            src: cur_r,
+                                        });
+                                        ptr_arg_mask |= 1u16 << i;
+                                        args[i] = tmp;
+                                        scalar_mut_writebacks.push((target, tmp, po));
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let vr = (self.eval_expr_cb)(self, arg_eid);
+                                let tmp = self.alloc_agg(1);
+                                self.insts.push(MirInst::StackStore {
+                                    base_slot: tmp,
+                                    index_reg: 0,
+                                    has_index: false,
+                                    src: vr,
+                                });
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = tmp;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if param_is_agg {
+                        if let Some((src_slot, src_ty)) = resolve_nested_agg_slot(
+                            self.table,
+                            self.all_modules,
+                            &self.agg_vars,
+                            arg_eid,
+                        ) {
+                            if param_is_borrowed {
+                                if let Some(root_sym) = self.root_var_sym_with_borrow(arg_eid) {
+                                    if let Some(orig) = self.elem_borrow_origins.get(&root_sym) {
+                                        if orig.is_mutable || param_is_mut_borrow {
+                                            call_writebacks.push(orig.clone());
+                                        }
+                                    }
+                                }
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = src_slot;
+                            } else {
+                                let payload_slots = self
+                                    .infer_init_enum_payload_ty(arg_eid)
+                                    .map(|p| 1u16.saturating_add(self.vec_elem_stride(p)))
+                                    .unwrap_or(0);
+                                let inf_slots = self
+                                    .infer_expr_agg_info(arg_eid)
+                                    .map(|(_, s)| s)
+                                    .unwrap_or(0);
+                                let slots = self
+                                    .agg_type_slots(pty)
+                                    .max(self.agg_type_slots(src_ty))
+                                    .max(payload_slots)
+                                    .max(inf_slots)
+                                    .max(match arg_view {
+                                        Some(ExprView::Var(sym)) => {
+                                            self.agg_var_slots.get(&sym).copied().unwrap_or(0)
+                                        }
+                                        _ => 0,
+                                    })
+                                    .max(1);
+                                let tmp = self.alloc_agg(slots);
+                                let _ = self.lower_owned_agg_into_slots(arg_eid, tmp, pty);
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = tmp;
+                            }
+                            continue;
+                        }
+                        if let Some(orig) = self.resolve_elem_borrow_path(arg_eid) {
+                            let slot = orig.target_slot;
+                            let eff_ty = orig.target_ty;
+                            if param_is_borrowed {
+                                if orig.is_mutable || param_is_mut_borrow {
+                                    call_writebacks.push(orig);
+                                }
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = slot;
+                            } else {
+                                let slots = self.agg_type_slots(eff_ty).max(1);
+                                let tmp = self.alloc_agg(slots);
+                                if self.is_type_copy_mir(eff_ty) {
+                                    self.copy_agg_with_str_clone(slot, tmp, eff_ty, 0);
+                                } else {
+                                    let _ = self.copy_agg_slots(slot, tmp, slots);
+                                }
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = tmp;
+                            }
+                            continue;
+                        }
+                        if param_is_borrowed {
+                            if let Some((slot, _)) = self.eval_temp_agg_borrowed_slot_arr(arg_eid) {
+                                ptr_arg_mask |= 1u16 << i;
+                                args[i] = slot;
+                                continue;
+                            }
+                        }
+                        let (agg_ty, mut slots) = self
+                            .map_callee_agg_type(ctable, raw_pty)
+                            .or_else(|| self.infer_expr_agg_info(arg_eid))
+                            .unwrap_or((pty, self.agg_type_slots(pty)));
+                        if let Some((_, inf_slots)) = self.infer_expr_agg_info(arg_eid) {
+                            slots = slots.max(inf_slots);
+                        }
+                        if let Some(p_ty) = self.infer_init_enum_payload_ty(arg_eid) {
+                            slots = slots.max(1u16.saturating_add(self.vec_elem_stride(p_ty)));
+                        }
+                        let tmp = self.alloc_agg(slots.max(1));
+                        let owns_arg_tmp = !param_is_borrowed || self.expr_owns_temp_agg(arg_eid);
+                        let _ = self.lower_temp_agg_with_ownership(
+                            arg_eid,
+                            tmp,
+                            agg_ty,
+                            owns_arg_tmp,
+                        );
+                        if param_is_borrowed && self.expr_owns_temp_agg(arg_eid) {
+                            self.push_stmt_temp_drop(tmp, agg_ty, Some(arg_eid));
+                        }
+                        ptr_arg_mask |= 1u16 << i;
+                        args[i] = tmp;
+                        continue;
+                    }
+                }
+            }
+            args[i] = (self.eval_expr_cb)(self, arg_eid);
+        }
+
+        let sret_call = callee_info.and_then(|(ctable, _, f)| {
+            fn_uses_agg_sret(ctable, self.all_modules, f).map(|(callee_ret_ty, ret_slots)| {
+                let sret_idx = f.params.len();
+                let sret_tmp = self.alloc_agg(ret_slots);
+                args[sret_idx] = sret_tmp;
+                ptr_arg_mask |= 1u16 << sret_idx;
+                (sret_idx, sret_tmp, ctable, callee_ret_ty, ret_slots)
+            })
+        });
+        let arg_count = sret_call
+            .map(|(sret_idx, _, _, _, _)| cnt.max(sret_idx + 1))
+            .unwrap_or(cnt) as u8;
+
+        let callee_idx = self.intern_callee(callee_name);
+        let d = self.alloc_reg();
+        self.insts.push(MirInst::Call {
+            dst: d,
+            callee_idx,
+            args,
+            arg_count,
+            ptr_arg_mask,
+            deref_arg_mask,
+        });
+        for (target, tmp, po) in scalar_mut_writebacks {
+            let loaded = self.alloc_reg();
+            self.insts.push(MirInst::StackLoad {
+                dst: loaded,
+                base_slot: tmp,
+                index_reg: 0,
+                has_index: false,
+            });
+            match po {
+                Some(PtrOrigin::VReg(vr)) => {
+                    self.insts.push(MirInst::MoveReg {
+                        dst: vr,
+                        src: loaded,
+                    });
+                }
+                _ => {
+                    if let Some(&vr) = self.var_regs.get(&target) {
+                        self.insts.push(MirInst::MoveReg {
+                            dst: vr,
+                            src: loaded,
+                        });
+                    }
+                }
+            }
+        }
+        for wb in &call_writebacks {
+            self.emit_indirect_or_elem_writeback(wb);
+        }
+        if let Some((_, sret_tmp, ctable, callee_ret_ty, ret_slots)) = sret_call {
+            if let Some(db) = sret_dest {
+                let _ = self.copy_agg_slots(sret_tmp, db, ret_slots);
+            } else {
+                let local_ty = self
+                    .map_callee_agg_type(ctable, callee_ret_ty)
+                    .map(|(t, _)| t)
+                    .unwrap_or(callee_ret_ty);
+                if let Some(res) = self.drop_resource_for_ty(sret_tmp, local_ty) {
+                    self.emit_drop_resource(res, 0);
+                }
+            }
+        }
+        d
+    }
+}

@@ -102,6 +102,58 @@ pub fn populate_ast_view_masks(table: &mut AstTable) {
     }
 }
 
+fn extract_top_self_field(
+    table: &AstTable,
+    mut expr_id: ExprId,
+    self_sym: SymbolId,
+) -> Option<SymbolId> {
+    let mut top_field = None;
+    for _ in 0..16 {
+        let (view, _) = table.pod.expr_node(expr_id)?;
+        match view {
+            ExprView::FieldAccess { base, field } => {
+                top_field = Some(field);
+                expr_id = base;
+            }
+            ExprView::SliceIndex { base, .. } => {
+                top_field = None;
+                expr_id = base;
+            }
+            ExprView::Var(sym) if sym == self_sym => return top_field,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn scan_lvalue_indices_for_self(
+    table: &AstTable,
+    sidx: usize,
+    self_sym: SymbolId,
+    mut expr_id: ExprId,
+    r_mask: &mut u16,
+    w_mask: &mut u16,
+    edges: &mut Vec<SymbolId>,
+) {
+    for _ in 0..16 {
+        let Some((view, _)) = table.pod.expr_node(expr_id) else {
+            return;
+        };
+        match view {
+            ExprView::FieldAccess { base, .. } | ExprView::Deref(base) => expr_id = base,
+            ExprView::SliceIndex { base, index } => {
+                scan_expr_for_self(table, sidx, self_sym, index, r_mask, w_mask, edges);
+                expr_id = base;
+            }
+            ExprView::ArrayIndex { index, .. } => {
+                scan_expr_for_self(table, sidx, self_sym, index, r_mask, w_mask, edges);
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
 fn field_bit_in_struct(table: &AstTable, sidx: usize, field: SymbolId) -> u16 {
     table
         .structs
@@ -150,6 +202,23 @@ fn scan_stmts_for_self_fields(
             }
             StmtView::IndexAssign { index, value, .. } => {
                 scan_expr_for_self(table, sidx, self_sym, index, r_mask, w_mask, edges);
+                scan_expr_for_self(table, sidx, self_sym, value, r_mask, w_mask, edges);
+            }
+            StmtView::PathFieldAssign { target_expr, value } => {
+                if let Some(top_field) = extract_top_self_field(table, target_expr, self_sym) {
+                    *w_mask |= field_bit_in_struct(table, sidx, top_field);
+                    scan_lvalue_indices_for_self(
+                        table,
+                        sidx,
+                        self_sym,
+                        target_expr,
+                        r_mask,
+                        w_mask,
+                        edges,
+                    );
+                } else {
+                    scan_expr_for_self(table, sidx, self_sym, target_expr, r_mask, w_mask, edges);
+                }
                 scan_expr_for_self(table, sidx, self_sym, value, r_mask, w_mask, edges);
             }
             StmtView::DerefAssign { value, .. } => {
@@ -314,6 +383,23 @@ fn scan_expr_for_self(
             for &item in table.pod.expr_list(list_start, payload_len as u16) {
                 scan_expr_for_self(table, sidx, self_sym, item, r_mask, w_mask, edges);
             }
+        }
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            scan_stmts_for_self_fields(
+                table,
+                sidx,
+                self_sym,
+                stmt_start as usize,
+                stmt_len as usize,
+                r_mask,
+                w_mask,
+                edges,
+            );
+            scan_expr_for_self(table, sidx, self_sym, tail, r_mask, w_mask, edges);
         }
         ExprView::Match {
             scrutinee,

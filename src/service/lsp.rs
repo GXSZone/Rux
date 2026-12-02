@@ -299,6 +299,13 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         ExprView::Match { arm_start, arm_count, .. } => {
             ast.pod.match_arms(arm_start, arm_count).first().map(|a| infer_expr_type(ast, a.body, sym_types)).unwrap_or(TypeId::I32)
         }
+        ExprView::Block { tail, .. } => {
+            if tail == ExprId::NONE {
+                TypeId::UNIT
+            } else {
+                infer_expr_type(ast, tail, sym_types)
+            }
+        }
         ExprView::Tombstone => TypeId::UNKNOWN,
     }
 }

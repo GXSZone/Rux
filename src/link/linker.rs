@@ -34,6 +34,9 @@ enum CanonicalTarget {
     ByteSliceHandle {
         str_bytes: Vec<u8>,
     },
+    RodataAddr {
+        str_bytes: Vec<u8>,
+    },
     ImageBaseAddr,
     RuntimeFsWrite {
         path_bytes: Vec<u8>,
@@ -352,6 +355,12 @@ impl StaticLinker {
                         )?;
                     }
 
+                    RelocTarget::RodataAddr { str_idx } => {
+                        let entry = Self::lookup_str(&fn_strings, fn_idx, *str_idx, &obj.symbol_name)?;
+                        let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
+                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, entry.raw_off)?;
+                    }
+
                     RelocTarget::ImageBaseAddr => {
                         let rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
                         Self::patch_pc_rel_addr(&mut code, isa, fn_base + rel, 0)?;
@@ -529,6 +538,7 @@ impl StaticLinker {
                     RelocTarget::RuntimeVecFree => vec_free = true,
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
+                    | RelocTarget::RodataAddr { .. }
                     | RelocTarget::ImageBaseAddr => {}
                 }
             }
@@ -576,6 +586,7 @@ impl StaticLinker {
                             newline: false,
                         }
                         | RelocTarget::ByteSliceHandle { str_idx }
+                        | RelocTarget::RodataAddr { str_idx }
                         | RelocTarget::RuntimeFsSize { path_str: str_idx }
                         | RelocTarget::RuntimeFsReadByte { path_str: str_idx } => {
                             str_idx as usize == sidx
@@ -728,6 +739,12 @@ impl StaticLinker {
                         str_bytes: s.as_bytes().to_vec(),
                     }
                 }
+                RelocTarget::RodataAddr { str_idx } => {
+                    let s = obj.strings.get(*str_idx as usize)?;
+                    CanonicalTarget::RodataAddr {
+                        str_bytes: s.as_bytes().to_vec(),
+                    }
+                }
                 RelocTarget::ImageBaseAddr => CanonicalTarget::ImageBaseAddr,
                 RelocTarget::RuntimeFsWrite {
                     path_str,
@@ -813,6 +830,11 @@ impl StaticLinker {
                 CanonicalTarget::RuntimePrintDynStr => mix(&[7]),
                 CanonicalTarget::ByteSliceHandle { str_bytes } => {
                     mix(&[8]);
+                    mix(&str_bytes.len().to_le_bytes());
+                    mix(str_bytes);
+                }
+                CanonicalTarget::RodataAddr { str_bytes } => {
+                    mix(&[16]);
                     mix(&str_bytes.len().to_le_bytes());
                     mix(str_bytes);
                 }
@@ -1477,5 +1499,175 @@ mod tests {
                 Win64Import::WriteFile
             ]
         );
+    }
+
+    #[test]
+    fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
+        use crate::core::BinaryOp;
+        use crate::isa::aarch64::Arm64VerifierVm;
+        use crate::mir::MirVecOp;
+
+        let big_prefix = "K".repeat(70_000);
+        let helper = MirFunction {
+            name_sym: SymbolId(1),
+            symbol_name: "keep_big_prefix".to_string(),
+            agg_slots: 4,
+            strings: vec![big_prefix],
+            callees: Vec::new(),
+            insts: vec![
+                MirInst::VecOp(MirVecOp::InitStaticStr {
+                    base_slot: 0,
+                    str_idx: 0,
+                }),
+                MirInst::LoadImm { dst: 0, imm: 0 },
+                MirInst::VecOp(MirVecOp::GetByte {
+                    dst: 1,
+                    base_slot: 0,
+                    index_reg: 0,
+                }),
+                MirInst::Ret { src: 1 },
+            ],
+            opt_stats: MirOptStats::default(),
+        };
+        let main_fn = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".to_string(),
+            agg_slots: 12,
+            strings: vec!["StaticHello!".to_string()],
+            callees: vec!["keep_big_prefix".to_string()],
+            insts: vec![
+                MirInst::Call {
+                    dst: 0,
+                    callee_idx: 0,
+                    args: [0; crate::mir::MAX_CALL_ARGS],
+                    arg_count: 0,
+                    ptr_arg_mask: 0,
+                    deref_arg_mask: 0,
+                },
+                MirInst::VecOp(MirVecOp::InitStaticStr {
+                    base_slot: 0,
+                    str_idx: 0,
+                }),
+                MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 0 }),
+                MirInst::LoadImm { dst: 1, imm: 0 },
+                MirInst::VecOp(MirVecOp::GetByte {
+                    dst: 2,
+                    base_slot: 0,
+                    index_reg: 1,
+                }),
+                MirInst::LoadImm { dst: 3, imm: 11 },
+                MirInst::VecOp(MirVecOp::GetByte {
+                    dst: 4,
+                    base_slot: 0,
+                    index_reg: 3,
+                }),
+                MirInst::LoadImm { dst: 5, imm: 99 },
+                MirInst::VecOp(MirVecOp::GetByte {
+                    dst: 6,
+                    base_slot: 0,
+                    index_reg: 5,
+                }),
+                // Copy static descriptor to slot 4..8 and free both (cap == 0 must not free).
+                MirInst::StackLoad { dst: 7, base_slot: 0, index_reg: 0, has_index: false },
+                MirInst::StackStore { base_slot: 4, index_reg: 0, has_index: false, src: 7 },
+                MirInst::StackLoad { dst: 8, base_slot: 1, index_reg: 0, has_index: false },
+                MirInst::StackStore { base_slot: 5, index_reg: 0, has_index: false, src: 8 },
+                MirInst::StackLoad { dst: 9, base_slot: 2, index_reg: 0, has_index: false },
+                MirInst::StackStore { base_slot: 6, index_reg: 0, has_index: false, src: 9 },
+                MirInst::StackLoad { dst: 10, base_slot: 3, index_reg: 0, has_index: false },
+                MirInst::StackStore { base_slot: 7, index_reg: 0, has_index: false, src: 10 },
+                MirInst::VecOp(MirVecOp::Free { base_slot: 0, elem_bytes: 1 }),
+                MirInst::VecOp(MirVecOp::Free { base_slot: 4, elem_bytes: 1 }),
+                // Heap-backed string push + print + free to verify real heap release alongside cap == 0.
+                MirInst::VecOp(MirVecOp::Init { base_slot: 8 }),
+                MirInst::LoadImm { dst: 11, imm: b'!' as i32 },
+                MirInst::VecOp(MirVecOp::PushByte { base_slot: 8, byte_reg: 11 }),
+                MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 8 }),
+                MirInst::VecOp(MirVecOp::Free { base_slot: 8, elem_bytes: 1 }),
+                MirInst::BinOp { op: BinaryOp::Add, dst: 12, lhs: 0, rhs: 2 },
+                MirInst::BinOp { op: BinaryOp::Add, dst: 13, lhs: 12, rhs: 4 },
+                MirInst::BinOp { op: BinaryOp::Add, dst: 14, lhs: 13, rhs: 6 },
+                MirInst::Ret { src: 14 },
+            ],
+            opt_stats: MirOptStats::default(),
+        };
+
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        name_to_fn.insert("keep_big_prefix".to_string(), 1);
+        let module = MirModule {
+            functions: vec![main_fn, helper],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        };
+
+        for target in [
+            TargetTriple::X86_64Windows,
+            TargetTriple::X86_64Linux,
+            TargetTriple::AArch64Linux,
+            TargetTriple::AArch64MacOS,
+        ] {
+            let img = StaticLinker::link_standalone(&module, target, OptLevel::O2)
+                .unwrap_or_else(|e| panic!("link_standalone failed for {:?}: {}", target, e));
+            assert!(img.sections.rodata_bytes > 70_000);
+            if target == TargetTriple::X86_64Windows {
+                // Win64 `__rux_rt_vec_free` must inspect `cap = [rcx + 12]` and skip `VirtualFree` if zero.
+                assert!(img.code.windows(4).any(|w| w == [0x44, 0x8B, 0x41, 0x0C]));
+                assert!(img.code.windows(3).any(|w| w == [0x45, 0x85, 0xC0]));
+            }
+            if matches!(target, TargetTriple::AArch64Linux | TargetTriple::AArch64MacOS) {
+                let (ret, stdout) =
+                    Arm64VerifierVm::execute_with_stdout(&img.code, img.entry_offset, 0, 0)
+                        .expect("Arm64VerifierVm failed on linked image");
+                // 'K'(75) + 'S'(83) + '!'(33) + oob(0) = 191
+                assert_eq!(ret, 191, "target={:?}", target);
+                assert_eq!(stdout, "StaticHello!!", "target={:?}", target);
+            }
+        }
+    }
+
+    #[test]
+    fn test_icf_folds_rodata_addr_by_string_content() {
+        let code_bytes = vec![0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3];
+        let o_a = make_dummy_obj(
+            "static_fn$mono_a",
+            code_bytes.clone(),
+            vec!["unused", "same_rodata"],
+            vec![CodeReloc {
+                call_offset: 0,
+                target: RelocTarget::RodataAddr { str_idx: 1 },
+                addr_load_offset: Some(0),
+                aux_addr_load_offset: None,
+            }],
+        );
+        let o_b = make_dummy_obj(
+            "static_fn$mono_b",
+            code_bytes.clone(),
+            vec!["same_rodata"],
+            vec![CodeReloc {
+                call_offset: 0,
+                target: RelocTarget::RodataAddr { str_idx: 0 },
+                addr_load_offset: Some(0),
+                aux_addr_load_offset: None,
+            }],
+        );
+        let o_diff = make_dummy_obj(
+            "static_fn$mono_c",
+            code_bytes,
+            vec!["diff_rodata"],
+            vec![CodeReloc {
+                call_offset: 0,
+                target: RelocTarget::RodataAddr { str_idx: 0 },
+                addr_load_offset: Some(0),
+                aux_addr_load_offset: None,
+            }],
+        );
+
+        let (_code, sym_offs, icf) = StaticLinker::fold_identical_objects(&[o_a, o_b, o_diff], 1);
+        assert_eq!(icf.unique_functions, 2);
+        assert_eq!(icf.folded_functions, 1);
+        assert_eq!(sym_offs["static_fn$mono_a"], sym_offs["static_fn$mono_b"]);
+        assert_ne!(sym_offs["static_fn$mono_a"], sym_offs["static_fn$mono_c"]);
     }
 }

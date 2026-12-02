@@ -160,11 +160,12 @@ pub extern "C" fn host_jit_vec_free(desc_ptr: *mut u32, _elem_bytes: usize) {
         let ptr_lo = *desc_ptr as u64;
         let ptr_hi = *desc_ptr.add(1) as u64;
         let old_addr = ((ptr_hi << 32) | ptr_lo) as usize;
+        let cap = *desc_ptr.add(3);
         *desc_ptr = 0;
         *desc_ptr.add(1) = 0;
         *desc_ptr.add(2) = 0;
         *desc_ptr.add(3) = 0;
-        if old_addr != 0 {
+        if old_addr != 0 && cap != 0 {
             JIT_VEC_ARENA.with(|arena| {
                 arena.borrow_mut().retain(|b| b.as_ptr() as usize != old_addr);
             });
@@ -668,5 +669,110 @@ mod tests {
     fn test_execute_audited_rejects_empty_code() {
         let empty = make_host_image(Vec::new());
         assert!(JitExecutor::execute_audited(&empty, 0, 0).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_host_jit_vec_free_skips_cap_zero_static_rodata_and_frees_heap() {
+        let cb = JitExecutor::host_callbacks();
+        let free_addr = (cb.vec_free_fn as u64).to_le_bytes();
+        let grow_addr = (cb.vec_grow_fn as u64).to_le_bytes();
+        let print_addr = (cb.print_str_fn as u64).to_le_bytes();
+        let static_msg = b"JitStaticOk";
+        let mut code = Vec::new();
+
+        if cfg!(windows) {
+            // sub rsp, 0x48 (32B shadow + 2x16B descriptors at [rsp+0x20] and [rsp+0x30])
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x48]);
+            // lea rax, [rip + disp32] -> patched to point at static_msg at end of code
+            let lea_off = code.len();
+            code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]);
+            // Store [ptr_lo, ptr_hi, len=11, cap=0] at [rsp+0x20..0x30]
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+0x20], rax
+            code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x28]);
+            code.extend_from_slice(&(static_msg.len() as u32).to_le_bytes());
+            code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x2C, 0, 0, 0, 0]);
+            // print_str_fn(rcx = ptr, rdx = 11)
+            code.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x20]);
+            code.extend_from_slice(&[0xBA]);
+            code.extend_from_slice(&(static_msg.len() as u32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&print_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            // Free static descriptor twice (cap == 0 must never panic or corrupt arena)
+            for _ in 0..2 {
+                code.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20, 0xBA, 0x01, 0, 0, 0]);
+                code.extend_from_slice(&[0x48, 0xB8]);
+                code.extend_from_slice(&free_addr);
+                code.extend_from_slice(&[0xFF, 0xD0]);
+            }
+            // Also allocate and free a heap descriptor at [rsp+0x30]
+            code.extend_from_slice(&[
+                0x31, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x38,
+            ]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x30, 0xBA, 0x04, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&grow_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x30, 0xBA, 0x04, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&free_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            // Check [rsp+0x20] and [rsp+0x28] were zeroed by free: return 42 if zero else 1
+            code.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x20, 0x48, 0x0B, 0x44, 0x24, 0x28]);
+            code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0x74, 0x05, 0xB8, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+
+            let msg_off = code.len();
+            code.extend_from_slice(static_msg);
+            let disp32 = (msg_off as i64 - (lea_off + 7) as i64) as i32;
+            code[lea_off + 3..lea_off + 7].copy_from_slice(&disp32.to_le_bytes());
+        } else {
+            // SysV64: sub rsp, 0x28 (two 16B descriptors at [rsp] and [rsp+0x10])
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+            let lea_off = code.len();
+            code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]);
+            code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x08]);
+            code.extend_from_slice(&(static_msg.len() as u32).to_le_bytes());
+            code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x0C, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x3C, 0x24, 0xBE]);
+            code.extend_from_slice(&(static_msg.len() as u32).to_le_bytes());
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&print_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            for _ in 0..2 {
+                code.extend_from_slice(&[0x48, 0x89, 0xE7, 0xBE, 0x01, 0, 0, 0]);
+                code.extend_from_slice(&[0x48, 0xB8]);
+                code.extend_from_slice(&free_addr);
+                code.extend_from_slice(&[0xFF, 0xD0]);
+            }
+            code.extend_from_slice(&[
+                0x31, 0xC0, 0x48, 0x89, 0x44, 0x24, 0x10, 0x48, 0x89, 0x44, 0x24, 0x18,
+            ]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10, 0xBE, 0x04, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&grow_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10, 0xBE, 0x04, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0xB8]);
+            code.extend_from_slice(&free_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24, 0x48, 0x0B, 0x44, 0x24, 0x08]);
+            code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0x74, 0x05, 0xB8, 1, 0, 0, 0]);
+            code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+            let msg_off = code.len();
+            code.extend_from_slice(static_msg);
+            let disp32 = (msg_off as i64 - (lea_off + 7) as i64) as i32;
+            code[lea_off + 3..lea_off + 7].copy_from_slice(&disp32.to_le_bytes());
+        }
+
+        let img = make_host_image(code);
+        let report = JitExecutor::execute_audited(&img, 0, 0).unwrap();
+        assert_eq!(report.exit_code, 42);
+        assert_eq!(report.stdout, "JitStaticOk");
+        assert_eq!(report.live_allocs, 0);
+        assert_eq!(host_jit_live_alloc_count(), 0);
     }
 }

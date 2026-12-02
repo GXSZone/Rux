@@ -47,6 +47,8 @@ pub enum SysIntrinsic {
 pub enum MirVecOp {
     /// Zero-initializes the 16-byte stack descriptor (`ptr = 0, len = 0, cap = 0`).
     Init { base_slot: u16 },
+    /// Initializes a 4-slot read-only static slice view `[ptr_lo, ptr_hi, len, cap=0]` from `strings[str_idx]`.
+    InitStaticStr { base_slot: u16, str_idx: u16 },
     /// Appends 32-bit `val_reg` to `Vec<i32>`, calling `__rux_rt_vec_grow(desc, 4)` when `len == cap`.
     Push { base_slot: u16, val_reg: u16 },
     /// Pops into an `Option<i32>` 2-slot stack aggregate (`[0, 0]` if empty, `[1, val]` otherwise).
@@ -100,6 +102,49 @@ pub enum MirVecOp {
     Free { base_slot: u16, elem_bytes: u16 },
 }
 
+/// Operations for passing and copying 64-bit frame pointers across non-inlined MIR calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirPtrOp {
+    /// Stores 64-bit native ABI pointer parameter `param_idx` into `agg_slots[ptr_slot..ptr_slot+2]`.
+    LoadParamPtr { ptr_slot: u16, param_idx: u8 },
+    /// Copies `slot_count` 32-bit words from `*agg_slots[ptr_slot..ptr_slot+2]` into `agg_slots[dst_slot..]`.
+    CopyFromPtr {
+        dst_slot: u16,
+        ptr_slot: u16,
+        slot_count: u16,
+    },
+    /// Writes `slot_count` 32-bit words from `agg_slots[src_slot..]` back to `*agg_slots[ptr_slot..ptr_slot+2]`.
+    CopyToPtr {
+        ptr_slot: u16,
+        src_slot: u16,
+        slot_count: u16,
+    },
+    /// Stores address of `agg_slots[base_slot + (has_index ? regs[index_reg] : 0)]` into `agg_slots[ptr_slot..ptr_slot+2]`.
+    AddrOfSlot {
+        ptr_slot: u16,
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+    },
+    /// Computes `dst_ptr = src_ptr + (word_offset + (has_index ? regs[index_reg] : 0)) * 4` bytes.
+    OffsetPtr {
+        dst_ptr_slot: u16,
+        src_ptr_slot: u16,
+        word_offset: u16,
+        index_reg: u16,
+        has_index: bool,
+    },
+    /// Stores address of heap Vec element `vec_slot.ptr + regs[index_reg] * stride_slots * 4` into `agg_slots[ptr_slot..ptr_slot+2]`.
+    AddrOfVecElem {
+        ptr_slot: u16,
+        vec_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+    },
+}
+
+pub const MAX_CALL_ARGS: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirInst {
     LoadImm {
@@ -151,9 +196,12 @@ pub enum MirInst {
     Call {
         dst: u16,
         callee_idx: u16,
-        args: [u16; 8],
+        args: [u16; MAX_CALL_ARGS],
         arg_count: u8,
+        ptr_arg_mask: u16,
+        deref_arg_mask: u16,
     },
+    PtrOp(MirPtrOp),
     SysCall {
         dst: u16,
         op: SysIntrinsic,

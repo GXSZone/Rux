@@ -3,7 +3,7 @@
 //! Parameterized solely by `(IsaKind, has_calls)` with loop back-edge live-range extension.
 
 use crate::core::IsaKind;
-use crate::mir::{MirInst, MirVecOp, SysIntrinsic};
+use crate::mir::{MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,13 +209,36 @@ impl LinearScanRegAlloc {
                     dst,
                     args,
                     arg_count,
+                    ptr_arg_mask,
                     ..
                 } => {
-                    for a in args.iter().take(arg_count.min(8) as usize) {
-                        touch(*a, i);
+                    for (idx, a) in args
+                        .iter()
+                        .take((arg_count as usize).min(MAX_CALL_ARGS))
+                        .enumerate()
+                    {
+                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                            touch(*a, i);
+                        }
                     }
                     touch(dst, i);
                 }
+                MirInst::PtrOp(pop) => match pop {
+                    crate::mir::MirPtrOp::AddrOfSlot {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
+                    | crate::mir::MirPtrOp::OffsetPtr {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
+                    | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                        touch(index_reg, i);
+                    }
+                    _ => {}
+                },
                 MirInst::SysCall { dst, op } => {
                     match op {
                         SysIntrinsic::FsReadByte { index_reg, .. } => touch(index_reg, i),
@@ -226,6 +249,7 @@ impl LinearScanRegAlloc {
                 }
                 MirInst::VecOp(vop) => match vop {
                     MirVecOp::Init { .. }
+                    | MirVecOp::InitStaticStr { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
                     | MirVecOp::PrintDynStr { .. }

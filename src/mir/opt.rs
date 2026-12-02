@@ -5,9 +5,10 @@
 //! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
+use super::opt_passes::{pass_canonical_renumber, pass_jump_threading, pass_local_cse};
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
-use crate::mir::{MirInst, MirVecOp, SysIntrinsic};
+use crate::mir::{MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,15 +72,21 @@ impl MirOptimizer {
             stats.passes_run += 1;
             let prev = cur.clone();
             cur = Self::pass_const_copy_algebraic(&cur, &mut stats);
-            cur = Self::pass_jump_threading(&cur, &mut stats);
+            cur = pass_local_cse(&cur, &mut stats);
+            cur = pass_jump_threading(&cur, &mut stats);
             cur = Self::pass_unreachable_and_labels(&cur, &mut stats);
             cur = Self::pass_liveness_dce(&cur, &mut stats);
             if cur == prev {
                 break;
             }
         }
+        cur = pass_canonical_renumber(&cur);
         stats.opt_inst_count = cur.len();
         (cur, stats)
+    }
+
+    pub fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
+        pass_canonical_renumber(mir)
     }
 
     fn find_max_vreg(mir: &[MirInst]) -> u16 {
@@ -105,16 +112,39 @@ impl MirOptimizer {
                     dst,
                     args,
                     arg_count,
+                    ptr_arg_mask,
                     ..
                 } => {
                     max_r = max_r.max(dst);
-                    for &a in args.iter().take(arg_count.min(8) as usize) {
-                        max_r = max_r.max(a);
+                    for (idx, &a) in args
+                        .iter()
+                        .take((arg_count as usize).min(MAX_CALL_ARGS))
+                        .enumerate()
+                    {
+                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                            max_r = max_r.max(a);
+                        }
                     }
                 }
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => max_r = max_r.max(src),
+                MirInst::PtrOp(pop) => match pop {
+                    crate::mir::MirPtrOp::AddrOfSlot {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
+                    | crate::mir::MirPtrOp::OffsetPtr {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
+                    | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                        max_r = max_r.max(index_reg);
+                    }
+                    _ => {}
+                },
                 MirInst::VecOp(vop) => match vop {
                     MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
                         max_r = max_r.max(val_reg);
@@ -129,6 +159,7 @@ impl MirOptimizer {
                     MirVecOp::GetSlots { index_reg, .. }
                     | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
                     MirVecOp::Init { .. }
+                    | MirVecOp::InitStaticStr { .. }
                     | MirVecOp::PopOption { .. }
                     | MirVecOp::PushSlots { .. }
                     | MirVecOp::PrintDynStr { .. }
@@ -145,13 +176,25 @@ impl MirOptimizer {
         let mut out = Vec::with_capacity(mir.len() + 8);
         let mut consts: HashMap<u16, i32> = HashMap::new();
         let mut copies: HashMap<u16, u16> = HashMap::new();
+        let mut slot_regs: HashMap<u16, u16> = HashMap::new();
+        let mut slot_consts: HashMap<u16, i32> = HashMap::new();
         let mut next_synth_reg = Self::find_max_vreg(mir).saturating_add(1);
 
-        let invalidate = |r: u16, c: &mut HashMap<u16, i32>, cp: &mut HashMap<u16, u16>| {
+        let invalidate = |r: u16,
+                          c: &mut HashMap<u16, i32>,
+                          cp: &mut HashMap<u16, u16>,
+                          sr: &mut HashMap<u16, u16>| {
             c.remove(&r);
             cp.remove(&r);
             cp.retain(|_, &mut s| s != r);
+            sr.retain(|_, &mut reg| reg != r);
         };
+        let invalidate_slot_range =
+            |base: u16, len: u16, sr: &mut HashMap<u16, u16>, sc: &mut HashMap<u16, i32>| {
+                let end = base.saturating_add(len);
+                sr.retain(|&slot, _| slot < base || slot >= end);
+                sc.retain(|&slot, _| slot < base || slot >= end);
+            };
         let resolve = |mut r: u16, cp: &HashMap<u16, u16>| -> u16 {
             let mut hops = 0;
             while let Some(&s) = cp.get(&r) {
@@ -169,19 +212,23 @@ impl MirOptimizer {
                 MirInst::Label(l) => {
                     consts.clear();
                     copies.clear();
+                    slot_regs.clear();
+                    slot_consts.clear();
                     out.push(MirInst::Label(l));
                 }
                 MirInst::Jump(l) => {
                     consts.clear();
                     copies.clear();
+                    slot_regs.clear();
+                    slot_consts.clear();
                     out.push(MirInst::Jump(l));
                 }
                 MirInst::LoadParam { dst, param_idx } => {
-                    invalidate(dst, &mut consts, &mut copies);
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::LoadParam { dst, param_idx });
                 }
                 MirInst::LoadByteSlice { dst, str_idx } => {
-                    invalidate(dst, &mut consts, &mut copies);
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::LoadByteSlice { dst, str_idx });
                 }
                 MirInst::SliceLen { dst, src } => {
@@ -189,13 +236,13 @@ impl MirOptimizer {
                     if s != src {
                         stats.copies_propagated += 1;
                     }
-                    invalidate(dst, &mut consts, &mut copies);
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::SliceLen { dst, src: s });
                 }
                 MirInst::SliceLoadByte { dst, slice, index } => {
                     let s = resolve(slice, &copies);
                     let idx = resolve(index, &copies);
-                    invalidate(dst, &mut consts, &mut copies);
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::SliceLoadByte {
                         dst,
                         slice: s,
@@ -203,7 +250,7 @@ impl MirOptimizer {
                     });
                 }
                 MirInst::LoadImm { dst, imm } => {
-                    invalidate(dst, &mut consts, &mut copies);
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     consts.insert(dst, imm);
                     out.push(MirInst::LoadImm { dst, imm });
                 }
@@ -217,12 +264,12 @@ impl MirOptimizer {
                         continue;
                     }
                     if let Some(&imm) = consts.get(&s) {
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         consts.insert(dst, imm);
                         stats.constants_folded += 1;
                         out.push(MirInst::LoadImm { dst, imm });
                     } else {
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         copies.insert(dst, s);
                         out.push(MirInst::MoveReg { dst, src: s });
                     }
@@ -240,7 +287,7 @@ impl MirOptimizer {
                     let cr = consts.get(&r).copied();
                     if let (Some(lv), Some(rv)) = (cl, cr) {
                         let v = MirVm::eval_binop(op, lv, rv);
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         consts.insert(dst, v);
                         stats.constants_folded += 1;
                         out.push(MirInst::LoadImm { dst, imm: v });
@@ -258,7 +305,7 @@ impl MirOptimizer {
                                 dst: sreg,
                                 imm: shift,
                             });
-                            invalidate(dst, &mut consts, &mut copies);
+                            invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                             out.push(MirInst::BinOp {
                                 op: BinaryOp::Shl,
                                 dst,
@@ -277,7 +324,7 @@ impl MirOptimizer {
                                 dst: sreg,
                                 imm: shift,
                             });
-                            invalidate(dst, &mut consts, &mut copies);
+                            invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                             out.push(MirInst::BinOp {
                                 op: BinaryOp::Shl,
                                 dst,
@@ -335,13 +382,13 @@ impl MirOptimizer {
                         stats.algebraic_simplified += 1;
                         match ni {
                             MirInst::LoadImm { dst: d, imm } => {
-                                invalidate(d, &mut consts, &mut copies);
+                                invalidate(d, &mut consts, &mut copies, &mut slot_regs);
                                 consts.insert(d, imm);
                                 out.push(ni);
                             }
                             MirInst::MoveReg { dst: d, src: s } => {
                                 if d != s {
-                                    invalidate(d, &mut consts, &mut copies);
+                                    invalidate(d, &mut consts, &mut copies, &mut slot_regs);
                                     copies.insert(d, s);
                                     out.push(ni);
                                 } else {
@@ -351,7 +398,7 @@ impl MirOptimizer {
                             _ => out.push(ni),
                         }
                     } else {
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         out.push(MirInst::BinOp {
                             op,
                             dst,
@@ -366,18 +413,49 @@ impl MirOptimizer {
                     index_reg,
                     has_index,
                 } => {
-                    let ir = if has_index {
-                        resolve(index_reg, &copies)
+                    if !has_index {
+                        if let Some(imm) = slot_consts.get(&base_slot).copied() {
+                            invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                            consts.insert(dst, imm);
+                            slot_regs.insert(base_slot, dst);
+                            stats.constants_folded += 1;
+                            out.push(MirInst::LoadImm { dst, imm });
+                            continue;
+                        }
+                        if let Some(cached_r) = slot_regs.get(&base_slot).copied() {
+                            let resolved_r = resolve(cached_r, &copies);
+                            if dst == resolved_r {
+                                stats.dead_insts_removed += 1;
+                                continue;
+                            }
+                            invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                            copies.insert(dst, resolved_r);
+                            slot_regs.insert(base_slot, resolved_r);
+                            stats.copies_propagated += 1;
+                            out.push(MirInst::MoveReg {
+                                dst,
+                                src: resolved_r,
+                            });
+                            continue;
+                        }
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                        slot_regs.insert(base_slot, dst);
+                        out.push(MirInst::StackLoad {
+                            dst,
+                            base_slot,
+                            index_reg: 0,
+                            has_index: false,
+                        });
                     } else {
-                        index_reg
-                    };
-                    invalidate(dst, &mut consts, &mut copies);
-                    out.push(MirInst::StackLoad {
-                        dst,
-                        base_slot,
-                        index_reg: ir,
-                        has_index,
-                    });
+                        let ir = resolve(index_reg, &copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                        out.push(MirInst::StackLoad {
+                            dst,
+                            base_slot,
+                            index_reg: ir,
+                            has_index: true,
+                        });
+                    }
                 }
                 MirInst::StackStore {
                     base_slot,
@@ -385,35 +463,122 @@ impl MirOptimizer {
                     has_index,
                     src,
                 } => {
-                    let ir = if has_index {
-                        resolve(index_reg, &copies)
-                    } else {
-                        index_reg
-                    };
                     let sr = resolve(src, &copies);
-                    out.push(MirInst::StackStore {
-                        base_slot,
-                        index_reg: ir,
-                        has_index,
-                        src: sr,
-                    });
+                    if sr != src {
+                        stats.copies_propagated += 1;
+                    }
+                    if !has_index {
+                        slot_regs.insert(base_slot, sr);
+                        if let Some(&imm) = consts.get(&sr) {
+                            slot_consts.insert(base_slot, imm);
+                        } else {
+                            slot_consts.remove(&base_slot);
+                        }
+                        out.push(MirInst::StackStore {
+                            base_slot,
+                            index_reg: 0,
+                            has_index: false,
+                            src: sr,
+                        });
+                    } else {
+                        let ir = resolve(index_reg, &copies);
+                        slot_regs.clear();
+                        slot_consts.clear();
+                        out.push(MirInst::StackStore {
+                            base_slot,
+                            index_reg: ir,
+                            has_index: true,
+                            src: sr,
+                        });
+                    }
                 }
                 MirInst::Call {
                     dst,
                     callee_idx,
                     mut args,
                     arg_count,
+                    ptr_arg_mask,
+                    deref_arg_mask,
                 } => {
-                    for a in args.iter_mut().take(arg_count.min(8) as usize) {
-                        *a = resolve(*a, &copies);
+                    for (idx, a) in args
+                        .iter_mut()
+                        .take((arg_count as usize).min(MAX_CALL_ARGS))
+                        .enumerate()
+                    {
+                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                            *a = resolve(*a, &copies);
+                        }
                     }
-                    invalidate(dst, &mut consts, &mut copies);
+                    slot_regs.clear();
+                    slot_consts.clear();
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::Call {
                         dst,
                         callee_idx,
                         args,
                         arg_count,
+                        ptr_arg_mask,
+                        deref_arg_mask,
                     });
+                }
+                MirInst::PtrOp(mut pop) => {
+                    match &mut pop {
+                        crate::mir::MirPtrOp::LoadParamPtr { ptr_slot, .. } => {
+                            invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
+                        }
+                        crate::mir::MirPtrOp::CopyFromPtr {
+                            dst_slot,
+                            slot_count,
+                            ..
+                        } => {
+                            invalidate_slot_range(
+                                *dst_slot,
+                                (*slot_count).max(1),
+                                &mut slot_regs,
+                                &mut slot_consts,
+                            );
+                        }
+                        crate::mir::MirPtrOp::CopyToPtr { .. } => {
+                            slot_regs.clear();
+                            slot_consts.clear();
+                        }
+                        crate::mir::MirPtrOp::AddrOfSlot {
+                            ptr_slot,
+                            index_reg,
+                            has_index,
+                            ..
+                        } => {
+                            if *has_index {
+                                *index_reg = resolve(*index_reg, &copies);
+                            }
+                            invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
+                        }
+                        crate::mir::MirPtrOp::OffsetPtr {
+                            dst_ptr_slot,
+                            index_reg,
+                            has_index,
+                            ..
+                        } => {
+                            if *has_index {
+                                *index_reg = resolve(*index_reg, &copies);
+                            }
+                            invalidate_slot_range(
+                                *dst_ptr_slot,
+                                2,
+                                &mut slot_regs,
+                                &mut slot_consts,
+                            );
+                        }
+                        crate::mir::MirPtrOp::AddrOfVecElem {
+                            ptr_slot,
+                            index_reg,
+                            ..
+                        } => {
+                            *index_reg = resolve(*index_reg, &copies);
+                            invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
+                        }
+                    }
+                    out.push(MirInst::PtrOp(pop));
                 }
                 MirInst::SysCall { dst, mut op } => {
                     match &mut op {
@@ -425,23 +590,38 @@ impl MirOptimizer {
                         }
                         _ => {}
                     }
-                    invalidate(dst, &mut consts, &mut copies);
+                    slot_regs.clear();
+                    slot_consts.clear();
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     out.push(MirInst::SysCall { dst, op });
                 }
                 MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Init { .. }
-                    | MirVecOp::PopOption { .. }
-                    | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. }
-                    | MirVecOp::AllocZero { .. }
-                    | MirVecOp::Free { .. } => out.push(inst),
+                    MirVecOp::Init { base_slot }
+                    | MirVecOp::InitStaticStr { base_slot, .. }
+                    | MirVecOp::PushSlots { base_slot, .. }
+                    | MirVecOp::AllocZero { base_slot, .. }
+                    | MirVecOp::Free { base_slot, .. } => {
+                        invalidate_slot_range(base_slot, 4, &mut slot_regs, &mut slot_consts);
+                        out.push(inst);
+                    }
+                    MirVecOp::PopOption {
+                        base_slot,
+                        dst_opt_slot,
+                    } => {
+                        invalidate_slot_range(base_slot, 4, &mut slot_regs, &mut slot_consts);
+                        invalidate_slot_range(dst_opt_slot, 2, &mut slot_regs, &mut slot_consts);
+                        out.push(inst);
+                    }
+                    MirVecOp::PrintDynStr { .. } => out.push(inst),
                     MirVecOp::Push { base_slot, val_reg } => {
+                        invalidate_slot_range(base_slot, 4, &mut slot_regs, &mut slot_consts);
                         out.push(MirInst::VecOp(MirVecOp::Push {
                             base_slot,
                             val_reg: resolve(val_reg, &copies),
                         }));
                     }
                     MirVecOp::PushByte { base_slot, byte_reg } => {
+                        invalidate_slot_range(base_slot, 4, &mut slot_regs, &mut slot_consts);
                         out.push(MirInst::VecOp(MirVecOp::PushByte {
                             base_slot,
                             byte_reg: resolve(byte_reg, &copies),
@@ -453,7 +633,7 @@ impl MirOptimizer {
                         index_reg,
                     } => {
                         let ir = resolve(index_reg, &copies);
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         out.push(MirInst::VecOp(MirVecOp::Get {
                             dst,
                             base_slot,
@@ -466,7 +646,7 @@ impl MirOptimizer {
                         index_reg,
                     } => {
                         let ir = resolve(index_reg, &copies);
-                        invalidate(dst, &mut consts, &mut copies);
+                        invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         out.push(MirInst::VecOp(MirVecOp::GetByte {
                             dst,
                             base_slot,
@@ -490,10 +670,17 @@ impl MirOptimizer {
                         index_reg,
                         stride_slots,
                     } => {
+                        let ir = resolve(index_reg, &copies);
+                        invalidate_slot_range(
+                            dst_slot,
+                            stride_slots.max(1),
+                            &mut slot_regs,
+                            &mut slot_consts,
+                        );
                         out.push(MirInst::VecOp(MirVecOp::GetSlots {
                             dst_slot,
                             base_slot,
-                            index_reg: resolve(index_reg, &copies),
+                            index_reg: ir,
                             stride_slots,
                         }));
                     }
@@ -530,6 +717,8 @@ impl MirOptimizer {
                         if v == 0 {
                             consts.clear();
                             copies.clear();
+                            slot_regs.clear();
+                            slot_consts.clear();
                             out.push(MirInst::Jump(target_label));
                         } else {
                             stats.dead_insts_removed += 1;
@@ -546,130 +735,12 @@ impl MirOptimizer {
                     out.push(MirInst::Ret { src: s });
                     consts.clear();
                     copies.clear();
+                    slot_regs.clear();
+                    slot_consts.clear();
                 }
             }
         }
         out
-    }
-
-    /// Threads jumps directly through trivial boolean join labels (`Label(L); JumpIfZero(r, L_false)`
-    /// or `Label(L); Jump(L_next)`), collapsing short-circuit `&&`/`||` and inlined predicate diamonds.
-    fn pass_jump_threading(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
-        let mut label_pos: HashMap<u16, usize> = HashMap::new();
-        let mut max_lbl = 0u16;
-        for (idx, &inst) in mir.iter().enumerate() {
-            match inst {
-                MirInst::Label(l) => {
-                    label_pos.insert(l, idx);
-                    max_lbl = max_lbl.max(l);
-                }
-                MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
-                    max_lbl = max_lbl.max(l);
-                }
-                _ => {}
-            }
-        }
-
-        // 1. Thread trivial empty forwarding blocks: `Label(A); Jump(B)` -> redirect jumps to `A` straight to `B`.
-        let mut forward_lbl: HashMap<u16, u16> = HashMap::new();
-        for (&lbl, &pos) in &label_pos {
-            if let Some(&MirInst::Jump(next_lbl)) = mir.get(pos + 1) {
-                if next_lbl != lbl {
-                    forward_lbl.insert(lbl, next_lbl);
-                }
-            }
-        }
-
-        // 2. Identify join blocks starting with `Label(L_join); JumpIfZero { cond_reg, target_label: L_false }`.
-        let mut cond_joins: HashMap<u16, (u16, u16, usize)> = HashMap::new();
-        for (&lbl, &pos) in &label_pos {
-            if let Some(&MirInst::JumpIfZero {
-                cond_reg,
-                target_label,
-            }) = mir.get(pos + 1)
-            {
-                if target_label != lbl {
-                    cond_joins.insert(lbl, (cond_reg, target_label, pos + 2));
-                }
-            }
-        }
-
-        let mut fallthrough_labels: HashMap<usize, u16> = HashMap::new();
-        let mut out = mir.to_vec();
-
-        for i in 0..out.len() {
-            match out[i] {
-                MirInst::Jump(target) => {
-                    if let Some(&fwd) = forward_lbl.get(&target) {
-                        out[i] = MirInst::Jump(fwd);
-                        stats.branches_folded += 1;
-                        continue;
-                    }
-                    if i > 0 {
-                        if let Some(&(cond_reg, false_lbl, fallthrough_idx)) =
-                            cond_joins.get(&target)
-                        {
-                            if let MirInst::LoadImm { dst, imm } = out[i - 1] {
-                                if dst == cond_reg {
-                                    if imm == 0 {
-                                        out[i] = MirInst::Jump(false_lbl);
-                                        stats.branches_folded += 1;
-                                    } else if fallthrough_idx <= mir.len() {
-                                        let ft_lbl = *fallthrough_labels
-                                            .entry(fallthrough_idx)
-                                            .or_insert_with(|| {
-                                                if let Some(&MirInst::Label(existing)) =
-                                                    mir.get(fallthrough_idx)
-                                                {
-                                                    existing
-                                                } else {
-                                                    max_lbl = max_lbl.saturating_add(1);
-                                                    max_lbl
-                                                }
-                                            });
-                                        if ft_lbl != target {
-                                            out[i] = MirInst::Jump(ft_lbl);
-                                            stats.branches_folded += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                MirInst::JumpIfZero {
-                    cond_reg,
-                    target_label,
-                } => {
-                    if let Some(&fwd) = forward_lbl.get(&target_label) {
-                        out[i] = MirInst::JumpIfZero {
-                            cond_reg,
-                            target_label: fwd,
-                        };
-                        stats.branches_folded += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if fallthrough_labels.is_empty() {
-            return out;
-        }
-
-        let mut spliced = Vec::with_capacity(out.len() + fallthrough_labels.len());
-        for (idx, inst) in out.into_iter().enumerate() {
-            if let Some(&new_lbl) = fallthrough_labels.get(&idx) {
-                if !matches!(mir.get(idx), Some(MirInst::Label(l)) if *l == new_lbl) {
-                    spliced.push(MirInst::Label(new_lbl));
-                }
-            }
-            spliced.push(inst);
-        }
-        if let Some(&end_lbl) = fallthrough_labels.get(&mir.len()) {
-            spliced.push(MirInst::Label(end_lbl));
-        }
-        spliced
     }
 
     fn pass_unreachable_and_labels(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
@@ -803,13 +874,36 @@ impl MirOptimizer {
                         dst,
                         args,
                         arg_count,
+                        ptr_arg_mask,
                         ..
                     } => {
                         im.remove(dst);
-                        for a in args.iter().take(arg_count.min(8) as usize) {
-                            im.insert(*a);
+                        for (idx, a) in args
+                            .iter()
+                            .take((arg_count as usize).min(MAX_CALL_ARGS))
+                            .enumerate()
+                        {
+                            if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                                im.insert(*a);
+                            }
                         }
                     }
+                    MirInst::PtrOp(pop) => match pop {
+                        crate::mir::MirPtrOp::AddrOfSlot {
+                            index_reg,
+                            has_index: true,
+                            ..
+                        }
+                        | crate::mir::MirPtrOp::OffsetPtr {
+                            index_reg,
+                            has_index: true,
+                            ..
+                        }
+                        | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                            im.insert(index_reg);
+                        }
+                        _ => {}
+                    },
                     MirInst::SysCall { dst, op } => {
                         im.remove(dst);
                         match op {
@@ -820,6 +914,7 @@ impl MirOptimizer {
                     }
                     MirInst::VecOp(vop) => match vop {
                         MirVecOp::Init { .. }
+                        | MirVecOp::InitStaticStr { .. }
                         | MirVecOp::PopOption { .. }
                         | MirVecOp::PushSlots { .. }
                         | MirVecOp::PrintDynStr { .. }
@@ -881,5 +976,267 @@ impl MirOptimizer {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::SymbolId;
+    use crate::mir::{MirFunction, MirModule};
+
+    fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i32, String) {
+        let mf = MirFunction {
+            name_sym: SymbolId(1),
+            symbol_name: "main".to_string(),
+            agg_slots: 16,
+            strings,
+            callees: Vec::new(),
+            insts,
+            opt_stats: MirOptStats::default(),
+        };
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        let module = MirModule {
+            functions: vec![mf],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        };
+        MirVm::execute(&module, args)
+    }
+
+    #[test]
+    fn test_opt_eliminates_redundant_stack_loads_and_preserves_invalidation() {
+        let raw = vec![
+            MirInst::LoadParam { dst: 1, param_idx: 0 },
+            // Store-to-load forwarding (non-constant)
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 1,
+            },
+            MirInst::StackLoad {
+                dst: 2,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            // Redundant second load from slot 0
+            MirInst::StackLoad {
+                dst: 3,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            // Load-load forwarding on slot 1 (no preceding store)
+            MirInst::StackLoad {
+                dst: 4,
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::StackLoad {
+                dst: 5,
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+            },
+            // Dynamic indexed store must invalidate slot 0 & slot 1
+            MirInst::LoadImm { dst: 6, imm: 0 },
+            MirInst::LoadImm { dst: 7, imm: 99 },
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 6,
+                has_index: true,
+                src: 7,
+            },
+            // Must reload slot 0 after dynamic indexed store
+            MirInst::StackLoad {
+                dst: 8,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 9,
+                lhs: 2,
+                rhs: 3,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 10,
+                lhs: 4,
+                rhs: 5,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 11,
+                lhs: 9,
+                rhs: 10,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 12,
+                lhs: 11,
+                rhs: 8,
+            },
+            MirInst::Ret { src: 12 },
+        ];
+
+        let (opt, _stats) = MirOptimizer::optimize(&raw);
+        let raw_loads = raw
+            .iter()
+            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
+            .count();
+        let opt_loads = opt
+            .iter()
+            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
+            .count();
+        assert_eq!(raw_loads, 5);
+        // Only slot 1 initial load and slot 0 post-indexed-store reload remain.
+        assert_eq!(opt_loads, 2, "optimized MIR: {:?}", opt);
+
+        let r0 = run_single_fn(raw, vec![], &[15]);
+        let r2 = run_single_fn(opt, vec![], &[15]);
+        assert_eq!(r0, r2);
+        // 15 + 15 + 0 + 0 + 99 = 129
+        assert_eq!(r0.0, 129);
+    }
+
+    #[test]
+    fn test_opt_stack_load_invalidated_across_call_and_label_join() {
+        let raw = vec![
+            MirInst::LoadParam { dst: 0, param_idx: 0 },
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 0,
+            },
+            MirInst::Call {
+                dst: 1,
+                callee_idx: 0,
+                args: [0; MAX_CALL_ARGS],
+                arg_count: 1,
+                ptr_arg_mask: 0,
+                deref_arg_mask: 0,
+            },
+            // Must NOT forward slot 0 across a Call boundary
+            MirInst::StackLoad {
+                dst: 2,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::JumpIfZero {
+                cond_reg: 1,
+                target_label: 5,
+            },
+            MirInst::Label(5),
+            // Must NOT forward slot 0 across a Label join
+            MirInst::StackLoad {
+                dst: 3,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 4,
+                lhs: 2,
+                rhs: 3,
+            },
+            MirInst::Ret { src: 4 },
+        ];
+        let (opt, _) = MirOptimizer::optimize(&raw);
+        let load_cnt = opt
+            .iter()
+            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
+            .count();
+        assert_eq!(load_cnt, 2, "Both StackLoads after Call and Label must remain: {:?}", opt);
+    }
+
+    #[test]
+    fn test_opt_lowered_isomorphic_generic_instances_converge_to_identical_mir() {
+        use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
+        use crate::core::{OptLevel, Span, TypeId};
+        use crate::mir::MirLowerer;
+
+        let sp = Span::new(0, 1);
+        let mut t = AstTable::default();
+        // Two isomorphic structs with different type params/fields (`BoxI32 { v: i32 }` and `BoxU32 { v: u32 }`)
+        let s1 = t.symbols.intern("BoxI32");
+        let s2 = t.symbols.intern("BoxU32");
+        let fv = t.symbols.intern("v");
+        t.structs.push(StructDef {
+            name: s1,
+            name_span: sp,
+            fields: vec![StructFieldDef {
+                name: fv,
+                ty: TypeId::I32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: sp,
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: true,
+            span: sp,
+        });
+        t.structs.push(StructDef {
+            name: s2,
+            name_span: sp,
+            fields: vec![StructFieldDef {
+                name: fv,
+                ty: TypeId::U32,
+                offset_bytes: 0,
+                slot_index: 0,
+                span: sp,
+            }],
+            size_bytes: 4,
+            align_bytes: 4,
+            total_slots: 1,
+            is_copy: true,
+            span: sp,
+        });
+
+        // Build two functions doing identical stack struct init + field load + arithmetic,
+        // offset by different unused dummy locals so pre-opt vreg/label IDs differ.
+        let build_fn = |t: &mut AstTable, fn_name: &str, sname: SymbolId, sty: TypeId, dummy: usize| {
+            let p_sym = t.symbols.intern("x");
+            let b_sym = t.symbols.intern("b");
+            let mut stmts = Vec::new();
+            for d in 0..dummy {
+                let d_sym = t.symbols.intern(&format!("d_{}_{}", fn_name, d));
+                let dv = t.pod.push_expr(ExprView::IntLit(100 + d as i32), sp);
+                stmts.push((StmtView::Let { name: d_sym, mutable: false, ty: TypeId::I32, init: dv }, sp));
+            }
+            let pv = t.pod.push_expr(ExprView::Var(p_sym), sp);
+            let (ls, ll) = t.pod.push_expr_list(&[pv]);
+            let sinit = t.pod.push_expr(ExprView::StructInit { struct_name: sname, list_start: ls, list_len: ll }, sp);
+            stmts.push((StmtView::Let { name: b_sym, mutable: false, ty: sty, init: sinit }, sp));
+            let bv = t.pod.push_expr(ExprView::Var(b_sym), sp);
+            let fa = t.pod.push_expr(ExprView::FieldAccess { base: bv, field: fv }, sp);
+            let c3 = t.pod.push_expr(ExprView::IntLit(3), sp);
+            let sum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: fa, rhs: c3 }, sp);
+            stmts.push((StmtView::Return(sum), sp));
+            let (ss, sl) = t.pod.push_stmts(&stmts);
+            let f_sym = t.symbols.intern(fn_name);
+            t.functions.push(FunctionDef {
+                name: f_sym, name_span: sp, params: vec![(p_sym, TypeId::I32)],
+                return_ty: TypeId::I32, is_generic: false, receiver_struct: None, receiver_borrow: None,
+                self_read_mask: 0, self_write_mask: 0, stmt_start: ss, stmt_len: sl, span: sp,
+            });
+        };
+
+        build_fn(&mut t, "read_i32", s1, TypeId::struct_type(0), 0);
+        build_fn(&mut t, "read_u32", s2, TypeId::struct_type(1), 5);
+
+        let m2 = MirLowerer::lower_module(&t, OptLevel::O2);
+        assert_eq!(m2.functions[0].insts, m2.functions[1].insts);
     }
 }

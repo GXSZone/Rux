@@ -1,0 +1,516 @@
+﻿use super::*;
+use crate::core::SymbolId;
+use crate::mir::MirOptStats;
+
+fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
+    MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "test_fn".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts,
+        opt_stats: MirOptStats::default(),
+    }
+}
+
+#[test]
+fn test_o0_spill_only_plan_detects_alloc_zero_and_free_calls() {
+    let alloc_fn = make_test_fn(vec![
+        MirInst::VecOp(MirVecOp::AllocZero {
+            base_slot: 0,
+            stride_slots: 1,
+        }),
+        MirInst::LoadImm { dst: 0, imm: 0 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let free_fn = make_test_fn(vec![
+        MirInst::VecOp(MirVecOp::Free {
+            base_slot: 0,
+            elem_bytes: 4,
+        }),
+        MirInst::LoadImm { dst: 0, imm: 0 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let leaf_fn = make_test_fn(vec![
+        MirInst::LoadImm { dst: 0, imm: 7 },
+        MirInst::Ret { src: 0 },
+    ]);
+
+    assert!(build_spill_only_plan(&alloc_fn.insts).has_calls);
+    assert!(build_spill_only_plan(&free_fn.insts).has_calls);
+    assert!(!build_spill_only_plan(&leaf_fn.insts).has_calls);
+}
+
+#[test]
+fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
+    let caller = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "caller".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: vec!["callee".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 11 },
+            MirInst::LoadImm { dst: 1, imm: 22 },
+            MirInst::LoadImm { dst: 2, imm: 33 },
+            MirInst::Call {
+                dst: 3,
+                callee_idx: 0,
+                args: [0, 0, 4, 1, 8, 2, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 7,
+                ptr_arg_mask: (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6),
+                deref_arg_mask: 0,
+            },
+            MirInst::Ret { src: 3 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let obj_win = emit_object(&caller, AbiKind::Win64, true);
+    // Slots 4/40 passed by pointer must not enter scalar vreg allocation.
+    assert!(!obj_win.regalloc.locations.contains_key(&4));
+    assert!(!obj_win.regalloc.locations.contains_key(&40));
+    // Win64: i=1 -> lea rdx, [rbp+disp8] (48 8D 55), i=2 -> lea r8, [rbp+disp8] (4C 8D 45),
+    // stack arg i=4 -> mov [rsp+32], rax (48 89 44 24 20), i=6 -> mov [rsp+48], rax (48 89 44 24 30).
+    assert!(obj_win.code.windows(3).any(|w| w == [0x48, 0x8D, 0x55]));
+    assert!(obj_win.code.windows(3).any(|w| w == [0x4C, 0x8D, 0x45]));
+    assert!(obj_win
+        .code
+        .windows(5)
+        .any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x20]));
+    assert!(obj_win
+        .code
+        .windows(5)
+        .any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x30]));
+
+    let obj_sysv = emit_object(&caller, AbiKind::SysV64, true);
+    // SysV64: i=1 -> lea rsi, [rbp+disp8] (48 8D 75), i=4 -> lea r8, [rbp+disp8] (4C 8D 45),
+    // stack arg i=6 -> mov [rsp+0], rax (48 89 44 24 00).
+    assert!(obj_sysv.code.windows(3).any(|w| w == [0x48, 0x8D, 0x75]));
+    assert!(obj_sysv.code.windows(3).any(|w| w == [0x4C, 0x8D, 0x45]));
+    assert!(obj_sysv
+        .code
+        .windows(5)
+        .any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x00]));
+
+    let callee = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 2,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 2,
+                param_idx: 4,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 4,
+                param_idx: 6,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 6,
+                ptr_slot: 0,
+                slot_count: 4,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 6,
+                slot_count: 4,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::Ret { src: 0 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let c_win = emit_object(&callee, AbiKind::Win64, false);
+    // param_idx=2 -> mov [rbp+disp], r8 (4C 89 45); param_idx=4 -> mov rax, [rbp+48] (48 8B 45 30).
+    assert!(c_win.code.windows(3).any(|w| w == [0x4C, 0x89, 0x45]));
+    assert!(c_win.code.windows(4).any(|w| w == [0x48, 0x8B, 0x45, 0x30]));
+    // CopyFromPtr/CopyToPtr 4 slots via r10: mov r10, [rbp+disp] (4C 8B 55),
+    // mov eax, [r10] (41 8B 02), mov eax, [r10+12] (41 8B 42 0C),
+    // mov [r10], eax (41 89 02), mov [r10+12], eax (41 89 42 0C).
+    assert!(c_win.code.windows(3).any(|w| w == [0x4C, 0x8B, 0x55]));
+    assert!(c_win.code.windows(3).any(|w| w == [0x41, 0x8B, 0x02]));
+    assert!(c_win
+        .code
+        .windows(4)
+        .any(|w| w == [0x41, 0x8B, 0x42, 0x0C]));
+    assert!(c_win.code.windows(3).any(|w| w == [0x41, 0x89, 0x02]));
+    assert!(c_win
+        .code
+        .windows(4)
+        .any(|w| w == [0x41, 0x89, 0x42, 0x0C]));
+
+    let c_sysv = emit_object(&callee, AbiKind::SysV64, false);
+    // SysV64 param_idx=6 -> mov rax, [rbp+16] (48 8B 45 10).
+    assert!(c_sysv.code.windows(4).any(|w| w == [0x48, 0x8B, 0x45, 0x10]));
+}
+
+#[test]
+fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
+    let multi_param_callee = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee_sysv_p3".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: vec!["helper".to_string()],
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 2,
+            }),
+            MirInst::LoadParam {
+                dst: 0,
+                param_idx: 1,
+            },
+            MirInst::LoadParam {
+                dst: 1,
+                param_idx: 2,
+            },
+            MirInst::LoadParam {
+                dst: 2,
+                param_idx: 3,
+            },
+            MirInst::Call {
+                dst: 3,
+                callee_idx: 0,
+                args: [2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 4,
+                ptr_arg_mask: 0b0001,
+                deref_arg_mask: 0,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 2,
+            }),
+            MirInst::Ret { src: 3 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for abi in [AbiKind::Win64, AbiKind::SysV64] {
+        for o2 in [false, true] {
+            let obj = emit_object(&multi_param_callee, abi, o2);
+            assert!(obj.code.windows(3).any(|w| w == [0x4C, 0x8B, 0x55]));
+            assert!(obj.code.windows(3).any(|w| w == [0x41, 0x8B, 0x02]));
+            assert!(obj
+                .code
+                .windows(4)
+                .any(|w| w == [0x41, 0x8B, 0x42, 0x04]));
+            assert!(obj.code.windows(3).any(|w| w == [0x41, 0x89, 0x02]));
+            assert!(obj
+                .code
+                .windows(4)
+                .any(|w| w == [0x41, 0x89, 0x42, 0x04]));
+            // Never use `mov eax, [rcx]` (`8B 01`) or `mov [rcx], eax` (`89 01`) in PtrOp.
+            assert!(!obj.code.windows(2).any(|w| w == [0x8B, 0x01]));
+            assert!(!obj.code.windows(2).any(|w| w == [0x89, 0x01]));
+        }
+    }
+
+    // Leaf O2 function: param 0 is loaded into LEAF_POOL[0] (`r10d`) before CopyFromPtr.
+    // CopyFromPtr must wrap `r10` with `push r10` (41 52) / `pop r10` (41 5A).
+    let leaf_callee = make_test_fn(vec![
+        MirInst::LoadParam {
+            dst: 0,
+            param_idx: 0,
+        },
+        MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+            ptr_slot: 0,
+            param_idx: 1,
+        }),
+        MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+            dst_slot: 2,
+            ptr_slot: 0,
+            slot_count: 1,
+        }),
+        MirInst::StackLoad {
+            dst: 1,
+            base_slot: 2,
+            index_reg: 0,
+            has_index: false,
+        },
+        MirInst::BinOp {
+            op: BinaryOp::Add,
+            dst: 2,
+            lhs: 0,
+            rhs: 1,
+        },
+        MirInst::Ret { src: 2 },
+    ]);
+    let leaf_obj = emit_object(&leaf_callee, AbiKind::SysV64, true);
+    assert!(leaf_obj.regalloc.used_pool_indices.contains(&0));
+    assert!(leaf_obj.code.windows(2).any(|w| w == [0x41, 0x52]));
+    assert!(leaf_obj.code.windows(2).any(|w| w == [0x41, 0x5A]));
+}
+
+#[test]
+fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
+    // Mix scalar vregs and stack-slot pointers up to param 15 (16 args total).
+    // Ptr args at indices: 0, 8, 9, 14, 15 (slots 10, 11, 12, 13, 14).
+    let caller16 = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "caller16".to_string(),
+        agg_slots: 16,
+        strings: Vec::new(),
+        callees: vec!["callee16".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::LoadImm { dst: 1, imm: 2 },
+            MirInst::LoadImm { dst: 2, imm: 3 },
+            MirInst::Call {
+                dst: 3,
+                callee_idx: 0,
+                args: [10, 0, 1, 2, 0, 1, 2, 0, 11, 12, 1, 2, 0, 1, 13, 14],
+                arg_count: 16,
+                ptr_arg_mask: (1 << 0) | (1 << 8) | (1 << 9) | (1 << 14) | (1 << 15),
+                deref_arg_mask: 0,
+            },
+            MirInst::Ret { src: 3 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let obj_win = emit_object(&caller16, AbiKind::Win64, true);
+    for slot in [10u16, 11, 12, 13, 14] {
+        assert!(!obj_win.regalloc.locations.contains_key(&slot));
+    }
+    // Win64 stack arg i=8 -> out_off=32+(8-4)*8=64 (0x40), ptr: 48 89 44 24 40
+    // Win64 stack arg i=13 -> out_off=32+(13-4)*8=104 (0x68), scalar: 89 44 24 68
+    // Win64 stack arg i=15 -> out_off=32+(15-4)*8=120 (0x78), ptr: 48 89 44 24 78
+    assert!(obj_win.code.windows(5).any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x40]));
+    assert!(obj_win.code.windows(4).any(|w| w == [0x89, 0x44, 0x24, 0x68]));
+    assert!(obj_win.code.windows(5).any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x78]));
+
+    let obj_sysv = emit_object(&caller16, AbiKind::SysV64, true);
+    // SysV64 stack arg i=8 -> out_off=(8-6)*8=16 (0x10), ptr: 48 89 44 24 10
+    // SysV64 stack arg i=15 -> out_off=(15-6)*8=72 (0x48), ptr: 48 89 44 24 48
+    assert!(obj_sysv.code.windows(5).any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x10]));
+    assert!(obj_sysv.code.windows(5).any(|w| w == [0x48, 0x89, 0x44, 0x24, 0x48]));
+
+    let callee16 = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee16".to_string(),
+        agg_slots: 6,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 0, param_idx: 8 }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 2, param_idx: 14 }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 4, param_idx: 15 }),
+            MirInst::LoadParam { dst: 0, param_idx: 9 },
+            MirInst::LoadParam { dst: 1, param_idx: 13 },
+            MirInst::LoadParam { dst: 2, param_idx: 15 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 3, lhs: 0, rhs: 1 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 4, lhs: 3, rhs: 2 },
+            MirInst::Ret { src: 4 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let c_win = emit_object(&callee16, AbiKind::Win64, false);
+    // Win64 param_idx=14 -> disp = 16 + 32 + 10*8 = 128 (0x80_00_00_00 LE) -> disp32!
+    // Win64 param_idx=15 -> disp = 16 + 32 + 11*8 = 136 (0x88_00_00_00 LE) -> disp32!
+    // Win64 param_idx=13 -> disp = 16 + 32 + 9*8  = 120 (0x78) -> disp8: 8B 45 78
+    assert!(c_win.code.windows(4).any(|w| w == [0x8B, 0x45, 0x78, 0x89] || w[..3] == [0x8B, 0x45, 0x78]));
+    assert!(c_win.code.windows(7).any(|w| w == [0x48, 0x8B, 0x85, 0x80, 0x00, 0x00, 0x00]));
+    assert!(c_win.code.windows(7).any(|w| w == [0x48, 0x8B, 0x85, 0x88, 0x00, 0x00, 0x00]));
+    assert!(c_win.code.windows(6).any(|w| w == [0x8B, 0x85, 0x88, 0x00, 0x00, 0x00]));
+
+    let c_sysv = emit_object(&callee16, AbiKind::SysV64, false);
+    // SysV64 param_idx=14 -> disp = 16 + 8*8 = 80 (0x50): 48 8B 45 50
+    // SysV64 param_idx=15 -> disp = 16 + 9*8 = 88 (0x58): 48 8B 45 58 & 8B 45 58
+    assert!(c_sysv.code.windows(4).any(|w| w == [0x48, 0x8B, 0x45, 0x50]));
+    assert!(c_sysv.code.windows(4).any(|w| w == [0x48, 0x8B, 0x45, 0x58]));
+    assert!(c_sysv.code.windows(3).any(|w| w == [0x8B, 0x45, 0x58]));
+}
+
+#[test]
+fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
+    let leaf_static = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "leaf_static".to_string(),
+        agg_slots: 4,
+        strings: vec!["HelloStatic".to_string()],
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::VecOp(MirVecOp::InitStaticStr {
+                base_slot: 0,
+                str_idx: 0,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 5 },
+            MirInst::VecOp(MirVecOp::GetByte {
+                dst: 1,
+                base_slot: 0,
+                index_reg: 0,
+            }),
+            MirInst::Ret { src: 1 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+    assert!(!build_spill_only_plan(&leaf_static.insts).has_calls);
+    assert!(
+        !LinearScanRegAlloc::allocate(&leaf_static.insts, IsaKind::X86_64).has_calls
+    );
+
+    for abi in [AbiKind::Win64, AbiKind::SysV64] {
+        for o2 in [false, true] {
+            let obj = emit_object(&leaf_static, abi, o2);
+            assert!(!obj.regalloc.has_calls);
+            assert!(obj
+                .code
+                .windows(7)
+                .any(|w| w == [0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]));
+            assert_eq!(obj.relocs.len(), 1);
+            assert_eq!(obj.relocs[0].target, RelocTarget::RodataAddr { str_idx: 0 });
+            assert_eq!(obj.relocs[0].addr_load_offset, Some(obj.relocs[0].call_offset));
+        }
+    }
+
+    let io_static = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "io_static".to_string(),
+        agg_slots: 4,
+        strings: vec!["StaticOut".to_string()],
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::VecOp(MirVecOp::InitStaticStr {
+                base_slot: 0,
+                str_idx: 0,
+            }),
+            MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 0 }),
+            MirInst::VecOp(MirVecOp::Free {
+                base_slot: 0,
+                elem_bytes: 1,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::Ret { src: 0 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+    let obj_io = emit_object(&io_static, AbiKind::Win64, true);
+    assert!(obj_io.regalloc.has_calls);
+    assert!(obj_io
+        .relocs
+        .iter()
+        .any(|r| r.target == RelocTarget::RodataAddr { str_idx: 0 }));
+    assert!(obj_io
+        .relocs
+        .iter()
+        .any(|r| r.target == RelocTarget::RuntimePrintDynStr));
+    assert!(obj_io
+        .relocs
+        .iter()
+        .any(|r| r.target == RelocTarget::RuntimeVecFree));
+}
+
+#[test]
+fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
+    let callee_fn = MirFunction {
+        name_sym: SymbolId(10),
+        symbol_name: "callee_deref".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 1,
+            }),
+            MirInst::StackLoad {
+                dst: 0,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::Ret { src: 0 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let caller_fn = MirFunction {
+        name_sym: SymbolId(11),
+        symbol_name: "caller_ptr_ops".to_string(),
+        agg_slots: 16,
+        strings: Vec::new(),
+        callees: vec!["callee_deref".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::LoadImm { dst: 1, imm: 42 },
+            MirInst::StackStore {
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+                src: 1,
+            },
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot: 4,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::OffsetPtr {
+                dst_ptr_slot: 6,
+                src_ptr_slot: 4,
+                word_offset: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            MirInst::VecOp(MirVecOp::Init { base_slot: 8 }),
+            MirInst::VecOp(MirVecOp::Push {
+                base_slot: 8,
+                val_reg: 1,
+            }),
+            MirInst::PtrOp(MirPtrOp::AddrOfVecElem {
+                ptr_slot: 12,
+                vec_slot: 8,
+                index_reg: 0,
+                stride_slots: 1,
+            }),
+            MirInst::Call {
+                dst: 2,
+                callee_idx: 0,
+                args: [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 1,
+                ptr_arg_mask: 1,
+                deref_arg_mask: 1,
+            },
+            MirInst::VecOp(MirVecOp::Free {
+                base_slot: 8,
+                elem_bytes: 4,
+            }),
+            MirInst::Ret { src: 2 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for abi in [AbiKind::Win64, AbiKind::SysV64] {
+        for o2 in [false, true] {
+            let obj_callee = emit_object(&callee_fn, abi, o2);
+            let obj_caller = emit_object(&caller_fn, abi, o2);
+            assert!(!obj_callee.code.is_empty());
+            assert!(!obj_caller.code.is_empty());
+            assert!(obj_caller.relocs.iter().any(|r| {
+                matches!(&r.target, RelocTarget::UserFn(name) if name == "callee_deref")
+            }));
+        }
+    }
+}

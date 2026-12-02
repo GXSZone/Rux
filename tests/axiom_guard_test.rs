@@ -4,7 +4,7 @@
 //! 1. **Independence Axiom (Lower-Triangular Design Matrix `[A]`)**:
 //!    Parses every `crate::<domain>` dependency edge and rejects upward or cyclic cross-layer imports.
 //! 2. **Uncoupled Diagonal Submatrices**:
-//!    - `src/isa/x86_64.rs` and `src/isa/aarch64/**` must never reference one another;
+//!    - `src/isa/x86_64/**` and `src/isa/aarch64/**` must never reference one another;
 //!    - `src/emit/{pe, elf, macho, jit}.rs` must remain strictly orthogonal with zero sibling imports.
 //! 3. **Information Axiom (Zero Redundancy & 16B POD Density)**:
 //!    - `PodExpr == 16B`, `PodStmt == 16B`, `Span == 8B`, `FunctionSignature <= 64B`;
@@ -120,10 +120,13 @@ fn test_axiom_1_independence_lower_triangular_and_diagonal_matrix() {
 
         // Diagonal submatrix D_isa: x86_64 and aarch64 must never reference each other.
         let fname = comps.last().unwrap().as_str();
-        if domain == "isa" && fname == "x86_64.rs" {
+        if domain == "isa"
+            && (fname == "x86_64.rs" || comps.get(1).map(|s| s.as_str()) == Some("x86_64"))
+        {
             assert!(
                 !content.contains("aarch64"),
-                "[Diagonal ISA Violation] `isa/x86_64.rs` must not reference `aarch64`"
+                "[Diagonal ISA Violation] `{}` must not reference `aarch64`",
+                rel.display()
             );
         }
         if domain == "isa" && (fname == "aarch64.rs" || comps.get(1).map(|s| s.as_str()) == Some("aarch64")) {

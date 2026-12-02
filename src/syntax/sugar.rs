@@ -89,24 +89,26 @@ pub(super) fn lower_adt_method_sugar(
     receiver: ExprId,
     method: &str,
     arg0: Option<ExprId>,
-    is_result_hint: bool,
+    enum_str: &str,
     span: Span,
     bind_sym: SymbolId,
 ) -> Option<ExprId> {
-    let (enum_str, ok_var, fail_var, fail_binds) = match method {
-        "is_some" | "is_none" => ("Option", "Some", "None", 0u8),
-        "is_ok" | "is_err" => ("Result", "Ok", "Err", 1u8),
+    let (ok_var, fail_var, fail_binds) = match method {
+        "is_some" | "is_none" => ("Some", "None", 0u8),
+        "is_ok" | "is_err" => ("Ok", "Err", 1u8),
         "unwrap" | "unwrap_or" => {
-            if is_result_hint {
-                ("Result", "Ok", "Err", 1u8)
+            if enum_str == "Result" || enum_str.starts_with("__Result_") {
+                ("Ok", "Err", 1u8)
             } else {
-                ("Option", "Some", "None", 0u8)
+                ("Some", "None", 0u8)
             }
         }
         _ => return None,
     };
 
-    let _ = ensure_builtin_enum(table, enum_str);
+    if matches!(enum_str, "Option" | "Result") {
+        let _ = ensure_builtin_enum(table, enum_str);
+    }
     let enum_sym = table.symbols.intern(enum_str);
     let ok_sym = table.symbols.intern(ok_var);
     let fail_sym = table.symbols.intern(fail_var);
@@ -131,12 +133,18 @@ pub(super) fn lower_adt_method_sugar(
         _ => return None,
     };
 
+    let mut ok_binds = [SymbolId::NONE; 8];
+    ok_binds[0] = bind_sym;
+    let mut fail_binds_arr = [SymbolId::NONE; 8];
+    if fail_binds > 0 {
+        fail_binds_arr[0] = bind_sym;
+    }
     let arms = [
         MatchArm {
             enum_name: enum_sym,
             variant_name: ok_sym,
             is_wildcard: false,
-            bindings: [bind_sym, SymbolId::NONE],
+            bindings: ok_binds,
             binding_count: 1,
             body: ok_body,
             span,
@@ -145,7 +153,7 @@ pub(super) fn lower_adt_method_sugar(
             enum_name: enum_sym,
             variant_name: fail_sym,
             is_wildcard: false,
-            bindings: [if fail_binds > 0 { bind_sym } else { SymbolId::NONE }, SymbolId::NONE],
+            bindings: fail_binds_arr,
             binding_count: fail_binds,
             body: fail_body,
             span,
@@ -160,102 +168,6 @@ pub(super) fn lower_adt_method_sugar(
         },
         span,
     ))
-}
-
-/// Synthesizes the boolean condition expression (`match scrut { Pat => 1 != 0, _ => 0 != 0 }`)
-/// and optional payload extractor for `if let` and `while let` statements.
-pub(super) fn build_if_let_parts(
-    table: &mut AstTable,
-    scrut_sym: SymbolId,
-    enum_name: SymbolId,
-    variant_name: SymbolId,
-    bindings: [SymbolId; 2],
-    binding_count: u8,
-    span: Span,
-) -> (ExprId, Vec<(SymbolId, ExprId)>) {
-    let scrut_var1 = table.pod.push_expr(ExprView::Var(scrut_sym), span);
-    let one = table.pod.push_expr(ExprView::IntLit(1), span);
-    let zero = table.pod.push_expr(ExprView::IntLit(0), span);
-    let cond_arms = [
-        MatchArm {
-            enum_name,
-            variant_name,
-            is_wildcard: false,
-            bindings,
-            binding_count,
-            body: one,
-            span,
-        },
-        MatchArm {
-            enum_name: SymbolId::NONE,
-            variant_name: SymbolId::NONE,
-            is_wildcard: true,
-            bindings: [SymbolId::NONE; 2],
-            binding_count: 0,
-            body: zero,
-            span,
-        },
-    ];
-    let (c_start, c_count) = table.pod.push_match_arms(&cond_arms);
-    let raw_match = table.pod.push_expr(
-        ExprView::Match {
-            scrutinee: scrut_var1,
-            arm_start: c_start,
-            arm_count: c_count,
-        },
-        span,
-    );
-    let zero_cmp = table.pod.push_expr(ExprView::IntLit(0), span);
-    let bool_cond = table.pod.push_expr(
-        ExprView::Binary {
-            op: BinaryOp::Ne,
-            lhs: raw_match,
-            rhs: zero_cmp,
-        },
-        span,
-    );
-
-    let mut extractors = Vec::new();
-    for i in 0..(binding_count as usize).min(2) {
-        let bsym = bindings[i];
-        if bsym != SymbolId::NONE {
-            let scrut_v = table.pod.push_expr(ExprView::Var(scrut_sym), span);
-            let b_ref = table.pod.push_expr(ExprView::Var(bsym), span);
-            let z_def = table.pod.push_expr(ExprView::IntLit(0), span);
-            let ext_arms = [
-                MatchArm {
-                    enum_name,
-                    variant_name,
-                    is_wildcard: false,
-                    bindings,
-                    binding_count,
-                    body: b_ref,
-                    span,
-                },
-                MatchArm {
-                    enum_name: SymbolId::NONE,
-                    variant_name: SymbolId::NONE,
-                    is_wildcard: true,
-                    bindings: [SymbolId::NONE; 2],
-                    binding_count: 0,
-                    body: z_def,
-                    span,
-                },
-            ];
-            let (e_start, e_count) = table.pod.push_match_arms(&ext_arms);
-            let ext_expr = table.pod.push_expr(
-                ExprView::Match {
-                    scrutinee: scrut_v,
-                    arm_start: e_start,
-                    arm_count: e_count,
-                },
-                span,
-            );
-            extractors.push((bsym, ext_expr));
-        }
-    }
-
-    (bool_cond, extractors)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -370,6 +282,9 @@ pub(super) fn normalize_std_path(path: &str, aliases: &HashMap<String, &'static 
         "std::fs::write" | "fs::write" => "fs_write".to_string(),
         "std::fs::metadata_len" | "fs::metadata_len" => "fs_size".to_string(),
         "std::process::exit" | "process::exit" => "process_exit".to_string(),
+        "std::fs::read_to_string" | "fs::read_to_string" => "__rux_fs_read_to_string".to_string(),
+        "std::fs::read" | "fs::read" => "__rux_fs_read".to_string(),
+        "std::env::args" | "env::args" => "__rux_env_args".to_string(),
         other => aliases
             .get(other)
             .map(|&s| s.to_string())
@@ -443,6 +358,44 @@ pub(super) fn build_short_circuit_expr(
     }
 }
 
+fn build_assert_cond_stmt(
+    table: &mut AstTable,
+    fail_cond: ExprId,
+    kw_span: Span,
+    full_span: Span,
+) -> (StmtView, Span) {
+    // Keep standalone exit code 101 for M1-B2A compatibility; M2-B will wire `__rux_assert_fail`.
+    let err_code = table.pod.push_expr(ExprView::IntLit(101), kw_span);
+    let (t_start, _) = table.pod.push_stmts(&[(StmtView::Return(err_code), kw_span)]);
+    (
+        StmtView::IfStmt {
+            cond: fail_cond,
+            then_start: t_start,
+            then_len: 1,
+            else_len: 0,
+        },
+        full_span,
+    )
+}
+
+pub(super) fn build_assert_stmt(
+    table: &mut AstTable,
+    cond_expr: ExprId,
+    kw_span: Span,
+    full_span: Span,
+) -> (StmtView, Span) {
+    let zero = table.pod.push_expr(ExprView::IntLit(0), kw_span);
+    let fail_cond = table.pod.push_expr(
+        ExprView::Binary {
+            op: BinaryOp::Eq,
+            lhs: cond_expr,
+            rhs: zero,
+        },
+        kw_span,
+    );
+    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
+}
+
 pub(super) fn build_assert_eq_stmt(
     table: &mut AstTable,
     lhs: ExprId,
@@ -450,20 +403,23 @@ pub(super) fn build_assert_eq_stmt(
     kw_span: Span,
     full_span: Span,
 ) -> (StmtView, Span) {
-    let cond = table
+    let fail_cond = table
         .pod
         .push_expr(ExprView::Binary { op: BinaryOp::Ne, lhs, rhs }, kw_span);
-    let err_code = table.pod.push_expr(ExprView::IntLit(101), kw_span);
-    let (t_start, _) = table.pod.push_stmts(&[(StmtView::Return(err_code), kw_span)]);
-    (
-        StmtView::IfStmt {
-            cond,
-            then_start: t_start,
-            then_len: 1,
-            else_len: 0,
-        },
-        full_span,
-    )
+    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
+}
+
+pub(super) fn build_assert_ne_stmt(
+    table: &mut AstTable,
+    lhs: ExprId,
+    rhs: ExprId,
+    kw_span: Span,
+    full_span: Span,
+) -> (StmtView, Span) {
+    let fail_cond = table
+        .pod
+        .push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs, rhs }, kw_span);
+    build_assert_cond_stmt(table, fail_cond, kw_span, full_span)
 }
 
 pub(super) fn build_ordered_struct_init(
@@ -535,83 +491,114 @@ pub(super) fn emit_vec_push_stmt(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_for_collection_loop(
-    table: &mut AstTable,
-    coll_sym: SymbolId,
-    is_slice: bool,
-    elem_ty: TypeId,
-    var_sym: SymbolId,
-    idx_sym: SymbolId,
-    cur_sym: SymbolId,
-    end_sym: SymbolId,
-    mut user_body: Vec<(StmtView, Span)>,
-    var_span: Span,
-    full_span: Span,
-    out: &mut Vec<(StmtView, Span)>,
-) {
-    let zero = table.pod.push_expr(ExprView::IntLit(0), var_span);
-    let coll_var = table.pod.push_expr(ExprView::Var(coll_sym), var_span);
-    let (end_expr, elem_expr) = if is_slice {
-        let len_e = table.pod.push_expr(ExprView::SliceLen(coll_var), var_span);
-        let idx_v = table.pod.push_expr(ExprView::Var(idx_sym), var_span);
-        let c_v2 = table.pod.push_expr(ExprView::Var(coll_sym), var_span);
-        let ld = table.pod.push_expr(ExprView::SliceIndex { base: c_v2, index: idx_v }, var_span);
-        (len_e, ld)
-    } else {
-        let len_fn = table.symbols.intern("Vec::len");
-        let (ls, lc) = table.pod.push_expr_list(&[coll_var]);
-        let len_e = table.pod.push_expr(
-            ExprView::Call { callee: len_fn, list_start: ls, arg_count: lc },
-            var_span,
-        );
-        let idx_v = table.pod.push_expr(ExprView::Var(idx_sym), var_span);
-        let ld = table.pod.push_expr(ExprView::ArrayIndex { base: coll_sym, index: idx_v }, var_span);
-        (len_e, ld)
-    };
-    user_body.insert(
-        0,
-        (
-            StmtView::Let {
-                name: var_sym,
-                mutable: true,
-                ty: elem_ty,
-                init: elem_expr,
-            },
-            var_span,
-        ),
-    );
-    emit_for_range_loop(table, idx_sym, cur_sym, end_sym, zero, end_expr, false, user_body, var_span, full_span, out);
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_while_let_loop(
     table: &mut AstTable,
-    scrut_sym: SymbolId,
+    cont_sym: SymbolId,
+    scrut_pending: Vec<(StmtView, Span)>,
     scrut_expr: ExprId,
     enum_sym: SymbolId,
     var_sym: SymbolId,
-    binds: [SymbolId; 2],
+    binds: [SymbolId; 8],
     b_cnt: u8,
-    bind_ty: TypeId,
+    mut_mask: u8,
+    ref_mask: u8,
     user_body: Vec<(StmtView, Span)>,
+    pat_span: Span,
     kw_span: Span,
     full_span: Span,
     out: &mut Vec<(StmtView, Span)>,
 ) {
-    let (cond_ok, extractors) = build_if_let_parts(table, scrut_sym, enum_sym, var_sym, binds, b_cnt, kw_span);
+    let one = table.pod.push_expr(ExprView::IntLit(1), kw_span);
     let zero = table.pod.push_expr(ExprView::IntLit(0), kw_span);
-    let not_ok = table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: cond_ok, rhs: zero }, kw_span);
+    let pat_body = if user_body.is_empty() {
+        one
+    } else {
+        let (ub_start, ub_len) = table.pod.push_stmts(&user_body);
+        table.pod.push_expr(
+            ExprView::Block {
+                stmt_start: ub_start,
+                stmt_len: ub_len as u16,
+                tail: one,
+            },
+            pat_span,
+        )
+    };
+    let arms = [
+        MatchArm {
+            enum_name: enum_sym,
+            variant_name: var_sym,
+            is_wildcard: false,
+            bindings: binds,
+            binding_count: b_cnt,
+            body: pat_body,
+            span: pat_span,
+        },
+        MatchArm {
+            enum_name: SymbolId::NONE,
+            variant_name: SymbolId::NONE,
+            is_wildcard: true,
+            bindings: [SymbolId::NONE; 8],
+            binding_count: 0,
+            body: zero,
+            span: kw_span,
+        },
+    ];
+    let (arm_start, arm_count) =
+        table
+            .pod
+            .push_match_arms_with_muts_and_refs(&arms, &[mut_mask, 0], &[ref_mask, 0]);
+    let match_e = table.pod.push_expr(
+        ExprView::Match {
+            scrutinee: scrut_expr,
+            arm_start,
+            arm_count,
+        },
+        pat_span,
+    );
+
+    let cont_v = table.pod.push_expr(ExprView::Var(cont_sym), kw_span);
+    let zero_cmp = table.pod.push_expr(ExprView::IntLit(0), kw_span);
+    let is_done = table.pod.push_expr(
+        ExprView::Binary {
+            op: BinaryOp::Eq,
+            lhs: cont_v,
+            rhs: zero_cmp,
+        },
+        kw_span,
+    );
     let (brk_start, _) = table.pod.push_stmts(&[(StmtView::Break, kw_span)]);
-    let mut body = Vec::with_capacity(2 + extractors.len() + user_body.len());
-    body.push((StmtView::Let { name: scrut_sym, mutable: false, ty: TypeId::UNKNOWN, init: scrut_expr }, kw_span));
-    body.push((StmtView::IfStmt { cond: not_ok, then_start: brk_start, then_len: 1, else_len: 0 }, kw_span));
-    for (bsym, ext_e) in extractors {
-        body.push((StmtView::Let { name: bsym, mutable: true, ty: bind_ty, init: ext_e }, kw_span));
-    }
-    body.extend(user_body);
+
+    let mut body = Vec::with_capacity(scrut_pending.len() + 2);
+    body.extend(scrut_pending);
+    body.push((
+        StmtView::Let {
+            name: cont_sym,
+            mutable: false,
+            ty: TypeId::I32,
+            init: match_e,
+        },
+        pat_span,
+    ));
+    body.push((
+        StmtView::IfStmt {
+            cond: is_done,
+            then_start: brk_start,
+            then_len: 1,
+            else_len: 0,
+        },
+        kw_span,
+    ));
+
     let (body_start, body_len) = table.pod.push_stmts(&body);
     let t_cond = table.pod.push_expr(ExprView::BoolLit(true), kw_span);
-    out.push((StmtView::While { cond: t_cond, body_start, body_len }, full_span));
+    out.push((
+        StmtView::While {
+            cond: t_cond,
+            body_start,
+            body_len,
+        },
+        full_span,
+    ));
 }
 
 

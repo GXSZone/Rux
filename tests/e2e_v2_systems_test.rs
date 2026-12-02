@@ -1819,3 +1819,169 @@ fn main() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+
+#[test]
+fn test_14_r18_nested_ref_17_cases_and_zero_leak_e2e() {
+    let neg_cases: &[(&str, &str, &str)] = &[
+        ("new1_move_try", "E0507", r#"fn f(r: &Result<String, &str>) -> Result<String, &str> { let t1 = ((1, r), 2); let t2 = t1; let s = (*t2.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug1_if_try", "E0507", r#"fn f(flag: i32) -> Result<String, &str> { let r1: Result<String, &str> = Ok(String::from("a")); let r2: Result<String, &str> = Ok(String::from("b")); let t = if flag > 0 { ((1, &r1), 2) } else { ((1, &r2), 2) }; let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug1_if_vec", "E0596", r#"fn f(flag: i32) { let v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = if flag > 0 { ((1, &v1), 2) } else { ((1, &v2), 2) }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug1_blk_try", "E0507", r#"fn f() -> Result<String, &str> { let r: Result<String, &str> = Ok(String::from("a")); let t = match 1 { _ => { let tmp = ((1, &r), 2); tmp } }; let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug1_blk_vec", "E0596", r#"fn f() { let v = vec![String::from("a")]; let mut t = match 1 { _ => { let tmp = ((1, &v), 2); tmp } }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug1_mat_try", "E0507", r#"fn f() -> Result<String, &str> { let r: Result<String, &str> = Ok(String::from("a")); let t = match 1 { 1 => ((1, &r), 2), _ => ((1, &r), 2) }; let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug1_mat_vec", "E0596", r#"fn f() { let v = vec![String::from("a")]; let mut t = match 1 { 1 => ((1, &v), 2), _ => ((1, &v), 2) }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug2_param_try", "E0507", r#"fn helper(t: ((i32, &Result<String, &str>), i32)) -> Result<String, &str> { let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug2_ret_try", "E0507", r#"fn make_tup(r: &Result<String, &str>) -> ((i32, &Result<String, &str>), i32) { ((1, r), 2) } fn f() -> Result<String, &str> { let res: Result<String, &str> = Ok(String::from("a")); let t = make_tup(&res); let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug2_param_vec", "E0596", r#"fn mutate_t(mut t: ((i32, &Vec<String>), i32)) { t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug2_holder_vec", "E0596", r#"struct Holder { p: (i32, &Vec<String>) } fn mutate_h(mut h: Holder) { h.p.1[0].push_str("!"); } fn main() {}"#),
+        ("bug3_assign", "E0596", r#"fn f() { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = ((1, &mut v1), 2); t = ((1, &v2), 2); t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug3_field", "E0596", r#"fn f() { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = ((1, &mut v1), 2); t.0 = (1, &v2); t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug4_arr", "E0596", r#"fn f() { let v = vec![String::from("hi")]; let mut arr = [((1, &v), 2)]; arr[0].0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug1_blk_move_try", "E0507", r#"fn f() -> Result<String, &str> { let r: Result<String, &str> = Ok(String::from("a")); let t = match 1 { _ => { let t1 = ((1, &r), 2); let t2 = t1; t2 } }; let s = (*t.0.1)?; Ok(s) } fn main() {}"#),
+        ("bug3_arr_assign", "E0596", r#"fn f() { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut arr = [((1, &mut v1), 2)]; arr = [((1, &v2), 2)]; arr[0].0.1[0].push_str("!"); } fn main() {}"#),
+    ];
+    for &(name, code, src) in neg_cases {
+        let ast = PodParser::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let rep = SemaAnalyzer::analyze(&ast);
+        assert!(rep.diagnostics.iter().any(|d| d.code == code), "{name}: expected {code}, got {:?}", rep.diagnostics);
+    }
+
+    let pos_src = r#"
+struct Inner { s: &String, own: String }
+struct Outer { inner: Inner, tag: i32 }
+fn show_same(o: Outer) -> i32 { o.tag + (o.inner.own.len() as i32) + (o.inner.s.len() as i32) }
+fn show_diff(x: Outer) -> i32 { x.tag + (x.inner.own.len() as i32) }
+fn read_tup(t: ((i32, &String), i32)) -> i32 { t.1 + (t.0.1.len() as i32) }
+fn make_tup(s: &String) -> ((i32, &String), i32) { ((1, s), 2) }
+fn mut_tup_ok(mut t: ((i32, &mut Vec<String>), i32)) { t.0.1[0].push_str("!"); }
+fn show_pair(t: ((&String, String), i32)) -> i32 { t.1 + (t.0.1.len() as i32) }
+fn main() -> i32 {
+    let s = String::from("abc");
+    let mut vm = vec![String::from("hi")];
+    mut_tup_ok(((1, &mut vm), 2));
+    let t1 = ((1, &s), 2);
+    let t2 = t1;
+    let l1 = (*t2.0.1).len() as i32;
+    let o_loc = Outer { inner: Inner { s: &s, own: String::from("owned") }, tag: 7 };
+    let o = Outer { inner: Inner { s: &s, own: String::from("owned") }, tag: 7 };
+    let o2 = Outer { inner: Inner { s: &s, own: String::from("owned") }, tag: 7 };
+    let r1 = show_same(o);
+    let r2 = show_diff(o2);
+    let r4 = show_pair(((&s, String::from("own")), 3));
+    let tp = make_tup(&s);
+    let r3 = read_tup(tp);
+    println!("{} {} {} {} {} {} {} {}", l1, s, o_loc.tag, r1, r2, r3, r4, vm[0]);
+    0
+}
+"#;
+    let ast = PodParser::parse_module(pos_src).expect("parse pos_src");
+    let rep = SemaAnalyzer::analyze(&ast);
+    assert!(rep.is_ok(), "unexpected sema errs: {:?}", rep.diagnostics);
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let mir = MirLowerer::lower_module(&ast, opt);
+        let (ret, out, audit) = MirVm::execute_audited(&mir, &[0, 0]).expect("MirVm audited");
+        assert_eq!(ret, 0);
+        assert_eq!(out, "3 abc 7 15 12 5 6 hi!\n");
+        assert_eq!(audit.live_bytes, 0, "leak at {opt:?}: {audit:?}");
+        assert_eq!(audit.total_allocs, audit.total_frees);
+    }
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let jit_img = StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let jrep = JitExecutor::execute_audited(&jit_img, 0, 0).unwrap();
+    assert_eq!(jrep.exit_code, 0);
+    assert_eq!(jrep.stdout, "3 abc 7 15 12 5 6 hi!\n");
+    assert_eq!(jrep.live_allocs, 0);
+}
+
+#[test]
+fn test_15_r19_nested_ref_all_5_fixes_5way_parity() {
+    let neg: &[(&str, &str, &str)] = &[
+        ("new1_ifstmt", "E0596", r#"fn f(c: bool) { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = ((1, &mut v1), 2); if c { t = ((1, &v2), 2); } else { t = ((1, &mut v1), 2); } t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug1_idx_vec", "E0596", r#"fn f() { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut a = [&mut v1]; a[0] = &v2; a[0][0].push_str("!"); } fn main() {}"#),
+        ("bug1_idx_tup", "E0596", r#"fn f() { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut a = [((1, &mut v1), 2)]; a[0] = ((1, &v2), 2); a[0].0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug2_arr", "E0596", r#"fn mutate_arr(mut arr: [&Vec<String>; 1]) { arr[0][0].push_str("!"); } fn main() {}"#),
+        ("bug2_vr", "E0596", r#"fn mutate_vr(mut vr: Vec<&Vec<String>>) { vr[0][0].push_str("!"); } fn main() {}"#),
+        ("bug2_res", "E0596", r#"fn take_res(res: Result<&Vec<String>, i32>) { match res { Ok(mut v) => v[0].push_str("!"), Err(_) => {} } } fn main() {}"#),
+        ("bug2_opt", "E0507", r#"fn take_opt(opt: Option<&Result<String, &str>>) -> Result<String, &str> { match opt { Some(r) => { let s = (*r)?; Ok(s) } None => Err("e") } } fn main() {}"#),
+        ("bug3_if", "E0596", r#"fn f(flag: i32) { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = match flag { _ => { let mut tmp = ((1, &mut v1), 2); if flag > 0 { tmp = ((1, &v2), 2); } tmp } }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug3_fld", "E0596", r#"fn f(flag: i32) { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = match flag { _ => { let mut tmp = ((1, &mut v1), 2); tmp.0 = (1, &v2); tmp } }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug3_while", "E0596", r#"fn f(flag: i32) { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut t = match flag { _ => { let mut tmp = ((1, &mut v1), 2); while false { tmp = ((1, &v2), 2); } tmp } }; t.0.1[0].push_str("!"); } fn main() {}"#),
+        ("bug3_idx", "E0596", r#"fn f(flag: i32) { let mut v1 = vec![String::from("a")]; let v2 = vec![String::from("b")]; let mut a = match flag { _ => { let mut tmp = [((1, &mut v1), 2)]; tmp[0] = ((1, &v2), 2); tmp } }; a[0].0.1[0].push_str("!"); } fn main() {}"#),
+    ];
+    for &(name, code, src) in neg {
+        let ast = PodParser::parse_module(src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let rep = SemaAnalyzer::analyze(&ast);
+        assert_eq!(rep.diagnostics.iter().filter(|d| d.code == "E0308").count(), 0, "{name} E0308: {:?}", rep.diagnostics);
+        assert!(rep.diagnostics.iter().any(|d| d.code == code), "{name}: expected {code}, got {:?}", rep.diagnostics);
+    }
+
+    let pos_src = r#"
+struct H { v: &mut Vec<String> }
+fn read_containers(arr: [&Vec<String>; 1], vr: Vec<&Vec<String>>, res: Result<&Vec<String>, i32>, opt: Option<&Result<String, &str>>) -> usize {
+    let mut acc = arr[0].len() + vr[0].len();
+    match res { Ok(v) => { acc = acc + v.len(); } Err(_) => {} }
+    match opt { Some(r) => match r { Ok(s) => { acc = acc + s.len(); } Err(_) => {} }, None => {} }
+    acc
+}
+fn main() {
+    let mut v1 = vec![String::from("a")];
+    let mut v2 = vec![String::from("b")];
+    let mut v3 = vec![String::from("c")];
+    let mut v4 = vec![String::from("d")];
+    let mut a1 = [&mut v1];
+    a1[0][0].push_str("!");
+    a1[0].push(String::from("a2"));
+    let mut a2 = [(1, &mut v2)];
+    a2[0].1.push(String::from("b2"));
+    let mut a3 = [((1, &mut v3), 2)];
+    a3[0].0.1[0].push_str("?");
+    a3[0].0.1.push(String::from("c2"));
+    let mut a4 = [H { v: &mut v4 }];
+    a4[0].v.push(String::from("d2"));
+    let idx = 0;
+    let l_len = a3[idx].0.1.len() + a2[idx].1.len() + a4[idx].v.len();
+    let r_ok: Result<String, &str> = Ok(String::from("xyz"));
+    let rc = read_containers([&v1], vec![&v2], Ok(&v3), Some(&r_ok));
+    println!("{} {} {} {} {} {} {}", v1[0], v1.len(), v2.len(), v3[0], v3.len(), l_len, rc);
+}
+"#;
+    let ast = PodParser::parse_module(pos_src).expect("parse pos_src");
+    let rep = SemaAnalyzer::analyze(&ast);
+    assert!(rep.is_ok(), "unexpected sema errs: {:?}", rep.diagnostics);
+    let mut expected_out = String::new();
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let mir = MirLowerer::lower_module(&ast, opt);
+        let (ret, out, audit) = MirVm::execute_audited(&mir, &[0, 0]).expect("MirVm audited");
+        assert_eq!(ret, 0);
+        assert_eq!(audit.live_allocs, 0, "leak at {opt:?}: {audit:?}");
+        assert_eq!(audit.live_bytes, 0, "leak at {opt:?}: {audit:?}");
+        assert_eq!(audit.double_frees, 0);
+        expected_out = out;
+    }
+    assert_eq!(expected_out, "a! 2 2 c? 2 6 9\n");
+    let mir_o2 = MirLowerer::lower_module(&ast, OptLevel::O2);
+    let jit_img = StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks()).unwrap();
+    let jrep = JitExecutor::execute_audited(&jit_img, 0, 0).unwrap();
+    assert_eq!(jrep.exit_code, 0);
+    assert_eq!(jrep.stdout, expected_out);
+    assert_eq!(jrep.live_allocs, 0);
+    let arm_img = StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2).unwrap();
+    let (arm_ret, arm_out) = Arm64VerifierVm::execute_with_stdout(&arm_img.code, arm_img.entry_offset, 0, 0).unwrap();
+    assert_eq!(arm_ret, 0);
+    assert_eq!(arm_out, expected_out);
+    if cfg!(windows) {
+        let tmp_dir = std::path::Path::new("target").join("r19_parity_tmp");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let src_p = tmp_dir.join("main.rs");
+        let exe_p = tmp_dir.join("rc.exe");
+        let rustc_src = pos_src.replace("struct H { v: &mut Vec<String> }", "struct H<'a> { v: &'a mut Vec<String> }");
+        fs::write(&src_p, rustc_src).unwrap();
+        let rc = std::process::Command::new("rustc").args(["-O", src_p.to_str().unwrap(), "-o", exe_p.to_str().unwrap()]).output().unwrap();
+        assert!(rc.status.success(), "rustc failed: {}", String::from_utf8_lossy(&rc.stderr));
+        let r_run = std::process::Command::new(&exe_p).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&r_run.stdout).replace("\r\n", "\n"), expected_out);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

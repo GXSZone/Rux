@@ -1,897 +1,1143 @@
-//! # DP2 `syntax::parser` — Standard Rust (`.rs`) Recursive-Descent & Pratt Parser Emitting 16B POD Nodes
+//! Shared expression type-hint queries, builtin method lowering, `let` binding
+//! type inference, and builder utilities for `rux::syntax`.
 //!
-//! Parses standard Rust modules (`mod`, `use`, `pub`, `const`, `#[derive(Copy)]`), `struct` & `impl` blocks
-//! (`Self`, `&self`, `&mut self`), tagged `enum` & `match`, zero-overhead `println!` / `print!` formatting,
-//! `for i in a..b` / `loop` / `while` / `break` / `continue`, `as` casts, and automatic non-`Copy` moves.
+//! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, `sugar`, and `state`
+//! (never referencing `expr`, `stmt`, or `items` upward).
 
-use crate::core::pod_ast::{ConstDef, ExprView, MatchArm, StmtView};
-use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-use crate::syntax::generics::{build_closure_items, collect_closure_free_vars};
-use crate::syntax::lexer::{Token, TokenKind};
-use crate::syntax::macros::{emit_formatted_prints, eval_const_expr, unescape_rust_str};
+use crate::core::pod_ast::{EnumDef, EnumVariantDef, ExprView, MatchArm, StmtView};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
+use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::PodParser;
-use crate::syntax::sugar::{
-    build_assert_eq_stmt, build_elem_borrow_expr, build_if_let_parts, build_ordered_struct_init,
-    build_short_circuit_expr, emit_for_collection_loop, emit_for_range_loop, emit_vec_push_stmt,
-    emit_while_let_loop, ensure_builtin_enum, lower_adt_method_sugar, normalize_std_path,
-    resolve_prelude_variant, token_binop_prec,
-};
+use crate::syntax::sugar::{ensure_builtin_enum, lower_adt_method_sugar};
+use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
-    pub(super) fn parse_const_decl(&mut self) {
-        let kw = self.expect(TokenKind::KwConst, "`const`");
-        let name_tok = self.expect(TokenKind::Ident, "constant name");
-        let name = self.intern_tok(name_tok);
-        if self.peek().kind == TokenKind::Colon {
-            self.advance();
-            let _ = self.parse_type();
+    pub(super) fn format_type_mangle(&self, ty: TypeId) -> String {
+        let stripped = ty.strip_ref();
+        if stripped != ty {
+            let pfx = match ty.borrow_kind() {
+                Some(BorrowKind::Mutable) => "MutRef_",
+                _ => "Ref_",
+            };
+            return format!("{}{}", pfx, self.format_type_mangle(stripped));
         }
-        self.expect(TokenKind::Eq, "`=`");
-        let expr = self.parse_expr(0);
-        let semi = self.expect(TokenKind::Semi, "`;`");
-        let val = eval_const_expr(&self.table, &self.const_values, expr);
-        self.const_values.insert(name, val);
-        self.table.constants.push(ConstDef {
-            name,
-            value: val,
-            span: Span::new(kw.span.start, semi.span.end),
-        });
+        match ty.classify() {
+            TypeKind::Primitive(_) => {
+                if ty == TypeId::STRING {
+                    "String".to_string()
+                } else if ty == TypeId::BYTES {
+                    "Bytes".to_string()
+                } else if ty == TypeId::STR {
+                    "Str".to_string()
+                } else if ty == TypeId::BOOL {
+                    "bool".to_string()
+                } else if ty == TypeId::UNIT {
+                    "unit".to_string()
+                } else if ty == TypeId::I64 {
+                    "i64".to_string()
+                } else if ty == TypeId::U8 {
+                    "u8".to_string()
+                } else if ty == TypeId::U16 {
+                    "u16".to_string()
+                } else if ty == TypeId::U32 {
+                    "u32".to_string()
+                } else if ty == TypeId::U64 {
+                    "u64".to_string()
+                } else if ty == TypeId::USIZE {
+                    "usize".to_string()
+                } else if ty == TypeId::ISIZE {
+                    "isize".to_string()
+                } else if ty == TypeId::REF_I32 {
+                    "Ref_i32".to_string()
+                } else if ty == TypeId::MUT_REF_I32 {
+                    "MutRef_i32".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            TypeKind::Vec(elem) => format!("Vec_{}", self.format_type_mangle(elem)),
+            TypeKind::Map(k, v) => {
+                format!("Map_{}_{}", self.format_type_mangle(k), self.format_type_mangle(v))
+            }
+            TypeKind::ArrayI32(n) => format!("Arr_{}", n),
+            TypeKind::Array(elem, n) => format!("Arr_{}_{}", self.format_type_mangle(elem), n),
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|sd| {
+                    self.table
+                        .symbols
+                        .resolve(sd.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("S{}", sidx)),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|ed| {
+                    self.table
+                        .symbols
+                        .resolve(ed.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("E{}", eidx)),
+        }
     }
 
-    pub(super) fn expand_print_macro(&mut self, kw: Token, newline: bool, out: &mut Vec<(StmtView, Span)>) {
-        if self.peek().kind == TokenKind::Bang {
-            self.advance();
-        }
-        self.expect(TokenKind::LParen, "`(`");
+    pub(super) fn is_copy_type_syntax(&self, ty: TypeId) -> bool {
+        self.is_copy_type_syntax_depth(ty, 0)
+    }
 
-        if self.peek().kind == TokenKind::RParen {
-            let rp = self.advance();
-            let semi = self.expect(TokenKind::Semi, "`;`");
-            let empty_sym = self.table.symbols.intern("");
-            let empty_expr = self.table.pod.push_expr(ExprView::StrLit(empty_sym), kw.span);
-            out.push((
-                StmtView::Print {
-                    value: empty_expr,
-                    newline,
+    fn is_copy_type_syntax_depth(&self, ty: TypeId, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some(bk) = ty.borrow_kind() {
+            return bk == BorrowKind::Shared;
+        }
+        if ty.is_integer()
+            || matches!(
+                ty,
+                TypeId::BOOL
+                    | TypeId::UNIT
+                    | TypeId::STR
+                    | TypeId::BYTES
+                    | TypeId::REF_I32
+                    | TypeId::UNKNOWN
+                    | TypeId::GENERIC_T
+            )
+        {
+            return true;
+        }
+        match ty.classify() {
+            TypeKind::ArrayI32(_) => true,
+            TypeKind::Array(elem, _) => self.is_copy_type_syntax_depth(elem, depth + 1),
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|s| s.is_copy && !self.table.struct_has_drop(sidx))
+                .unwrap_or(false),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|e| {
+                    e.variants.iter().all(|v| {
+                        v.payload_types
+                            .iter()
+                            .all(|&pty| self.is_copy_type_syntax_depth(pty, depth + 1))
+                    })
+                })
+                .unwrap_or(true),
+            TypeKind::Primitive(_) => ty != TypeId::STRING && ty != TypeId::MUT_REF_I32,
+            TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
+        }
+    }
+
+    pub(super) fn type_slots(&self, ty: TypeId) -> u32 {
+        if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            return 2;
+        }
+        match ty.classify() {
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::ArrayI32(alen) => (alen as u32).max(1),
+            TypeKind::Array(elem, alen) => (alen as u32).max(1).saturating_mul(self.type_slots(elem)),
+            TypeKind::Vec(_) => 4,
+            TypeKind::Map(_, _) => 6,
+            TypeKind::Primitive(_)
+                if matches!(ty.strip_ref(), TypeId::STRING | TypeId::STR | TypeId::BYTES) =>
+            {
+                4
+            }
+            TypeKind::Primitive(_) => 1,
+        }
+    }
+
+    pub(super) fn ensure_option_enum(&mut self, inner_ty: TypeId) -> usize {
+        if inner_ty == TypeId::I32 || inner_ty == TypeId::UNKNOWN {
+            return ensure_builtin_enum(&mut self.table, "Option");
+        }
+        let name_str = format!("__Option_{}", self.format_type_mangle(inner_ty));
+        let sym = self.table.symbols.intern(&name_str);
+        if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            return idx;
+        }
+        let zsp = Span::new(0, 0);
+        let none_s = self.table.symbols.intern("None");
+        let some_s = self.table.symbols.intern("Some");
+        let p_slots = self.type_slots(inner_ty).max(1);
+        let idx = self.table.enums.len();
+        self.table.enums.push(EnumDef {
+            name: sym,
+            name_span: zsp,
+            variants: vec![
+                EnumVariantDef {
+                    name: none_s,
+                    name_span: zsp,
+                    discriminant: 0,
+                    payload_types: Vec::new(),
+                    span: zsp,
                 },
-                Span::new(kw.span.start, semi.span.end.max(rp.span.end)),
-            ));
-            return;
-        }
-
-        // Standard Rust format string expansion: `println!("x = {}, y = {}", x, y);`
-        if self.peek().kind == TokenKind::StrLit {
-            let fmt_tok = self.advance();
-            let fmt_str = unescape_rust_str(fmt_tok.lexeme(self.source));
-            let mut fmt_args = Vec::new();
-            while self.peek().kind == TokenKind::Comma {
-                self.advance();
-                if self.peek().kind == TokenKind::RParen {
-                    break;
-                }
-                fmt_args.push(self.parse_expr(0));
-            }
-            self.expect(TokenKind::RParen, "`)`");
-            let semi = self.expect(TokenKind::Semi, "`;`");
-            let full_span = Span::new(kw.span.start, semi.span.end);
-            emit_formatted_prints(
-                &mut self.table,
-                &fmt_str,
-                fmt_tok.span,
-                full_span,
-                fmt_args,
-                newline,
-                out,
-            );
-            return;
-        }
-
-        let val = self.parse_expr(0);
-        self.expect(TokenKind::RParen, "`)`");
-        let semi = self.expect(TokenKind::Semi, "`;`");
-        out.push((
-            StmtView::Print { value: val, newline },
-            Span::new(kw.span.start, semi.span.end),
-        ));
+                EnumVariantDef {
+                    name: some_s,
+                    name_span: zsp,
+                    discriminant: 1,
+                    payload_types: vec![inner_ty],
+                    span: zsp,
+                },
+            ],
+            max_payload_slots: p_slots,
+            total_slots: 1 + p_slots,
+            span: zsp,
+        });
+        idx
     }
 
-    fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v)? {
-            ExprView::StructInit { struct_name, .. } => self.lookup_struct(struct_name).map(|(i, _)| i),
-            ExprView::Var(sym) => self.local_structs.get(&sym).copied(),
-            ExprView::ArrayIndex { base, .. } => {
-                let elem_ty = self.vec_vars.get(&base)?;
-                match elem_ty.classify() {
-                    TypeKind::Struct(sidx) => Some(sidx),
-                    _ => None,
-                }
+    pub(super) fn resolve_expr_type(&self, expr: ExprId) -> Option<TypeId> {
+        let overrides = HashMap::new();
+        self.resolve_expr_type_inner(expr, &overrides, 0)
+    }
+
+    pub(super) fn resolve_sym_type_with_overrides(
+        &self,
+        sym: SymbolId,
+        overrides: &HashMap<SymbolId, TypeId>,
+    ) -> Option<TypeId> {
+        if let Some(&ov) = overrides.get(&sym) {
+            return if ov != TypeId::UNKNOWN { Some(ov) } else { None };
+        }
+        if let Some(&sidx) = self.local_structs.get(&sym) {
+            Some(TypeId::struct_type(sidx as u32))
+        } else if let Some(&eidx) = self.local_enums.get(&sym) {
+            Some(TypeId::enum_type(eidx as u32))
+        } else if let Some(&elem) = self.vec_vars.get(&sym) {
+            Some(TypeId::vec_of(elem))
+        } else if let Some(&arr_len) = self.array_vars.get(&sym) {
+            Some(TypeId::array_i32(arr_len))
+        } else if let Some(&(k, v)) = self.map_vars.get(&sym) {
+            Some(TypeId::map_of(k, v))
+        } else if self.string_vars.contains(&sym) {
+            Some(TypeId::STRING)
+        } else if self.str_vars.contains(&sym) {
+            Some(TypeId::STR)
+        } else if self.slice_vars.contains(&sym) {
+            Some(TypeId::BYTES)
+        } else if self.result_vars.contains(&sym) {
+            self.lookup_enum_by_name("Result")
+                .map(|(i, _)| TypeId::enum_type(i as u32))
+        } else if let Some(&sty) = self.scalar_var_types.get(&sym) {
+            Some(sty)
+        } else if self.scoped_scalars.contains(&sym) {
+            Some(TypeId::I32)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_expr_type_inner(
+        &self,
+        expr: ExprId,
+        overrides: &HashMap<SymbolId, TypeId>,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if expr == ExprId::NONE || depth >= 32 {
+            return None;
+        }
+        let (view, _) = self.table.pod.expr_node(expr)?;
+        match view {
+            ExprView::StructInit { struct_name, .. } => {
+                self.lookup_struct(struct_name).map(|(i, _)| TypeId::struct_type(i as u32))
             }
-            ExprView::Call { callee, list_start, arg_count } => {
-                let cname = self.table.symbols.resolve(callee);
-                if matches!(cname, "HashMap::index" | "HashMap::unwrap") && arg_count >= 1 {
-                    let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                    if let Some((ExprView::Var(msym) | ExprView::Borrow { target: msym, .. }, _)) =
-                        self.table.pod.expr_node(recv)
+            ExprView::EnumInit { enum_name, .. } => {
+                self.lookup_enum(enum_name).map(|(i, _)| TypeId::enum_type(i as u32))
+            }
+            ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
+                self.resolve_sym_type_with_overrides(sym, overrides)
+            }
+            ExprView::FieldAccess { base, field } => {
+                let base_ty = self.resolve_expr_type_inner(base, overrides, depth + 1)?;
+                let TypeKind::Struct(sidx) = base_ty.classify() else {
+                    return None;
+                };
+                self.table
+                    .structs
+                    .get(sidx)?
+                    .fields
+                    .iter()
+                    .find(|f| f.name == field)
+                    .map(|f| f.ty)
+            }
+            ExprView::BorrowField { base, field, .. } => {
+                let bty = if let Some(&ov) = overrides.get(&base) {
+                    if ov != TypeId::UNKNOWN {
+                        ov
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.local_structs
+                        .get(&base)
+                        .map(|&s| TypeId::struct_type(s as u32))?
+                };
+                let TypeKind::Struct(sidx) = bty.classify() else {
+                    return None;
+                };
+                self.table
+                    .structs
+                    .get(sidx)?
+                    .fields
+                    .iter()
+                    .find(|f| f.name == field)
+                    .map(|f| f.ty)
+            }
+            ExprView::Deref(inner) => self
+                .resolve_expr_type_inner(inner, overrides, depth + 1)
+                .map(|t| t.strip_ref()),
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            } => {
+                let elems = self.table.pod.expr_list(list_start, list_len);
+                let mut chosen: Option<TypeId> = None;
+                for &e in elems {
+                    if let Some(t) = self
+                        .resolve_elem_expr_type_with_overrides(e, overrides, depth + 1)
+                        .filter(|&t| t != TypeId::UNKNOWN)
                     {
-                        if let Some(&(_, vty)) = self.map_vars.get(&msym) {
-                            if let TypeKind::Struct(sidx) = vty.classify() {
-                                return Some(sidx);
+                        let is_placeholder = match t.classify() {
+                            TypeKind::Enum(eidx) => self.table.enums.get(eidx).is_some_and(|ed| {
+                                matches!(self.table.symbols.resolve(ed.name), "Option" | "Result")
+                            }),
+                            _ => false,
+                        };
+                        if chosen.is_none() || !is_placeholder {
+                            chosen = Some(t);
+                            if !is_placeholder {
+                                break;
                             }
                         }
                     }
                 }
-                let f = self.table.functions.iter().find(|f| f.name == callee)?;
-                match f.return_ty.classify() {
-                    TypeKind::Struct(sidx) => Some(sidx),
-                    _ => None,
+                let elem_ty = chosen.unwrap_or(TypeId::I32);
+                Some(TypeId::array_of(elem_ty, list_len as u32))
+            }
+            ExprView::ArrayIndex { base, .. } => {
+                if let Some(bty) = self.resolve_sym_type_with_overrides(base, overrides) {
+                    match bty.classify() {
+                        TypeKind::Vec(elem) | TypeKind::Array(elem, _) => return Some(elem),
+                        TypeKind::ArrayI32(_) => return Some(TypeId::I32),
+                        _ => {}
+                    }
                 }
+                self.vec_vars.get(&base).copied().or(Some(TypeId::I32))
+            }
+            ExprView::SliceIndex { base, .. } => match self
+                .resolve_expr_type_inner(base, overrides, depth + 1)
+                .map(|t| t.classify())
+            {
+                Some(TypeKind::Vec(elem)) | Some(TypeKind::Array(elem, _)) => Some(elem),
+                Some(TypeKind::ArrayI32(_)) => Some(TypeId::I32),
+                _ => Some(TypeId::I32),
+            },
+            ExprView::BoolLit(_) => Some(TypeId::BOOL),
+            ExprView::Binary {
+                op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
+                ..
+            } => Some(TypeId::BOOL),
+            ExprView::Binary { lhs, rhs, .. } => self
+                .resolve_expr_type_inner(lhs, overrides, depth + 1)
+                .or_else(|| self.resolve_expr_type_inner(rhs, overrides, depth + 1)),
+            ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
+            ExprView::StrLit(_) => Some(TypeId::STR),
+            ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
+            ExprView::SubSlice { base, .. } => match self
+                .resolve_expr_type_inner(base, overrides, depth + 1)
+                .map(|t| t.strip_ref())
+            {
+                Some(TypeId::STR | TypeId::STRING) => Some(TypeId::STR),
+                _ => Some(TypeId::BYTES),
+            },
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let cname = self.table.symbols.resolve(callee);
+                match cname {
+                    "Vec::new" | "Vec::with_capacity" => Some(TypeId::VEC_I32),
+                    "HashMap::new" | "HashMap::with_capacity" => {
+                        Some(TypeId::map_of(TypeId::I32, TypeId::I32))
+                    }
+                    "String::new" | "String::from" | "to_string" | "__rux_cli_arg" => {
+                        Some(TypeId::STRING)
+                    }
+                    "String::as_str" => Some(TypeId::STR),
+                    "String::as_bytes" => Some(TypeId::BYTES),
+                    "__rux_str_starts_with" => Some(TypeId::BOOL),
+                    "__rux_str_trim" => {
+                        if arg_count >= 1 {
+                            let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
+                            match self
+                                .resolve_expr_type_inner(arg0, overrides, depth + 1)
+                                .map(|t| t.strip_ref())
+                            {
+                                Some(TypeId::STRING) => return Some(TypeId::STRING),
+                                Some(TypeId::STR) => return Some(TypeId::STR),
+                                _ => {}
+                            }
+                        }
+                        Some(TypeId::BYTES)
+                    }
+                    "__rux_str_parse_i32" => self
+                        .lookup_enum_by_name("Result")
+                        .map(|(i, _)| TypeId::enum_type(i as u32)),
+                    "__rux_fs_read_to_string" => self
+                        .lookup_enum_by_name("__Result_String_i32")
+                        .or_else(|| self.lookup_enum_by_name("Result"))
+                        .map(|(i, _)| TypeId::enum_type(i as u32)),
+                    "__rux_fs_read" => self
+                        .lookup_enum_by_name("__Result_Vec_u8_i32")
+                        .or_else(|| self.lookup_enum_by_name("Result"))
+                        .map(|(i, _)| TypeId::enum_type(i as u32)),
+                    "__elem_borrow" if arg_count >= 1 => {
+                        let args = self.table.pod.expr_list(list_start, arg_count);
+                        args.last()
+                            .and_then(|&e| self.resolve_expr_type_inner(e, overrides, depth + 1))
+                    }
+                    "__rux_hashmap_slot_key" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        match self.resolve_expr_type_inner(recv, overrides, depth + 1)?.classify() {
+                            TypeKind::Map(kty, _) => Some(kty),
+                            _ => None,
+                        }
+                    }
+                    "__rux_hashmap_slot_val" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        match self.resolve_expr_type_inner(recv, overrides, depth + 1)?.classify() {
+                            TypeKind::Map(_, vty) => Some(vty),
+                            _ => None,
+                        }
+                    }
+                    "Vec::pop" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some(TypeKind::Vec(elem_ty)) = self
+                            .resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .map(|t| t.classify())
+                        {
+                            if elem_ty != TypeId::I32 && elem_ty != TypeId::UNKNOWN {
+                                let name_str = format!("__Option_{}", self.format_type_mangle(elem_ty));
+                                if let Some((i, _)) = self.lookup_enum_by_name(&name_str) {
+                                    return Some(TypeId::enum_type(i as u32));
+                                }
+                            }
+                        }
+                        self.lookup_enum_by_name("Option")
+                            .map(|(i, _)| TypeId::enum_type(i as u32))
+                    }
+                    "HashMap::remove" | "HashMap::insert" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some(TypeKind::Map(_, val_ty)) = self
+                            .resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .map(|t| t.classify())
+                        {
+                            if val_ty != TypeId::I32 && val_ty != TypeId::UNKNOWN {
+                                let name_str = format!("__Option_{}", self.format_type_mangle(val_ty));
+                                if let Some((i, _)) = self.lookup_enum_by_name(&name_str) {
+                                    return Some(TypeId::enum_type(i as u32));
+                                }
+                            }
+                        }
+                        self.lookup_enum_by_name("Option")
+                            .map(|(i, _)| TypeId::enum_type(i as u32))
+                    }
+                    "HashMap::get" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some(TypeKind::Map(_, val_ty)) = self
+                            .resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .map(|t| t.classify())
+                        {
+                            if val_ty != TypeId::I32
+                                && val_ty != TypeId::UNKNOWN
+                                && self.is_copy_type_syntax(val_ty)
+                            {
+                                let name_str = format!("__Option_{}", self.format_type_mangle(val_ty));
+                                if let Some((i, _)) = self.lookup_enum_by_name(&name_str) {
+                                    return Some(TypeId::enum_type(i as u32));
+                                }
+                            }
+                        }
+                        self.lookup_enum_by_name("Option")
+                            .map(|(i, _)| TypeId::enum_type(i as u32))
+                    }
+                    "Vec::pop" | "HashMap::get" | "HashMap::remove" | "HashMap::insert" => self
+                        .lookup_enum_by_name("Option")
+                        .map(|(i, _)| TypeId::enum_type(i as u32)),
+                    "HashMap::index" | "HashMap::unwrap" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some(rty) = self.resolve_expr_type_inner(recv, overrides, depth + 1) {
+                            if let TypeKind::Map(_, vty) = rty.classify() {
+                                return Some(vty);
+                            }
+                        }
+                        None
+                    }
+                    _ => {
+                        if self.current_fn_name == Some(callee)
+                            && self.current_return_ty != TypeId::UNKNOWN
+                            && self.current_return_ty != TypeId::UNIT
+                        {
+                            Some(self.current_return_ty)
+                        } else {
+                            self.table
+                                .functions
+                                .iter()
+                                .find(|f| f.name == callee)
+                                .map(|f| f.return_ty)
+                                .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
+                        }
+                    }
+                }
+            }
+            ExprView::Try(inner) => {
+                if let Some(ty) = self.resolve_expr_type_inner(inner, overrides, depth + 1) {
+                    if let TypeKind::Enum(eidx) = ty.classify() {
+                        if let Some(edef) = self.table.enums.get(eidx) {
+                            if let Some(v) = edef.variants.iter().find(|v| {
+                                matches!(self.table.symbols.resolve(v.name), "Ok" | "Some")
+                                    || v.discriminant == 1
+                            }) {
+                                if let Some(&pty) = v.payload_types.first() {
+                                    if pty != TypeId::UNKNOWN {
+                                        return Some(pty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.infer_pattern_payload_info(inner).map(|(t, _)| t)
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                if tail == ExprId::NONE {
+                    return Some(TypeId::UNIT);
+                }
+                let mut sub = overrides.clone();
+                for off in 0..stmt_len as usize {
+                    if let Some((stmt, _)) = self.table.pod.stmt_node(StmtId(stmt_start + off as u32)) {
+                        match stmt {
+                            StmtView::Let { name, ty, init, .. } => {
+                                let resolved = if ty != TypeId::UNKNOWN {
+                                    Some(ty)
+                                } else {
+                                    self.resolve_expr_type_inner(init, &sub, depth + 1)
+                                };
+                                sub.insert(name, resolved.unwrap_or(TypeId::UNKNOWN));
+                            }
+                            StmtView::Move { source, dest } => {
+                                if let Some(t) = self.resolve_sym_type_with_overrides(source, &sub) {
+                                    sub.insert(dest, t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.resolve_expr_type_inner(tail, &sub, depth + 1)
+            }
+            ExprView::Match {
+                scrutinee,
+                arm_start,
+                arm_count,
+            } => {
+                if overrides.is_empty() {
+                    if let Some(&hint) = self.match_type_hints.get(&expr) {
+                        return Some(hint);
+                    }
+                }
+                let scrut_ty = self.resolve_expr_type_inner(scrutinee, overrides, depth + 1);
+                let mut fallback: Option<TypeId> = None;
+                for arm in self.table.pod.match_arms(arm_start, arm_count) {
+                    if arm.body == ExprId::NONE {
+                        continue;
+                    }
+                    let bind_cnt = (arm.binding_count as usize).min(arm.bindings.len());
+                    let mut arm_overrides_storage = None;
+                    if bind_cnt > 0 {
+                        let mut ov = overrides.clone();
+                        for bi in 0..bind_cnt {
+                            let bsym = arm.bindings[bi];
+                            if bsym != SymbolId::NONE {
+                                let bty = self
+                                    .resolve_match_arm_binding_ty(scrutinee, scrut_ty, arm, bi)
+                                    .unwrap_or(TypeId::UNKNOWN);
+                                ov.insert(bsym, bty);
+                            }
+                        }
+                        arm_overrides_storage = Some(ov);
+                    }
+                    let arm_ov = arm_overrides_storage.as_ref().unwrap_or(overrides);
+                    let resolved = self
+                        .resolve_expr_type_inner(arm.body, arm_ov, depth + 1)
+                        .or_else(|| {
+                            let body_leaf = match self.table.pod.expr_node(arm.body).map(|(v, _)| v) {
+                                Some(ExprView::Block { tail, .. }) if tail != ExprId::NONE => tail,
+                                _ => arm.body,
+                            };
+                            let Some((ExprView::Var(bsym), _)) = self.table.pod.expr_node(body_leaf) else {
+                                return None;
+                            };
+                            let bi = (0..bind_cnt).find(|&i| arm.bindings[i] == bsym)?;
+                            self.resolve_match_arm_binding_ty(scrutinee, scrut_ty, arm, bi)
+                        });
+                    if let Some(ty) = resolved {
+                        if ty != TypeId::UNKNOWN && ty != TypeId::UNIT {
+                            let is_dummy_zero = matches!(
+                                self.table.pod.expr_node(arm.body).map(|(v, _)| v),
+                                Some(ExprView::IntLit(0))
+                            );
+                            if !is_dummy_zero || ty != TypeId::I32 {
+                                return Some(ty);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(ty);
+                            }
+                        }
+                    }
+                }
+                fallback
+            }
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => self
+                .resolve_expr_type_inner(then_expr, overrides, depth + 1)
+                .or_else(|| {
+                    if has_else && else_expr != ExprId::NONE {
+                        self.resolve_expr_type_inner(else_expr, overrides, depth + 1)
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_match_arm_binding_ty(
+        &self,
+        scrutinee: ExprId,
+        scrut_ty: Option<TypeId>,
+        arm: &MatchArm,
+        bi: usize,
+    ) -> Option<TypeId> {
+        let edef_opt = scrut_ty
+            .and_then(|t| match t.classify() {
+                TypeKind::Enum(eidx) => self.table.enums.get(eidx),
+                _ => None,
+            })
+            .or_else(|| {
+                if arm.enum_name != SymbolId::NONE {
+                    self.lookup_enum(arm.enum_name).map(|(_, d)| d)
+                } else {
+                    None
+                }
+            });
+        if let Some(edef) = edef_opt {
+            let ename = self.table.symbols.resolve(edef.name);
+            if (ename == "Option" || ename == "Result") && bi == 0 {
+                if let Some((pty, _)) = self.infer_pattern_payload_info(scrutinee) {
+                    if pty != TypeId::UNKNOWN {
+                        return Some(pty);
+                    }
+                }
+            }
+            if let Some(vdef) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
+                return vdef
+                    .payload_types
+                    .get(bi)
+                    .copied()
+                    .filter(|&t| t != TypeId::UNKNOWN);
+            }
+        } else if bi == 0 {
+            return self
+                .infer_pattern_payload_info(scrutinee)
+                .map(|(t, _)| t)
+                .filter(|&t| t != TypeId::UNKNOWN);
+        }
+        None
+    }
+
+    pub(super) fn record_match_hint_from_arm_types(
+        &mut self,
+        match_expr: ExprId,
+        arm_hints: &[(ExprId, Option<TypeId>)],
+    ) {
+        let mut fallback: Option<TypeId> = None;
+        for &(body, ty_opt) in arm_hints {
+            if let Some(ty) = ty_opt {
+                if ty != TypeId::UNKNOWN && ty != TypeId::UNIT {
+                    let is_dummy_zero = matches!(
+                        self.table.pod.expr_node(body).map(|(v, _)| v),
+                        Some(ExprView::IntLit(0))
+                    );
+                    if !is_dummy_zero || ty != TypeId::I32 {
+                        self.match_type_hints.insert(match_expr, ty);
+                        return;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(ty);
+                    }
+                }
+            }
+        }
+        if let Some(fb) = fallback {
+            self.match_type_hints.insert(match_expr, fb);
+        }
+    }
+
+    pub(super) fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
+        match self.resolve_expr_type(expr)?.classify() {
+            TypeKind::Struct(sidx) => Some(sidx),
+            _ => None,
+        }
+    }
+
+    pub(super) fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
+        self.resolve_expr_type(expr).unwrap_or(TypeId::I32)
+    }
+
+    pub(super) fn resolve_elem_expr_type_with_overrides(
+        &self,
+        expr: ExprId,
+        overrides: &HashMap<SymbolId, TypeId>,
+        depth: usize,
+    ) -> Option<TypeId> {
+        let base_ty = self.resolve_expr_type_inner(expr, overrides, depth)?;
+        if base_ty == TypeId::UNKNOWN {
+            return Some(base_ty);
+        }
+        let is_explicit_borrow_expr = matches!(
+            self.table.pod.expr_node(expr).map(|(v, _)| v),
+            Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. })
+        );
+        if base_ty.is_explicit_ref() && !is_explicit_borrow_expr {
+            return Some(base_ty);
+        }
+        if let Some(bk) = self.infer_expr_borrow_hint(expr) {
+            Some(TypeId::ref_of_elem(base_ty, bk))
+        } else {
+            Some(base_ty)
+        }
+    }
+
+    pub(super) fn resolve_elem_expr_type_preserving_borrow(&self, expr: ExprId) -> Option<TypeId> {
+        let overrides = HashMap::new();
+        self.resolve_elem_expr_type_with_overrides(expr, &overrides, 0)
+    }
+
+    pub(super) fn infer_expr_borrow_hint(&self, expr: ExprId) -> Option<BorrowKind> {
+        self.infer_expr_borrow_hint_depth(expr, 0)
+    }
+
+    fn infer_expr_borrow_hint_depth(&self, expr: ExprId, depth: usize) -> Option<BorrowKind> {
+        if expr == ExprId::NONE || depth >= 16 {
+            return None;
+        }
+        let (view, _) = self.table.pod.expr_node(expr)?;
+        match view {
+            ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. } => Some(kind),
+            ExprView::Var(sym) => self.ref_param_kinds.get(&sym).copied(),
+            ExprView::FieldAccess { base, field } => {
+                let bty = self.resolve_expr_type(base)?;
+                let TypeKind::Struct(sidx) = bty.classify() else {
+                    return None;
+                };
+                let sdef = self.table.structs.get(sidx)?;
+                let fi = sdef.fields.iter().position(|f| f.name == field)?;
+                self.table.struct_field_borrow(sidx, fi).or_else(|| {
+                    sdef.fields[fi].ty.borrow_kind()
+                })
+            }
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "__elem_borrow" && arg_count >= 1 {
+                    let args = self.table.pod.expr_list(list_start, arg_count);
+                    return self.infer_expr_borrow_hint_depth(args[0], depth + 1);
+                }
+                if matches!(
+                    cname,
+                    "HashMap::get"
+                        | "__rux_hashmap_slot_key"
+                        | "__rux_hashmap_slot_val"
+                        | "String::as_str"
+                        | "String::as_bytes"
+                ) {
+                    return Some(BorrowKind::Shared);
+                }
+                self.table
+                    .functions
+                    .iter()
+                    .position(|f| f.name == callee)
+                    .and_then(|idx| self.table.fn_ret_borrows.get(idx).copied().flatten())
+            }
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
+                let k1 = self.infer_expr_borrow_hint_depth(then_expr, depth + 1);
+                let k2 = if has_else {
+                    self.infer_expr_borrow_hint_depth(else_expr, depth + 1)
+                } else {
+                    None
+                };
+                match (k1, k2) {
+                    (Some(BorrowKind::Shared), _) | (_, Some(BorrowKind::Shared)) => {
+                        Some(BorrowKind::Shared)
+                    }
+                    (Some(k), _) | (_, Some(k)) => Some(k),
+                    (None, None) => None,
+                }
+            }
+            ExprView::Block { tail, .. } if tail != ExprId::NONE => {
+                self.infer_expr_borrow_hint_depth(tail, depth + 1)
             }
             _ => None,
         }
     }
 
-    fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
-        if let Some(sidx) = self.infer_expr_struct_idx(expr) {
-            return TypeId::struct_type(sidx as u32);
-        }
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::EnumInit { enum_name, .. }) => self
-                .lookup_enum(enum_name)
-                .map(|(i, _)| TypeId::enum_type(i as u32))
-                .unwrap_or(TypeId::I32),
-            Some(e) if self.is_string_expr_view(e) => TypeId::STRING,
-            _ => TypeId::I32,
-        }
+    pub(super) fn is_string_expr(&self, expr: ExprId) -> bool {
+        self.resolve_expr_type(expr).map(|t| t.strip_ref()) == Some(TypeId::STRING)
     }
 
-    fn is_string_expr_view(&self, view: ExprView) -> bool {
+    pub(super) fn infer_pattern_payload_info(&self, expr: ExprId) -> Option<(TypeId, bool)> {
+        let (view, _) = self.table.pod.expr_node(expr)?;
         match view {
-            ExprView::Var(sym) => self.string_vars.contains(&sym),
-            ExprView::Borrow { target, .. } => self.string_vars.contains(&target),
-            ExprView::Call { callee, .. } => matches!(
-                self.table.symbols.resolve(callee),
-                "String::new" | "String::from" | "to_string"
-            ),
-            _ => false,
-        }
-    }
-
-    fn is_string_expr(&self, expr: ExprId) -> bool {
-        self.table
-            .pod
-            .expr_node(expr)
-            .map(|(v, _)| self.is_string_expr_view(v))
-            .unwrap_or(false)
-    }
-
-    fn infer_vec_pop_elem_ty(&self, expr: ExprId) -> Option<TypeId> {
-        if let Some((ExprView::Call { callee, list_start, arg_count }, _)) = self.table.pod.expr_node(expr) {
-            let cname = self.table.symbols.resolve(callee);
-            if arg_count >= 1 {
-                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                if let Some((ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }, _)) =
-                    self.table.pod.expr_node(recv)
-                {
-                    if cname == "Vec::pop" {
-                        return self.vec_vars.get(&sym).copied();
-                    }
-                    if matches!(cname, "HashMap::get" | "HashMap::remove" | "HashMap::insert") {
-                        return self.map_vars.get(&sym).map(|&(_, vty)| vty);
-                    }
-                }
+            ExprView::EnumInit {
+                list_start,
+                payload_len,
+                ..
+            } if payload_len >= 1 => {
+                let first = self.table.pod.expr_list(list_start, payload_len as u16)[0];
+                self.resolve_expr_type(first).map(|t| (t, false))
             }
-        }
-        None
-    }
-
-    fn is_map_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
-                self.map_vars.contains_key(&sym)
-            }
-            Some(ExprView::Call { callee, .. }) => matches!(
-                self.table.symbols.resolve(callee),
-                "HashMap::new" | "HashMap::with_capacity"
-            ),
-            _ => false,
-        }
-    }
-
-    fn is_vec_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) => self.vec_vars.contains_key(&sym),
-            Some(ExprView::Call { callee, .. }) => {
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
                 let cname = self.table.symbols.resolve(callee);
-                cname == "Vec::new" || cname == "Vec::with_capacity"
-            }
-            _ => false,
-        }
-    }
-
-    fn is_result_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) => self.result_vars.contains(&sym),
-            Some(ExprView::EnumInit { enum_name, .. }) => {
-                self.table.symbols.resolve(enum_name) == "Result"
-            }
-            Some(ExprView::Call { callee, .. }) => self
-                .table
-                .functions
-                .iter()
-                .find(|f| f.name == callee)
-                .and_then(|f| match f.return_ty.classify() {
-                    TypeKind::Enum(eidx) => self.table.enums.get(eidx),
-                    _ => None,
-                })
-                .map(|e| self.table.symbols.resolve(e.name) == "Result")
-                .unwrap_or(false),
-            _ => false,
-        }
-    }
-
-    pub(super) fn parse_stmt_into(&mut self, out: &mut Vec<(StmtView, Span)>) {
-        match self.peek().kind {
-            TokenKind::Semi => {
-                self.advance();
-            }
-            TokenKind::LBrace => {
-                let (items, blk_span) = self.parse_stmt_vec();
-                let then_len = items.len() as u16;
-                let (then_start, _) = self.table.pod.push_stmts(&items);
-                let cond = self.table.pod.push_expr(ExprView::BoolLit(true), blk_span);
-                out.push((
-                    StmtView::IfStmt {
-                        cond,
-                        then_start,
-                        then_len,
-                        else_len: 0,
-                    },
-                    blk_span,
-                ));
-            }
-            TokenKind::KwPrint | TokenKind::KwPrintln => {
-                let kw = self.advance();
-                let newline = kw.kind == TokenKind::KwPrintln;
-                self.expand_print_macro(kw, newline, out);
-            }
-            TokenKind::KwLoop => {
-                let kw = self.advance();
-                let cond = self.table.pod.push_expr(ExprView::BoolLit(true), kw.span);
-                let (items, blk_span) = self.parse_stmt_vec();
-                let (body_start, body_len) = self.table.pod.push_stmts(&items);
-                out.push((
-                    StmtView::While {
-                        cond,
-                        body_start,
-                        body_len,
-                    },
-                    Span::new(kw.span.start, blk_span.end),
-                ));
-            }
-            TokenKind::KwFor => {
-                let kw = self.advance();
-                if self.peek().kind == TokenKind::KwMut {
-                    self.advance();
+                if cname == "__elem_borrow" && arg_count >= 1 {
+                    let args = self.table.pod.expr_list(list_start, arg_count);
+                    return args
+                        .last()
+                        .and_then(|&e| self.infer_pattern_payload_info(e))
+                        .map(|(t, _)| (t, true));
                 }
-                let var_tok = self.expect(TokenKind::Ident, "loop variable");
-                let var_sym = self.intern_tok(var_tok);
-                self.expect(TokenKind::KwIn, "`in`");
-                let start_or_coll = self.parse_expr(0);
-
-                if self.peek().kind == TokenKind::LBrace {
-                    let coll_sym = match self.table.pod.expr_node(start_or_coll).map(|(v, _)| v) {
-                        Some(ExprView::Borrow { target, .. } | ExprView::Var(target)) => target,
-                        _ => var_sym,
-                    };
-                    let idx_sym = self.fresh_synth_sym("for_idx");
-                    let cur_sym = self.fresh_synth_sym("for_cur");
-                    let end_sym = self.fresh_synth_sym("for_end");
-                    let is_slice = self.slice_vars.contains(&coll_sym);
-                    let elem_ty = if is_slice {
-                        TypeId::I32
-                    } else {
-                        self.vec_vars.get(&coll_sym).copied().unwrap_or(TypeId::I32)
-                    };
-                    let prev_local_struct = self.local_structs.get(&var_sym).copied();
-                    if let TypeKind::Struct(sidx) = elem_ty.classify() {
-                        self.local_structs.insert(var_sym, sidx);
-                    }
-                    let (user_body, blk_span) = self.parse_stmt_vec();
-                    if let Some(prev_s) = prev_local_struct {
-                        self.local_structs.insert(var_sym, prev_s);
-                    } else if matches!(elem_ty.classify(), TypeKind::Struct(_)) {
-                        self.local_structs.remove(&var_sym);
-                    }
-                    emit_for_collection_loop(
-                        &mut self.table,
-                        coll_sym,
-                        is_slice,
-                        elem_ty,
-                        var_sym,
-                        idx_sym,
-                        cur_sym,
-                        end_sym,
-                        user_body,
-                        var_tok.span,
-                        Span::new(kw.span.start, blk_span.end),
-                        out,
-                    );
-                    return;
-                }
-
-                let inclusive = if self.peek().kind == TokenKind::DotDotEq {
-                    self.advance();
-                    true
-                } else {
-                    self.expect(TokenKind::DotDot, "`..`");
-                    false
-                };
-                let end_expr = self.parse_expr(0);
-                let cur_sym = self.fresh_synth_sym("for_cur");
-                let end_sym = self.fresh_synth_sym("for_end");
-                let (user_body, blk_span) = self.parse_stmt_vec();
-                emit_for_range_loop(
-                    &mut self.table,
-                    var_sym,
-                    cur_sym,
-                    end_sym,
-                    start_or_coll,
-                    end_expr,
-                    inclusive,
-                    user_body,
-                    var_tok.span,
-                    Span::new(kw.span.start, blk_span.end),
-                    out,
-                );
-            }
-            TokenKind::KwWhile => {
-                let kw = self.advance();
-                if self.peek().kind == TokenKind::KwLet {
-                    self.advance();
-                    let (enum_sym, var_sym, binds, b_cnt) = self.parse_enum_pattern();
-                    self.expect(TokenKind::Eq, "`=`");
-                    let scrut_expr = self.parse_expr(0);
-                    let bind_ty = self.infer_vec_pop_elem_ty(scrut_expr).unwrap_or(TypeId::I32);
-                    let prev_bind_struct = if binds[0] != SymbolId::NONE {
-                        self.local_structs.get(&binds[0]).copied()
-                    } else {
-                        None
-                    };
-                    if let TypeKind::Struct(sidx) = bind_ty.classify() {
-                        if binds[0] != SymbolId::NONE {
-                            self.local_structs.insert(binds[0], sidx);
-                        }
-                    }
-                    let scrut_sym = self.fresh_synth_sym("wlet_scrut");
-                    let (user_body, blk_span) = self.parse_stmt_vec();
-                    if binds[0] != SymbolId::NONE {
-                        if let Some(prev_s) = prev_bind_struct {
-                            self.local_structs.insert(binds[0], prev_s);
-                        } else if matches!(bind_ty.classify(), TypeKind::Struct(_)) {
-                            self.local_structs.remove(&binds[0]);
-                        }
-                    }
-                    emit_while_let_loop(
-                        &mut self.table,
-                        scrut_sym,
-                        scrut_expr,
-                        enum_sym,
-                        var_sym,
-                        binds,
-                        b_cnt,
-                        bind_ty,
-                        user_body,
-                        kw.span,
-                        Span::new(kw.span.start, blk_span.end),
-                        out,
-                    );
-                    return;
-                }
-                let cond = self.parse_expr(0);
-                let (items, blk_span) = self.parse_stmt_vec();
-                let (body_start, body_len) = self.table.pod.push_stmts(&items);
-                out.push((StmtView::While { cond, body_start, body_len }, Span::new(kw.span.start, blk_span.end)));
-            }
-            TokenKind::KwIf => {
-                let kw = self.advance();
-                let mut if_let_extractors = Vec::new();
-                let mut if_let_bind_ty = TypeId::I32;
-                let mut if_let_bound_sym = SymbolId::NONE;
-                let mut prev_if_bind_struct = None;
-                let cond = if self.peek().kind == TokenKind::KwLet {
-                    self.advance();
-                    let (enum_sym, var_sym, binds, b_cnt) = self.parse_enum_pattern();
-                    self.expect(TokenKind::Eq, "`=`");
-                    let scrut_expr = self.parse_expr(0);
-                    if_let_bind_ty = self.infer_vec_pop_elem_ty(scrut_expr).unwrap_or(TypeId::I32);
-                    if_let_bound_sym = binds[0];
-                    if if_let_bound_sym != SymbolId::NONE {
-                        prev_if_bind_struct = self.local_structs.get(&if_let_bound_sym).copied();
-                        if let TypeKind::Struct(sidx) = if_let_bind_ty.classify() {
-                            self.local_structs.insert(if_let_bound_sym, sidx);
-                        }
-                    }
-                    let scrut_sym = self.fresh_synth_sym("iflet_scrut");
-                    out.push((
-                        StmtView::Let {
-                            name: scrut_sym,
-                            mutable: false,
-                            ty: TypeId::UNKNOWN,
-                            init: scrut_expr,
-                        },
-                        kw.span,
-                    ));
-                    let (bool_cond, exts) = build_if_let_parts(
-                        &mut self.table,
-                        scrut_sym,
-                        enum_sym,
-                        var_sym,
-                        binds,
-                        b_cnt,
-                        kw.span,
-                    );
-                    if_let_extractors = exts;
-                    bool_cond
-                } else {
-                    self.parse_expr(0)
-                };
-                let (mut then_items, then_span) = self.parse_stmt_vec();
-                if if_let_bound_sym != SymbolId::NONE {
-                    if let Some(prev_s) = prev_if_bind_struct {
-                        self.local_structs.insert(if_let_bound_sym, prev_s);
-                    } else if matches!(if_let_bind_ty.classify(), TypeKind::Struct(_)) {
-                        self.local_structs.remove(&if_let_bound_sym);
-                    }
-                }
-                if !if_let_extractors.is_empty() {
-                    let mut prefix_lets = Vec::with_capacity(if_let_extractors.len());
-                    for (bsym, ext_e) in if_let_extractors {
-                        prefix_lets.push((
-                            StmtView::Let {
-                                name: bsym,
-                                mutable: true,
-                                ty: if_let_bind_ty,
-                                init: ext_e,
-                            },
-                            kw.span,
-                        ));
-                    }
-                    prefix_lets.extend(then_items);
-                    then_items = prefix_lets;
-                }
-                let then_len = then_items.len() as u16;
-                let mut else_len = 0u16;
-                let mut end_pos = then_span.end;
-                if self.peek().kind == TokenKind::KwElse {
-                    self.advance();
-                    let (else_items, else_span) = if self.peek().kind == TokenKind::KwIf {
-                        let mut nested = Vec::new();
-                        self.parse_stmt_into(&mut nested);
-                        let sp_end = nested.last().map(|x| x.1.end).unwrap_or(then_span.end);
-                        (nested, Span::new(kw.span.start, sp_end))
-                    } else {
-                        self.parse_stmt_vec()
-                    };
-                    else_len = else_items.len() as u16;
-                    end_pos = else_span.end;
-                    then_items.extend(else_items);
-                }
-                let (then_start, _) = self.table.pod.push_stmts(&then_items);
-                out.push((
-                    StmtView::IfStmt {
-                        cond,
-                        then_start,
-                        then_len,
-                        else_len,
-                    },
-                    Span::new(kw.span.start, end_pos),
-                ));
-            }
-            TokenKind::KwLet => {
-                let kw = self.advance();
-                let mut mutable = false;
-                if self.peek().kind == TokenKind::KwMut {
-                    mutable = true;
-                    self.advance();
-                }
-                let name_tok = self.expect(TokenKind::Ident, "variable name");
-                let name = self.intern_tok(name_tok);
-                let mut ty = TypeId::UNKNOWN;
-                if self.peek().kind == TokenKind::Colon {
-                    self.advance();
-                    ty = self.parse_type();
-                }
-                self.expect(TokenKind::Eq, "`=`");
-
-                // Expand `let [mut] v = vec![...];` directly into `Vec::new()` + `Vec::push(...)`
-                if self.peek().kind == TokenKind::Ident
-                    && self.peek().lexeme(self.source) == "vec"
-                    && self.peek_n(1).kind == TokenKind::Bang
-                    && self.peek_n(2).kind == TokenKind::LBracket
-                {
-                    let m_tok = self.advance();
-                    self.advance();
-                    self.advance();
-                    let new_callee = self.table.symbols.intern("Vec::new");
-                    let init_call = self.table.pod.push_expr(
-                        ExprView::Call { callee: new_callee, list_start: 0, arg_count: 0 },
-                        m_tok.span,
-                    );
-                    let mut elems = Vec::new();
-                    let mut repeat_spec: Option<(ExprId, ExprId)> = None;
-                    if self.peek().kind != TokenKind::RBracket {
-                        let first = self.parse_expr(0);
-                        if self.peek().kind == TokenKind::Semi {
-                            self.advance();
-                            repeat_spec = Some((first, self.parse_expr(0)));
-                        } else {
-                            elems.push(first);
-                            while self.peek().kind == TokenKind::Comma {
-                                self.advance();
-                                if self.peek().kind == TokenKind::RBracket {
-                                    break;
-                                }
-                                elems.push(self.parse_expr(0));
-                            }
-                        }
-                    }
-                    self.expect(TokenKind::RBracket, "`]`");
-                    let semi = self.expect(TokenKind::Semi, "`;`");
-                    let elem_ty = match ty.classify() {
-                        TypeKind::Vec(e) => e,
-                        _ => repeat_spec
-                            .map(|(v, _)| self.infer_expr_type_hint(v))
-                            .or_else(|| elems.first().map(|&v| self.infer_expr_type_hint(v)))
-                            .unwrap_or(TypeId::I32),
-                    };
-                    self.vec_vars.insert(name, elem_ty);
-                    let vec_ty = TypeId::vec_of(elem_ty);
-                    let full_sp = Span::new(kw.span.start, semi.span.end);
-                    out.push((StmtView::Let { name, mutable, ty: vec_ty, init: init_call }, full_sp));
-                    if let Some((val_e, cnt_e)) = repeat_spec {
-                        let (i_s, c_s, e_s) = (self.fresh_synth_sym("vr_i"), self.fresh_synth_sym("vr_c"), self.fresh_synth_sym("vr_e"));
-                        let z = self.table.pod.push_expr(ExprView::IntLit(0), m_tok.span);
-                        let push_st = emit_vec_push_stmt(&mut self.table, name, val_e, m_tok.span);
-                        emit_for_range_loop(&mut self.table, i_s, c_s, e_s, z, cnt_e, false, vec![push_st], m_tok.span, full_sp, out);
-                    } else {
-                        for el in elems {
-                            out.push(emit_vec_push_stmt(&mut self.table, name, el, m_tok.span));
-                        }
-                    }
-                    return;
-                }
-
-                if self.peek().kind == TokenKind::KwMove
-                    && !matches!(self.peek_n(1).kind, TokenKind::Pipe | TokenKind::PipePipe)
-                {
-                    self.advance();
-                    let src_tok = self.expect(TokenKind::Ident, "moved variable");
-                    let source = self.intern_tok(src_tok);
-                    if let Some(&sidx) = self.local_structs.get(&source) {
-                        self.local_structs.insert(name, sidx);
-                    }
-                    let semi = self.expect(TokenKind::Semi, "`;`");
-                    out.push((StmtView::Move { source, dest: name }, Span::new(kw.span.start, semi.span.end)));
-                    return;
-                }
-
-                let prev_expected = self.expected_struct_name.take();
-                match ty.classify() {
-                    TypeKind::Struct(sidx) => {
-                        if let Some(sd) = self.table.structs.get(sidx) {
-                            self.expected_struct_name =
-                                Some(self.table.symbols.resolve(sd.name).to_string());
-                        }
-                    }
-                    TypeKind::Enum(eidx) => {
-                        if let Some(ed) = self.table.enums.get(eidx) {
-                            self.expected_struct_name =
-                                Some(self.table.symbols.resolve(ed.name).to_string());
-                        }
-                    }
-                    _ => {}
-                }
-                let init = self.parse_expr(0);
-                self.expected_struct_name = prev_expected;
-
-                if ty == TypeId::UNKNOWN {
-                    if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(init) {
-                        if let Some(ret_ty) = self
-                            .table
-                            .functions
-                            .iter()
-                            .find(|f| f.name == callee)
-                            .map(|f| f.return_ty)
-                        {
-                            if ret_ty != TypeId::UNKNOWN && ret_ty != TypeId::UNIT {
-                                ty = ret_ty;
-                            }
-                        }
-                    }
-                }
-
-                if let Some((c_eid, c_bind)) = self.last_closure_expr.take() {
-                    if c_eid == init {
-                        self.closure_vars.insert(name, c_bind.clone());
-                        if let Some(sidx) = c_bind.env_struct_idx {
-                            self.local_structs.insert(name, sidx);
-                            if ty == TypeId::UNKNOWN {
-                                ty = TypeId::struct_type(sidx as u32);
-                            }
-                        } else if ty == TypeId::UNKNOWN {
-                            ty = TypeId::I32;
-                        }
-                        let semi = self.expect(TokenKind::Semi, "`;`");
-                        out.push((
-                            StmtView::Let { name, mutable, ty, init },
-                            Span::new(kw.span.start, semi.span.end),
-                        ));
-                        return;
-                    }
-                }
-
-                // Standard Rust non-`Copy` struct move semantics: `let p2 = p1;`
-                if let Some((ExprView::Var(src_sym), _)) = self.table.pod.expr_node(init) {
-                    if let Some(&sidx) = self.local_structs.get(&src_sym) {
-                        self.local_structs.insert(name, sidx);
-                        if !self.table.structs.get(sidx).map(|d| d.is_copy).unwrap_or(false) {
-                            let semi = self.expect(TokenKind::Semi, "`;`");
-                            out.push((StmtView::Move { source: src_sym, dest: name }, Span::new(kw.span.start, semi.span.end)));
-                            return;
-                        }
-                    }
-                }
-
-                if let TypeKind::Struct(sidx) = ty.classify() {
-                    self.local_structs.insert(name, sidx);
-                } else if let TypeKind::Enum(eidx) = ty.classify() {
-                    self.local_enums.insert(name, eidx);
-                } else if let Some(sidx) = self.infer_expr_struct_idx(init) {
-                    self.local_structs.insert(name, sidx);
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::struct_type(sidx as u32);
-                    }
-                } else if let Some((ExprView::EnumInit { enum_name, .. }, _)) =
-                    self.table.pod.expr_node(init)
-                {
-                    if let Some((eidx, _)) = self.lookup_enum(enum_name) {
-                        self.local_enums.insert(name, eidx);
-                        if ty == TypeId::UNKNOWN {
-                            ty = TypeId::enum_type(eidx as u32);
-                        }
-                    }
-                }
-                if !self.local_structs.contains_key(&name)
-                    && !self.vec_vars.contains_key(&name)
-                    && !self.map_vars.contains_key(&name)
-                    && !self.string_vars.contains(&name)
-                    && !self.slice_vars.contains(&name)
-                {
-                    self.scoped_scalars.insert(name);
-                }
-                if matches!(ty.classify(), TypeKind::Map(_, _)) || self.is_map_expr(init) {
-                    let (k_ty, v_ty) = match ty.classify() {
-                        TypeKind::Map(k, v) => (k, v),
-                        _ => (TypeId::I32, TypeId::I32),
-                    };
-                    self.map_vars.insert(name, (k_ty, v_ty));
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::map_of(k_ty, v_ty);
-                    }
-                }
-                if matches!(ty.classify(), TypeKind::Vec(_)) || self.is_vec_expr(init) {
-                    let elem_ty = match ty.classify() {
-                        TypeKind::Vec(e) => e,
-                        _ => TypeId::I32,
-                    };
-                    self.vec_vars.insert(name, elem_ty);
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::vec_of(elem_ty);
-                    }
-                }
-                if ty == TypeId::STRING || self.is_string_expr(init) {
-                    self.string_vars.insert(name);
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::STRING;
-                    }
-                }
-                if let Some((ExprView::Call { callee, list_start, arg_count }, _)) =
-                    self.table.pod.expr_node(init)
-                {
-                    if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 {
+                match cname {
+                    "__rux_str_parse_i32" => Some((TypeId::I32, false)),
+                    "__rux_fs_read_to_string" => Some((TypeId::STRING, false)),
+                    "__rux_fs_read" => Some((TypeId::vec_of(TypeId::U8), false)),
+                    _ if arg_count >= 1 => {
                         let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                        if let Some((ExprView::Var(str_sym), _)) = self.table.pod.expr_node(recv) {
-                            self.bytes_alias_str.insert(name, str_sym);
+                        let rty = self.resolve_expr_type(recv)?;
+                        match cname {
+                            "Vec::pop" => {
+                                if let TypeKind::Vec(elem) = rty.classify() {
+                                    Some((elem, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            "HashMap::get" => {
+                                if let TypeKind::Map(_, vty) = rty.classify() {
+                                    Some((vty, true))
+                                } else {
+                                    None
+                                }
+                            }
+                            "HashMap::remove" | "HashMap::insert" => {
+                                if let TypeKind::Map(_, vty) = rty.classify() {
+                                    Some((vty, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
                         }
                     }
+                    _ => None,
                 }
-                if self.is_result_expr(init)
-                    || matches!(ty.classify(), TypeKind::Enum(eidx) if self.table.enums.get(eidx).map(|e| self.table.symbols.resolve(e.name) == "Result").unwrap_or(false))
-                {
-                    self.result_vars.insert(name);
-                }
-                if ty == TypeId::BYTES
-                    || ty == TypeId::STR
-                    || matches!(
-                        self.table.pod.expr_node(init).map(|(v, _)| v),
-                        Some(ExprView::ByteStrLit(_) | ExprView::StrLit(_) | ExprView::SubSlice { .. })
-                    )
-                {
-                    self.slice_vars.insert(name);
-                    if ty == TypeId::UNKNOWN {
-                        ty = TypeId::BYTES;
-                    }
-                }
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((StmtView::Let { name, mutable, ty, init }, Span::new(kw.span.start, semi.span.end)));
-            }
-            TokenKind::KwBreak => {
-                let kw = self.advance();
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((StmtView::Break, Span::new(kw.span.start, semi.span.end)));
-            }
-            TokenKind::KwContinue => {
-                let kw = self.advance();
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((StmtView::Continue, Span::new(kw.span.start, semi.span.end)));
-            }
-            TokenKind::KwReturn => {
-                let kw = self.advance();
-                if self.peek().kind == TokenKind::Semi {
-                    let semi = self.advance();
-                    let zero = self.table.pod.push_expr(ExprView::IntLit(0), kw.span);
-                    out.push((
-                        StmtView::Return(zero),
-                        Span::new(kw.span.start, semi.span.end),
-                    ));
-                    return;
-                }
-                let val = self.parse_expr(0);
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((
-                    StmtView::Return(val),
-                    Span::new(kw.span.start, semi.span.end),
-                ));
-            }
-            TokenKind::Star => {
-                let st = self.advance();
-                let ptr_tok = self.expect(TokenKind::Ident, "pointer variable");
-                let target = self.intern_tok(ptr_tok);
-                let assign_op = self.advance();
-                let rhs = self.parse_expr(0);
-                let value = match assign_op.kind {
-                    TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq => {
-                        let ptr_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
-                        let deref_lhs = self.table.pod.push_expr(ExprView::Deref(ptr_var), ptr_tok.span);
-                        let bop = match assign_op.kind {
-                            TokenKind::PlusEq => BinaryOp::Add,
-                            TokenKind::MinusEq => BinaryOp::Sub,
-                            _ => BinaryOp::Mul,
-                        };
-                        self.table.pod.push_expr(
-                            ExprView::Binary {
-                                op: bop,
-                                lhs: deref_lhs,
-                                rhs,
-                            },
-                            Span::new(st.span.start, self.span_of(rhs).end),
-                        )
-                    }
-                    _ => rhs,
-                };
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((
-                    StmtView::DerefAssign { target, value },
-                    Span::new(st.span.start, semi.span.end),
-                ));
-            }
-            TokenKind::Ident => {
-                if self.peek_n(1).kind == TokenKind::Bang && self.peek().lexeme(self.source) == "assert_eq" {
-                    let kw = self.advance();
-                    self.advance();
-                    self.expect(TokenKind::LParen, "`(`");
-                    let lhs = self.parse_expr(0);
-                    self.expect(TokenKind::Comma, "`,`");
-                    let rhs = self.parse_expr(0);
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                            self.advance();
-                        }
-                    }
-                    self.expect(TokenKind::RParen, "`)`");
-                    let semi = self.expect(TokenKind::Semi, "`;`");
-                    out.push(build_assert_eq_stmt(
-                        &mut self.table,
-                        lhs,
-                        rhs,
-                        kw.span,
-                        Span::new(kw.span.start, semi.span.end),
-                    ));
-                    return;
-                }
-
-                let next_k = self.peek_n(1).kind;
-                if matches!(
-                    next_k,
-                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-                ) {
-                    let t_tok = self.advance();
-                    let target = self.intern_tok(t_tok);
-                    let op_tok = self.advance();
-                    let rhs = self.parse_expr(0);
-                    let value = self.fold_compound_rhs(op_tok.kind, ExprView::Var(target), t_tok.span, rhs);
-                    let semi = self.expect(TokenKind::Semi, "`;`");
-                    out.push((StmtView::Assign { target, value }, Span::new(t_tok.span.start, semi.span.end)));
-                    return;
-                }
-
-                if self.peek_n(1).kind == TokenKind::Dot
-                    && self.peek_n(2).kind == TokenKind::Ident
-                    && matches!(
-                        self.peek_n(3).kind,
-                        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-                    )
-                {
-                    let b_tok = self.advance();
-                    let base = self.intern_tok(b_tok);
-                    self.advance();
-                    let f_tok = self.advance();
-                    let field = self.intern_tok(f_tok);
-                    let op_tok = self.advance();
-                    let rhs = self.parse_expr(0);
-                    let value = if op_tok.kind == TokenKind::Eq {
-                        rhs
-                    } else {
-                        let base_expr = self.table.pod.push_expr(ExprView::Var(base), b_tok.span);
-                        self.fold_compound_rhs(
-                            op_tok.kind,
-                            ExprView::FieldAccess { base: base_expr, field },
-                            Span::new(b_tok.span.start, f_tok.span.end),
-                            rhs,
-                        )
-                    };
-                    let semi = self.expect(TokenKind::Semi, "`;`");
-                    out.push((StmtView::FieldAssign { base, field, value }, Span::new(b_tok.span.start, semi.span.end)));
-                    return;
-                }
-
-                if self.peek_n(1).kind == TokenKind::LBracket {
-                    let saved = self.cursor;
-                    let b_tok = self.advance();
-                    let base = self.intern_tok(b_tok);
-                    self.advance();
-                    let index = self.parse_expr(0);
-                    if self.peek().kind == TokenKind::RBracket
-                        && matches!(
-                            self.peek_n(1).kind,
-                            TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
-                        )
-                    {
-                        self.advance();
-                        let op_tok = self.advance();
-                        let rhs = self.parse_expr(0);
-                        let value = if op_tok.kind == TokenKind::Eq {
-                            rhs
-                        } else {
-                            self.fold_compound_rhs(op_tok.kind, ExprView::ArrayIndex { base, index }, b_tok.span, rhs)
-                        };
-                        let semi = self.expect(TokenKind::Semi, "`;`");
-                        out.push((StmtView::IndexAssign { base, index, value }, Span::new(b_tok.span.start, semi.span.end)));
-                        return;
-                    }
-                    self.cursor = saved;
-                }
-
-                self.parse_tail_or_expr_stmt(out);
             }
             _ => {
-                self.parse_tail_or_expr_stmt(out);
+                let is_bor = matches!(
+                    view,
+                    ExprView::Borrow { .. } | ExprView::BorrowField { .. }
+                ) || matches!(view, ExprView::Var(s) if self.ref_params.contains(&s));
+                if let Some(ty) = self.resolve_expr_type(expr) {
+                    if let TypeKind::Enum(eidx) = ty.classify() {
+                        if let Some(edef) = self.table.enums.get(eidx) {
+                            for v in &edef.variants {
+                                if let Some(&pty) = v.payload_types.first() {
+                                    if pty != TypeId::UNKNOWN && pty != TypeId::UNIT {
+                                        return Some((pty, is_bor));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None
             }
         }
     }
 
-    fn fold_compound_rhs(
+    fn expr_is_borrowed_scrutinee(&self, expr: ExprId) -> bool {
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. }) => true,
+            Some(ExprView::Var(s)) => self.ref_params.contains(&s),
+            Some(ExprView::Call { callee, .. }) => {
+                matches!(
+                    self.table.symbols.resolve(callee),
+                    "__elem_borrow" | "HashMap::get"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn resolve_scrutinee_concrete_enum(
+        &self,
+        scrutinee: ExprId,
+        parsed_enum: SymbolId,
+    ) -> SymbolId {
+        let Some(ty) = self.resolve_expr_type(scrutinee) else {
+            return parsed_enum;
+        };
+        let TypeKind::Enum(eidx) = ty.classify() else {
+            return parsed_enum;
+        };
+        let Some(edef) = self.table.enums.get(eidx) else {
+            return parsed_enum;
+        };
+        let scrut_sym = edef.name;
+        if parsed_enum == SymbolId::NONE {
+            return scrut_sym;
+        }
+        let parsed_name = self.table.symbols.resolve(parsed_enum);
+        let scrut_name = self.table.symbols.resolve(scrut_sym);
+        if (parsed_name == "Option"
+            && (scrut_name == "Option" || scrut_name.starts_with("__Option_")))
+            || (parsed_name == "Result"
+                && (scrut_name == "Result" || scrut_name.starts_with("__Result_")))
+        {
+            return scrut_sym;
+        }
+        parsed_enum
+    }
+
+    pub(super) fn infer_arm_binding_types(
+        &self,
+        scrutinee: ExprId,
+        enum_name: SymbolId,
+        variant_name: SymbolId,
+        binding_count: usize,
+    ) -> Vec<(TypeId, bool)> {
+        if binding_count == 0 {
+            return Vec::new();
+        }
+        let is_borrowed = self.expr_is_borrowed_scrutinee(scrutinee);
+        let edef_opt = self
+            .resolve_expr_type(scrutinee)
+            .and_then(|t| match t.classify() {
+                TypeKind::Enum(eidx) => self.table.enums.get(eidx),
+                _ => None,
+            })
+            .or_else(|| self.lookup_enum(enum_name).map(|(_, d)| d));
+
+        if let Some(edef) = edef_opt {
+            let ename = self.table.symbols.resolve(edef.name);
+            let is_generic_adt = ename == "Option" || ename == "Result";
+            if is_generic_adt {
+                if let Some((dyn_ty, dyn_bor)) = self.infer_pattern_payload_info(scrutinee) {
+                    if dyn_ty != TypeId::I32 || dyn_bor {
+                        let mut out = Vec::with_capacity(binding_count);
+                        for bi in 0..binding_count {
+                            if bi == 0 {
+                                out.push((dyn_ty, dyn_bor || is_borrowed));
+                            } else {
+                                out.push((TypeId::I32, is_borrowed));
+                            }
+                        }
+                        return out;
+                    }
+                }
+            }
+            if let Some(vdef) = edef.variants.iter().find(|v| v.name == variant_name) {
+                return (0..binding_count)
+                    .map(|bi| {
+                        let pty = vdef
+                            .payload_types
+                            .get(bi)
+                            .copied()
+                            .filter(|&t| t != TypeId::UNKNOWN)
+                            .unwrap_or(TypeId::I32);
+                        (pty, is_borrowed)
+                    })
+                    .collect();
+            }
+        }
+
+        if let Some((pty, bor)) = self.infer_pattern_payload_info(scrutinee) {
+            return (0..binding_count)
+                .map(|bi| {
+                    if bi == 0 {
+                        (pty, bor || is_borrowed)
+                    } else {
+                        (TypeId::I32, is_borrowed)
+                    }
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    pub(super) fn is_map_expr(&self, expr: ExprId) -> bool {
+        matches!(
+            self.resolve_expr_type(expr).map(|t| t.classify()),
+            Some(TypeKind::Map(_, _))
+        )
+    }
+
+    pub(super) fn is_vec_expr(&self, expr: ExprId) -> bool {
+        matches!(
+            self.resolve_expr_type(expr).map(|t| t.classify()),
+            Some(TypeKind::Vec(_))
+        )
+    }
+
+    pub(super) fn is_array_expr(&self, expr: ExprId) -> Option<(TypeId, u32)> {
+        match self.resolve_expr_type(expr).map(|t| t.classify()) {
+            Some(TypeKind::ArrayI32(n)) => Some((TypeId::I32, n as u32)),
+            Some(TypeKind::Array(elem, n)) => Some((elem, n as u32)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_result_expr(&self, expr: ExprId) -> bool {
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::Var(sym)) if self.result_vars.contains(&sym) => true,
+            Some(ExprView::EnumInit { enum_name, .. }) => {
+                let en = self.table.symbols.resolve(enum_name);
+                en == "Result" || en.starts_with("__Result_")
+            }
+            Some(ExprView::Call { callee, .. })
+                if matches!(
+                    self.table.symbols.resolve(callee),
+                    "__rux_str_parse_i32" | "__rux_fs_read_to_string" | "__rux_fs_read"
+                ) =>
+            {
+                true
+            }
+            _ => matches!(
+                self.resolve_expr_type(expr).map(|t| t.classify()),
+                Some(TypeKind::Enum(eidx))
+                    if self
+                        .table
+                        .enums
+                        .get(eidx)
+                        .map(|e| {
+                            let en = self.table.symbols.resolve(e.name);
+                            en == "Result" || en.starts_with("__Result_")
+                        })
+                        .unwrap_or(false)
+            ),
+        }
+    }
+
+    pub(super) fn is_slice_expr(&self, expr: ExprId) -> bool {
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::ByteStrLit(_) | ExprView::StrLit(_) | ExprView::SubSlice { .. }) => {
+                true
+            }
+            Some(ExprView::Call { callee, .. })
+                if matches!(
+                    self.table.symbols.resolve(callee),
+                    "String::as_str" | "String::as_bytes"
+                ) =>
+            {
+                true
+            }
+            Some(ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            }) if self.table.symbols.resolve(callee) == "__rux_str_trim" => {
+                if arg_count >= 1 {
+                    let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
+                    !self.is_string_expr(arg0)
+                } else {
+                    true
+                }
+            }
+            _ => matches!(
+                self.resolve_expr_type(expr).map(|t| t.strip_ref()),
+                Some(TypeId::BYTES | TypeId::STR)
+            ),
+        }
+    }
+
+    pub(super) fn push_recv_call(
+        &mut self,
+        callee: &str,
+        recv: ExprId,
+        args: &[ExprId],
+        sp: Span,
+    ) -> ExprId {
+        let callee_sym = self.table.symbols.intern(callee);
+        let mut full = Vec::with_capacity(1 + args.len());
+        full.push(recv);
+        full.extend_from_slice(args);
+        let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
+        self.table.pod.push_expr(
+            ExprView::Call {
+                callee: callee_sym,
+                list_start,
+                arg_count,
+            },
+            sp,
+        )
+    }
+
+    pub(super) fn fold_compound_rhs(
         &mut self,
         op_kind: TokenKind,
         lhs_view: ExprView,
@@ -906,917 +1152,763 @@ impl<'a> PodParser<'a> {
         };
         let lhs_id = self.table.pod.push_expr(lhs_view, lhs_span);
         let sp = Span::new(lhs_span.start, self.span_of(rhs).end);
-        self.table
-            .pod
-            .push_expr(ExprView::Binary { op: bop, lhs: lhs_id, rhs }, sp)
+        self.table.pod.push_expr(
+            ExprView::Binary { op: bop, lhs: lhs_id, rhs },
+            sp,
+        )
     }
 
-    fn parse_tail_or_expr_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
-        let expr = self.parse_expr(0);
-        let sp = self.span_of(expr);
-        if self.peek().kind == TokenKind::Semi {
-            let semi = self.advance();
-            if let Some((ExprView::Call { callee, list_start, arg_count }, _)) =
-                self.table.pod.expr_node(expr)
+    pub(super) fn resolve_unqualified_call_name(&self, raw: &str) -> String {
+        if let Some(aliased) = self.use_aliases.get(raw) {
+            return aliased.clone();
+        }
+        if let Some(mod_fn) = self.mod_local_fns.get(raw) {
+            return mod_fn.clone();
+        }
+        raw.to_string()
+    }
+
+    fn eq_zero_expr(&mut self, lhs: ExprId, sp: Span) -> ExprId {
+        let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
+        self.table.pod.push_expr(
+            ExprView::Binary { op: BinaryOp::Eq, lhs, rhs: z },
+            sp,
+        )
+    }
+
+    pub(super) fn try_lower_builtin_method_call(
+        &mut self,
+        expr: ExprId,
+        mname: &str,
+        method_targs: &[String],
+        args: &[ExprId],
+        sp: Span,
+    ) -> Option<ExprId> {
+        if (self.is_string_expr(expr) || self.is_slice_expr(expr))
+            && (mname == "trim"
+                || mname == "starts_with"
+                || mname == "parse")
+        {
+            if mname == "trim" && args.is_empty() {
+                return Some(self.push_recv_call("__rux_str_trim", expr, &[], sp));
+            }
+            if mname == "starts_with" && args.len() == 1 {
+                return Some(self.push_recv_call("__rux_str_starts_with", expr, args, sp));
+            }
+            if mname == "parse"
+                && args.is_empty()
+                && method_targs
+                    .first()
+                    .map(|t| matches!(t.as_str(), "i32" | "isize" | "i64" | "_"))
+                    .unwrap_or(true)
             {
-                if self.table.symbols.resolve(callee) == "process_exit" && arg_count >= 1 {
-                    let code_expr = self.table.pod.expr_list(list_start, arg_count)[0];
-                    out.push((StmtView::Return(code_expr), Span::new(sp.start, semi.span.end)));
-                    return;
-                }
-            }
-            out.push((StmtView::Expr(expr), Span::new(sp.start, semi.span.end)));
-        } else if self.current_return_ty == TypeId::UNIT {
-            out.push((StmtView::Expr(expr), sp));
-        } else {
-            out.push((StmtView::Return(expr), sp));
-        }
-    }
-
-    fn parse_expr(&mut self, min_prec: u8) -> ExprId {
-        let mut lhs = self.parse_postfix();
-        loop {
-            let cur = self.peek();
-            if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
-                self.advance();
-                let raw_rhs = self.parse_expr(2);
-                let sp = Span::new(self.span_of(lhs).start, self.span_of(raw_rhs).end);
-                lhs = build_short_circuit_expr(&mut self.table, true, lhs, raw_rhs, cur.span, sp);
-                continue;
-            }
-            if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
-                self.advance();
-                let raw_rhs = self.parse_expr(3);
-                let sp = Span::new(self.span_of(lhs).start, self.span_of(raw_rhs).end);
-                lhs = build_short_circuit_expr(&mut self.table, false, lhs, raw_rhs, cur.span, sp);
-                continue;
-            }
-            let Some((op, prec)) = token_binop_prec(cur.kind) else {
-                break;
-            };
-            if prec < min_prec {
-                break;
-            }
-            self.advance();
-            let rhs = self.parse_expr(prec + 1);
-            let sp = Span::new(self.span_of(lhs).start, self.span_of(rhs).end);
-            lhs = self.table.pod.push_expr(ExprView::Binary { op, lhs, rhs }, sp);
-        }
-        lhs
-    }
-
-    fn is_slice_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::ByteStrLit(_) | ExprView::StrLit(_) | ExprView::SubSlice { .. }) => true,
-            Some(ExprView::Var(sym)) => self.slice_vars.contains(&sym),
-            _ => false,
-        }
-    }
-
-    fn parse_postfix(&mut self) -> ExprId {
-        let mut expr = self.parse_prefix();
-        loop {
-            match self.peek().kind {
-                TokenKind::Question => {
-                    let q_tok = self.advance();
-                    let sp = Span::new(self.span_of(expr).start, q_tok.span.end);
-                    expr = self.table.pod.push_expr(ExprView::Try(expr), sp);
-                }
-                TokenKind::KwAs => {
-                    self.advance();
-                    let ty_tok = self.advance();
-                    let sp = Span::new(self.span_of(expr).start, ty_tok.span.end);
-                    if ty_tok.lexeme(self.source) == "u8" {
-                        let mask = self.table.pod.push_expr(ExprView::IntLit(0xFF), ty_tok.span);
-                        expr = self
-                            .table
-                            .pod
-                            .push_expr(ExprView::Binary { op: BinaryOp::BitAnd, lhs: expr, rhs: mask }, sp);
-                    }
-                }
-                TokenKind::Dot => {
-                    self.advance();
-                    let f_tok = self.expect(TokenKind::Ident, "field or method name");
-                    let mname = f_tok.lexeme(self.source);
-                    if self.peek().kind == TokenKind::LParen {
-                        let (args, rp_end) = self.parse_paren_args();
-                        let sp = Span::new(self.span_of(expr).start, rp_end);
-
-                        if mname == "len" && args.is_empty() && self.is_slice_expr(expr) {
-                            expr = self.table.pod.push_expr(ExprView::SliceLen(expr), sp);
-                            continue;
-                        }
-                        if mname == "is_empty" && args.is_empty() && self.is_slice_expr(expr) {
-                            let slen = self.table.pod.push_expr(ExprView::SliceLen(expr), sp);
-                            let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-                            expr = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: slen, rhs: z }, sp);
-                            continue;
-                        }
-                        if mname == "as_bytes" && args.is_empty() {
-                            if self.is_string_expr(expr) {
-                                expr = self.push_recv_call("String::as_bytes", expr, &[], sp);
-                            }
-                            continue;
-                        }
-
-                        if self.is_string_expr(expr)
-                            && matches!(mname, "push_str" | "push" | "len" | "is_empty" | "clear")
-                        {
-                            if mname == "is_empty" {
-                                let slen = self.push_recv_call("String::len", expr, &[], sp);
-                                let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-                                expr = self.table.pod.push_expr(
-                                    ExprView::Binary { op: BinaryOp::Eq, lhs: slen, rhs: z },
-                                    sp,
-                                );
-                                continue;
-                            }
-                            let mapped = if mname == "push" {
-                                "String::push_byte".to_string()
-                            } else {
-                                format!("String::{}", mname)
-                            };
-                            expr = self.push_recv_call(&mapped, expr, &args, sp);
-                            continue;
-                        }
-
-                        if args.is_empty() && matches!(mname, "len" | "is_empty") {
-                            if let Some((ExprView::Var(bs), _)) = self.table.pod.expr_node(expr) {
-                                if let Some(&str_sym) = self.bytes_alias_str.get(&bs) {
-                                    let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
-                                    let slen = self.push_recv_call("String::len", s_var, &[], sp);
-                                    if mname == "is_empty" {
-                                        let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-                                        expr = self.table.pod.push_expr(
-                                            ExprView::Binary { op: BinaryOp::Eq, lhs: slen, rhs: z },
-                                            sp,
-                                        );
-                                    } else {
-                                        expr = slen;
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-
-                        if self.is_vec_expr(expr) && matches!(mname, "push" | "pop" | "len" | "is_empty" | "clear") {
-                            if mname == "pop" {
-                                let _ = ensure_builtin_enum(&mut self.table, "Option");
-                            }
-                            if mname == "is_empty" {
-                                let vlen = self.push_recv_call("Vec::len", expr, &[], sp);
-                                let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-                                expr = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: vlen, rhs: z }, sp);
-                                continue;
-                            }
-                            expr = self.push_recv_call(&format!("Vec::{}", mname), expr, &args, sp);
-                            continue;
-                        }
-
-                        if self.is_map_expr(expr)
-                            && matches!(mname, "insert" | "get" | "contains_key" | "remove" | "len" | "is_empty" | "clear")
-                        {
-                            if matches!(mname, "insert" | "get" | "remove") {
-                                let _ = ensure_builtin_enum(&mut self.table, "Option");
-                            }
-                            if mname == "is_empty" {
-                                let mlen = self.push_recv_call("HashMap::len", expr, &[], sp);
-                                let z = self.table.pod.push_expr(ExprView::IntLit(0), sp);
-                                expr = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: mlen, rhs: z }, sp);
-                                continue;
-                            }
-                            expr = self.push_recv_call(&format!("HashMap::{}", mname), expr, &args, sp);
-                            continue;
-                        }
-
-                        if matches!(mname, "copied" | "cloned") && args.is_empty() {
-                            continue;
-                        }
-
-                        if matches!(mname, "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or") {
-                            let is_res = self.is_result_expr(expr);
-                            let bind_sym = self.fresh_synth_sym("adt_v");
-                            if let Some(sugared) = lower_adt_method_sugar(&mut self.table, expr, mname, args.first().copied(), is_res, sp, bind_sym) {
-                                expr = sugared;
-                                continue;
-                            }
-                        }
-
-                        let struct_prefix = self
-                            .infer_expr_struct_idx(expr)
-                            .and_then(|sidx| self.table.structs.get(sidx))
-                            .map(|sd| self.table.symbols.resolve(sd.name).to_string())
-                            .or_else(|| {
-                                let suffix = format!("::{}", mname);
-                                self.table.functions.iter().find_map(|f| self.table.symbols.resolve(f.name).strip_suffix(&suffix).map(|s| s.to_string()))
-                            })
-                            .unwrap_or_else(|| "Self".to_string());
-
-                        expr = self.push_recv_call(&format!("{}::{}", struct_prefix, mname), expr, &args, sp);
-                    } else {
-                        let field = self.intern_tok(f_tok);
-                        let sp = Span::new(self.span_of(expr).start, f_tok.span.end);
-                        expr = self.table.pod.push_expr(ExprView::FieldAccess { base: expr, field }, sp);
-                    }
-                }
-                TokenKind::LBracket => {
-                    self.advance();
-                    let index = self.parse_expr(0);
-                    let rb = self.expect(TokenKind::RBracket, "`]`");
-                    let sp = Span::new(self.span_of(expr).start, rb.span.end);
-                    match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-                        Some(ExprView::Call { callee, list_start, arg_count })
-                            if self.table.symbols.resolve(callee) == "String::as_bytes"
-                                && arg_count >= 1 =>
-                        {
-                            let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                            expr = self.push_recv_call("String::byte_at", recv, &[index], sp);
-                        }
-                        Some(ExprView::Var(bs)) if self.bytes_alias_str.contains_key(&bs) => {
-                            let str_sym = self.bytes_alias_str[&bs];
-                            let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
-                            expr = self.push_recv_call("String::byte_at", s_var, &[index], sp);
-                        }
-                        Some(ExprView::Var(sym)) if self.map_vars.contains_key(&sym) => {
-                            let recv = self.table.pod.push_expr(ExprView::Var(sym), self.span_of(expr));
-                            expr = self.push_recv_call("HashMap::index", recv, &[index], sp);
-                        }
-                        Some(ExprView::Var(sym)) if !self.slice_vars.contains(&sym) => {
-                            expr = self.table.pod.push_expr(ExprView::ArrayIndex { base: sym, index }, sp);
-                        }
-                        _ => {
-                            expr = self.table.pod.push_expr(ExprView::SliceIndex { base: expr, index }, sp);
-                        }
-                    }
-                }
-                TokenKind::LParen => {
-                    if let Some((c_eid, c_bind)) = self.last_closure_expr.clone() {
-                        if c_eid == expr {
-                            self.last_closure_expr = None;
-                            let (args, rp_end) = self.parse_paren_args();
-                            let sp = Span::new(self.span_of(expr).start, rp_end);
-                            let mut full = Vec::with_capacity(1 + args.len());
-                            if c_bind.env_struct_idx.is_some() {
-                                full.push(expr);
-                            }
-                            full.extend_from_slice(&args);
-                            let callee_sym = self.table.symbols.intern(&c_bind.fn_name);
-                            let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
-                            expr = self.table.pod.push_expr(
-                                ExprView::Call {
-                                    callee: callee_sym,
-                                    list_start,
-                                    arg_count,
-                                },
-                                sp,
-                            );
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                _ => break,
+                let _ = ensure_builtin_enum(&mut self.table, "Result");
+                return Some(self.push_recv_call("__rux_str_parse_i32", expr, &[], sp));
             }
         }
-        expr
-    }
-
-    fn parse_match_expr(&mut self, kw_tok: Token) -> ExprId {
-        let scrutinee = self.parse_expr(0);
-        self.expect(TokenKind::LBrace, "`{`");
-        let mut arms = Vec::new();
-
-        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-            let pat_start = self.peek().span.start;
-            let mut enum_name = SymbolId::NONE;
-            let mut variant_name = SymbolId::NONE;
-            let mut is_wildcard = false;
-            let mut bindings = [SymbolId::NONE; 2];
-            let mut binding_count = 0u8;
-
-            match self.peek().kind {
-                TokenKind::Ident if self.peek().lexeme(self.source) == "_" => {
-                    self.advance();
-                    is_wildcard = true;
-                }
-                TokenKind::IntLit(v) => {
-                    self.advance();
-                    variant_name = self.table.symbols.intern(&v.to_string());
-                }
-                TokenKind::Minus => {
-                    self.advance();
-                    if let TokenKind::IntLit(v) = self.peek().kind {
-                        self.advance();
-                        variant_name = self.table.symbols.intern(&(-v).to_string());
-                    }
-                }
-                TokenKind::Ident => {
-                    let (mut en, vn, bds, cnt) = self.parse_enum_pattern();
-                    if en != SymbolId::NONE && self.lookup_enum(en).is_none() {
-                        if let Some((ExprView::Var(ssym), _)) =
-                            self.table.pod.expr_node(scrutinee)
-                        {
-                            if let Some(&eidx) = self.local_enums.get(&ssym) {
-                                if let Some(ed) = self.table.enums.get(eidx) {
-                                    en = ed.name;
-                                }
-                            }
-                        }
-                    }
-                    enum_name = en;
-                    variant_name = vn;
-                    bindings = bds;
-                    binding_count = cnt;
-                }
-                _ => {
-                    self.advance();
-                    is_wildcard = true;
-                }
-            }
-
-            self.expect(TokenKind::FatArrow, "`=>`");
-            let body = if self.peek().kind == TokenKind::LBrace {
-                self.advance();
-                let inner = self.parse_expr(0);
-                self.expect(TokenKind::RBrace, "`}`");
-                inner
+        if mname == "len" && args.is_empty() && (self.is_slice_expr(expr) || self.is_array_expr(expr).is_some()) {
+            return Some(self.table.pod.push_expr(ExprView::SliceLen(expr), sp));
+        }
+        if mname == "is_empty" && args.is_empty() && (self.is_slice_expr(expr) || self.is_array_expr(expr).is_some()) {
+            let slen = self.table.pod.push_expr(ExprView::SliceLen(expr), sp);
+            return Some(self.eq_zero_expr(slen, sp));
+        }
+        if mname == "as_bytes" && args.is_empty() {
+            return Some(if self.is_string_expr(expr) {
+                self.push_recv_call("String::as_bytes", expr, &[], sp)
             } else {
-                self.parse_expr(0)
-            };
-            let arm_end = self.span_of(body).end;
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-
-            arms.push(MatchArm {
-                enum_name,
-                variant_name,
-                is_wildcard,
-                bindings,
-                binding_count,
-                body,
-                span: Span::new(pat_start, arm_end),
+                expr
             });
         }
-
-        let rb = self.expect(TokenKind::RBrace, "`}`");
-        let (arm_start, arm_count) = self.table.pod.push_match_arms(&arms);
-        self.table.pod.push_expr(
-            ExprView::Match { scrutinee, arm_start, arm_count },
-            Span::new(kw_tok.span.start, rb.span.end),
-        )
-    }
-
-    fn parse_prefix(&mut self) -> ExprId {
-        let tok = self.advance();
-        match tok.kind {
-            TokenKind::IntLit(v) => self.table.pod.push_expr(ExprView::IntLit(v), tok.span),
-            TokenKind::KwTrue => self.table.pod.push_expr(ExprView::BoolLit(true), tok.span),
-            TokenKind::KwFalse => self.table.pod.push_expr(ExprView::BoolLit(false), tok.span),
-            TokenKind::StrLit => {
-                let sym = self.table.symbols.intern(&unescape_rust_str(tok.lexeme(self.source)));
-                self.table.pod.push_expr(ExprView::StrLit(sym), tok.span)
+        if mname == "as_str" && args.is_empty() {
+            return Some(if self.is_string_expr(expr) {
+                self.push_recv_call("String::as_str", expr, &[], sp)
+            } else {
+                expr
+            });
+        }
+        if self.is_string_expr(expr)
+            && matches!(mname, "push_str" | "push" | "len" | "is_empty" | "clear")
+        {
+            if mname == "is_empty" {
+                let slen = self.push_recv_call("String::len", expr, &[], sp);
+                return Some(self.eq_zero_expr(slen, sp));
             }
-            TokenKind::ByteStrLit => {
-                let sym = self.table.symbols.intern(&unescape_rust_str(tok.lexeme(self.source)));
-                self.table.pod.push_expr(ExprView::ByteStrLit(sym), tok.span)
-            }
-            TokenKind::KwMatch => self.parse_match_expr(tok),
-            TokenKind::LBracket => {
-                if self.peek().kind == TokenKind::RBracket {
-                    let rb = self.advance();
-                    return self.table.pod.push_expr(
-                        ExprView::ArrayLit { list_start: 0, list_len: 0 },
-                        Span::new(tok.span.start, rb.span.end),
-                    );
-                }
-                let first = self.parse_expr(0);
-                if self.peek().kind == TokenKind::Semi {
-                    self.advance();
-                    let n_tok = self.advance();
-                    let count = match n_tok.kind {
-                        TokenKind::IntLit(n) if n > 0 => n as usize,
-                        TokenKind::Ident => {
-                            let s = self.intern_tok(n_tok);
-                            self.const_values.get(&s).copied().unwrap_or(1).max(1) as usize
-                        }
-                        _ => 1,
-                    };
-                    let rb = self.expect(TokenKind::RBracket, "`]`");
-                    let items = vec![first; count];
-                    let (list_start, list_len) = self.table.pod.push_expr_list(&items);
-                    return self.table.pod.push_expr(
-                        ExprView::ArrayLit { list_start, list_len },
-                        Span::new(tok.span.start, rb.span.end),
-                    );
-                }
-                let mut items = vec![first];
-                while self.peek().kind == TokenKind::Comma {
-                    self.advance();
-                    if self.peek().kind == TokenKind::RBracket {
-                        break;
-                    }
-                    items.push(self.parse_expr(0));
-                }
-                let rb = self.expect(TokenKind::RBracket, "`]`");
-                let (list_start, list_len) = self.table.pod.push_expr_list(&items);
-                self.table.pod.push_expr(
-                    ExprView::ArrayLit { list_start, list_len },
-                    Span::new(tok.span.start, rb.span.end),
-                )
-            }
-            TokenKind::Bang => {
-                let rhs = self.parse_postfix();
-                let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok.span);
-                let sp = Span::new(tok.span.start, self.span_of(rhs).end);
-                self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Eq, lhs: rhs, rhs: zero }, sp)
-            }
-            TokenKind::Minus => {
-                let zero = self.table.pod.push_expr(ExprView::IntLit(0), tok.span);
-                let rhs = self.parse_postfix();
-                let sp = Span::new(tok.span.start, self.span_of(rhs).end);
-                self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Sub, lhs: zero, rhs }, sp)
-            }
-            TokenKind::Amp => {
-                let kind = if self.peek().kind == TokenKind::KwMut {
-                    self.advance();
-                    BorrowKind::Mutable
-                } else {
-                    BorrowKind::Shared
-                };
-                if kind == BorrowKind::Shared
-                    && (self.peek().kind != TokenKind::Ident
-                        || matches!(self.peek_n(1).kind, TokenKind::ColonColon | TokenKind::LParen))
-                {
-                    return self.parse_postfix();
-                }
-                let t_tok = self.expect(TokenKind::Ident, "borrowed target");
-                let target = self.intern_tok(t_tok);
-                if self.peek().kind == TokenKind::Dot {
-                    self.advance();
-                    let f_tok = self.expect(TokenKind::Ident, "struct field");
-                    let field = self.intern_tok(f_tok);
-                    self.table.pod.push_expr(
-                        ExprView::BorrowField { kind, base: target, field },
-                        Span::new(tok.span.start, f_tok.span.end),
-                    )
-                } else if self.peek().kind == TokenKind::LBracket {
-                    self.advance();
-                    let base_var = self.table.pod.push_expr(ExprView::Var(target), t_tok.span);
-                    if self.peek().kind == TokenKind::DotDot {
-                        self.advance();
-                        let start = self.table.pod.push_expr(ExprView::IntLit(0), tok.span);
-                        let end = if self.peek().kind == TokenKind::RBracket {
-                            self.table.pod.push_expr(ExprView::SliceLen(base_var), tok.span)
-                        } else {
-                            self.parse_expr(0)
-                        };
-                        let rb = self.expect(TokenKind::RBracket, "`]`");
-                        return self.table.pod.push_expr(
-                            ExprView::SubSlice { base: base_var, start, end },
-                            Span::new(tok.span.start, rb.span.end),
-                        );
-                    }
-                    let first = self.parse_expr(0);
-                    if self.peek().kind == TokenKind::DotDot {
-                        self.advance();
-                        let end = if self.peek().kind == TokenKind::RBracket {
-                            self.table.pod.push_expr(ExprView::SliceLen(base_var), tok.span)
-                        } else {
-                            self.parse_expr(0)
-                        };
-                        let rb = self.expect(TokenKind::RBracket, "`]`");
-                        return self.table.pod.push_expr(
-                            ExprView::SubSlice { base: base_var, start: first, end },
-                            Span::new(tok.span.start, rb.span.end),
-                        );
-                    }
-                    let rb = self.expect(TokenKind::RBracket, "`]`");
-                    build_elem_borrow_expr(&mut self.table, kind, target, first, Span::new(tok.span.start, rb.span.end))
-                } else {
-                    self.table.pod.push_expr(
-                        ExprView::Borrow { kind, target },
-                        Span::new(tok.span.start, t_tok.span.end),
-                    )
-                }
-            }
-            TokenKind::Pipe | TokenKind::PipePipe => self.parse_closure_expr(tok, tok.kind == TokenKind::PipePipe),
-            TokenKind::KwMove => {
-                let is_or = self.peek().kind == TokenKind::PipePipe;
-                let pipe_tok = self.advance();
-                self.parse_closure_expr(pipe_tok, is_or)
-            }
-            TokenKind::Star => {
-                let inner = self.parse_postfix();
-                let sp = Span::new(tok.span.start, self.span_of(inner).end);
-                self.table.pod.push_expr(ExprView::Deref(inner), sp)
-            }
-            TokenKind::LParen => {
-                if self.peek().kind == TokenKind::RParen {
-                    let rp = self.advance();
-                    return self.table.pod.push_expr(ExprView::IntLit(0), Span::new(tok.span.start, rp.span.end));
-                }
-                let inner = self.parse_expr(0);
-                self.expect(TokenKind::RParen, "`)`");
-                inner
-            }
-            TokenKind::KwIf => self.parse_if_expr(tok),
-            TokenKind::Ident => {
-                let raw_ident = tok.lexeme(self.source);
-                let mut resolved_ident: String = if raw_ident == "Self" {
-                    self.current_impl
-                        .as_ref()
-                        .map(|(_, _, n)| n.clone())
-                        .unwrap_or_else(|| "Self".to_string())
-                } else {
-                    raw_ident.to_string()
-                };
-                if (resolved_ident == "Option" || resolved_ident == "Result")
-                    && self.peek().kind == TokenKind::ColonColon
-                {
-                    let _ = ensure_builtin_enum(&mut self.table, &resolved_ident);
-                }
-                if self.generic_templates.contains_key(&resolved_ident)
-                    && self.peek().kind == TokenKind::ColonColon
-                    && self.peek_n(1).kind == TokenKind::Lt
-                {
-                    self.advance(); // `::`
-                    let targs = self.parse_angle_type_args();
-                    if let Some(mangled) = self.ensure_monomorphized(&resolved_ident, &targs) {
-                        resolved_ident = mangled;
-                    }
-                } else if self.generic_templates.contains_key(&resolved_ident) {
-                    if let Some(ref exp) = self.expected_struct_name {
-                        let pfx = format!("{}__", resolved_ident);
-                        if exp.starts_with(&pfx) {
-                            resolved_ident = exp.clone();
-                        }
-                    }
-                }
-                let mut sym = self.table.symbols.intern(&resolved_ident);
-
-                if self.peek().kind == TokenKind::ColonColon {
-                    let mut segs = vec![resolved_ident.clone()];
-                    let mut last_end = tok.span.end;
-                    while self.peek().kind == TokenKind::ColonColon {
-                        self.advance();
-                        let sub_tok = self.expect(TokenKind::Ident, "path segment");
-                        last_end = sub_tok.span.end;
-                        segs.push(sub_tok.lexeme(self.source).to_string());
-                    }
-
-                    if segs.len() == 2 && self.lookup_enum(sym).is_some() {
-                        let sub_sym = self.table.symbols.intern(&segs[1]);
-                        let (payloads, end_p) = if self.peek().kind == TokenKind::LParen {
-                            self.parse_paren_args()
-                        } else {
-                            (Vec::new(), last_end)
-                        };
-                        let (list_start, len) = self.table.pod.push_expr_list(&payloads);
-                        return self.table.pod.push_expr(
-                            ExprView::EnumInit { enum_name: sym, variant: sub_sym, list_start, payload_len: len.min(255) as u8 },
-                            Span::new(tok.span.start, end_p),
-                        );
-                    }
-
-                    if matches!(segs.first().map(|s| s.as_str()), Some("crate" | "self")) && segs.len() > 1 {
-                        segs.remove(0);
-                    }
-                    let joined = normalize_std_path(&segs.join("::"), &self.std_fn_aliases);
-                    let qual_sym = self.table.symbols.intern(&joined);
-                    if self.peek().kind == TokenKind::LParen {
-                        let (args, end_p) = self.parse_paren_args();
-                        let (list_start, arg_count) = self.table.pod.push_expr_list(&args);
-                        return self.table.pod.push_expr(
-                            ExprView::Call { callee: qual_sym, list_start, arg_count },
-                            Span::new(tok.span.start, end_p),
-                        );
-                    }
-                    return self.table.pod.push_expr(ExprView::Var(qual_sym), Span::new(tok.span.start, last_end));
-                }
-
-                // Unqualified Rust Prelude constructors (`Some(v)`, `None`, `Ok(v)`, `Err(e)`)
-                if let Some((e_str, v_str, takes_payload)) = resolve_prelude_variant(&resolved_ident) {
-                    let _ = ensure_builtin_enum(&mut self.table, e_str);
-                    let enum_sym = self.table.symbols.intern(e_str);
-                    let var_sym = self.table.symbols.intern(v_str);
-                    let (payloads, end_pos) = if takes_payload && self.peek().kind == TokenKind::LParen {
-                        self.parse_paren_args()
+            let mapped = if mname == "push" {
+                "String::push_byte".to_string()
+            } else {
+                format!("String::{}", mname)
+            };
+            return Some(self.push_recv_call(&mapped, expr, args, sp));
+        }
+        if args.is_empty() && matches!(mname, "len" | "is_empty") {
+            if let Some((ExprView::Var(bs), _)) = self.table.pod.expr_node(expr) {
+                if let Some(&str_sym) = self.bytes_alias_str.get(&bs) {
+                    let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
+                    let slen = self.push_recv_call("String::len", s_var, &[], sp);
+                    return Some(if mname == "is_empty" {
+                        self.eq_zero_expr(slen, sp)
                     } else {
-                        (Vec::new(), tok.span.end)
-                    };
-                    let (list_start, len) = self.table.pod.push_expr_list(&payloads);
-                    return self.table.pod.push_expr(
-                        ExprView::EnumInit { enum_name: enum_sym, variant: var_sym, list_start, payload_len: len.min(255) as u8 },
-                        Span::new(tok.span.start, end_pos),
-                    );
+                        slen
+                    });
                 }
-
-                if self.peek().kind == TokenKind::LParen {
-                    let (mut args, end_p) = self.parse_paren_args();
-                    let callee_sym = if let Some(cbind) = self.closure_vars.get(&sym).cloned() {
-                        if cbind.env_struct_idx.is_some() {
-                            let recv = self.table.pod.push_expr(ExprView::Var(sym), tok.span);
-                            args.insert(0, recv);
-                        }
-                        self.table.symbols.intern(&cbind.fn_name)
-                    } else {
-                        let norm_callee = normalize_std_path(&resolved_ident, &self.std_fn_aliases);
-                        self.table.symbols.intern(&norm_callee)
-                    };
-                    let (list_start, arg_count) = self.table.pod.push_expr_list(&args);
-                    return self.table.pod.push_expr(
-                        ExprView::Call { callee: callee_sym, list_start, arg_count },
-                        Span::new(tok.span.start, end_p),
-                    );
-                }
-
-                if self.peek().kind == TokenKind::LBrace {
-                    if self.lookup_struct(sym).is_none()
-                        && self.generic_templates.contains_key(&resolved_ident)
+            }
+        }
+        if self.is_vec_expr(expr) && matches!(mname, "push" | "pop" | "len" | "is_empty" | "clear") {
+            if mname == "push" && args.len() == 1 {
+                self.record_untyped_push_link(expr, args[0]);
+                let mut targets = Vec::new();
+                self.collect_expr_untyped_vec_roots(expr, &mut targets, 0);
+                if !targets.is_empty() {
+                    if let Some(elem_ty) = self
+                        .resolve_elem_expr_type_preserving_borrow(args[0])
+                        .filter(|&t| t != TypeId::UNKNOWN)
                     {
-                        self.advance();
-                        let mut provided = Vec::new();
-                        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-                            let f_tok = self.expect(TokenKind::Ident, "field initializer");
-                            let f_sym = self.intern_tok(f_tok);
-                            let val = if self.peek().kind == TokenKind::Colon {
-                                self.advance();
-                                self.parse_expr(0)
-                            } else {
-                                self.table.pod.push_expr(ExprView::Var(f_sym), f_tok.span)
-                            };
-                            provided.push((f_sym, val));
-                            if self.peek().kind == TokenKind::Comma {
-                                self.advance();
-                            }
-                        }
-                        let rb = self.expect(TokenKind::RBrace, "`}`");
-                        let param_cnt = self
-                            .generic_templates
-                            .get(&resolved_ident)
-                            .map(|t| t.type_params.len())
-                            .unwrap_or(1);
-                        let mut inferred_args = Vec::with_capacity(param_cnt);
-                        for idx in 0..param_cnt {
-                            let ty_name = provided
-                                .get(idx)
-                                .map(|&(_, eid)| self.infer_expr_type_name(eid))
-                                .unwrap_or_else(|| "i32".to_string());
-                            inferred_args.push(ty_name);
-                        }
-                        if let Some(mangled) =
-                            self.ensure_monomorphized(&resolved_ident, &inferred_args)
-                        {
-                            sym = self.table.symbols.intern(&mangled);
-                        }
-                        if let Some((_, def)) = self.lookup_struct(sym) {
-                            let expected: Vec<SymbolId> = def.fields.iter().map(|f| f.name).collect();
-                            return build_ordered_struct_init(&mut self.table, sym, &expected, &provided, tok.span, Span::new(tok.span.start, rb.span.end));
-                        }
-                    } else if let Some((_, def)) = self.lookup_struct(sym) {
-                        let expected: Vec<SymbolId> = def.fields.iter().map(|f| f.name).collect();
-                        self.advance();
-                        let mut provided = Vec::new();
-                        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-                            let f_tok = self.expect(TokenKind::Ident, "field initializer");
-                            let f_sym = self.intern_tok(f_tok);
-                            let val = if self.peek().kind == TokenKind::Colon {
-                                self.advance();
-                                self.parse_expr(0)
-                            } else {
-                                self.table.pod.push_expr(ExprView::Var(f_sym), f_tok.span)
-                            };
-                            provided.push((f_sym, val));
-                            if self.peek().kind == TokenKind::Comma {
-                                self.advance();
-                            }
-                        }
-                        let rb = self.expect(TokenKind::RBrace, "`}`");
-                        return build_ordered_struct_init(&mut self.table, sym, &expected, &provided, tok.span, Span::new(tok.span.start, rb.span.end));
+                        self.backpatch_untyped_vec_vars(
+                            &targets,
+                            elem_ty,
+                            PodParser::resolve_expr_type,
+                            PodParser::resolve_elem_expr_type_preserving_borrow,
+                        );
                     }
                 }
-
-                if let Some(&cval) = self.const_values.get(&sym) {
-                    return self.table.pod.push_expr(ExprView::IntLit(cval), tok.span);
-                }
-                self.table.pod.push_expr(ExprView::Var(sym), tok.span)
             }
-            _ => self.table.pod.push_expr(ExprView::IntLit(0), tok.span),
-        }
-    }
-
-    fn push_recv_call(&mut self, callee: &str, recv: ExprId, args: &[ExprId], sp: Span) -> ExprId {
-        let callee_sym = self.table.symbols.intern(callee);
-        let mut full = Vec::with_capacity(1 + args.len());
-        full.push(recv);
-        full.extend_from_slice(args);
-        let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
-        self.table.pod.push_expr(ExprView::Call { callee: callee_sym, list_start, arg_count }, sp)
-    }
-
-    fn parse_paren_args(&mut self) -> (Vec<ExprId>, u32) {
-        self.advance();
-        let mut args = Vec::new();
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            args.push(self.parse_expr(0));
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-        }
-        let rp = self.expect(TokenKind::RParen, "`)`");
-        (args, rp.span.end)
-    }
-
-    fn parse_if_expr(&mut self, kw_tok: Token) -> ExprId {
-        if self.peek().kind == TokenKind::KwLet {
-            self.advance();
-            let pat_start = self.peek().span.start;
-            let (enum_name, variant_name, bindings, binding_count) = self.parse_enum_pattern();
-            self.expect(TokenKind::Eq, "`=`");
-            let scrutinee = self.parse_expr(0);
-            let bind_ty = self.infer_vec_pop_elem_ty(scrutinee).unwrap_or(TypeId::I32);
-            let prev_bind = if bindings[0] != SymbolId::NONE {
-                self.local_structs.get(&bindings[0]).copied()
-            } else {
-                None
-            };
-            if let TypeKind::Struct(sidx) = bind_ty.classify() {
-                if bindings[0] != SymbolId::NONE {
-                    self.local_structs.insert(bindings[0], sidx);
-                }
-            }
-            self.expect(TokenKind::LBrace, "`{`");
-            let then_expr = self.parse_expr(0);
-            let rb_then = self.expect(TokenKind::RBrace, "`}`");
-            if bindings[0] != SymbolId::NONE {
-                if let Some(prev_s) = prev_bind {
-                    self.local_structs.insert(bindings[0], prev_s);
-                } else if matches!(bind_ty.classify(), TypeKind::Struct(_)) {
-                    self.local_structs.remove(&bindings[0]);
-                }
-            }
-            let mut end_pos = rb_then.span.end;
-            let else_expr = if self.peek().kind == TokenKind::KwElse {
-                self.advance();
-                if self.peek().kind == TokenKind::KwIf {
-                    let next_kw = self.advance();
-                    let ex = self.parse_if_expr(next_kw);
-                    end_pos = self.span_of(ex).end;
-                    ex
+            if mname == "pop" {
+                if let Some(TypeKind::Vec(elem_ty)) =
+                    self.resolve_expr_type(expr).map(|t| t.classify())
+                {
+                    let _ = self.ensure_option_enum(elem_ty);
                 } else {
-                    self.expect(TokenKind::LBrace, "`{`");
-                    let ex = self.parse_expr(0);
-                    end_pos = self.expect(TokenKind::RBrace, "`}`").span.end;
-                    ex
+                    let _ = ensure_builtin_enum(&mut self.table, "Option");
                 }
-            } else {
-                self.table.pod.push_expr(ExprView::IntLit(0), rb_then.span)
+            }
+            if mname == "is_empty" {
+                let vlen = self.push_recv_call("Vec::len", expr, &[], sp);
+                return Some(self.eq_zero_expr(vlen, sp));
+            }
+            return Some(self.push_recv_call(&format!("Vec::{}", mname), expr, args, sp));
+        }
+        if self.is_map_expr(expr)
+            && matches!(
+                mname,
+                "insert" | "get" | "contains_key" | "remove" | "len" | "is_empty" | "clear"
+            )
+        {
+            if matches!(mname, "insert" | "get" | "remove") {
+                if let Some(TypeKind::Map(_, val_ty)) =
+                    self.resolve_expr_type(expr).map(|t| t.classify())
+                {
+                    if mname != "get" || self.is_copy_type_syntax(val_ty) {
+                        let _ = self.ensure_option_enum(val_ty);
+                    } else {
+                        let _ = ensure_builtin_enum(&mut self.table, "Option");
+                    }
+                } else {
+                    let _ = ensure_builtin_enum(&mut self.table, "Option");
+                }
+            }
+            if mname == "is_empty" {
+                let mlen = self.push_recv_call("HashMap::len", expr, &[], sp);
+                return Some(self.eq_zero_expr(mlen, sp));
+            }
+            return Some(self.push_recv_call(&format!("HashMap::{}", mname), expr, args, sp));
+        }
+        if matches!(mname, "copied" | "cloned") && args.is_empty() {
+            return Some(expr);
+        }
+        if matches!(
+            mname,
+            "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or"
+        ) {
+            let resolved_enum = self
+                .resolve_expr_type(expr)
+                .and_then(|t| match t.classify() {
+                    TypeKind::Enum(eidx) => self.table.enums.get(eidx),
+                    _ => None,
+                })
+                .map(|e| self.table.symbols.resolve(e.name).to_string());
+            let enum_str = resolved_enum.unwrap_or_else(|| {
+                if matches!(mname, "is_ok" | "is_err")
+                    || (matches!(mname, "unwrap" | "unwrap_or") && self.is_result_expr(expr))
+                {
+                    "Result".to_string()
+                } else {
+                    "Option".to_string()
+                }
+            });
+            let bind_sym = self.fresh_synth_sym("adt_v");
+            if let Some(sugared) = lower_adt_method_sugar(
+                &mut self.table,
+                expr,
+                mname,
+                args.first().copied(),
+                &enum_str,
+                sp,
+                bind_sym,
+            ) {
+                return Some(sugared);
+            }
+        }
+        None
+    }
+
+    pub(super) fn register_let_binding_types(
+        &mut self,
+        name: SymbolId,
+        mut ty: TypeId,
+        init: ExprId,
+    ) -> TypeId {
+        let had_explicit_ty = ty != TypeId::UNKNOWN;
+        if had_explicit_ty {
+            self.inferred_let_vars.remove(&name);
+        } else {
+            self.inferred_let_vars.insert(name);
+        }
+        if ty == TypeId::UNKNOWN {
+            if let Some(inferred) = self.resolve_expr_type(init) {
+                ty = inferred;
+            }
+        }
+        if let TypeKind::Struct(sidx) = ty.classify() {
+            self.local_structs.insert(name, sidx);
+        } else if let TypeKind::Enum(eidx) = ty.classify() {
+            self.local_enums.insert(name, eidx);
+        } else if let Some(sidx) = self.infer_expr_struct_idx(init) {
+            self.local_structs.insert(name, sidx);
+            if ty == TypeId::UNKNOWN {
+                ty = TypeId::struct_type(sidx as u32);
+            }
+        } else if let Some((ExprView::EnumInit { enum_name, .. }, _)) =
+            self.table.pod.expr_node(init)
+        {
+            if let Some((eidx, _)) = self.lookup_enum(enum_name) {
+                self.local_enums.insert(name, eidx);
+                if ty == TypeId::UNKNOWN {
+                    ty = TypeId::enum_type(eidx as u32);
+                }
+            }
+        }
+        if matches!(ty.classify(), TypeKind::Map(_, _)) || self.is_map_expr(init) {
+            let (k_ty, v_ty) = match ty.classify() {
+                TypeKind::Map(k, v) => (k, v),
+                _ => (TypeId::I32, TypeId::I32),
             };
-            let arms = [
-                MatchArm {
-                    enum_name,
-                    variant_name,
-                    is_wildcard: false,
-                    bindings,
-                    binding_count,
-                    body: then_expr,
-                    span: Span::new(pat_start, rb_then.span.end),
+            self.map_vars.insert(name, (k_ty, v_ty));
+            if ty == TypeId::UNKNOWN {
+                ty = TypeId::map_of(k_ty, v_ty);
+            }
+        }
+        if matches!(ty.classify(), TypeKind::Vec(_)) || self.is_vec_expr(init) {
+            let elem_ty = match ty.classify() {
+                TypeKind::Vec(e) => e,
+                _ => match self.resolve_expr_type(init).map(|t| t.classify()) {
+                    Some(TypeKind::Vec(e)) => e,
+                    _ => TypeId::I32,
                 },
-                MatchArm {
-                    enum_name: SymbolId::NONE,
-                    variant_name: SymbolId::NONE,
-                    is_wildcard: true,
-                    bindings: [SymbolId::NONE; 2],
-                    binding_count: 0,
-                    body: else_expr,
-                    span: Span::new(rb_then.span.start, end_pos),
-                },
-            ];
-            let (arm_start, arm_count) = self.table.pod.push_match_arms(&arms);
-            return self.table.pod.push_expr(
-                ExprView::Match {
-                    scrutinee,
-                    arm_start,
-                    arm_count,
-                },
-                Span::new(kw_tok.span.start, end_pos),
+            };
+            self.vec_vars.insert(name, elem_ty);
+            let is_new_vec_call = matches!(
+                self.table.pod.expr_node(init).map(|(v, _)| v),
+                Some(ExprView::Call { callee, .. })
+                    if matches!(self.table.symbols.resolve(callee), "Vec::new" | "Vec::with_capacity")
             );
-        }
-        let cond = self.parse_expr(0);
-        self.expect(TokenKind::LBrace, "`{`");
-        let then_expr = self.parse_expr(0);
-        let rb_then = self.expect(TokenKind::RBrace, "`}`");
-        let mut else_expr = ExprId::NONE;
-        let mut has_else = false;
-        let mut end_pos = rb_then.span.end;
-        if self.peek().kind == TokenKind::KwElse {
-            self.advance();
-            if self.peek().kind == TokenKind::KwIf {
-                let next_kw = self.advance();
-                else_expr = self.parse_if_expr(next_kw);
-                has_else = true;
-                end_pos = self.span_of(else_expr).end;
+            if !had_explicit_ty && is_new_vec_call {
+                self.untyped_vec_vars.insert(name);
             } else {
-                self.expect(TokenKind::LBrace, "`{`");
-                else_expr = self.parse_expr(0);
-                has_else = true;
-                end_pos = self.expect(TokenKind::RBrace, "`}`").span.end;
+                self.untyped_vec_vars.remove(&name);
             }
-        }
-        self.table.pod.push_expr(
-            ExprView::If { cond, then_expr, else_expr, has_else },
-            Span::new(kw_tok.span.start, end_pos),
-        )
-    }
-
-    pub(super) fn parse_stmt_vec(&mut self) -> (Vec<(StmtView, Span)>, Span) {
-        let lb = self.expect(TokenKind::LBrace, "`{`");
-        let mut items = Vec::new();
-        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-            self.parse_stmt_into(&mut items);
-        }
-        let rb = self.expect(TokenKind::RBrace, "`}`");
-        (items, Span::new(lb.span.start, rb.span.end))
-    }
-
-    fn infer_expr_type_name(&self, expr: ExprId) -> String {
-        if let Some(sidx) = self.infer_expr_struct_idx(expr) {
-            if let Some(sd) = self.table.structs.get(sidx) {
-                return self.table.symbols.resolve(sd.name).to_string();
+            if ty == TypeId::UNKNOWN {
+                ty = TypeId::vec_of(elem_ty);
             }
+        } else {
+            self.untyped_vec_vars.remove(&name);
         }
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::BoolLit(_)) => "bool".to_string(),
-            Some(e) if self.is_string_expr_view(e) => "String".to_string(),
-            _ => "i32".to_string(),
-        }
-    }
-
-    fn parse_closure_expr(&mut self, start_tok: Token, empty_pipes: bool) -> ExprId {
-        let mut params = Vec::new();
-        let mut newly_added_params = Vec::new();
-        if !empty_pipes {
-            while !self.is_eof() && self.peek().kind != TokenKind::Pipe {
-                if self.peek().kind == TokenKind::KwMut {
-                    self.advance();
+        if matches!(ty.classify(), TypeKind::ArrayI32(_) | TypeKind::Array(_, _))
+            || self.is_array_expr(init).is_some()
+        {
+            let (elem_ty, arr_len) = match ty.classify() {
+                TypeKind::ArrayI32(n) => (TypeId::I32, n as u32),
+                TypeKind::Array(elem, n) => (elem, n as u32),
+                _ => self.is_array_expr(init).unwrap_or((TypeId::I32, 1)),
+            };
+            if elem_ty == TypeId::I32 {
+                self.array_vars.insert(name, arr_len);
+                self.scalar_var_types.remove(&name);
+                if ty == TypeId::UNKNOWN {
+                    ty = TypeId::array_i32(arr_len);
                 }
-                let p_tok = self.expect(TokenKind::Ident, "closure parameter");
-                let p_sym = self.intern_tok(p_tok);
-                let p_ty = if self.peek().kind == TokenKind::Colon {
-                    self.advance();
-                    self.parse_type()
+            } else {
+                self.array_vars.remove(&name);
+                if ty == TypeId::UNKNOWN {
+                    ty = TypeId::array_of(elem_ty, arr_len);
+                }
+            }
+        }
+        if ty.strip_ref() == TypeId::STRING || self.is_string_expr(init) {
+            self.string_vars.insert(name);
+            if ty == TypeId::UNKNOWN {
+                ty = self.resolve_expr_type(init).unwrap_or(TypeId::STRING);
+            }
+            if let Some(bk) = ty.borrow_kind() {
+                self.ref_params.insert(name);
+                self.ref_param_kinds.insert(name, bk);
+            }
+        }
+        if let Some((ExprView::Call { callee, list_start, arg_count }, _)) =
+            self.table.pod.expr_node(init)
+        {
+            if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 {
+                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                if let Some((ExprView::Var(str_sym), _)) = self.table.pod.expr_node(recv) {
+                    self.bytes_alias_str.insert(name, str_sym);
+                }
+            }
+        }
+        if self.is_result_expr(init)
+            || matches!(
+                ty.classify(),
+                TypeKind::Enum(eidx)
+                    if self
+                        .table
+                        .enums
+                        .get(eidx)
+                        .map(|e| {
+                            let en = self.table.symbols.resolve(e.name);
+                            en == "Result" || en.starts_with("__Result_")
+                        })
+                        .unwrap_or(false)
+            )
+        {
+            self.result_vars.insert(name);
+            if !self.local_enums.contains_key(&name) {
+                if let Some((eidx, _)) = self.lookup_enum_by_name("Result") {
+                    self.local_enums.insert(name, eidx);
+                    if ty == TypeId::UNKNOWN {
+                        ty = TypeId::enum_type(eidx as u32);
+                    }
+                }
+            }
+        }
+        if ty.strip_ref() == TypeId::STR {
+            self.str_vars.insert(name);
+            self.slice_vars.insert(name);
+        } else if ty.strip_ref() == TypeId::BYTES
+            || (!self.is_string_expr(init) && self.is_slice_expr(init))
+        {
+            self.slice_vars.insert(name);
+            if ty == TypeId::UNKNOWN {
+                let init_ty = self.resolve_expr_type(init);
+                if matches!(init_ty.map(|t| t.strip_ref()), Some(TypeId::STR)) {
+                    self.str_vars.insert(name);
+                    ty = init_ty.unwrap_or(TypeId::STR);
                 } else {
-                    TypeId::I32
-                };
-                if self.scoped_scalars.insert(p_sym) {
-                    newly_added_params.push(p_sym);
-                }
-                params.push((p_sym, p_ty));
-                if self.peek().kind == TokenKind::Comma {
-                    self.advance();
+                    ty = init_ty.unwrap_or(TypeId::BYTES);
                 }
             }
-            self.expect(TokenKind::Pipe, "`|`");
         }
-        let return_ty = if self.peek().kind == TokenKind::Arrow {
-            self.advance();
-            self.parse_type()
-        } else {
-            TypeId::I32
-        };
-
-        let (body_stmts, end_pos) = if self.peek().kind == TokenKind::LBrace {
-            let (stmts, sp) = self.parse_stmt_vec();
-            (stmts, sp.end)
-        } else {
-            let body_e = self.parse_expr(0);
-            let e_sp = self.span_of(body_e);
-            (vec![(StmtView::Return(body_e), e_sp)], e_sp.end)
-        };
-        for p in newly_added_params {
-            self.scoped_scalars.remove(&p);
+        if !self.local_structs.contains_key(&name)
+            && !self.vec_vars.contains_key(&name)
+            && !self.array_vars.contains_key(&name)
+            && !self.map_vars.contains_key(&name)
+            && !self.string_vars.contains(&name)
+            && !self.slice_vars.contains(&name)
+        {
+            self.scoped_scalars.insert(name);
+            if ty != TypeId::UNKNOWN {
+                self.scalar_var_types.insert(name, ty);
+            }
         }
+        if let Some(bk) = ty
+            .is_explicit_ref()
+            .then(|| ty.borrow_kind())
+            .flatten()
+            .or_else(|| self.infer_expr_borrow_hint(init))
+        {
+            self.ref_param_kinds.insert(name, bk);
+        } else {
+            self.ref_param_kinds.remove(&name);
+        }
+        self.untyped_push_links.remove(&name);
+        let mut linked_untyped = Vec::new();
+        self.collect_expr_untyped_vec_roots(init, &mut linked_untyped, 0);
+        if linked_untyped.is_empty() {
+            self.untyped_vec_links.remove(&name);
+        } else {
+            self.untyped_vec_links.insert(name, (init, linked_untyped));
+        }
+        ty
+    }
 
-        let free_vars = collect_closure_free_vars(
-            &self.table,
-            &body_stmts,
-            &params,
-            &self.scoped_scalars,
+    pub(super) fn lower_index_postfix(
+        &mut self,
+        expr: ExprId,
+        index: ExprId,
+        sp: Span,
+    ) -> ExprId {
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            }) if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 => {
+                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                self.push_recv_call("String::byte_at", recv, &[index], sp)
+            }
+            Some(ExprView::Var(bs)) if self.bytes_alias_str.contains_key(&bs) => {
+                let str_sym = self.bytes_alias_str[&bs];
+                let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
+                self.push_recv_call("String::byte_at", s_var, &[index], sp)
+            }
+            _ if self.is_map_expr(expr) => {
+                self.push_recv_call("HashMap::index", expr, &[index], sp)
+            }
+            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. })
+                if !self.slice_vars.contains(&sym) =>
+            {
+                self.table
+                    .pod
+                    .push_expr(ExprView::ArrayIndex { base: sym, index }, sp)
+            }
+            _ => self
+                .table
+                .pod
+                .push_expr(ExprView::SliceIndex { base: expr, index }, sp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::BorrowKind;
+    use crate::syntax::PodParser;
+
+    #[test]
+    fn test_parse_bom_attrs_inline_mod_use_drop_assert_and_param_borrows() {
+        let src = "\u{feff}\
+use crate::a::b::item;\n\
+use crate::a::b::other as aliased;\n\
+\n\
+#[derive(Copy, Clone)]\n\
+struct Guard {\n\
+    fd: i32,\n\
+}\n\
+\n\
+impl Drop for Guard {\n\
+    fn drop(&mut self) {}\n\
+}\n\
+\n\
+fn borrow_g(g: &Guard, v: &mut Vec<i32>, owned: Vec<i32>) -> i32 {\n\
+    g.fd\n\
+}\n\
+\n\
+fn top_add(x: i32) -> i32 {\n\
+    x + 1\n\
+}\n\
+\n\
+#[cfg(not(test))]\n\
+fn prod_only() -> i32 {\n\
+    1\n\
+}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    use super::top_add;\n\
+    const BASE: i32 = 10;\n\
+    struct LocalBox { v: i32 }\n\
+    fn helper(x: i32) -> i32 {\n\
+        let b = LocalBox { v: x + BASE };\n\
+        b.v\n\
+    }\n\
+    #[test]\n\
+    fn test_assertions() {\n\
+        let a = helper(top_add(4));\n\
+        assert!(a == 15);\n\
+        assert_eq!(a, 15, \"must match\");\n\
+        assert_ne!(a, 0);\n\
+    }\n\
+}\n";
+
+        let table = PodParser::parse_module(src).expect("parse module with BOM and inline mod");
+        assert!(table.struct_has_drop(0), "impl Drop must set struct_has_drop");
+        assert!(!table.structs[0].is_copy, "impl Drop must force is_copy = false");
+
+        let borrow_idx = table
+            .functions
+            .iter()
+            .position(|f| table.symbols.resolve(f.name) == "borrow_g")
+            .unwrap();
+        assert_eq!(table.param_borrow(borrow_idx, 0), Some(BorrowKind::Shared));
+        assert_eq!(table.param_borrow(borrow_idx, 1), Some(BorrowKind::Mutable));
+        assert_eq!(table.param_borrow(borrow_idx, 2), None);
+
+        let prod_idx = table
+            .functions
+            .iter()
+            .position(|f| table.symbols.resolve(f.name) == "prod_only")
+            .unwrap();
+        assert!(!table.is_cfg_test_fn(prod_idx));
+
+        let helper_idx = table
+            .functions
+            .iter()
+            .position(|f| table.symbols.resolve(f.name) == "tests::helper")
+            .unwrap();
+        assert!(!table.is_test_fn(helper_idx));
+        assert!(table.is_cfg_test_fn(helper_idx));
+
+        let test_idx = table
+            .functions
+            .iter()
+            .position(|f| table.symbols.resolve(f.name) == "tests::test_assertions")
+            .unwrap();
+        assert!(table.is_test_fn(test_idx));
+        assert!(table.is_cfg_test_fn(test_idx));
+
+        assert!(table.constants.iter().any(|c| table.symbols.resolve(c.name) == "tests::BASE" && c.value == 10));
+        assert!(table.imports.iter().any(|imp| {
+            table.symbols.resolve(imp.module_name) == "a::b"
+                && imp.item_name.map(|s| table.symbols.resolve(s)) == Some("item")
+        }));
+        assert!(table.imports.iter().any(|imp| {
+            table.symbols.resolve(imp.module_name) == "a::b"
+                && imp.item_name.map(|s| table.symbols.resolve(s)) == Some("aliased")
+        }));
+    }
+
+    #[test]
+    fn test_parse_m1_b2b_features_and_fused_iterators() {
+        use crate::core::pod_ast::{ExprView, StmtView};
+        use crate::core::{StmtId, TypeId, TypeKind};
+
+        let src = r#"
+use std::collections::HashMap;
+use std::env::args;
+
+struct Inner { val: i32 }
+impl Inner {
+    fn get_val(&self) -> i32 { self.val }
+}
+struct Outer {
+    inner: Inner,
+    buf: Vec<i32>,
+}
+
+fn id<T>(x: T) -> T { x }
+
+fn make_pair(x: i32) -> (i32, i32) {
+    (x, x + 1)
+}
+
+fn demo() -> i32 {
+    let p = make_pair(10);
+    let (a, b) = p;
+    let (mut c, _) = (a + p.0, b + p.1);
+    c += id::<i32>(1);
+
+    let s = String::from("  42  ");
+    let t = s.trim();
+    let ok_sw = t.starts_with("4");
+    let parsed = " 42 ".trim().parse::<i32>().unwrap_or(0);
+    let msg = format!("c={}, ok={}, p={}", c, ok_sw, parsed);
+    println!("{}", msg);
+
+    let v = vec![0, 1, 2, 5];
+    let s1 = v.iter().copied().filter(|x| x != 0).map(|x| 100 / x).sum();
+    let s2 = v.iter().filter(|x| x != 0).filter(|x| 100 / x > 30).count();
+    let s3 = v.iter().enumerate().filter(|(i, x)| i > 0 && x > 1).fold(0, |acc, (i, x)| acc + i + x);
+    let v2 = v.iter().map(|x| x * 2).collect::<Vec<_>>();
+
+    let mut sum_for = 0;
+    for (i, x) in v2.iter().enumerate() {
+        sum_for += i + x;
+    }
+
+    let mut m: HashMap<i32, i32> = HashMap::new();
+    m.insert(1, 10);
+    for (k, val) in &m {
+        sum_for += k + val;
+    }
+
+    let o = Outer { inner: Inner { val: 7 }, buf: vec![3, 4] };
+    let iv = o.inner.get_val();
+    let blen = o.buf.len();
+    let b0 = o.buf[0];
+
+    let fs_res = std::fs::read_to_string("nonexistent.txt");
+    let fs_ok = fs_res.is_ok();
+    let cli_n = std::env::args().len();
+    let cli_v = args().collect::<Vec<String>>();
+
+    if fs_ok { cli_v.len() } else { s1 + s2 + s3 + sum_for + iv + blen + b0 + cli_n }
+}
+"#;
+        let table = PodParser::parse_module(src).expect("M1-B2B showcase must parse cleanly");
+        assert!(
+            table.structs.iter().any(|s| table.symbols.resolve(s.name) == "__Tuple2_i32_i32"),
+            "Expected synthetic __Tuple2_i32_i32 struct"
         );
-        let cid = self.synth_counter;
-        self.synth_counter += 1;
-        let full_sp = Span::new(start_tok.span.start, end_pos);
-        let (binding, init_expr) = build_closure_items(
-            &mut self.table,
-            cid,
-            params,
-            return_ty,
-            body_stmts,
-            free_vars,
-            full_sp,
+        let demo_fn = table
+            .functions
+            .iter()
+            .find(|f| table.symbols.resolve(f.name) == "demo")
+            .expect("demo function");
+        let make_pair_fn = table
+            .functions
+            .iter()
+            .find(|f| table.symbols.resolve(f.name) == "make_pair")
+            .expect("make_pair function");
+        assert!(matches!(make_pair_fn.return_ty.classify(), TypeKind::Struct(_)));
+
+        let mut saw_while = false;
+        let mut saw_push_int = false;
+        let mut saw_hm_cap = false;
+        let mut saw_fs_read = false;
+        let mut saw_cli_argc = false;
+        let mut saw_cli_arg = false;
+        let mut saw_str_trim = false;
+        let mut saw_str_parse = false;
+        let mut saw_inner_method = false;
+        let mut saw_buf_len = false;
+        for off in 0..demo_fn.stmt_len {
+            if let Some((stmt, _)) = table.pod.stmt_node(StmtId(demo_fn.stmt_start + off)) {
+                match stmt {
+                    StmtView::While { .. } => saw_while = true,
+                    StmtView::Expr(e) | StmtView::Let { init: e, .. } => {
+                        if let Some((ExprView::Call { callee, .. }, _)) = table.pod.expr_node(e) {
+                            match table.symbols.resolve(callee) {
+                                "__rux_push_int" => saw_push_int = true,
+                                "__rux_hashmap_cap" => saw_hm_cap = true,
+                                "__rux_fs_read_to_string" => saw_fs_read = true,
+                                "__rux_cli_argc" => saw_cli_argc = true,
+                                "__rux_str_trim" => saw_str_trim = true,
+                                "__rux_str_parse_i32" => saw_str_parse = true,
+                                "Inner::get_val" => saw_inner_method = true,
+                                "Vec::len" => saw_buf_len = true,
+                                _ => {}
+                            }
+                        } else if let Some((ExprView::Var(_), _)) = table.pod.expr_node(e) {
+                            let _ = TypeId::STRING;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut idx = 0u32;
+        while let Some((view, _)) = table.pod.expr_node(crate::core::ExprId(idx)) {
+            if let ExprView::Call { callee, .. } = view {
+                let cname = table.symbols.resolve(callee);
+                if cname == "__rux_cli_arg" {
+                    saw_cli_arg = true;
+                } else if cname == "__rux_str_parse_i32" {
+                    saw_str_parse = true;
+                } else if cname == "__rux_str_trim" {
+                    saw_str_trim = true;
+                }
+            }
+            idx += 1;
+        }
+        assert!(saw_while, "Expected fused iterator & for-loop While statements");
+        assert!(saw_push_int, "Expected format! builder __rux_push_int");
+        assert!(saw_hm_cap, "Expected HashMap bucket loop __rux_hashmap_cap");
+        assert!(saw_fs_read, "Expected std::fs::read_to_string -> __rux_fs_read_to_string");
+        assert!(saw_cli_argc && saw_cli_arg, "Expected CLI args desugaring");
+        assert!(saw_str_trim && saw_str_parse, "Expected .trim() and .parse::<i32>()");
+        assert!(saw_inner_method && saw_buf_len, "Expected FieldAccess method resolution");
+    }
+
+    #[test]
+    fn test_parse_hashmap_if_let_while_let_match_and_for_kv_string_bindings() {
+        use crate::core::pod_ast::ExprView;
+
+        let src = r#"
+use std::collections::HashMap;
+
+fn sum_patterns() -> i32 {
+    let mut m: HashMap<String, String> = HashMap::new();
+    m.insert(String::from("alpha"), String::from("  beta "));
+    let mut acc = 0;
+    let v = 10;
+    if let Some(v) = m.get("alpha") {
+        acc += v.len() as i32;
+        if v.starts_with(" ") {
+            acc += v.trim().len() as i32;
+        }
+    } else {
+        acc += v;
+    }
+    let expr_len = if let Some(v) = m.get("alpha") { v.len() as i32 } else { 0 };
+    acc += expr_len + v;
+
+    let match_len = match m.get("alpha") {
+        Some(v) => v.len() as i32,
+        None => 0,
+    };
+    acc += match_len;
+
+    for (kk, vv) in &m {
+        acc += kk.len() as i32 + vv.len() as i32;
+    }
+    for (kk, vv) in m.iter() {
+        acc += kk.len() as i32 + vv.len() as i32;
+    }
+
+    let mut vs: Vec<String> = Vec::new();
+    vs.push(String::from("xyz"));
+    while let Some(s) = vs.pop() {
+        acc += s.len() as i32;
+    }
+    acc
+}
+"#;
+        let table = PodParser::parse_module(src).expect("pattern String bindings must parse");
+        let mut string_len_calls = 0usize;
+        let mut trim_calls = 0usize;
+        let mut hm_get_matches = 0usize;
+        let mut wlet_cont_lets = 0usize;
+        let mut idx = 0u32;
+        while let Some((view, _)) = table.pod.expr_node(crate::core::ExprId(idx)) {
+            match view {
+                ExprView::Call { callee, .. } => {
+                    let cname = table.symbols.resolve(callee);
+                    assert!(
+                        !cname.starts_with("Self::"),
+                        "Unexpected unresolved method call `{}`",
+                        cname
+                    );
+                    if cname == "String::len" {
+                        string_len_calls += 1;
+                    } else if cname == "__rux_str_trim" {
+                        trim_calls += 1;
+                    }
+                }
+                ExprView::Match { scrutinee, .. } => {
+                    if let Some((ExprView::Call { callee, .. }, _)) = table.pod.expr_node(scrutinee) {
+                        if table.symbols.resolve(callee) == "HashMap::get" {
+                            hm_get_matches += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        let mut s_idx = 0u32;
+        while let Some((stmt, _)) = table.pod.stmt_node(crate::core::StmtId(s_idx)) {
+            if let crate::core::pod_ast::StmtView::Let { name, .. } = stmt {
+                if table.symbols.resolve(name).starts_with("__wlet_cont_") {
+                    wlet_cont_lets += 1;
+                }
+            }
+            s_idx += 1;
+        }
+        assert!(
+            string_len_calls >= 9,
+            "Expected >= 9 String::len calls, got {}",
+            string_len_calls
         );
-        self.last_closure_expr = Some((init_expr, binding));
-        init_expr
+        assert_eq!(trim_calls, 1);
+        assert_eq!(hm_get_matches, 3, "Expected 3 single-pass HashMap::get matches");
+        assert_eq!(wlet_cont_lets, 1, "Expected single-pass __wlet_cont loop lowering");
     }
 }

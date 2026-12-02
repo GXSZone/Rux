@@ -1,13 +1,28 @@
-//! # DP3 `sema` — Causal Polonius NLL Split-Borrow, Typo Suggestion, and Exhaustive Pattern Engine
+﻿//! # DP3 `sema` — Causal Polonius NLL Split-Borrow, Typo Suggestion, and Exhaustive Pattern Engine
 //!
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax` and `mir`,
 //! operating purely on immutable `&AstTable`).
-//! Submodule DAG: `diagnostic` -> `view_mask` -> `pattern` / `borrow` -> `mod`.
+//! Submodule DAG: `diagnostic` -> `type_info` -> `borrow_scope` -> `borrow` -> `ownership` -> `mod`.
 
 pub mod borrow;
+mod borrow_path;
+mod borrow_scope;
 pub mod diagnostic;
+mod ownership;
 pub mod pattern;
+mod type_info;
 pub mod view_mask;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_r3;
+#[cfg(test)]
+mod tests_r7;
+#[cfg(test)]
+mod tests_r10;
+#[cfg(test)]
+mod tests_r16;
 
 pub use diagnostic::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
@@ -15,25 +30,229 @@ pub use diagnostic::{
 };
 pub use view_mask::populate_ast_view_masks;
 
-use borrow::{is_struct_non_copy, is_type_copy, BorrowChecker};
-use crate::core::pod_ast::{AstTable, ExprView, StmtView};
+use borrow::BorrowChecker;
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
+use ownership::{
+    apply_call_arg_ownership, bind_match_arm_mut_origins, check_and_merge_direct_assign_origins,
+    check_and_merge_path_assign_origins, check_mut_escape_return, check_mut_escape_store,
+    check_owned_rvalue_move, consume_collection_value_arg, detect_iter_borrowed_collection,
+    emit_borrow_move_error, emit_borrow_type_mismatch, emit_index_move_error, extract_field_path,
+    extract_index_root, extract_store_root_sym, infer_init_types, is_builtin_callee,
+    merge_deref_mut_origins, record_block_mut_origins, record_let_mut_origins, record_match_arm_mut_origins, scan_last_uses,
+    should_move_var_for_let, stmts_diverge, update_assign_mut_origins, verify_call_target,
+    CallArgOwnership,
+};
 use std::collections::HashMap;
+use type_info::is_type_copy;
 use view_mask::{compute_method_view_masks, verify_trait_impls, MethodViewSummary};
 
-#[inline]
-fn is_builtin_callee(cname: &str) -> bool {
-    cname.contains("::")
-        || cname.starts_with("__rux_")
-        || matches!(
-            cname,
-            "fs_write"
-                | "fs_size"
-                | "fs_read_byte"
-                | "os_alloc_page"
-                | "process_exit"
-                | "__elem_borrow"
-        )
+#[derive(Clone, Copy)]
+struct ExprCheckCtx {
+    assigned_to: Option<SymbolId>,
+    allow_partial_base: bool,
+    in_loop: bool,
+}
+
+fn ty_needs_agg_sret(table: &AstTable, ty: TypeId, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+        return true;
+    }
+    if ty.strip_ref() == TypeId::STRING {
+        return true;
+    }
+    match ty.classify() {
+        TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
+        TypeKind::Enum(eidx) => table
+            .enums
+            .get(eidx)
+            .is_some_and(|e| e.max_payload_slots > 0),
+        TypeKind::ArrayI32(n) => n > 1,
+        TypeKind::Array(elem, n) => {
+            n > 1
+                || elem.borrow_kind() == Some(BorrowKind::Mutable)
+                || ty_needs_agg_sret(table, elem, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn fn_needs_agg_sret_guard(table: &AstTable, func: &FunctionDef) -> bool {
+    let fn_idx = table.functions.iter().position(|f| std::ptr::eq(f, func));
+    let ret_mut = func.return_ty.borrow_kind() == Some(BorrowKind::Mutable)
+        || fn_idx.and_then(|idx| table.ret_borrow(idx)) == Some(BorrowKind::Mutable);
+    if ret_mut {
+        return true;
+    }
+    if matches!(func.return_ty.strip_ref(), TypeId::STR | TypeId::BYTES) {
+        return func.params.iter().any(|&(_, pty)| {
+            (pty.borrow_kind() != Some(BorrowKind::Mutable)
+                && matches!(pty.strip_ref(), TypeId::STRING | TypeId::STR | TypeId::BYTES))
+                || matches!(
+                    pty.classify(),
+                    TypeKind::Struct(_)
+                        | TypeKind::Enum(_)
+                        | TypeKind::Vec(_)
+                        | TypeKind::Map(_, _)
+                        | TypeKind::Array(_, _)
+                )
+        });
+    }
+    ty_needs_agg_sret(table, func.return_ty, 0)
+}
+
+fn is_placeholder_enum_name(name: &str) -> bool {
+    matches!(name, "Option" | "Result")
+}
+
+fn enum_family_name(name: &str) -> Option<&'static str> {
+    if name == "Option" || name.starts_with("__Option_") {
+        Some("Option")
+    } else if name == "Result" || name.starts_with("__Result_") {
+        Some("Result")
+    } else {
+        None
+    }
+}
+
+fn placeholder_enum_payload_compatible(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    ph_eid: ExprId,
+    concrete_eidx: usize,
+) -> bool {
+    if ph_eid == ExprId::NONE {
+        return true;
+    }
+    let Some((
+        ExprView::EnumInit {
+            variant,
+            list_start,
+            payload_len,
+            ..
+        },
+        _,
+    )) = table.pod.expr_node(ph_eid)
+    else {
+        return true;
+    };
+    if payload_len != 1 {
+        return true;
+    }
+    let arg0 = table.pod.expr_list(list_start, 1)[0];
+    let Some(arg_ty) = checker.infer_expr_type(table, arg0) else {
+        return true;
+    };
+    if matches!(arg_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+        return true;
+    }
+    let Some(edef) = table.enums.get(concrete_eidx) else {
+        return true;
+    };
+    let vname = table.symbols.resolve(variant);
+    if let Some(vdef) = edef
+        .variants
+        .iter()
+        .find(|v| v.name == variant || table.symbols.resolve(v.name) == vname)
+    {
+        if let Some(&exp_pty) = vdef.payload_types.first() {
+            if !matches!(exp_pty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+                return exp_pty == arg_ty;
+            }
+        }
+    }
+    true
+}
+
+fn array_elem_types_compatible(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    expected: TypeId,
+    actual: TypeId,
+    exp_eid: ExprId,
+    act_eid: ExprId,
+) -> bool {
+    if expected == actual
+        || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T)
+        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T)
+    {
+        return true;
+    }
+    if let (TypeKind::Array(ee, en), TypeKind::Array(ae, an)) =
+        (expected.classify(), actual.classify())
+    {
+        if en != an {
+            return false;
+        }
+        if let Some((ExprView::ArrayLit { list_start, list_len }, _)) = table.pod.expr_node(act_eid)
+        {
+            return table.pod.expr_list(list_start, list_len).iter().all(|&sub_eid| {
+                let sub_ty = checker.infer_expr_type(table, sub_eid).unwrap_or(ae);
+                array_elem_types_compatible(table, checker, ee, sub_ty, ExprId::NONE, sub_eid)
+            });
+        }
+        return array_elem_types_compatible(table, checker, ee, ae, ExprId::NONE, ExprId::NONE);
+    }
+    if expected.is_explicit_ref() {
+        let exp_stripped = match expected {
+            TypeId::REF_I32 | TypeId::MUT_REF_I32 => TypeId::I32,
+            _ => expected.strip_ref(),
+        };
+        let act_stripped = match actual {
+            TypeId::REF_I32 | TypeId::MUT_REF_I32 => TypeId::I32,
+            _ => actual.strip_ref(),
+        };
+        if act_stripped == exp_stripped
+            || ((exp_stripped != expected || act_stripped != actual)
+                && array_elem_types_compatible(
+                    table,
+                    checker,
+                    exp_stripped,
+                    act_stripped,
+                    exp_eid,
+                    act_eid,
+                ))
+        {
+            if expected.borrow_kind() == Some(BorrowKind::Mutable)
+                && checker.expr_borrowed_kind(table, act_eid, 0) == Some(BorrowKind::Shared)
+            {
+                return false;
+            }
+            return expected.borrow_kind().is_some()
+                && (actual.is_explicit_ref()
+                    || checker.expr_borrowed_kind(table, act_eid, 0).is_some());
+        }
+    }
+    let view = table.pod.expr_node(act_eid).map(|(v, _)| v);
+    if expected.is_integer()
+        && actual.is_integer()
+        && matches!(view, Some(ExprView::IntLit(_)))
+    {
+        return true;
+    }
+    if let (TypeKind::Enum(e1), TypeKind::Enum(e2)) = (expected.classify(), actual.classify()) {
+        if let (Some(ed1), Some(ed2)) = (table.enums.get(e1), table.enums.get(e2)) {
+            let n1 = table.symbols.resolve(ed1.name);
+            let n2 = table.symbols.resolve(ed2.name);
+            if let (Some(f1), Some(f2)) = (enum_family_name(n1), enum_family_name(n2)) {
+                let p1 = is_placeholder_enum_name(n1);
+                let p2 = is_placeholder_enum_name(n2);
+                if f1 == f2 && (p1 || p2) {
+                    if p1 && !p2 {
+                        return placeholder_enum_payload_compatible(table, checker, exp_eid, e2);
+                    }
+                    if p2 && !p1 {
+                        return placeholder_enum_payload_compatible(table, checker, act_eid, e1);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub struct SemaAnalyzer;
@@ -49,6 +268,30 @@ impl SemaAnalyzer {
         let view_masks = compute_method_view_masks(table);
 
         for (fn_idx, func) in table.functions.iter().enumerate() {
+            if func.is_generic {
+                continue;
+            }
+            if func.params.len() > 16 {
+                report.push_simple(
+                    "E0401",
+                    format!(
+                        "Function `{}` has {} parameters; maximum supported is 16",
+                        table.symbols.resolve(func.name),
+                        func.params.len()
+                    ),
+                    func.name_span,
+                );
+            } else if func.params.len() == 16 && fn_needs_agg_sret_guard(table, func) {
+                report.push_simple(
+                    "E0401",
+                    format!(
+                        "Function `{}` returns an aggregate type requiring an implicit return slot and has {} explicit parameters; maximum supported is 15",
+                        table.symbols.resolve(func.name),
+                        func.params.len()
+                    ),
+                    func.name_span,
+                );
+            }
             if table.fn_attrs.get(fn_idx).is_some_and(|a| a.is_test) && !func.params.is_empty() {
                 report.push_simple(
                     "E0401",
@@ -62,21 +305,47 @@ impl SemaAnalyzer {
             let mut checker = BorrowChecker::new();
             checker.enter_scope();
             for (p_idx, &(psym, pty)) in func.params.iter().enumerate() {
-                let is_mut_param = if p_idx == 0 && func.receiver_struct.is_some() {
-                    func.receiver_borrow != Some(BorrowKind::Shared)
+                let recorded_borrow = table
+                    .fn_param_borrows
+                    .get(fn_idx)
+                    .and_then(|v| v.get(p_idx))
+                    .copied()
+                    .flatten();
+                let p_borrow = recorded_borrow.or_else(|| {
+                    if p_idx == 0 && func.receiver_struct.is_some() {
+                        func.receiver_borrow
+                    } else {
+                        pty.borrow_kind()
+                    }
+                });
+                let recorded_mut = table
+                    .fn_param_muts
+                    .get(fn_idx)
+                    .and_then(|v| v.get(p_idx))
+                    .copied();
+                let is_mut_param = if let Some(bk) = p_borrow {
+                    bk == BorrowKind::Mutable
+                } else if let Some(explicit_mut) = recorded_mut {
+                    explicit_mut
                 } else {
                     !pty.is_integer()
                         && (pty == TypeId::MUT_REF_I32
                             || matches!(pty.classify(), TypeKind::Vec(_))
-                            || pty == TypeId::STRING)
+                            || pty.strip_ref() == TypeId::STRING)
                 };
-                checker.register_param(psym, pty, is_mut_param, func.name_span);
+                checker.register_param(psym, pty, p_borrow, is_mut_param, func.name_span);
             }
-            Self::scan_last_uses(
+            let mut sym_depths: HashMap<SymbolId, usize> = HashMap::new();
+            for &(psym, _) in &func.params {
+                sym_depths.insert(psym, 0);
+            }
+            let mut depth_anchors: Vec<usize> = Vec::new();
+            scan_last_uses(
                 table,
                 func.stmt_start as usize,
                 func.stmt_len as usize,
-                None,
+                &mut depth_anchors,
+                &mut sym_depths,
                 &mut checker,
             );
             Self::check_stmts(
@@ -93,304 +362,43 @@ impl SemaAnalyzer {
         report
     }
 
-    fn scan_last_uses(
+    fn merge_reports(dst: &mut SemaReport, src: SemaReport) {
+        dst.diagnostics.extend(src.diagnostics);
+        dst.total_loans += src.total_loans;
+        dst.split_field_loans += src.split_field_loans;
+        dst.interproc_view_borrows += src.interproc_view_borrows;
+    }
+
+    fn check_while_body_once(
         table: &AstTable,
-        start: usize,
-        len: usize,
-        loop_anchor: Option<usize>,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        cond: ExprId,
+        body_start: usize,
+        body_len: usize,
+        sp: Span,
         checker: &mut BorrowChecker,
+        report: &mut SemaReport,
     ) {
-        for idx in start..(start + len) {
-            let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
-                break;
-            };
-            match stmt {
-                StmtView::Let { init, .. } => {
-                    Self::scan_expr(table, init, idx, loop_anchor, checker);
-                }
-                StmtView::Move { source, .. } => checker.record_use(source, idx, loop_anchor),
-                StmtView::Assign { value, .. } => {
-                    Self::scan_expr(table, value, idx, loop_anchor, checker);
-                }
-                StmtView::FieldAssign { base, value, .. } => {
-                    checker.record_use(base, idx, loop_anchor);
-                    Self::scan_expr(table, value, idx, loop_anchor, checker);
-                }
-                StmtView::IndexAssign { base, index, value } => {
-                    checker.record_use(base, idx, loop_anchor);
-                    Self::scan_expr(table, index, idx, loop_anchor, checker);
-                    Self::scan_expr(table, value, idx, loop_anchor, checker);
-                }
-                StmtView::DerefAssign { target, value } => {
-                    checker.record_use(target, idx, loop_anchor);
-                    Self::scan_expr(table, value, idx, loop_anchor, checker);
-                }
-                StmtView::While {
-                    cond,
-                    body_start,
-                    body_len,
-                } => {
-                    let anchor = Some(
-                        loop_anchor
-                            .unwrap_or(idx)
-                            .max(body_start as usize + body_len as usize),
-                    );
-                    Self::scan_expr(table, cond, idx, anchor, checker);
-                    Self::scan_last_uses(
-                        table,
-                        body_start as usize,
-                        body_len as usize,
-                        anchor,
-                        checker,
-                    );
-                }
-                StmtView::IfStmt {
-                    cond,
-                    then_start,
-                    then_len,
-                    else_len,
-                } => {
-                    Self::scan_expr(table, cond, idx, loop_anchor, checker);
-                    Self::scan_last_uses(
-                        table,
-                        then_start as usize,
-                        (then_len + else_len) as usize,
-                        loop_anchor,
-                        checker,
-                    );
-                }
-                StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
-                    Self::scan_expr(table, value, idx, loop_anchor, checker);
-                }
-                StmtView::Break | StmtView::Continue => {}
-            }
-        }
-    }
-
-    fn scan_expr(
-        table: &AstTable,
-        expr_id: ExprId,
-        stmt_idx: usize,
-        loop_anchor: Option<usize>,
-        checker: &mut BorrowChecker,
-    ) {
-        if expr_id == ExprId::NONE {
-            return;
-        }
-        let Some((expr, _)) = table.pod.expr_node(expr_id) else {
-            return;
-        };
-        match expr {
-            ExprView::Var(s) | ExprView::Borrow { target: s, .. } => {
-                checker.record_use(s, stmt_idx, loop_anchor);
-            }
-            ExprView::BorrowField { base, .. } => {
-                checker.record_use(base, stmt_idx, loop_anchor);
-            }
-            ExprView::Deref(t)
-            | ExprView::FieldAccess { base: t, .. }
-            | ExprView::SliceLen(t)
-            | ExprView::Try(t) => {
-                Self::scan_expr(table, t, stmt_idx, loop_anchor, checker);
-            }
-            ExprView::SubSlice { base, start, end } => {
-                Self::scan_expr(table, base, stmt_idx, loop_anchor, checker);
-                Self::scan_expr(table, start, stmt_idx, loop_anchor, checker);
-                Self::scan_expr(table, end, stmt_idx, loop_anchor, checker);
-            }
-            ExprView::ArrayIndex { base, index } => {
-                checker.record_use(base, stmt_idx, loop_anchor);
-                Self::scan_expr(table, index, stmt_idx, loop_anchor, checker);
-            }
-            ExprView::SliceIndex { base, index } => {
-                Self::scan_expr(table, base, stmt_idx, loop_anchor, checker);
-                Self::scan_expr(table, index, stmt_idx, loop_anchor, checker);
-            }
-            ExprView::Binary { lhs, rhs, .. } => {
-                Self::scan_expr(table, lhs, stmt_idx, loop_anchor, checker);
-                Self::scan_expr(table, rhs, stmt_idx, loop_anchor, checker);
-            }
-            ExprView::StructInit {
-                list_start,
-                list_len,
-                ..
-            }
-            | ExprView::ArrayLit {
-                list_start,
-                list_len,
-            }
-            | ExprView::Call {
-                list_start,
-                arg_count: list_len,
-                ..
-            } => {
-                for &item in table.pod.expr_list(list_start, list_len) {
-                    Self::scan_expr(table, item, stmt_idx, loop_anchor, checker);
-                }
-            }
-            ExprView::EnumInit {
-                list_start,
-                payload_len,
-                ..
-            } => {
-                for &item in table.pod.expr_list(list_start, payload_len as u16) {
-                    Self::scan_expr(table, item, stmt_idx, loop_anchor, checker);
-                }
-            }
-            ExprView::Match {
-                scrutinee,
-                arm_start,
-                arm_count,
-            } => {
-                Self::scan_expr(table, scrutinee, stmt_idx, loop_anchor, checker);
-                for arm in table.pod.match_arms(arm_start, arm_count) {
-                    Self::scan_expr(table, arm.body, stmt_idx, loop_anchor, checker);
-                }
-            }
-            ExprView::If {
-                cond,
-                then_expr,
-                else_expr,
-                has_else,
-            } => {
-                Self::scan_expr(table, cond, stmt_idx, loop_anchor, checker);
-                Self::scan_expr(table, then_expr, stmt_idx, loop_anchor, checker);
-                if has_else {
-                    Self::scan_expr(table, else_expr, stmt_idx, loop_anchor, checker);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn infer_init_types(table: &AstTable, init: ExprId) -> (Option<usize>, Option<usize>) {
-        match table.pod.expr_node(init).map(|(v, _)| v) {
-            Some(ExprView::EnumInit { enum_name, .. }) => {
-                (table.enums.iter().position(|e| e.name == enum_name), None)
-            }
-            Some(ExprView::StructInit { struct_name, .. }) => (
-                None,
-                table.structs.iter().position(|s| s.name == struct_name),
-            ),
-            Some(ExprView::Call { callee, .. }) => {
-                if table.symbols.resolve(callee) == "Vec::pop" {
-                    let opt_idx = table
-                        .enums
-                        .iter()
-                        .position(|e| table.symbols.resolve(e.name) == "Option");
-                    return (opt_idx, None);
-                }
-                if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
-                    match f.return_ty.classify() {
-                        TypeKind::Enum(idx) => return (Some(idx), None),
-                        TypeKind::Struct(idx) => return (None, Some(idx)),
-                        _ => {}
-                    }
-                }
-                (None, None)
-            }
-            _ => (None, None),
-        }
-    }
-
-    fn verify_call_target(table: &AstTable, callee: SymbolId, span: Span, report: &mut SemaReport) {
-        let cname = table.symbols.resolve(callee);
-        if is_builtin_callee(cname)
-            || table.functions.iter().any(|f| f.name == callee)
-            || table
-                .imports
-                .iter()
-                .any(|imp| imp.item_name == Some(callee))
-        {
-            return;
-        }
-
-        let mut candidates: Vec<&str> = vec!["fs_write", "fs_size", "fs_read_byte", "os_alloc_page"];
-        for f in &table.functions {
-            candidates.push(table.symbols.resolve(f.name));
-        }
-        for imp in &table.imports {
-            if let Some(it) = imp.item_name {
-                candidates.push(table.symbols.resolve(it));
-            }
-        }
-        let suggested = suggest_closest(cname, candidates.iter().copied());
-        let help = suggested.map(|sug| format!("did you mean function `{}`?", sug));
-        let callee_end = (span.start + cname.len() as u32).min(span.end);
-        let fix = suggested.map(|sug| CodeFix {
-            title: format!("Replace callee with `{}`", sug),
-            span: Span::new(span.start, callee_end),
-            replacement: sug.to_string(),
-        });
-        report.push_rich(
-            "E0425",
-            format!("Cannot find function `{}` in this scope", cname),
-            span,
-            Vec::new(),
-            help,
-            fix,
+        Self::check_expr_ctx(
+            table,
+            view_masks,
+            cond,
+            ExprCheckCtx {
+                assigned_to: None,
+                allow_partial_base: false,
+                in_loop: false,
+            },
+            checker,
+            report,
         );
-    }
-
-    fn should_move_var_for_let(
-        table: &AstTable,
-        ty: TypeId,
-        init: ExprId,
-        checker: &BorrowChecker,
-    ) -> Option<SymbolId> {
-        let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(init) else {
-            return None;
-        };
-        if checker.var_is_non_copy_struct(table, src_sym) {
-            return Some(src_sym);
+        let iter_loan_bit = detect_iter_borrowed_collection(table, body_start, body_len)
+            .map(|coll_sym| checker.acquire_scoped_iter_loan(table, coll_sym, sp, report));
+        checker.enter_scope();
+        Self::check_stmts(table, view_masks, body_start, body_len, true, checker, report);
+        checker.exit_scope();
+        if let Some(bit) = iter_loan_bit {
+            checker.release_scoped_iter_loan(bit);
         }
-        if let TypeKind::Struct(sidx) = ty.classify() {
-            if is_struct_non_copy(table, sidx) {
-                return Some(src_sym);
-            }
-        }
-        None
-    }
-
-    fn should_move_call_arg(
-        table: &AstTable,
-        callee: SymbolId,
-        arg_idx: usize,
-        arg_expr: ExprId,
-        checker: &BorrowChecker,
-    ) -> Option<SymbolId> {
-        let Some((ExprView::Var(arg_sym), _)) = table.pod.expr_node(arg_expr) else {
-            return None;
-        };
-        if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
-            if arg_idx == 0 && func.receiver_struct.is_some() && func.receiver_borrow.is_some() {
-                return None;
-            }
-            if let Some(&(_, param_ty)) = func.params.get(arg_idx) {
-                if matches!(
-                    param_ty,
-                    TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
-                ) {
-                    return None;
-                }
-                if param_ty != TypeId::UNKNOWN {
-                    if let TypeKind::Struct(sidx) = param_ty.classify() {
-                        if is_struct_non_copy(table, sidx) && !checker.is_ref_var(arg_sym) {
-                            return Some(arg_sym);
-                        }
-                        return None;
-                    }
-                    if !checker.is_param_or_ref(arg_sym) && !is_type_copy(table, param_ty) {
-                        return Some(arg_sym);
-                    }
-                    return None;
-                }
-            }
-        }
-        if checker.var_is_non_copy(table, arg_sym) {
-            return Some(arg_sym);
-        }
-        None
     }
 
     fn check_stmts(
@@ -413,58 +421,241 @@ impl SemaAnalyzer {
                     ty,
                     init,
                 } => {
-                    Self::check_expr(table, view_masks, init, Some(name), checker, report);
-                    let move_src = Self::should_move_var_for_let(table, ty, init, checker);
-                    let (inf_enum, inf_struct) = Self::infer_init_types(table, init);
-                    checker.declare_let(name, mutable, ty, inf_enum, inf_struct, sp);
-                    if let Some(src_sym) = move_src {
-                        if src_sym != name {
-                            checker.check_move(table, src_sym, name, sp, report);
+                    checker.begin_let_init(name);
+                    Self::check_expr_ctx(
+                        table,
+                        view_masks,
+                        init,
+                        ExprCheckCtx {
+                            assigned_to: Some(name),
+                            allow_partial_base: false,
+                            in_loop,
+                        },
+                        checker,
+                        report,
+                    );
+                    let let_own = should_move_var_for_let(table, ty, init, checker);
+                    if let Some((decl_elem, decl_len)) = match ty.classify() {
+                        TypeKind::ArrayI32(n) => Some((TypeId::I32, n)),
+                        TypeKind::Array(e, n) => Some((e, n)),
+                        _ => None,
+                    } {
+                        if let Some((ExprView::ArrayLit { list_start, list_len }, _)) =
+                            table.pod.expr_node(init)
+                        {
+                            if decl_len != list_len as usize {
+                                report.push_simple(
+                                    "E0308",
+                                    format!(
+                                        "Mismatched array length: expected `[_; {}]`, found `[_; {}]`",
+                                        decl_len, list_len
+                                    ),
+                                    sp,
+                                );
+                            }
+                            for &item in table.pod.expr_list(list_start, list_len) {
+                                if let Some(item_ty) = checker.infer_expr_type(table, item) {
+                                    if !array_elem_types_compatible(
+                                        table,
+                                        checker,
+                                        decl_elem,
+                                        item_ty,
+                                        ExprId::NONE,
+                                        item,
+                                    ) {
+                                        report.push_simple(
+                                            "E0308",
+                                            format!(
+                                                "Mismatched array element type: expected `{}`, found `{}`",
+                                                type_info::describe_type(table, decl_elem),
+                                                type_info::describe_type(table, item_ty)
+                                            ),
+                                            sp,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (inf_enum, inf_struct) = infer_init_types(table, init);
+                    let effective_ty = if ty == TypeId::UNKNOWN {
+                        checker.infer_expr_type(table, init).unwrap_or(ty)
+                    } else {
+                        ty
+                    };
+                    checker.declare_let(name, mutable, effective_ty, inf_enum, inf_struct, sp);
+                    checker.commit_let_init(table, name, effective_ty, init, sp);
+                    record_let_mut_origins(table, name, init, checker);
+                    if ty == TypeId::UNKNOWN {
+                        if let Some(
+                            ExprView::Var(src_sym) | ExprView::Borrow { target: src_sym, .. },
+                        ) = table.pod.expr_node(init).map(|(v, _)| v)
+                        {
+                            checker.propagate_borrowed_alias(src_sym, name);
+                        }
+                    }
+                    match let_own {
+                        CallArgOwnership::None => {}
+                        CallArgOwnership::Move(src_sym) => {
+                            if src_sym != name {
+                                checker.check_move_source(table, src_sym, sp, report);
+                                checker.copy_src_type_hints_if_missing(src_sym, name);
+                            }
+                        }
+                        CallArgOwnership::MoveField(base_sym, fields) => {
+                            checker.mark_field_path_moved(table, base_sym, &fields, sp, report);
+                        }
+                        CallArgOwnership::MoveIndex(idx_root) => {
+                            emit_index_move_error(table, idx_root, sp, report);
+                        }
+                        CallArgOwnership::BorrowToOwned(src_sym) => {
+                            emit_borrow_move_error(table, src_sym, None, sp, checker, report);
+                        }
+                        CallArgOwnership::BorrowExprToOwned => {
+                            emit_borrow_type_mismatch(table, None, sp, report);
                         }
                     }
                 }
                 StmtView::Move { source, dest } => {
+                    let origs = checker.mut_origins_of(source).to_vec();
                     checker.check_move(table, source, dest, sp, report);
+                    checker.set_mut_origins(dest, origs);
                 }
                 StmtView::Assign { target, value } => {
-                    checker.check_var_assign(table, target, sp, report);
-                    Self::check_expr(table, view_masks, value, None, checker, report);
-                    if let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(value) {
-                        if src_sym != target && checker.var_is_non_copy_struct(table, src_sym) {
-                            checker.check_move(table, src_sym, target, sp, report);
-                        }
-                    }
+                    checker.check_var_assign_writable(table, target, sp, report);
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_mut_escape_store(table, target, value, sp, checker, report, false);
+                    update_assign_mut_origins(table, target, value, checker);
+                    check_owned_rvalue_move(table, value, Some(target), sp, checker, report);
+                    checker.clear_var_moved_on_assign(target);
+                    checker.refresh_assign_borrows(table, target, value);
                 }
                 StmtView::FieldAssign { base, field, value } => {
                     checker.check_field_assign(table, base, field, sp, report);
-                    Self::check_expr(table, view_masks, value, None, checker, report);
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_and_merge_direct_assign_origins(table, base, value, sp, checker, report);
+                    check_owned_rvalue_move(table, value, None, sp, checker, report);
+                    checker.clear_field_moved_on_assign(base, field);
+                    checker.refresh_field_assign_borrows(table, base, field, value);
+                }
+                StmtView::PathFieldAssign { target_expr, value } => {
+                    Self::check_lvalue_indices(
+                        table,
+                        view_masks,
+                        target_expr,
+                        in_loop,
+                        checker,
+                        report,
+                    );
+                    if let Some((ExprView::Deref(inner), _)) = table.pod.expr_node(target_expr) {
+                        Self::check_mut_receiver_path(
+                            table,
+                            view_masks,
+                            inner,
+                            "deref_assign",
+                            sp,
+                            in_loop,
+                            checker,
+                            report,
+                            0,
+                        );
+                        if checker.infer_expr_type(table, inner).is_some_and(|t| {
+                            t.borrow_kind() == Some(BorrowKind::Shared)
+                        }) || checker.expr_borrowed_kind(table, inner, 0)
+                            == Some(BorrowKind::Shared)
+                        {
+                            report.push_simple(
+                                "E0596",
+                                "Cannot assign through `&` shared reference".into(),
+                                sp,
+                            );
+                        }
+                    } else {
+                        checker.check_path_field_assign(table, target_expr, sp, report);
+                    }
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_and_merge_path_assign_origins(table, target_expr, value, sp, checker, report);
+                    check_owned_rvalue_move(table, value, None, sp, checker, report);
+                    checker.clear_path_field_moved(table, target_expr);
+                    checker.refresh_path_field_assign_borrows(table, target_expr, value);
                 }
                 StmtView::IndexAssign { base, index, value } => {
                     checker.check_index_assign(table, base, sp, report);
-                    Self::check_expr(table, view_masks, index, None, checker, report);
-                    Self::check_expr(table, view_masks, value, None, checker, report);
+                    Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_and_merge_direct_assign_origins(table, base, value, sp, checker, report);
+                    check_owned_rvalue_move(table, value, None, sp, checker, report);
+                    checker.refresh_index_assign_borrows(table, base, value);
                 }
                 StmtView::DerefAssign { target, value } => {
                     checker.check_deref_assign(table, target, sp, report);
-                    Self::check_expr(table, view_masks, value, None, checker, report);
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_mut_escape_store(table, target, value, sp, checker, report, true);
+                    merge_deref_mut_origins(table, target, value, checker);
                 }
                 StmtView::While {
                     cond,
                     body_start,
                     body_len,
                 } => {
-                    Self::check_expr(table, view_masks, cond, None, checker, report);
-                    checker.enter_scope();
-                    Self::check_stmts(
+                    let bstart = body_start as usize;
+                    let blen = body_len as usize;
+                    let snap_before = checker.snapshot_branch_state();
+                    let mut pass1_report = SemaReport::default();
+                    checker.push_loop_frames();
+                    Self::check_while_body_once(
                         table,
                         view_masks,
-                        body_start as usize,
-                        body_len as usize,
-                        true,
+                        cond,
+                        bstart,
+                        blen,
+                        sp,
                         checker,
-                        report,
+                        &mut pass1_report,
                     );
-                    checker.exit_scope();
+                    let (cont_snaps, brk_snaps) = checker.pop_loop_frames();
+                    let body_diverges = stmts_diverge(table, bstart, blen);
+                    let body_end_snap = (!body_diverges).then(|| checker.snapshot_branch_state());
+                    let mut backedges = cont_snaps;
+                    if let Some(ref end_s) = body_end_snap {
+                        backedges.push(end_s.clone());
+                    }
+                    if BorrowChecker::snaps_add_new_moves(&snap_before, &backedges) {
+                        let snap_loop_head =
+                            BorrowChecker::merge_loop_backedge_moves(&snap_before, &backedges);
+                        checker.restore_branch_state(&snap_loop_head);
+                        checker.push_loop_frames();
+                        Self::check_while_body_once(
+                            table,
+                            view_masks,
+                            cond,
+                            bstart,
+                            blen,
+                            sp,
+                            checker,
+                            report,
+                        );
+                        let (_cont2, brk_snaps2) = checker.pop_loop_frames();
+                        let end_s2 = (!body_diverges).then(|| checker.snapshot_branch_state());
+                        let mut exit_snaps = vec![snap_loop_head];
+                        exit_snaps.extend(brk_snaps2);
+                        let exit_state =
+                            BorrowChecker::merge_loop_backedge_moves(&snap_before, &exit_snaps);
+                        checker.restore_branch_state(&exit_state);
+                        if let Some(ref s2) = end_s2 {
+                            checker.merge_borrow_from_snap(s2);
+                        }
+                    } else {
+                        Self::merge_reports(report, pass1_report);
+                        let mut exit_snaps = vec![snap_before.clone()];
+                        exit_snaps.extend(brk_snaps);
+                        let exit_state =
+                            BorrowChecker::merge_loop_backedge_moves(&snap_before, &exit_snaps);
+                        checker.restore_branch_state(&exit_state);
+                        if let Some(ref s1) = body_end_snap {
+                            checker.merge_borrow_from_snap(s1);
+                        }
+                    }
                 }
                 StmtView::IfStmt {
                     cond,
@@ -472,7 +663,8 @@ impl SemaAnalyzer {
                     then_len,
                     else_len,
                 } => {
-                    Self::check_expr(table, view_masks, cond, None, checker, report);
+                    Self::check_expr_in(table, view_masks, cond, in_loop, checker, report);
+                    let snap_before = checker.snapshot_branch_state();
                     checker.enter_scope();
                     Self::check_stmts(
                         table,
@@ -484,7 +676,9 @@ impl SemaAnalyzer {
                         report,
                     );
                     checker.exit_scope();
-                    if else_len > 0 {
+                    let snap_then = checker.snapshot_branch_state();
+                    checker.restore_branch_state(&snap_before);
+                    let snap_else = if else_len > 0 {
                         checker.enter_scope();
                         Self::check_stmts(
                             table,
@@ -496,6 +690,33 @@ impl SemaAnalyzer {
                             report,
                         );
                         checker.exit_scope();
+                        checker.snapshot_branch_state()
+                    } else {
+                        snap_before.clone()
+                    };
+                    let then_diverges = stmts_diverge(table, then_start as usize, then_len as usize);
+                    let cond_always_true = else_len == 0
+                        && matches!(
+                            table.pod.expr_node(cond).map(|(v, _)| v),
+                            Some(ExprView::BoolLit(true))
+                        );
+                    let else_diverges = else_len > 0
+                        && stmts_diverge(
+                            table,
+                            then_start as usize + then_len as usize,
+                            else_len as usize,
+                        );
+                    let mut live_snaps = Vec::with_capacity(2);
+                    if !then_diverges {
+                        live_snaps.push(snap_then);
+                    }
+                    if !cond_always_true && !else_diverges {
+                        live_snaps.push(snap_else);
+                    }
+                    if !live_snaps.is_empty() {
+                        checker.merge_branch_states(&live_snaps);
+                    } else {
+                        checker.restore_branch_state(&snap_before);
                     }
                 }
                 StmtView::Break => {
@@ -508,6 +729,8 @@ impl SemaAnalyzer {
                             Some("`break` can only be used inside an enclosing loop body".into()),
                             None,
                         );
+                    } else {
+                        checker.record_break_snap();
                     }
                 }
                 StmtView::Continue => {
@@ -520,14 +743,133 @@ impl SemaAnalyzer {
                             Some("`continue` can only be used inside an enclosing loop body".into()),
                             None,
                         );
+                    } else {
+                        checker.record_continue_snap();
                     }
                 }
-                StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
-                    Self::check_expr(table, view_masks, value, None, checker, report);
+                StmtView::Return(value) => {
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
+                    check_mut_escape_return(table, value, sp, checker, report);
+                    if let Some(idx_root) = extract_index_root(table, value) {
+                        if checker.infer_expr_type(table, value).is_some_and(|t| {
+                            !matches!(
+                                t,
+                                TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                            ) && !is_type_copy(table, t)
+                        }) {
+                            emit_index_move_error(table, idx_root, sp, report);
+                        }
+                    }
+                }
+                StmtView::Print { value, .. } | StmtView::Expr(value) => {
+                    Self::check_expr_in(table, view_masks, value, in_loop, checker, report);
                 }
             }
             checker.release_expired_nll(idx);
         }
+    }
+
+    fn check_lvalue_indices(
+        table: &AstTable,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        mut target_expr: ExprId,
+        in_loop: bool,
+        checker: &mut BorrowChecker,
+        report: &mut SemaReport,
+    ) {
+        for _ in 0..16 {
+            let Some((view, _)) = table.pod.expr_node(target_expr) else {
+                return;
+            };
+            match view {
+                ExprView::FieldAccess { base, .. } | ExprView::Deref(base) => target_expr = base,
+                ExprView::SliceIndex { base, index } => {
+                    Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                    target_expr = base;
+                }
+                ExprView::ArrayIndex { index, .. } => {
+                    Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn check_elem_borrow_path_indices_and_fields(
+        table: &AstTable,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        loan_arg: ExprId,
+        path_expr: ExprId,
+        in_loop: bool,
+        checker: &mut BorrowChecker,
+        report: &mut SemaReport,
+    ) {
+        let mut cur = path_expr;
+        let mut outer_fields: Vec<(ExprId, SymbolId, Span)> = Vec::new();
+        for _ in 0..32 {
+            let Some((view, sp)) = table.pod.expr_node(cur) else {
+                break;
+            };
+            match view {
+                ExprView::FieldAccess { base, field } => {
+                    let covered_by_loan = matches!(
+                        (
+                            table.pod.expr_node(loan_arg).map(|(v, _)| v),
+                            table.pod.expr_node(base).map(|(v, _)| v),
+                        ),
+                        (
+                            Some(ExprView::BorrowField { base: b0, field: f0, .. }),
+                            Some(ExprView::Var(b1)),
+                        ) if b0 == b1 && f0 == field
+                    );
+                    if !covered_by_loan {
+                        outer_fields.push((base, field, sp));
+                    }
+                    cur = base;
+                }
+                ExprView::SliceIndex { base, index } => {
+                    Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                    cur = base;
+                }
+                ExprView::ArrayIndex { index, .. } => {
+                    Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                    break;
+                }
+                ExprView::Deref(inner) => {
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        for (base_eid, field, sp) in outer_fields.into_iter().rev() {
+            if let Some(base_ty) = checker.infer_expr_type(table, base_eid) {
+                checker.verify_type_has_field(table, base_ty, None, field, sp, report);
+            }
+        }
+    }
+
+    #[inline]
+    fn check_expr_in(
+        table: &AstTable,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        expr_id: ExprId,
+        in_loop: bool,
+        checker: &mut BorrowChecker,
+        report: &mut SemaReport,
+    ) {
+        Self::check_expr_ctx(
+            table,
+            view_masks,
+            expr_id,
+            ExprCheckCtx {
+                assigned_to: None,
+                allow_partial_base: false,
+                in_loop,
+            },
+            checker,
+            report,
+        );
     }
 
     fn check_expr(
@@ -538,29 +880,84 @@ impl SemaAnalyzer {
         checker: &mut BorrowChecker,
         report: &mut SemaReport,
     ) {
+        Self::check_expr_ctx(
+            table,
+            view_masks,
+            expr_id,
+            ExprCheckCtx {
+                assigned_to,
+                allow_partial_base: false,
+                in_loop: false,
+            },
+            checker,
+            report,
+        );
+    }
+
+    fn check_expr_ctx(
+        table: &AstTable,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        expr_id: ExprId,
+        ctx: ExprCheckCtx,
+        checker: &mut BorrowChecker,
+        report: &mut SemaReport,
+    ) {
         if expr_id == ExprId::NONE {
             return;
         }
         let Some((expr, sp)) = table.pod.expr_node(expr_id) else {
             return;
         };
+        let ExprCheckCtx {
+            assigned_to,
+            allow_partial_base,
+            in_loop,
+        } = ctx;
         match expr {
             ExprView::Var(sym) => {
                 checker.check_var_read(table, sym, sp, report);
             }
             ExprView::FieldAccess { base, field } => {
                 if let Some((ExprView::Var(bsym), _)) = table.pod.expr_node(base) {
-                    checker.check_field_read(table, bsym, field, sp, report);
+                    checker.check_field_read(table, bsym, field, allow_partial_base, sp, report);
                 } else {
-                    Self::check_expr(table, view_masks, base, None, checker, report);
+                    Self::check_expr_ctx(
+                        table,
+                        view_masks,
+                        base,
+                        ExprCheckCtx {
+                            assigned_to,
+                            allow_partial_base: true,
+                            in_loop,
+                        },
+                        checker,
+                        report,
+                    );
+                    if let Some(base_ty) = checker.infer_expr_type(table, base) {
+                        checker.verify_type_has_field(table, base_ty, None, field, sp, report);
+                    }
+                    if let Some((root_sym, fields)) = extract_field_path(table, expr_id) {
+                        let _ = checker.check_nested_field_path_read(
+                            table,
+                            root_sym,
+                            &fields,
+                            allow_partial_base,
+                            sp,
+                            report,
+                        );
+                    }
                 }
             }
             ExprView::ArrayIndex { base, index } => {
                 checker.check_index_read(table, base, sp, report);
                 Self::check_expr(table, view_masks, index, None, checker, report);
             }
-            ExprView::SliceLen(inner) | ExprView::Try(inner) => {
+            ExprView::SliceLen(inner) => {
                 Self::check_expr(table, view_masks, inner, None, checker, report);
+            }
+            ExprView::Try(inner) => {
+                Self::check_expr(table, view_masks, inner, None, checker, report);
+                checker.check_try_borrowed_non_copy(table, inner, sp, report);
             }
             ExprView::SubSlice { base, start, end } => {
                 Self::check_expr(table, view_masks, base, None, checker, report);
@@ -568,8 +965,19 @@ impl SemaAnalyzer {
                 Self::check_expr(table, view_masks, end, None, checker, report);
             }
             ExprView::SliceIndex { base, index } => {
-                Self::check_expr(table, view_masks, base, None, checker, report);
-                Self::check_expr(table, view_masks, index, None, checker, report);
+                Self::check_expr_ctx(
+                    table,
+                    view_masks,
+                    base,
+                    ExprCheckCtx {
+                        assigned_to,
+                        allow_partial_base,
+                        in_loop,
+                    },
+                    checker,
+                    report,
+                );
+                Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
             }
             ExprView::Borrow { kind, target } => {
                 checker.acquire_var_loan(table, kind, target, assigned_to, sp, report);
@@ -577,7 +985,18 @@ impl SemaAnalyzer {
             ExprView::BorrowField { kind, base, field } => {
                 checker.acquire_field_loan(table, kind, base, field, assigned_to, sp, report);
             }
-            ExprView::Deref(t) => Self::check_expr(table, view_masks, t, None, checker, report),
+            ExprView::Deref(t) => Self::check_expr_ctx(
+                table,
+                view_masks,
+                t,
+                ExprCheckCtx {
+                    assigned_to,
+                    allow_partial_base,
+                    in_loop,
+                },
+                checker,
+                report,
+            ),
             ExprView::Binary { lhs, rhs, .. } => {
                 Self::check_expr(table, view_masks, lhs, None, checker, report);
                 Self::check_expr(table, view_masks, rhs, None, checker, report);
@@ -586,13 +1005,90 @@ impl SemaAnalyzer {
                 list_start,
                 list_len,
                 ..
-            }
-            | ExprView::ArrayLit {
-                list_start,
-                list_len,
             } => {
                 for &item in table.pod.expr_list(list_start, list_len) {
                     Self::check_expr(table, view_masks, item, None, checker, report);
+                    if let Some(idx_root) = extract_index_root(table, item) {
+                        if checker.infer_expr_type(table, item).is_some_and(|t| {
+                            !matches!(
+                                t,
+                                TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                            ) && !is_type_copy(table, t)
+                        }) {
+                            emit_index_move_error(table, idx_root, sp, report);
+                        }
+                    }
+                }
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            } => {
+                let mut expected_elem: Option<(TypeId, ExprId)> = None;
+                for &item in table.pod.expr_list(list_start, list_len) {
+                    Self::check_expr(table, view_masks, item, None, checker, report);
+                    let item_view = table.pod.expr_node(item).map(|(v, _)| v);
+                    if let Some(item_ty) = checker.infer_expr_type(table, item) {
+                        if !matches!(item_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+                            if let Some((exp, exp_eid)) = expected_elem {
+                                if !array_elem_types_compatible(table, checker, exp, item_ty, exp_eid, item)
+                                    && !array_elem_types_compatible(table, checker, item_ty, exp, item, exp_eid)
+                                {
+                                    report.push_simple(
+                                        "E0308",
+                                        format!(
+                                            "Mismatched array element types: expected `{}`, found `{}`",
+                                            type_info::describe_type(table, exp),
+                                            type_info::describe_type(table, item_ty)
+                                        ),
+                                        sp,
+                                    );
+                                } else if let (TypeKind::Enum(e_exp), TypeKind::Enum(e_act)) =
+                                    (exp.classify(), item_ty.classify())
+                                {
+                                    let exp_is_ph = table.enums.get(e_exp).is_some_and(|e| {
+                                        is_placeholder_enum_name(table.symbols.resolve(e.name))
+                                    });
+                                    let act_is_ph = table.enums.get(e_act).is_some_and(|e| {
+                                        is_placeholder_enum_name(table.symbols.resolve(e.name))
+                                    });
+                                    if exp_is_ph && !act_is_ph {
+                                        expected_elem = Some((item_ty, item));
+                                    }
+                                }
+                            } else if !matches!(item_view, Some(ExprView::IntLit(_))) {
+                                expected_elem = Some((item_ty, item));
+                            }
+                        }
+                        if !matches!(
+                            item_ty,
+                            TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                        ) && !is_type_copy(table, item_ty)
+                        {
+                            if let Some(idx_root) = extract_index_root(table, item) {
+                                emit_index_move_error(table, idx_root, sp, report);
+                            } else if let Some(ExprView::Var(sym)) = item_view {
+                                if !checker.is_ref_var(sym) {
+                                    checker.check_move_source(table, sym, sp, report);
+                                }
+                            } else if let Some(ExprView::FieldAccess { .. }) = item_view {
+                                if let Some((base_sym, fields)) = extract_field_path(table, item) {
+                                    checker.mark_field_path_moved(
+                                        table, base_sym, &fields, sp, report,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(idx_root) = extract_index_root(table, item) {
+                        if checker.infer_expr_type(table, item).is_some_and(|t| {
+                            !matches!(
+                                t,
+                                TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                            ) && !is_type_copy(table, t)
+                        }) {
+                            emit_index_move_error(table, idx_root, sp, report);
+                        }
+                    }
                 }
             }
             ExprView::Call {
@@ -600,16 +1096,76 @@ impl SemaAnalyzer {
                 list_start,
                 arg_count,
             } => {
-                Self::verify_call_target(table, callee, sp, report);
+                verify_call_target(table, callee, sp, report);
                 let call_args = table.pod.expr_list(list_start, arg_count);
                 let cname = table.symbols.resolve(callee);
-                if cname == "__elem_borrow" && call_args.len() == 2 {
-                    Self::check_expr(table, view_masks, call_args[0], assigned_to, checker, report);
-                    if let Some((ExprView::ArrayIndex { index, .. }, _)) =
-                        table.pod.expr_node(call_args[1])
-                    {
-                        Self::check_expr(table, view_masks, index, None, checker, report);
+                let builtin = is_builtin_callee(cname);
+                if !builtin && call_args.len() > 16 {
+                    report.push_simple(
+                        "E0401",
+                        format!(
+                            "Call to `{}` passes {} arguments; maximum supported is 16",
+                            cname,
+                            call_args.len()
+                        ),
+                        sp,
+                    );
+                } else if !builtin
+                    && call_args.len() == 16
+                    && table
+                        .functions
+                        .iter()
+                        .find(|f| f.name == callee)
+                        .is_some_and(|f| fn_needs_agg_sret_guard(table, f))
+                {
+                    report.push_simple(
+                        "E0401",
+                        format!(
+                            "Call to `{}` passes {} arguments to a function requiring an implicit aggregate return slot; maximum supported is 15",
+                            cname,
+                            call_args.len()
+                        ),
+                        sp,
+                    );
+                }
+                if cname == "__elem_borrow" {
+                    if call_args.len() == 2 {
+                        Self::check_elem_borrow_path_indices_and_fields(
+                            table,
+                            view_masks,
+                            call_args[0],
+                            call_args[1],
+                            in_loop,
+                            checker,
+                            report,
+                        );
+                        Self::check_expr(
+                            table,
+                            view_masks,
+                            call_args[0],
+                            assigned_to,
+                            checker,
+                            report,
+                        );
+                        return;
                     }
+                    if call_args.len() == 1 {
+                        Self::check_expr(table, view_masks, call_args[0], None, checker, report);
+                        return;
+                    }
+                }
+                if matches!(cname, "__rux_hashmap_slot_key" | "__rux_hashmap_slot_val")
+                    && call_args.len() >= 2
+                {
+                    Self::check_expr(
+                        table,
+                        view_masks,
+                        call_args[0],
+                        assigned_to,
+                        checker,
+                        report,
+                    );
+                    Self::check_expr(table, view_masks, call_args[1], None, checker, report);
                     return;
                 }
                 if cname == "HashMap::get" {
@@ -644,15 +1200,88 @@ impl SemaAnalyzer {
                         | "HashMap::insert"
                         | "HashMap::remove"
                         | "HashMap::clear"
-                ) {
+                        | "String::push_str"
+                        | "String::push_byte"
+                        | "String::push"
+                        | "String::clear"
+                ) || (matches!(
+                    cname,
+                    "Self::push_str"
+                        | "Self::push"
+                        | "Self::pop"
+                        | "Self::clear"
+                        | "Self::insert"
+                        | "Self::remove"
+                ) && !table.functions.iter().any(|f| f.name == callee))
+                {
                     if let Some(&first_arg) = call_args.first() {
-                        if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
-                            for &item in &call_args[1..] {
-                                Self::check_expr(table, view_masks, item, None, checker, report);
-                            }
-                            checker.check_vec_mutate(table, cname, base_sym, sp, report);
-                            return;
+                        for &item in &call_args[1..] {
+                            Self::check_expr(table, view_masks, item, None, checker, report);
                         }
+                        let recv_ty = checker.infer_expr_type(table, first_arg);
+                        let store_root = extract_store_root_sym(table, first_arg);
+                        if cname == "Vec::push" && call_args.len() >= 2 {
+                            let elem_ty = recv_ty.and_then(|t| match t.classify() {
+                                TypeKind::Vec(e) => Some(e),
+                                _ => None,
+                            });
+                            check_and_merge_path_assign_origins(
+                                table, first_arg, call_args[1], sp, checker, report,
+                            );
+                            consume_collection_value_arg(
+                                table,
+                                callee,
+                                store_root,
+                                elem_ty,
+                                call_args[1],
+                                sp,
+                                checker,
+                                report,
+                            );
+                        } else if cname == "HashMap::insert" && call_args.len() >= 3 {
+                            let (k_ty, v_ty) = match recv_ty.map(|t| t.classify()) {
+                                Some(TypeKind::Map(k, v)) => (Some(k), Some(v)),
+                                _ => (None, None),
+                            };
+                            check_and_merge_path_assign_origins(
+                                table, first_arg, call_args[1], sp, checker, report,
+                            );
+                            check_and_merge_path_assign_origins(
+                                table, first_arg, call_args[2], sp, checker, report,
+                            );
+                            consume_collection_value_arg(
+                                table,
+                                callee,
+                                store_root,
+                                k_ty,
+                                call_args[1],
+                                sp,
+                                checker,
+                                report,
+                            );
+                            consume_collection_value_arg(
+                                table,
+                                callee,
+                                store_root,
+                                v_ty,
+                                call_args[2],
+                                sp,
+                                checker,
+                                report,
+                            );
+                        }
+                        Self::check_mut_receiver_path(
+                            table,
+                            view_masks,
+                            first_arg,
+                            cname,
+                            sp,
+                            in_loop,
+                            checker,
+                            report,
+                            0,
+                        );
+                        return;
                     }
                 }
                 if let (Some(&summary), Some(&first_arg)) = (view_masks.get(&callee), call_args.first())
@@ -660,34 +1289,72 @@ impl SemaAnalyzer {
                     if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
                         for (off, &item) in call_args[1..].iter().enumerate() {
                             Self::check_expr(table, view_masks, item, None, checker, report);
-                            if let Some(arg_sym) =
-                                Self::should_move_call_arg(table, callee, off + 1, item, checker)
-                            {
-                                checker.mark_var_moved(table, arg_sym, sp, report);
-                            }
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                off + 1,
+                                item,
+                                sp,
+                                checker,
+                                report,
+                            );
                         }
                         if summary.receiver_borrow.is_some() {
-                            checker.check_method_view_call(table, callee, base_sym, summary, sp, report);
+                            checker.check_method_view_call(
+                                table, callee, base_sym, summary, sp, report,
+                            );
                         } else {
                             Self::check_expr(table, view_masks, first_arg, None, checker, report);
-                            if let Some(arg_sym) =
-                                Self::should_move_call_arg(table, callee, 0, first_arg, checker)
-                            {
-                                checker.mark_var_moved(table, arg_sym, sp, report);
-                            }
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                0,
+                                first_arg,
+                                sp,
+                                checker,
+                                report,
+                            );
                         }
+                        return;
+                    } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
+                        for (off, &item) in call_args[1..].iter().enumerate() {
+                            Self::check_expr(table, view_masks, item, None, checker, report);
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                off + 1,
+                                item,
+                                sp,
+                                checker,
+                                report,
+                            );
+                        }
+                        Self::check_mut_receiver_path(
+                            table,
+                            view_masks,
+                            first_arg,
+                            cname,
+                            sp,
+                            in_loop,
+                            checker,
+                            report,
+                            0,
+                        );
                         return;
                     }
                 }
-                let builtin = is_builtin_callee(cname);
                 for (arg_idx, &item) in call_args.iter().enumerate() {
                     Self::check_expr(table, view_masks, item, None, checker, report);
                     if !builtin {
-                        if let Some(arg_sym) =
-                            Self::should_move_call_arg(table, callee, arg_idx, item, checker)
-                        {
-                            checker.mark_var_moved(table, arg_sym, sp, report);
-                        }
+                        apply_call_arg_ownership(
+                            table,
+                            callee,
+                            arg_idx,
+                            item,
+                            sp,
+                            checker,
+                            report,
+                        );
                     }
                 }
             }
@@ -698,20 +1365,165 @@ impl SemaAnalyzer {
             } => {
                 for &item in table.pod.expr_list(list_start, payload_len as u16) {
                     Self::check_expr(table, view_masks, item, None, checker, report);
+                    if let Some(idx_root) = extract_index_root(table, item) {
+                        if checker.infer_expr_type(table, item).is_some_and(|t| {
+                            !matches!(
+                                t,
+                                TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                            ) && !is_type_copy(table, t)
+                        }) {
+                            emit_index_move_error(table, idx_root, sp, report);
+                        }
+                    }
                 }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                checker.enter_scope();
+                Self::check_stmts(
+                    table,
+                    view_masks,
+                    stmt_start as usize,
+                    stmt_len as usize,
+                    in_loop,
+                    checker,
+                    report,
+                );
+                if tail != ExprId::NONE {
+                    Self::check_expr_ctx(
+                        table,
+                        view_masks,
+                        tail,
+                        ExprCheckCtx {
+                            assigned_to,
+                            allow_partial_base,
+                            in_loop,
+                        },
+                        checker,
+                        report,
+                    );
+                }
+                record_block_mut_origins(table, expr_id, tail, checker);
+                checker.exit_scope();
             }
             ExprView::Match {
                 scrutinee,
                 arm_start,
                 arm_count,
             } => {
-                Self::check_expr(table, view_masks, scrutinee, None, checker, report);
+                Self::check_expr_in(table, view_masks, scrutinee, in_loop, checker, report);
                 let arms = table.pod.match_arms(arm_start, arm_count);
-                checker.check_match(table, scrutinee, arms, sp, report);
-                for arm in arms {
-                    let newly_bound = checker.push_pattern_bindings(arm);
-                    Self::check_expr(table, view_masks, arm.body, None, checker, report);
-                    checker.pop_pattern_bindings(newly_bound);
+                let arm_muts = table.pod.match_arm_mut_masks(arm_start, arm_count);
+                let arm_refs = table.pod.match_arm_ref_masks(arm_start, arm_count);
+                let scrut_ty = checker.infer_expr_type(table, scrutinee);
+                checker.check_match(table, scrutinee, scrut_ty, arms, sp, report);
+                let payload_info = checker.infer_match_payload_info(table, scrutinee);
+                let scrut_is_ref = checker.expr_is_borrowed_place_impl(table, scrutinee);
+                let scrut_is_deref = matches!(
+                    table.pod.expr_node(scrutinee).map(|(v, _)| v),
+                    Some(ExprView::Deref(_))
+                );
+                let scrut_borrowed = scrut_is_ref || matches!(payload_info, Some((_, true)));
+                let scrut_owned_var = match table.pod.expr_node(scrutinee).map(|(v, _)| v) {
+                    Some(ExprView::Var(s)) if !checker.is_ref_var(s) && !scrut_borrowed => Some(s),
+                    _ => None,
+                };
+                let scrut_owned_field = if scrut_owned_var.is_none() && !scrut_borrowed {
+                    extract_field_path(table, scrutinee)
+                        .filter(|(root, _)| !checker.is_ref_var(*root))
+                } else {
+                    None
+                };
+                let is_tag_probe_match = arms.iter().all(|a| {
+                    matches!(
+                        table.pod.expr_node(a.body).map(|(v, _)| v),
+                        Some(ExprView::IntLit(_) | ExprView::BoolLit(_))
+                    )
+                });
+                checker.clear_expr_mut_origins(expr_id);
+                let snap_before = checker.snapshot_branch_state();
+                let mut arm_snaps = Vec::with_capacity(arms.len());
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    let mut_mask = arm_muts.get(arm_idx).copied().unwrap_or(0);
+                    let ref_mask = arm_refs.get(arm_idx).copied().unwrap_or(0);
+                    checker.restore_branch_state(&snap_before);
+                    let bind_cnt = (arm.binding_count as usize).min(arm.bindings.len());
+                    let arm_has_ref_mut = (0..bind_cnt).any(|bi| {
+                        arm.bindings[bi] != SymbolId::NONE
+                            && (ref_mask & (1u8 << bi)) != 0
+                            && (mut_mask & (1u8 << bi)) != 0
+                    });
+                    if arm_has_ref_mut {
+                        checker.check_pattern_ref_mut_scrutinee(
+                            table,
+                            scrutinee,
+                            payload_info,
+                            arm.span,
+                            report,
+                        );
+                    }
+                    checker.enter_scope();
+                    let non_copy_flags = checker.bind_pattern_arm(
+                        table,
+                        arm,
+                        mut_mask,
+                        ref_mask,
+                        scrut_ty,
+                        payload_info,
+                        scrut_is_ref,
+                    );
+                    bind_match_arm_mut_origins(table, scrutinee, arm, mut_mask, ref_mask, checker);
+                    if scrut_is_deref && scrut_is_ref && !is_tag_probe_match {
+                        for bi in 0..bind_cnt {
+                            let bsym = arm.bindings[bi];
+                            if bsym != SymbolId::NONE
+                                && (ref_mask & (1u8 << bi)) == 0
+                                && (mut_mask & (1u8 << bi)) == 0
+                                && checker
+                                    .lookup_var_type(bsym)
+                                    .is_some_and(|t| t != TypeId::UNKNOWN && !is_type_copy(table, t))
+                            {
+                                report.push_rich(
+                                    "E0507",
+                                    "Cannot move out of borrowed value in `match`".to_string(),
+                                    arm.span,
+                                    Vec::new(),
+                                    Some("borrowed pattern contains non-Copy payload; use `ref` or avoid dereferencing".to_string()),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Self::check_expr_in(table, view_masks, arm.body, in_loop, checker, report);
+                    let arm_moved_payload = !is_tag_probe_match
+                        && (scrut_owned_var.is_some() || scrut_owned_field.is_some())
+                            && (0..(arm.binding_count as usize).min(arm.bindings.len())).any(
+                                |bi| {
+                                    let bsym = arm.bindings[bi];
+                                    let is_ref_bind = (ref_mask & (1u8 << bi)) != 0;
+                                    bsym != SymbolId::NONE
+                                        && !is_ref_bind
+                                        && !checker.is_ref_var(bsym)
+                                        && (non_copy_flags[bi]
+                                            || checker.var_was_moved_in_scope(bsym))
+                                },
+                            );
+                    record_match_arm_mut_origins(table, expr_id, arm.body, checker);
+                    checker.exit_scope();
+                    if arm_moved_payload {
+                        if let Some(ssym) = scrut_owned_var {
+                            checker.mark_var_moved(table, ssym, sp, report);
+                        } else if let Some((root_sym, ref fields)) = scrut_owned_field {
+                            checker.mark_field_path_moved(table, root_sym, fields, sp, report);
+                        }
+                    }
+                    arm_snaps.push(checker.snapshot_branch_state());
+                }
+                if !arm_snaps.is_empty() {
+                    checker.merge_branch_states(&arm_snaps);
                 }
             }
             ExprView::If {
@@ -720,519 +1532,413 @@ impl SemaAnalyzer {
                 else_expr,
                 has_else,
             } => {
-                Self::check_expr(table, view_masks, cond, None, checker, report);
-                Self::check_expr(table, view_masks, then_expr, None, checker, report);
-                if has_else {
-                    Self::check_expr(table, view_masks, else_expr, None, checker, report);
-                }
+                Self::check_expr_in(table, view_masks, cond, in_loop, checker, report);
+                let snap_before = checker.snapshot_branch_state();
+                Self::check_expr_in(table, view_masks, then_expr, in_loop, checker, report);
+                let snap_then = checker.snapshot_branch_state();
+                checker.restore_branch_state(&snap_before);
+                let snap_else = if has_else {
+                    Self::check_expr_in(table, view_masks, else_expr, in_loop, checker, report);
+                    checker.snapshot_branch_state()
+                } else {
+                    snap_before
+                };
+                checker.merge_branch_states(&[snap_then, snap_else]);
             }
             _ => {}
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::pod_ast::{FnAttrFlags, FunctionDef, StructDef, StructFieldDef};
-    use crate::core::BinaryOp;
-
-    fn make_fn(table: &mut AstTable, name: &str, stmts: Vec<(StmtView, Span)>) -> usize {
-        let sym = table.symbols.intern(name);
-        let (stmt_start, stmt_len) = table.pod.push_stmts(&stmts);
-        let idx = table.functions.len();
-        table.functions.push(FunctionDef {
-            name: sym,
-            name_span: Span::new(0, 4),
-            params: vec![],
-            return_ty: TypeId::UNIT,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start,
-            stmt_len,
-            span: Span::new(0, 10),
-        });
-        idx
-    }
-
-    #[test]
-    fn test_sema_unsigned_copy_and_builtin_calls_pass() {
-        let mut table = AstTable::default();
-        let x = table.symbols.intern("x");
-        let y = table.symbols.intern("y");
-        let z = table.symbols.intern("z");
-        let s = table.symbols.intern("s");
-
-        let lit1 = table.pod.push_expr(ExprView::IntLit(10), Span::new(0, 2));
-        let vx = table.pod.push_expr(ExprView::Var(x), Span::new(3, 4));
-        let lit2 = table.pod.push_expr(ExprView::IntLit(2), Span::new(5, 6));
-        let shl = table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Shl, lhs: vx, rhs: lit2 },
-            Span::new(3, 7),
-        );
-        let vx2 = table.pod.push_expr(ExprView::Var(x), Span::new(8, 9));
-        let vy = table.pod.push_expr(ExprView::Var(y), Span::new(10, 11));
-        let cmp = table.pod.push_expr(
-            ExprView::Binary { op: BinaryOp::Lt, lhs: vx2, rhs: vy },
-            Span::new(8, 12),
-        );
-
-        let str_arg = table.pod.push_expr(ExprView::StrLit(s), Span::new(13, 16));
-        let mut stmts = vec![
-            (StmtView::Let { name: x, mutable: false, ty: TypeId::U32, init: lit1 }, Span::new(0, 2)),
-            (StmtView::Let { name: y, mutable: false, ty: TypeId::U64, init: shl }, Span::new(3, 7)),
-            (StmtView::Let { name: z, mutable: false, ty: TypeId::USIZE, init: cmp }, Span::new(8, 12)),
-        ];
-        for bname in [
-            "__rux_str_trim",
-            "__rux_fs_read_to_string",
-            "__rux_cli_argc",
-            "__rux_push_int",
-            "__rux_assert_fail",
-            "__rux_hashmap_cap",
-        ] {
-            let callee = table.symbols.intern(bname);
-            let (ls, lc) = table.pod.push_expr_list(&[str_arg]);
-            let call = table.pod.push_expr(
-                ExprView::Call { callee, list_start: ls, arg_count: lc },
-                Span::new(14, 20),
-            );
-            stmts.push((StmtView::Expr(call), Span::new(14, 20)));
+    fn check_mut_receiver_path(
+        table: &AstTable,
+        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        expr_id: ExprId,
+        cname: &str,
+        sp: Span,
+        in_loop: bool,
+        checker: &mut BorrowChecker,
+        report: &mut SemaReport,
+        depth: usize,
+    ) {
+        if expr_id == ExprId::NONE || depth >= 16 {
+            return;
         }
-
-        let fn_idx = make_fn(&mut table, "test_unsigned", stmts);
-        table.set_fn_attrs(fn_idx, FnAttrFlags { is_test: true, is_cfg_test: true });
-        assert!(table.fn_attrs.get(fn_idx).is_some_and(|a| a.is_test && a.is_cfg_test));
-        let report = SemaAnalyzer::analyze(&table);
-        assert!(report.is_ok(), "Unexpected diagnostics: {:?}", report.diagnostics);
-    }
-
-    #[test]
-    fn test_sema_has_drop_struct_enforces_move_and_scope() {
-        let mut table = AstTable::default();
-        let s_name = table.symbols.intern("Guard");
-        let f_name = table.symbols.intern("fd");
-        table.structs.push(StructDef {
-            name: s_name,
-            name_span: Span::new(0, 5),
-            fields: vec![StructFieldDef {
-                name: f_name,
-                ty: TypeId::I32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: Span::new(6, 8),
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: true,
-            span: Span::new(0, 10),
-        });
-        table.set_struct_has_drop(0, true);
-
-        let a = table.symbols.intern("a");
-        let b = table.symbols.intern("b");
-        let init_val = table.pod.push_expr(ExprView::IntLit(1), Span::new(10, 11));
-        let (ls, ll) = table.pod.push_expr_list(&[init_val]);
-        let sinit = table.pod.push_expr(
-            ExprView::StructInit { struct_name: s_name, list_start: ls, list_len: ll },
-            Span::new(10, 20),
-        );
-        let va = table.pod.push_expr(ExprView::Var(a), Span::new(21, 22));
-        let va_after = table.pod.push_expr(ExprView::Var(a), Span::new(23, 24));
-        let stmts = vec![
-            (StmtView::Let { name: a, mutable: false, ty: TypeId::struct_type(0), init: sinit }, Span::new(10, 20)),
-            (StmtView::Let { name: b, mutable: false, ty: TypeId::struct_type(0), init: va }, Span::new(21, 22)),
-            (StmtView::Expr(va_after), Span::new(23, 24)),
-        ];
-        make_fn(&mut table, "drop_move_fn", stmts);
-
-        let report = SemaAnalyzer::analyze(&table);
-        assert!(
-            report.diagnostics.iter().any(|d| d.code == "E0382"),
-            "Expected E0382 move error for has_drop struct, got: {:?}",
-            report.diagnostics
-        );
-    }
-
-    #[test]
-    fn test_sema_lexical_scope_rejects_inner_var_leak() {
-        let mut table = AstTable::default();
-        let inner = table.symbols.intern("inner_v");
-        let cond = table.pod.push_expr(ExprView::BoolLit(true), Span::new(0, 4));
-        let lit = table.pod.push_expr(ExprView::IntLit(5), Span::new(5, 6));
-        let (then_start, then_len) = table.pod.push_stmts(&[(
-            StmtView::Let { name: inner, mutable: false, ty: TypeId::I32, init: lit },
-            Span::new(5, 10),
-        )]);
-        let read_inner = table.pod.push_expr(ExprView::Var(inner), Span::new(15, 22));
-        let stmts = vec![
-            (
-                StmtView::IfStmt {
-                    cond,
-                    then_start,
-                    then_len: then_len as u16,
-                    else_len: 0,
-                },
-                Span::new(0, 12),
-            ),
-            (StmtView::Expr(read_inner), Span::new(15, 22)),
-        ];
-        make_fn(&mut table, "scope_test", stmts);
-
-        let report = SemaAnalyzer::analyze(&table);
-        assert!(
-            report.diagnostics.iter().any(|d| d.code == "E0425"),
-            "Expected E0425 for inner variable used outside block, got: {:?}",
-            report.diagnostics
-        );
-    }
-
-    #[test]
-    fn test_sema_over_130_symbols_no_bitmask_collision() {
-        let mut table = AstTable::default();
-        let s_name = table.symbols.intern("Owned");
-        let f_name = table.symbols.intern("val");
-        table.structs.push(StructDef {
-            name: s_name,
-            name_span: Span::new(0, 5),
-            fields: vec![StructFieldDef {
-                name: f_name,
-                ty: TypeId::I32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: Span::new(6, 9),
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: false,
-            span: Span::new(0, 10),
-        });
-        table.set_struct_has_drop(0, true);
-
-        let mut vars = Vec::with_capacity(140);
-        for i in 0..140 {
-            vars.push(table.symbols.intern(&format!("v_{}", i)));
+        if let Some((base_sym, fields)) = extract_field_path(table, expr_id) {
+            checker.check_vec_mutate_field(table, cname, base_sym, &fields, sp, report);
+            return;
         }
-        // Guarantee symbol IDs span well past 128 (`v_0` and `v_128` collide under `& 127`).
-        assert!(vars[139].0 >= 139);
-
-        let mut stmts = Vec::new();
-        let zero_lit = table.pod.push_expr(ExprView::IntLit(42), Span::new(0, 2));
-        for (i, &vsym) in vars.iter().enumerate() {
-            let (ls, ll) = table.pod.push_expr_list(&[zero_lit]);
-            let init = if i == 0 || i == 135 {
-                table.pod.push_expr(
-                    ExprView::StructInit {
-                        struct_name: s_name,
-                        list_start: ls,
-                        list_len: ll,
-                    },
-                    Span::new(10, 20),
-                )
-            } else {
-                zero_lit
-            };
-            let ty = if i == 0 || i == 135 {
-                TypeId::struct_type(0)
-            } else {
-                TypeId::I32
-            };
-            stmts.push((
-                StmtView::Let {
-                    name: vsym,
-                    mutable: i >= 128,
-                    ty,
-                    init,
-                },
-                Span::new(10, 20),
-            ));
+        if matches!(
+            table.pod.expr_node(expr_id).map(|(v, _)| v),
+            Some(ExprView::FieldAccess { .. })
+        ) {
+            match checker.expr_field_chain_borrow_kind(table, expr_id) {
+                Some(BorrowKind::Shared) => {
+                    report.push_simple(
+                        "E0596",
+                        format!(
+                            "Cannot borrow field path as mutable for `{}` behind `&` shared reference",
+                            cname
+                        ),
+                        sp,
+                    );
+                    return;
+                }
+                Some(BorrowKind::Mutable) => {
+                    let mut root = expr_id;
+                    for _ in 0..32 {
+                        match table.pod.expr_node(root).map(|(v, _)| v) {
+                            Some(ExprView::FieldAccess { base, .. } | ExprView::Deref(base)) => {
+                                root = base;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Some((ExprView::ArrayIndex { base, index }, _)) =
+                        table.pod.expr_node(root)
+                    {
+                        Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                        let _ = checker.check_not_moved_whole(
+                            table,
+                            base,
+                            sp,
+                            "cannot mutate through moved container",
+                            report,
+                        );
+                    }
+                    return;
+                }
+                None => {}
+            }
         }
-
-        // Move v_0 (whose sym.0 % 128 collides with v_128), then read v_128 and mutate v_128: must NOT false-positive.
-        let moved_dest = table.symbols.intern("moved_dest");
-        stmts.push((
-            StmtView::Move {
-                source: vars[0],
-                dest: moved_dest,
-            },
-            Span::new(30, 40),
-        ));
-        let read_v128 = table.pod.push_expr(ExprView::Var(vars[128]), Span::new(41, 45));
-        stmts.push((StmtView::Expr(read_v128), Span::new(41, 45)));
-        stmts.push((
-            StmtView::Assign {
-                target: vars[128],
-                value: zero_lit,
-            },
-            Span::new(46, 55),
-        ));
-
-        // Also read v_7 (whose sym.0 % 128 collides with v_135) after moving v_135.
-        let moved_hi = table.symbols.intern("moved_hi");
-        stmts.push((
-            StmtView::Move {
-                source: vars[135],
-                dest: moved_hi,
-            },
-            Span::new(56, 65),
-        ));
-        let read_v7 = table.pod.push_expr(ExprView::Var(vars[7]), Span::new(66, 70));
-        stmts.push((StmtView::Expr(read_v7), Span::new(66, 70)));
-
-        make_fn(&mut table, "many_syms_fn", stmts);
-        let report = SemaAnalyzer::analyze(&table);
-        assert!(
-            report.is_ok(),
-            "Expected zero false-positive borrow/move errors for >130 symbols, got: {:?}",
-            report.diagnostics
-        );
-    }
-
-    #[test]
-    fn test_sema_call_by_value_move_enforces_e0382_and_allows_borrow() {
-        let mut table = AstTable::default();
-        let guard_sym = table.symbols.intern("Guard");
-        let copy_sym = table.symbols.intern("Point");
-        let f_sym = table.symbols.intern("fd");
-        table.structs.push(StructDef {
-            name: guard_sym,
-            name_span: Span::new(0, 5),
-            fields: vec![StructFieldDef {
-                name: f_sym,
-                ty: TypeId::I32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: Span::new(6, 8),
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: false,
-            span: Span::new(0, 10),
-        });
-        table.set_struct_has_drop(0, true);
-        table.structs.push(StructDef {
-            name: copy_sym,
-            name_span: Span::new(11, 16),
-            fields: vec![StructFieldDef {
-                name: f_sym,
-                ty: TypeId::I32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: Span::new(17, 19),
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: true,
-            span: Span::new(11, 20),
-        });
-
-        let p_sym = table.symbols.intern("g");
-        let consume_sym = table.symbols.intern("consume");
-        table.functions.push(FunctionDef {
-            name: consume_sym,
-            name_span: Span::new(20, 27),
-            params: vec![(p_sym, TypeId::struct_type(0))],
-            return_ty: TypeId::UNIT,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start: 0,
-            stmt_len: 0,
-            span: Span::new(20, 30),
-        });
-        let borrow_sym = table.symbols.intern("borrow_guard");
-        table.functions.push(FunctionDef {
-            name: borrow_sym,
-            name_span: Span::new(31, 43),
-            params: vec![(p_sym, TypeId::struct_type(0))],
-            return_ty: TypeId::UNIT,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start: 0,
-            stmt_len: 0,
-            span: Span::new(31, 45),
-        });
-        let consume_copy_sym = table.symbols.intern("consume_copy");
-        table.functions.push(FunctionDef {
-            name: consume_copy_sym,
-            name_span: Span::new(46, 58),
-            params: vec![(p_sym, TypeId::struct_type(1))],
-            return_ty: TypeId::UNIT,
-            is_generic: false,
-            receiver_struct: None,
-            receiver_borrow: None,
-            self_read_mask: 0,
-            self_write_mask: 0,
-            stmt_start: 0,
-            stmt_len: 0,
-            span: Span::new(46, 60),
-        });
-
-        let a = table.symbols.intern("a");
-        let b = table.symbols.intern("b");
-        let pt = table.symbols.intern("pt");
-        let lit1 = table.pod.push_expr(ExprView::IntLit(1), Span::new(61, 62));
-        let (ls_g, ll_g) = table.pod.push_expr_list(&[lit1]);
-        let init_a = table.pod.push_expr(
-            ExprView::StructInit {
-                struct_name: guard_sym,
-                list_start: ls_g,
-                list_len: ll_g,
-            },
-            Span::new(61, 70),
-        );
-        let init_b = table.pod.push_expr(
-            ExprView::StructInit {
-                struct_name: guard_sym,
-                list_start: ls_g,
-                list_len: ll_g,
-            },
-            Span::new(71, 80),
-        );
-        let init_pt = table.pod.push_expr(
-            ExprView::StructInit {
-                struct_name: copy_sym,
-                list_start: ls_g,
-                list_len: ll_g,
-            },
-            Span::new(81, 90),
-        );
-
-        // Case 1: borrow_guard(&b); borrow_guard(&b); consume(b); => valid (0 diagnostics)
-        let borrow_b1 = table.pod.push_expr(
+        let Some((view, _)) = table.pod.expr_node(expr_id) else {
+            return;
+        };
+        match view {
+            ExprView::Var(base_sym) => {
+                checker.check_vec_mutate(table, cname, base_sym, sp, report);
+            }
+            ExprView::Deref(inner) | ExprView::FieldAccess { base: inner, .. } => {
+                Self::check_mut_receiver_path(
+                    table,
+                    view_masks,
+                    inner,
+                    cname,
+                    sp,
+                    in_loop,
+                    checker,
+                    report,
+                    depth + 1,
+                );
+            }
+            ExprView::ArrayIndex { base, index } => {
+                Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                if checker.array_elem_ref_kind(base) == Some(BorrowKind::Shared) {
+                    let bname = table.symbols.resolve(base);
+                    let msg = format!(
+                        "Cannot borrow indexed element of `{}` as mutable for `{}` behind `&` shared reference",
+                        bname, cname
+                    );
+                    checker.report_immutable_error(
+                        report,
+                        "E0596",
+                        base,
+                        bname,
+                        sp,
+                        msg,
+                        "cannot mutate behind shared reference",
+                    );
+                } else {
+                    checker.check_vec_mutate(table, cname, base, sp, report);
+                }
+            }
+            ExprView::SliceIndex { base, index } => {
+                Self::check_expr_in(table, view_masks, index, in_loop, checker, report);
+                let base_is_branch = matches!(
+                    table.pod.expr_node(base).map(|(v, _)| v),
+                    Some(ExprView::If { .. } | ExprView::Match { .. })
+                );
+                if !base_is_branch
+                    && (checker.infer_expr_type(table, base).is_some_and(|t| {
+                        t.borrow_kind() == Some(BorrowKind::Shared)
+                            || matches!(t.classify(), TypeKind::Vec(e) | TypeKind::Array(e, _) if e.borrow_kind() == Some(BorrowKind::Shared))
+                    }) || checker.expr_borrowed_kind(table, expr_id, 0) == Some(BorrowKind::Shared))
+                {
+                    report.push_simple(
+                        "E0596",
+                        format!(
+                            "Cannot borrow indexed element as mutable for `{}` behind `&` shared reference",
+                            cname
+                        ),
+                        sp,
+                    );
+                    return;
+                }
+                Self::check_mut_receiver_path(
+                    table,
+                    view_masks,
+                    base,
+                    cname,
+                    sp,
+                    in_loop,
+                    checker,
+                    report,
+                    depth + 1,
+                );
+            }
             ExprView::Borrow {
                 kind: BorrowKind::Shared,
-                target: b,
-            },
-            Span::new(91, 93),
-        );
-        let (bl1_s, bl1_l) = table.pod.push_expr_list(&[borrow_b1]);
-        let call_borrow1 = table.pod.push_expr(
-            ExprView::Call {
-                callee: borrow_sym,
-                list_start: bl1_s,
-                arg_count: bl1_l,
-            },
-            Span::new(91, 105),
-        );
-        let borrow_b2 = table.pod.push_expr(
+                target,
+            } => {
+                let tname = table.symbols.resolve(target);
+                let msg = format!(
+                    "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
+                    tname, cname
+                );
+                checker.report_immutable_error(
+                    report,
+                    "E0596",
+                    target,
+                    tname,
+                    sp,
+                    msg,
+                    "cannot mutate behind shared reference",
+                );
+            }
             ExprView::Borrow {
+                kind: BorrowKind::Mutable,
+                target,
+            } => {
+                checker.check_vec_mutate(table, cname, target, sp, report);
+            }
+            ExprView::BorrowField {
                 kind: BorrowKind::Shared,
-                target: b,
-            },
-            Span::new(106, 108),
-        );
-        let (bl2_s, bl2_l) = table.pod.push_expr_list(&[borrow_b2]);
-        let call_borrow2 = table.pod.push_expr(
+                base,
+                ..
+            } => {
+                let bname = table.symbols.resolve(base);
+                let msg = format!(
+                    "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
+                    bname, cname
+                );
+                checker.report_immutable_error(
+                    report,
+                    "E0596",
+                    base,
+                    bname,
+                    sp,
+                    msg,
+                    "cannot mutate behind shared reference",
+                );
+            }
+            ExprView::BorrowField {
+                kind: BorrowKind::Mutable,
+                base,
+                field,
+            } => {
+                checker.check_vec_mutate_field(table, cname, base, &[field], sp, report);
+            }
             ExprView::Call {
-                callee: borrow_sym,
-                list_start: bl2_s,
-                arg_count: bl2_l,
-            },
-            Span::new(106, 120),
-        );
-        let vb = table.pod.push_expr(ExprView::Var(b), Span::new(121, 122));
-        let (vb_s, vb_l) = table.pod.push_expr_list(&[vb]);
-        let call_consume_b = table.pod.push_expr(
-            ExprView::Call {
-                callee: consume_sym,
-                list_start: vb_s,
-                arg_count: vb_l,
-            },
-            Span::new(121, 130),
-        );
-
-        // Case 2: consume_copy(pt); consume_copy(pt); => valid (Copy struct)
-        let vpt1 = table.pod.push_expr(ExprView::Var(pt), Span::new(131, 133));
-        let (vp1_s, vp1_l) = table.pod.push_expr_list(&[vpt1]);
-        let call_pt1 = table.pod.push_expr(
-            ExprView::Call {
-                callee: consume_copy_sym,
-                list_start: vp1_s,
-                arg_count: vp1_l,
-            },
-            Span::new(131, 145),
-        );
-        let vpt2 = table.pod.push_expr(ExprView::Var(pt), Span::new(146, 148));
-        let (vp2_s, vp2_l) = table.pod.push_expr_list(&[vpt2]);
-        let call_pt2 = table.pod.push_expr(
-            ExprView::Call {
-                callee: consume_copy_sym,
-                list_start: vp2_s,
-                arg_count: vp2_l,
-            },
-            Span::new(146, 160),
-        );
-
-        make_fn(
-            &mut table,
-            "borrow_and_copy_ok",
-            vec![
-                (StmtView::Let { name: b, mutable: false, ty: TypeId::struct_type(0), init: init_b }, Span::new(71, 80)),
-                (StmtView::Let { name: pt, mutable: false, ty: TypeId::struct_type(1), init: init_pt }, Span::new(81, 90)),
-                (StmtView::Expr(call_borrow1), Span::new(91, 105)),
-                (StmtView::Expr(call_borrow2), Span::new(106, 120)),
-                (StmtView::Expr(call_consume_b), Span::new(121, 130)),
-                (StmtView::Expr(call_pt1), Span::new(131, 145)),
-                (StmtView::Expr(call_pt2), Span::new(146, 160)),
-            ],
-        );
-        let ok_report = SemaAnalyzer::analyze(&table);
-        assert!(
-            ok_report.is_ok(),
-            "Expected borrow + final move and Copy calls to succeed, got: {:?}",
-            ok_report.diagnostics
-        );
-
-        // Case 3: consume(a); consume(a); => must emit E0382 on second call
-        let va1 = table.pod.push_expr(ExprView::Var(a), Span::new(161, 162));
-        let (va1_s, va1_l) = table.pod.push_expr_list(&[va1]);
-        let call_consume1 = table.pod.push_expr(
-            ExprView::Call {
-                callee: consume_sym,
-                list_start: va1_s,
-                arg_count: va1_l,
-            },
-            Span::new(161, 172),
-        );
-        let va2 = table.pod.push_expr(ExprView::Var(a), Span::new(173, 174));
-        let (va2_s, va2_l) = table.pod.push_expr_list(&[va2]);
-        let call_consume2 = table.pod.push_expr(
-            ExprView::Call {
-                callee: consume_sym,
-                list_start: va2_s,
-                arg_count: va2_l,
-            },
-            Span::new(173, 184),
-        );
-        make_fn(
-            &mut table,
-            "double_consume_err",
-            vec![
-                (StmtView::Let { name: a, mutable: false, ty: TypeId::struct_type(0), init: init_a }, Span::new(61, 70)),
-                (StmtView::Expr(call_consume1), Span::new(161, 172)),
-                (StmtView::Expr(call_consume2), Span::new(173, 184)),
-            ],
-        );
-
-        let err_report = SemaAnalyzer::analyze(&table);
-        let e0382_count = err_report.diagnostics.iter().filter(|d| d.code == "E0382").count();
-        assert_eq!(
-            e0382_count, 1,
-            "Expected exactly 1 E0382 for `consume(a); consume(a);`, got: {:?}",
-            err_report.diagnostics
-        );
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let sub_name = table.symbols.resolve(callee);
+                if sub_name == "__elem_borrow" {
+                    let args = table.pod.expr_list(list_start, arg_count);
+                    if let Some(&arg0) = args.first() {
+                        match table.pod.expr_node(arg0).map(|(v, _)| v) {
+                            Some(ExprView::Borrow {
+                                kind: BorrowKind::Shared,
+                                target,
+                            })
+                            | Some(ExprView::BorrowField {
+                                kind: BorrowKind::Shared,
+                                base: target,
+                                ..
+                            }) => {
+                                let tname = table.symbols.resolve(target);
+                                let msg = format!(
+                                    "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
+                                    tname, cname
+                                );
+                                checker.report_immutable_error(
+                                    report,
+                                    "E0596",
+                                    target,
+                                    tname,
+                                    sp,
+                                    msg,
+                                    "cannot mutate behind shared reference",
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(&last_arg) = args.last() {
+                        Self::check_mut_receiver_path(
+                            table,
+                            view_masks,
+                            last_arg,
+                            cname,
+                            sp,
+                            in_loop,
+                            checker,
+                            report,
+                            depth + 1,
+                        );
+                    }
+                    return;
+                }
+                if sub_name == "HashMap::index" {
+                    report.push_simple(
+                        "E0596",
+                        format!("Cannot borrow indexed `HashMap` entry as mutable for `{}`", cname),
+                        sp,
+                    );
+                } else if matches!(
+                    sub_name,
+                    "HashMap::get"
+                        | "__rux_hashmap_slot_key"
+                        | "__rux_hashmap_slot_val"
+                        | "String::as_str"
+                        | "String::as_bytes"
+                ) || table
+                    .functions
+                    .iter()
+                    .position(|f| f.name == callee)
+                    .and_then(|idx| table.ret_borrow(idx))
+                    == Some(BorrowKind::Shared)
+                {
+                    report.push_simple(
+                        "E0596",
+                        format!(
+                            "Cannot borrow return value of `{}` as mutable for `{}` behind `&` shared reference",
+                            sub_name, cname
+                        ),
+                        sp,
+                    );
+                }
+                Self::check_expr_in(table, view_masks, expr_id, in_loop, checker, report);
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                Self::check_expr_in(table, view_masks, cond, in_loop, checker, report);
+                let snap_before = checker.snapshot_branch_state();
+                Self::check_mut_receiver_path(
+                    table,
+                    view_masks,
+                    then_expr,
+                    cname,
+                    sp,
+                    in_loop,
+                    checker,
+                    report,
+                    depth + 1,
+                );
+                let snap_then = checker.snapshot_branch_state();
+                checker.restore_branch_state(&snap_before);
+                let snap_else = if has_else && else_expr != ExprId::NONE {
+                    Self::check_mut_receiver_path(
+                        table,
+                        view_masks,
+                        else_expr,
+                        cname,
+                        sp,
+                        in_loop,
+                        checker,
+                        report,
+                        depth + 1,
+                    );
+                    checker.snapshot_branch_state()
+                } else {
+                    snap_before
+                };
+                checker.merge_branch_states(&[snap_then, snap_else]);
+            }
+            ExprView::Match {
+                scrutinee,
+                arm_start,
+                arm_count,
+            } => {
+                Self::check_expr_in(table, view_masks, scrutinee, in_loop, checker, report);
+                let arms = table.pod.match_arms(arm_start, arm_count);
+                let arm_muts = table.pod.match_arm_mut_masks(arm_start, arm_count);
+                let arm_refs = table.pod.match_arm_ref_masks(arm_start, arm_count);
+                let scrut_ty = checker.infer_expr_type(table, scrutinee);
+                checker.check_match(table, scrutinee, scrut_ty, arms, sp, report);
+                let payload_info = checker.infer_match_payload_info(table, scrutinee);
+                let scrut_is_ref = checker.expr_is_borrowed_place_impl(table, scrutinee);
+                let snap_before = checker.snapshot_branch_state();
+                let mut arm_snaps = Vec::with_capacity(arms.len());
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    let mut_mask = arm_muts.get(arm_idx).copied().unwrap_or(0);
+                    let ref_mask = arm_refs.get(arm_idx).copied().unwrap_or(0);
+                    checker.restore_branch_state(&snap_before);
+                    checker.enter_scope();
+                    let _ = checker.bind_pattern_arm(
+                        table,
+                        arm,
+                        mut_mask,
+                        ref_mask,
+                        scrut_ty,
+                        payload_info,
+                        scrut_is_ref,
+                    );
+                    Self::check_mut_receiver_path(
+                        table,
+                        view_masks,
+                        arm.body,
+                        cname,
+                        sp,
+                        in_loop,
+                        checker,
+                        report,
+                        depth + 1,
+                    );
+                    checker.exit_scope();
+                    arm_snaps.push(checker.snapshot_branch_state());
+                }
+                if !arm_snaps.is_empty() {
+                    checker.merge_branch_states(&arm_snaps);
+                }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                checker.enter_scope();
+                Self::check_stmts(
+                    table,
+                    view_masks,
+                    stmt_start as usize,
+                    stmt_len as usize,
+                    in_loop,
+                    checker,
+                    report,
+                );
+                if tail != ExprId::NONE {
+                    Self::check_mut_receiver_path(
+                        table,
+                        view_masks,
+                        tail,
+                        cname,
+                        sp,
+                        in_loop,
+                        checker,
+                        report,
+                        depth + 1,
+                    );
+                }
+                checker.exit_scope();
+            }
+            _ => {
+                Self::check_expr_in(table, view_masks, expr_id, in_loop, checker, report);
+            }
+        }
     }
 }

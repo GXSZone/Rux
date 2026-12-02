@@ -1,0 +1,1060 @@
+use super::*;
+use crate::core::SymbolId;
+use crate::mir::MirOptStats;
+
+fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
+    MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "test_fn".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts,
+        opt_stats: MirOptStats::default(),
+    }
+}
+
+#[test]
+fn test_o0_plan_detects_alloc_zero_and_free_calls_and_saves_lr() {
+    let alloc_fn = make_test_fn(vec![
+        MirInst::VecOp(MirVecOp::AllocZero {
+            base_slot: 0,
+            stride_slots: 1,
+        }),
+        MirInst::LoadImm { dst: 0, imm: 0 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let free_fn = make_test_fn(vec![
+        MirInst::VecOp(MirVecOp::Free {
+            base_slot: 0,
+            elem_bytes: 4,
+        }),
+        MirInst::LoadImm { dst: 0, imm: 0 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let leaf_fn = make_test_fn(vec![
+        MirInst::LoadImm { dst: 0, imm: 7 },
+        MirInst::Ret { src: 0 },
+    ]);
+
+    assert!(build_o0_plan(&alloc_fn.insts).has_calls);
+    assert!(build_o0_plan(&free_fn.insts).has_calls);
+    assert!(!build_o0_plan(&leaf_fn.insts).has_calls);
+
+    let obj_alloc = emit_object(&alloc_fn, false);
+    let obj_free = emit_object(&free_fn, false);
+    assert!(obj_alloc.regalloc.has_calls);
+    assert!(obj_free.regalloc.has_calls);
+    // Instruction 0 is `SUB SP, SP, #frame`; instruction 1 must save LR (`STR X30, [SP]`).
+    assert_eq!(&obj_alloc.code[4..8], &enc_str_x_sp(30, 0).to_le_bytes());
+    assert_eq!(&obj_free.code[4..8], &enc_str_x_sp(30, 0).to_le_bytes());
+}
+
+fn link_objects_for_verifier(objs: &[ObjectCode]) -> Vec<u8> {
+    let mut offsets = HashMap::new();
+    let mut image = Vec::new();
+    for obj in objs {
+        offsets.insert(obj.symbol_name.clone(), image.len());
+        image.extend_from_slice(&obj.code);
+    }
+    let mut base = 0usize;
+    for obj in objs {
+        for reloc in &obj.relocs {
+            if let RelocTarget::UserFn(ref target_name) = reloc.target {
+                let call_site = base + reloc.call_offset;
+                let target_off = offsets[target_name];
+                let delta = (target_off as isize - call_site as isize) as i32;
+                image[call_site..call_site + 4].copy_from_slice(&enc_bl(delta).to_le_bytes());
+            }
+        }
+        base += obj.code.len();
+    }
+    image
+}
+
+#[test]
+fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
+    let entry_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "entry".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: vec!["rec_bump".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 10 },
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 0,
+            },
+            MirInst::LoadImm { dst: 1, imm: 20 },
+            MirInst::StackStore {
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+                src: 1,
+            },
+            MirInst::LoadImm { dst: 2, imm: 30 },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 2,
+            },
+            MirInst::LoadImm { dst: 3, imm: 40 },
+            MirInst::StackStore {
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+                src: 3,
+            },
+            MirInst::LoadImm { dst: 4, imm: 10 },
+            MirInst::Call {
+                dst: 5,
+                callee_idx: 0,
+                args: [0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 2,
+                ptr_arg_mask: 0b01,
+                deref_arg_mask: 0,
+            },
+            MirInst::StackLoad {
+                dst: 6,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::StackLoad {
+                dst: 7,
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::StackLoad {
+                dst: 8,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::StackLoad {
+                dst: 9,
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 10,
+                lhs: 6,
+                rhs: 7,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 11,
+                lhs: 10,
+                rhs: 8,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 12,
+                lhs: 11,
+                rhs: 9,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 13,
+                lhs: 12,
+                rhs: 5,
+            },
+            MirInst::Ret { src: 13 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let rec_bump_fn = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "rec_bump".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: vec!["rec_bump".to_string()],
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::LoadParam {
+                dst: 0,
+                param_idx: 1,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 4,
+            }),
+            MirInst::StackLoad {
+                dst: 1,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 2, imm: 1 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 3,
+                lhs: 1,
+                rhs: 2,
+            },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 3,
+            },
+            MirInst::JumpIfZero {
+                cond_reg: 0,
+                target_label: 1,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Sub,
+                dst: 4,
+                lhs: 0,
+                rhs: 2,
+            },
+            MirInst::Call {
+                dst: 5,
+                callee_idx: 0,
+                args: [2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 2,
+                ptr_arg_mask: 0b01,
+                deref_arg_mask: 0,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 4,
+            }),
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 6,
+                lhs: 5,
+                rhs: 2,
+            },
+            MirInst::Ret { src: 6 },
+            MirInst::Label(1),
+            MirInst::StackLoad {
+                dst: 7,
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 8, imm: 200 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 9,
+                lhs: 7,
+                rhs: 8,
+            },
+            MirInst::StackStore {
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+                src: 9,
+            },
+            MirInst::StackLoad {
+                dst: 10,
+                base_slot: 4,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 11, imm: 300 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 12,
+                lhs: 10,
+                rhs: 11,
+            },
+            MirInst::StackStore {
+                base_slot: 4,
+                index_reg: 0,
+                has_index: false,
+                src: 12,
+            },
+            MirInst::StackLoad {
+                dst: 13,
+                base_slot: 5,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 14, imm: 400 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 15,
+                lhs: 13,
+                rhs: 14,
+            },
+            MirInst::StackStore {
+                base_slot: 5,
+                index_reg: 0,
+                has_index: false,
+                src: 15,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 4,
+            }),
+            MirInst::LoadImm { dst: 16, imm: 42 },
+            MirInst::Ret { src: 16 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for regalloc_o2 in [false, true] {
+        let objs = vec![
+            emit_object(&entry_fn, regalloc_o2),
+            emit_object(&rec_bump_fn, regalloc_o2),
+        ];
+        let image = link_objects_for_verifier(&objs);
+        let res = Arm64VerifierVm::execute_at(&image, 0, 0, 0).expect("Arm64VerifierVm failed");
+        assert_eq!(res, 1063, "regalloc_o2={}", regalloc_o2);
+    }
+}
+
+#[test]
+fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
+    let caller = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "caller8".to_string(),
+        agg_slots: 2,
+        strings: Vec::new(),
+        callees: vec!["callee8".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 5 },
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 0,
+            },
+            MirInst::LoadImm { dst: 1, imm: 7 },
+            MirInst::Call {
+                dst: 2,
+                callee_idx: 0,
+                args: [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 8,
+                ptr_arg_mask: 1 << 7,
+                deref_arg_mask: 0,
+            },
+            MirInst::StackLoad {
+                dst: 3,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 4,
+                lhs: 2,
+                rhs: 3,
+            },
+            MirInst::Ret { src: 4 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let callee = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee8".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::LoadParam {
+                dst: 0,
+                param_idx: 6,
+            },
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 7,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 1,
+            }),
+            MirInst::StackLoad {
+                dst: 1,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 2,
+                lhs: 1,
+                rhs: 0,
+            },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 2,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 1,
+            }),
+            MirInst::Ret { src: 2 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let image = link_objects_for_verifier(&[
+        emit_object(&caller, true),
+        emit_object(&callee, true),
+    ]);
+    let res = Arm64VerifierVm::execute_at(&image, 0, 0, 0).expect("Arm64VerifierVm failed");
+    assert_eq!(res, 24);
+
+    let stack_ptr_fn = make_test_fn(vec![
+        MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+            ptr_slot: 0,
+            param_idx: 8,
+        }),
+        MirInst::LoadImm { dst: 0, imm: 0 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let obj = emit_object(&stack_ptr_fn, false);
+    assert!(!obj.code.is_empty());
+}
+
+#[test]
+fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
+    let caller = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "caller_multi".to_string(),
+        agg_slots: 2,
+        strings: Vec::new(),
+        callees: vec!["callee_multi".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 100 },
+            MirInst::StackStore {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 0,
+            },
+            MirInst::LoadImm { dst: 1, imm: 200 },
+            MirInst::StackStore {
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+                src: 1,
+            },
+            MirInst::LoadImm { dst: 2, imm: 2 },
+            MirInst::LoadImm { dst: 3, imm: 3 },
+            MirInst::LoadImm { dst: 4, imm: 5 },
+            MirInst::Call {
+                dst: 5,
+                callee_idx: 0,
+                args: [0, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 4,
+                ptr_arg_mask: 0b0001,
+                deref_arg_mask: 0,
+            },
+            MirInst::StackLoad {
+                dst: 6,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::StackLoad {
+                dst: 7,
+                base_slot: 1,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 8,
+                lhs: 6,
+                rhs: 7,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 9,
+                lhs: 8,
+                rhs: 5,
+            },
+            MirInst::Ret { src: 9 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    // Parameter binding order mirrors `fn_ctx::bind_fn_params_on_entry`:
+    // param 0 executes LoadParamPtr + CopyFromPtr BEFORE param 1..3 LoadParam.
+    let callee = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee_multi".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: vec!["callee_multi".to_string()],
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 2,
+            }),
+            MirInst::LoadParam {
+                dst: 0,
+                param_idx: 1,
+            },
+            MirInst::LoadParam {
+                dst: 1,
+                param_idx: 2,
+            },
+            MirInst::LoadParam {
+                dst: 2,
+                param_idx: 3,
+            },
+            MirInst::JumpIfZero {
+                cond_reg: 0,
+                target_label: 1,
+            },
+            MirInst::StackLoad {
+                dst: 3,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 4, imm: 1 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 5,
+                lhs: 3,
+                rhs: 4,
+            },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 5,
+            },
+            MirInst::StackLoad {
+                dst: 6,
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 7, imm: 2 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 8,
+                lhs: 6,
+                rhs: 7,
+            },
+            MirInst::StackStore {
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+                src: 8,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Sub,
+                dst: 9,
+                lhs: 0,
+                rhs: 4,
+            },
+            MirInst::LoadImm { dst: 10, imm: 10 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 11,
+                lhs: 1,
+                rhs: 10,
+            },
+            MirInst::LoadImm { dst: 12, imm: 20 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 13,
+                lhs: 2,
+                rhs: 12,
+            },
+            MirInst::Call {
+                dst: 14,
+                callee_idx: 0,
+                args: [2, 9, 11, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 4,
+                ptr_arg_mask: 0b0001,
+                deref_arg_mask: 0,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 2,
+            }),
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 15,
+                lhs: 14,
+                rhs: 1,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 16,
+                lhs: 15,
+                rhs: 2,
+            },
+            MirInst::Ret { src: 16 },
+            MirInst::Label(1),
+            MirInst::StackLoad {
+                dst: 17,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 18,
+                lhs: 17,
+                rhs: 1,
+            },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 18,
+            },
+            MirInst::StackLoad {
+                dst: 19,
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 20,
+                lhs: 19,
+                rhs: 2,
+            },
+            MirInst::StackStore {
+                base_slot: 3,
+                index_reg: 0,
+                has_index: false,
+                src: 20,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 2,
+            }),
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 21,
+                lhs: 18,
+                rhs: 20,
+            },
+            MirInst::Ret { src: 21 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for regalloc_o2 in [false, true] {
+        let image = link_objects_for_verifier(&[
+            emit_object(&caller, regalloc_o2),
+            emit_object(&callee, regalloc_o2),
+        ]);
+        let res = Arm64VerifierVm::execute_at(&image, 0, 0, 0).expect("Arm64VerifierVm failed");
+        assert_eq!(res, 794, "regalloc_o2={}", regalloc_o2);
+    }
+}
+
+#[test]
+fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
+    // Entry calls `callee16` with 16 arguments:
+    // - arg 0..7 in registers (idx 3 is ptr to slot 0 = 100)
+    // - arg 8..15 on stack:
+    //   idx 8: ptr to slot 1 (200)
+    //   idx 9..13: scalars (10, 20, 30, 40, 50)
+    //   idx 14: ptr to slot 2 (300)
+    //   idx 15: scalar 60
+    let entry = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "entry16".to_string(),
+        agg_slots: 3,
+        strings: Vec::new(),
+        callees: vec!["callee16".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 100 },
+            MirInst::StackStore { base_slot: 0, index_reg: 0, has_index: false, src: 0 },
+            MirInst::LoadImm { dst: 1, imm: 200 },
+            MirInst::StackStore { base_slot: 1, index_reg: 0, has_index: false, src: 1 },
+            MirInst::LoadImm { dst: 2, imm: 300 },
+            MirInst::StackStore { base_slot: 2, index_reg: 0, has_index: false, src: 2 },
+            MirInst::LoadImm { dst: 3, imm: 1 },
+            MirInst::LoadImm { dst: 4, imm: 2 },
+            MirInst::LoadImm { dst: 5, imm: 3 },
+            MirInst::LoadImm { dst: 6, imm: 4 },
+            MirInst::LoadImm { dst: 7, imm: 5 },
+            MirInst::LoadImm { dst: 8, imm: 6 },
+            MirInst::LoadImm { dst: 9, imm: 7 },
+            MirInst::LoadImm { dst: 10, imm: 10 },
+            MirInst::LoadImm { dst: 11, imm: 20 },
+            MirInst::LoadImm { dst: 12, imm: 30 },
+            MirInst::LoadImm { dst: 13, imm: 40 },
+            MirInst::LoadImm { dst: 14, imm: 50 },
+            MirInst::LoadImm { dst: 15, imm: 60 },
+            MirInst::Call {
+                dst: 16,
+                callee_idx: 0,
+                args: [3, 4, 5, 0, 6, 7, 8, 9, 1, 10, 11, 12, 13, 14, 2, 15],
+                arg_count: 16,
+                ptr_arg_mask: (1 << 3) | (1 << 8) | (1 << 14),
+                deref_arg_mask: 0,
+            },
+            MirInst::StackLoad { dst: 17, base_slot: 0, index_reg: 0, has_index: false },
+            MirInst::StackLoad { dst: 18, base_slot: 1, index_reg: 0, has_index: false },
+            MirInst::StackLoad { dst: 19, base_slot: 2, index_reg: 0, has_index: false },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 20, lhs: 16, rhs: 17 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 21, lhs: 20, rhs: 18 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 22, lhs: 21, rhs: 19 },
+            MirInst::Ret { src: 22 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let callee16 = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "callee16".to_string(),
+        agg_slots: 10,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 0, param_idx: 3 }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 2, param_idx: 8 }),
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr { ptr_slot: 4, param_idx: 14 }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr { dst_slot: 6, ptr_slot: 0, slot_count: 1 }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr { dst_slot: 7, ptr_slot: 2, slot_count: 1 }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr { dst_slot: 8, ptr_slot: 4, slot_count: 1 }),
+            MirInst::LoadParam { dst: 0, param_idx: 0 },
+            MirInst::LoadParam { dst: 1, param_idx: 7 },
+            MirInst::LoadParam { dst: 2, param_idx: 9 },
+            MirInst::LoadParam { dst: 3, param_idx: 10 },
+            MirInst::LoadParam { dst: 4, param_idx: 13 },
+            MirInst::LoadParam { dst: 5, param_idx: 15 },
+            // Bump *p8 by 5 and *p14 by 9
+            MirInst::StackLoad { dst: 6, base_slot: 7, index_reg: 0, has_index: false },
+            MirInst::LoadImm { dst: 7, imm: 5 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 8, lhs: 6, rhs: 7 },
+            MirInst::StackStore { base_slot: 7, index_reg: 0, has_index: false, src: 8 },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr { ptr_slot: 2, src_slot: 7, slot_count: 1 }),
+            MirInst::StackLoad { dst: 9, base_slot: 8, index_reg: 0, has_index: false },
+            MirInst::LoadImm { dst: 10, imm: 9 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 11, lhs: 9, rhs: 10 },
+            MirInst::StackStore { base_slot: 8, index_reg: 0, has_index: false, src: 11 },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr { ptr_slot: 4, src_slot: 8, slot_count: 1 }),
+            MirInst::StackLoad { dst: 12, base_slot: 6, index_reg: 0, has_index: false },
+            // Return p0(1) + p7(7) + p9(10) + p10(20) + p13(50) + p15(60) + *p3(100) = 248
+            MirInst::BinOp { op: BinaryOp::Add, dst: 13, lhs: 0, rhs: 1 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 14, lhs: 13, rhs: 2 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 15, lhs: 14, rhs: 3 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 16, lhs: 15, rhs: 4 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 17, lhs: 16, rhs: 5 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 18, lhs: 17, rhs: 12 },
+            MirInst::Ret { src: 18 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    // Expected total: 248 + 100 + 205 + 309 = 862
+    for regalloc_o2 in [false, true] {
+        let image = link_objects_for_verifier(&[
+            emit_object(&entry, regalloc_o2),
+            emit_object(&callee16, regalloc_o2),
+        ]);
+        let res = Arm64VerifierVm::execute_at(&image, 0, 0, 0).expect("Arm64VerifierVm 16-arg failed");
+        assert_eq!(res, 862, "regalloc_o2={}", regalloc_o2);
+    }
+}
+
+#[test]
+fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
+    let leaf_static = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "leaf_static".to_string(),
+        agg_slots: 4,
+        strings: vec!["Arm64Static".to_string()],
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::VecOp(MirVecOp::InitStaticStr {
+                base_slot: 0,
+                str_idx: 0,
+            }),
+            MirInst::LoadImm { dst: 0, imm: 5 },
+            MirInst::VecOp(MirVecOp::GetByte {
+                dst: 1,
+                base_slot: 0,
+                index_reg: 0,
+            }),
+            MirInst::Ret { src: 1 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+    assert!(!build_o0_plan(&leaf_static.insts).has_calls);
+    assert!(!LinearScanRegAlloc::allocate(&leaf_static.insts, IsaKind::AArch64).has_calls);
+
+    for o2 in [false, true] {
+        let obj = emit_object(&leaf_static, o2);
+        assert!(!obj.regalloc.has_calls);
+        assert!(obj
+            .code
+            .windows(4)
+            .any(|w| w == enc_adr_x(SCRATCH0, 0).to_le_bytes()));
+        assert_eq!(obj.relocs.len(), 1);
+        assert_eq!(obj.relocs[0].target, RelocTarget::RodataAddr { str_idx: 0 });
+        assert_eq!(obj.relocs[0].addr_load_offset, Some(obj.relocs[0].call_offset));
+    }
+
+    let big_prefix = "Z".repeat(70_000);
+    let runner = MirFunction {
+        name_sym: SymbolId(1),
+        symbol_name: "runner".to_string(),
+        agg_slots: 8,
+        strings: vec![big_prefix, "Arm64Ok!".to_string()],
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::VecOp(MirVecOp::InitStaticStr {
+                base_slot: 0,
+                str_idx: 1,
+            }),
+            MirInst::VecOp(MirVecOp::PrintDynStr { base_slot: 0 }),
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::VecOp(MirVecOp::GetByte {
+                dst: 1,
+                base_slot: 0,
+                index_reg: 0,
+            }),
+            MirInst::LoadImm { dst: 2, imm: 7 },
+            MirInst::VecOp(MirVecOp::GetByte {
+                dst: 3,
+                base_slot: 0,
+                index_reg: 2,
+            }),
+            MirInst::LoadImm { dst: 4, imm: 8 },
+            MirInst::VecOp(MirVecOp::GetByte {
+                dst: 5,
+                base_slot: 0,
+                index_reg: 4,
+            }),
+            // Copy descriptor to slot 4..8 and free both (cap == 0 must skip munmap).
+            MirInst::StackLoad { dst: 6, base_slot: 0, index_reg: 0, has_index: false },
+            MirInst::StackStore { base_slot: 4, index_reg: 0, has_index: false, src: 6 },
+            MirInst::StackLoad { dst: 7, base_slot: 1, index_reg: 0, has_index: false },
+            MirInst::StackStore { base_slot: 5, index_reg: 0, has_index: false, src: 7 },
+            MirInst::StackLoad { dst: 8, base_slot: 2, index_reg: 0, has_index: false },
+            MirInst::StackStore { base_slot: 6, index_reg: 0, has_index: false, src: 8 },
+            MirInst::StackLoad { dst: 9, base_slot: 3, index_reg: 0, has_index: false },
+            MirInst::StackStore { base_slot: 7, index_reg: 0, has_index: false, src: 9 },
+            MirInst::VecOp(MirVecOp::Free { base_slot: 0, elem_bytes: 1 }),
+            MirInst::VecOp(MirVecOp::Free { base_slot: 4, elem_bytes: 1 }),
+            MirInst::BinOp { op: BinaryOp::Add, dst: 10, lhs: 1, rhs: 3 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 11, lhs: 10, rhs: 5 },
+            MirInst::Ret { src: 11 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for o2 in [false, true] {
+        let obj = emit_object(&runner, o2);
+        let mut image = obj.code.clone();
+        let print_dyn_off = image.len();
+        // write(fd=1, buf=x0, len=w1)
+        push_inst(&mut image, enc_mov_w(2, 1));
+        push_inst(&mut image, 0xAA00_03E1); // mov x1, x0
+        push_inst(&mut image, 0xD280_0020); // movz x0, #1
+        push_inst(&mut image, 0xD280_0808); // movz x8, #64 (SYS_write)
+        push_inst(&mut image, 0xD400_0001); // svc #0
+        push_inst(&mut image, enc_ret());
+
+        let vec_free_off = image.len();
+        // Zero 4 slots and skip munmap when cap == 0; if cap != 0, execute munmap(x9, len=x1*x11).
+        push_inst(&mut image, enc_ldr_w_uoff(9, 0, 0));
+        push_inst(&mut image, enc_ldr_w_uoff(10, 0, 1));
+        push_inst(&mut image, 0xAA0A_8129); // orr x9, x9, x10, lsl #32
+        push_inst(&mut image, enc_ldr_w_uoff(11, 0, 3));
+        push_inst(&mut image, enc_str_w_uoff(31, 0, 0));
+        push_inst(&mut image, enc_str_w_uoff(31, 0, 1));
+        push_inst(&mut image, enc_str_w_uoff(31, 0, 2));
+        push_inst(&mut image, enc_str_w_uoff(31, 0, 3));
+        push_inst(&mut image, enc_cbz_w(11, 20));
+        push_inst(&mut image, 0xAA09_03E0); // mov x0, x9
+        push_inst(&mut image, 0x9B0B_7C21); // mul x1, x1, x11
+        push_inst(&mut image, 0xD280_1AE8); // movz x8, #215 (SYS_munmap)
+        push_inst(&mut image, 0xD400_0001); // svc #0
+        push_inst(&mut image, enc_ret());
+
+        let mut str_offs = Vec::with_capacity(obj.strings.len());
+        for s in &obj.strings {
+            str_offs.push(image.len());
+            image.extend_from_slice(s.as_bytes());
+            image.push(0);
+        }
+        assert!(str_offs[1] > 65_535);
+
+        for reloc in &obj.relocs {
+            match reloc.target {
+                RelocTarget::RodataAddr { str_idx } => {
+                    let pos = reloc.addr_load_offset.unwrap();
+                    let delta = (str_offs[str_idx as usize] as isize - pos as isize) as i32;
+                    image[pos..pos + 4].copy_from_slice(&enc_adr_x(SCRATCH0, delta).to_le_bytes());
+                }
+                RelocTarget::RuntimePrintDynStr => {
+                    let pos = reloc.call_offset;
+                    let delta = (print_dyn_off as isize - pos as isize) as i32;
+                    image[pos..pos + 4].copy_from_slice(&enc_bl(delta).to_le_bytes());
+                }
+                RelocTarget::RuntimeVecFree => {
+                    let pos = reloc.call_offset;
+                    let delta = (vec_free_off as isize - pos as isize) as i32;
+                    image[pos..pos + 4].copy_from_slice(&enc_bl(delta).to_le_bytes());
+                }
+                _ => panic!("unexpected reloc: {:?}", reloc.target),
+            }
+        }
+
+        let (ret, stdout) =
+            Arm64VerifierVm::execute_with_stdout(&image, 0, 0, 0).expect("Arm64VerifierVm failed");
+        // 'A'(65) + '!'(33) + oob(0) = 98
+        assert_eq!(ret, 98, "o2={}", o2);
+        assert_eq!(stdout, "Arm64Ok!", "o2={}", o2);
+    }
+}
+
+#[test]
+fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
+    use crate::isa::aarch64::Arm64VerifierVm;
+
+    let callee_fn = MirFunction {
+        name_sym: SymbolId(20),
+        symbol_name: "callee_deref".to_string(),
+        agg_slots: 4,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 1,
+            }),
+            MirInst::StackLoad {
+                dst: 0,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::LoadImm { dst: 1, imm: 10 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 2,
+            },
+            MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 0,
+                src_slot: 2,
+                slot_count: 1,
+            }),
+            MirInst::Ret { src: 2 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let entry_fn = MirFunction {
+        name_sym: SymbolId(21),
+        symbol_name: "entry".to_string(),
+        agg_slots: 12,
+        strings: Vec::new(),
+        callees: vec!["callee_deref".to_string()],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::LoadImm { dst: 1, imm: 33 },
+            MirInst::StackStore {
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+                src: 1,
+            },
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot: 4,
+                base_slot: 1,
+                index_reg: 0,
+                has_index: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::OffsetPtr {
+                dst_ptr_slot: 6,
+                src_ptr_slot: 4,
+                word_offset: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            MirInst::Call {
+                dst: 2,
+                callee_idx: 0,
+                args: [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_count: 1,
+                ptr_arg_mask: 1,
+                deref_arg_mask: 1,
+            },
+            MirInst::StackLoad {
+                dst: 3,
+                base_slot: 2,
+                index_reg: 0,
+                has_index: false,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 4,
+                lhs: 2,
+                rhs: 3,
+            },
+            MirInst::Ret { src: 4 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    for o2 in [false, true] {
+        let obj_entry = emit_object(&entry_fn, o2);
+        let obj_callee = emit_object(&callee_fn, o2);
+        let mut image = obj_entry.code.clone();
+        let callee_off = image.len();
+        image.extend_from_slice(&obj_callee.code);
+        for reloc in &obj_entry.relocs {
+            if let RelocTarget::UserFn(ref name) = reloc.target {
+                assert_eq!(name, "callee_deref");
+                let pos = reloc.call_offset;
+                let delta = (callee_off as isize - pos as isize) as i32;
+                image[pos..pos + 4].copy_from_slice(&enc_bl(delta).to_le_bytes());
+            } else {
+                panic!("unexpected reloc: {:?}", reloc.target);
+            }
+        }
+        let (ret, _) =
+            Arm64VerifierVm::execute_with_stdout(&image, 0, 0, 0).expect("Arm64VerifierVm failed");
+        // 43 + 43 = 86
+        assert_eq!(ret, 86, "o2={}", o2);
+    }
+}

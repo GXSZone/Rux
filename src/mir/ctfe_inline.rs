@@ -6,7 +6,7 @@
 
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
-use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp};
+use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, MAX_CALL_ARGS};
 use std::collections::{HashMap, HashSet};
 
 const CTFE_STEP_BUDGET: usize = 20_000;
@@ -86,15 +86,24 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 MirInst::PrintInt { .. }
                 | MirInst::PrintStr { .. }
                 | MirInst::SysCall { .. }
+                | MirInst::PtrOp(_)
                 | MirInst::VecOp(_)
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::SliceLoadByte { .. } => false,
-                MirInst::Call { callee_idx, .. } => mf
-                    .callees
-                    .get(*callee_idx as usize)
-                    .and_then(|name| MirVm::resolve_callee_index(module, name))
-                    .map(|target| pure.contains(&target))
-                    .unwrap_or(false),
+                MirInst::Call {
+                    callee_idx,
+                    ptr_arg_mask,
+                    ..
+                } => {
+                    if *ptr_arg_mask != 0 {
+                        return false;
+                    }
+                    mf.callees
+                        .get(*callee_idx as usize)
+                        .and_then(|name| MirVm::resolve_callee_index(module, name))
+                        .map(|target| pure.contains(&target))
+                        .unwrap_or(false)
+                }
                 _ => true,
             });
             if !is_clean {
@@ -117,6 +126,7 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
         !matches!(
             inst,
             MirInst::Call { .. }
+                | MirInst::PtrOp(_)
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(_)
                 | MirInst::PrintStr { .. }
@@ -154,13 +164,36 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 dst,
                 args,
                 arg_count,
+                ptr_arg_mask,
                 ..
             } => {
                 max_r = max_r.max(dst);
-                for &a in args.iter().take(arg_count.min(8) as usize) {
-                    max_r = max_r.max(a);
+                for (idx, &a) in args
+                    .iter()
+                    .take((arg_count as usize).min(MAX_CALL_ARGS))
+                    .enumerate()
+                {
+                    if (ptr_arg_mask & (1u16 << idx)) == 0 {
+                        max_r = max_r.max(a);
+                    }
                 }
             }
+            MirInst::PtrOp(pop) => match pop {
+                crate::mir::MirPtrOp::AddrOfSlot {
+                    index_reg,
+                    has_index: true,
+                    ..
+                }
+                | crate::mir::MirPtrOp::OffsetPtr {
+                    index_reg,
+                    has_index: true,
+                    ..
+                }
+                | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                    max_r = max_r.max(index_reg);
+                }
+                _ => {}
+            },
             MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
             MirInst::VecOp(vop) => match vop {
                 MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
@@ -176,6 +209,7 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 MirVecOp::GetSlots { index_reg, .. }
                 | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
                 MirVecOp::Init { .. }
+                | MirVecOp::InitStaticStr { .. }
                 | MirVecOp::PopOption { .. }
                 | MirVecOp::PushSlots { .. }
                 | MirVecOp::PrintDynStr { .. }
@@ -213,11 +247,17 @@ fn try_inline_leaf_calls(
             callee_idx,
             args: call_args,
             arg_count,
+            ptr_arg_mask,
+            ..
         } = inst
         else {
             out.push(inst);
             continue;
         };
+        if ptr_arg_mask != 0 {
+            out.push(inst);
+            continue;
+        }
 
         let Some(cname) = caller.callees.get(callee_idx as usize) else {
             out.push(inst);
@@ -251,7 +291,7 @@ fn try_inline_leaf_calls(
                     imm,
                 }),
                 MirInst::LoadParam { dst, param_idx } => {
-                    if (param_idx as usize) < (arg_count.min(8) as usize) {
+                    if (param_idx as usize) < (arg_count as usize).min(MAX_CALL_ARGS) {
                         out.push(MirInst::MoveReg {
                             dst: dst + reg_bias,
                             src: call_args[param_idx as usize],
@@ -357,16 +397,20 @@ fn fold_ctfe_calls(
                 callee_idx,
                 args,
                 arg_count,
+                ptr_arg_mask,
+                ..
             } => {
-                let cnt = arg_count.min(8) as usize;
-                let mut const_args = [0i32; 8];
-                let mut all_const = true;
-                for i in 0..cnt {
-                    if let Some(&cv) = consts.get(&args[i]) {
-                        const_args[i] = cv;
-                    } else {
-                        all_const = false;
-                        break;
+                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
+                let mut const_args = [0i32; MAX_CALL_ARGS];
+                let mut all_const = ptr_arg_mask == 0;
+                if all_const {
+                    for i in 0..cnt {
+                        if let Some(&cv) = consts.get(&args[i]) {
+                            const_args[i] = cv;
+                        } else {
+                            all_const = false;
+                            break;
+                        }
                     }
                 }
 
@@ -485,9 +529,14 @@ fn eval_pure_fn_ctfe(
                 callee_idx,
                 args: cargs,
                 arg_count,
+                ptr_arg_mask,
+                ..
             } => {
-                let cnt = arg_count.min(8) as usize;
-                let mut sub = [0i32; 8];
+                if ptr_arg_mask != 0 {
+                    return None;
+                }
+                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
+                let mut sub = [0i32; MAX_CALL_ARGS];
                 for i in 0..cnt {
                     sub[i] = regs[cargs[i] as usize];
                 }

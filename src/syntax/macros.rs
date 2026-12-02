@@ -5,7 +5,7 @@
 //! (`"fib = {}, total = {:?}"`) into flat `StmtView::Print` sequences at parse time.
 
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
-use crate::core::{BinaryOp, ExprId, Span, SymbolId};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,13 +80,111 @@ pub(super) fn eval_const_expr(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrintHoistAction {
+    Skip,
+    Direct,
+    BorrowVar(SymbolId),
+}
+
+pub(super) fn expr_may_have_side_effect(table: &AstTable, id: ExprId, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    let Some((view, _)) = table.pod.expr_node(id) else {
+        return false;
+    };
+    match view {
+        ExprView::Tombstone
+        | ExprView::IntLit(_)
+        | ExprView::BoolLit(_)
+        | ExprView::StrLit(_)
+        | ExprView::ByteStrLit(_)
+        | ExprView::Var(_)
+        | ExprView::Borrow { .. }
+        | ExprView::BorrowField { .. } => false,
+        ExprView::Deref(e)
+        | ExprView::FieldAccess { base: e, .. }
+        | ExprView::ArrayIndex { index: e, .. }
+        | ExprView::SliceLen(e) => expr_may_have_side_effect(table, e, depth + 1),
+        ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
+            expr_may_have_side_effect(table, lhs, depth + 1)
+                || expr_may_have_side_effect(table, rhs, depth + 1)
+        }
+        ExprView::SubSlice { base, start, end } => {
+            expr_may_have_side_effect(table, base, depth + 1)
+                || expr_may_have_side_effect(table, start, depth + 1)
+                || expr_may_have_side_effect(table, end, depth + 1)
+        }
+        ExprView::StructInit {
+            list_start,
+            list_len,
+            ..
+        }
+        | ExprView::ArrayLit {
+            list_start,
+            list_len,
+        } => table
+            .pod
+            .expr_list(list_start, list_len)
+            .iter()
+            .any(|&sub| expr_may_have_side_effect(table, sub, depth + 1)),
+        ExprView::EnumInit {
+            list_start,
+            payload_len,
+            ..
+        } => table
+            .pod
+            .expr_list(list_start, payload_len as u16)
+            .iter()
+            .any(|&sub| expr_may_have_side_effect(table, sub, depth + 1)),
+        ExprView::Call {
+            callee,
+            list_start,
+            arg_count,
+        } => {
+            if matches!(
+                table.symbols.resolve(callee),
+                "HashMap::index"
+                    | "HashMap::get"
+                    | "__elem_borrow"
+                    | "String::len"
+                    | "String::is_empty"
+                    | "String::as_str"
+                    | "String::as_bytes"
+                    | "Vec::len"
+                    | "Vec::is_empty"
+                    | "HashMap::len"
+                    | "HashMap::is_empty"
+                    | "HashMap::contains_key"
+                    | "__rux_hashmap_slot_key"
+                    | "__rux_hashmap_slot_val"
+            ) {
+                table
+                    .pod
+                    .expr_list(list_start, arg_count)
+                    .iter()
+                    .any(|&a| expr_may_have_side_effect(table, a, depth + 1))
+            } else {
+                true
+            }
+        }
+        ExprView::If { .. }
+        | ExprView::Match { .. }
+        | ExprView::Try(_)
+        | ExprView::Block { .. } => true,
+    }
+}
+
 /// Lowers a parsed Rust format string + argument expressions into flat `StmtView::Print` nodes.
 pub(super) fn emit_formatted_prints(
     table: &mut AstTable,
+    synth_counter: &mut u32,
     fmt_str: &str,
     fmt_span: Span,
     full_span: Span,
-    fmt_args: Vec<ExprId>,
+    mut fmt_args: Vec<ExprId>,
+    hoist_actions: &[PrintHoistAction],
     newline: bool,
     out: &mut Vec<(StmtView, Span)>,
 ) {
@@ -103,6 +201,66 @@ pub(super) fn emit_formatted_prints(
         let val = table.pod.push_expr(ExprView::StrLit(sym), fmt_span);
         out.push((StmtView::Print { value: val, newline }, full_span));
         return;
+    }
+
+    let mut has_prior_output = false;
+    let mut arg_idx = 0usize;
+    let mut last_hoist_idx: Option<usize> = None;
+    for piece in &pieces {
+        match piece {
+            FormatPiece::Literal(lit) => {
+                if !lit.is_empty() {
+                    has_prior_output = true;
+                }
+            }
+            FormatPiece::Placeholder => {
+                if arg_idx < fmt_args.len() {
+                    if has_prior_output && expr_may_have_side_effect(table, fmt_args[arg_idx], 0) {
+                        last_hoist_idx = Some(arg_idx);
+                    }
+                    has_prior_output = true;
+                    arg_idx += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(last) = last_hoist_idx {
+        for (idx, arg_slot) in fmt_args.iter_mut().take(last + 1).enumerate() {
+            let action = hoist_actions.get(idx).copied().unwrap_or_else(|| {
+                if expr_may_have_side_effect(table, *arg_slot, 0) {
+                    PrintHoistAction::Direct
+                } else {
+                    PrintHoistAction::Skip
+                }
+            });
+            let arg_span = table.pod.expr_node(*arg_slot).map(|(_, s)| s).unwrap_or(fmt_span);
+            let init_expr = match action {
+                PrintHoistAction::Skip => continue,
+                PrintHoistAction::Direct => *arg_slot,
+                PrintHoistAction::BorrowVar(src_sym) => table.pod.push_expr(
+                    ExprView::Borrow {
+                        kind: BorrowKind::Shared,
+                        target: src_sym,
+                    },
+                    arg_span,
+                ),
+            };
+            let sym = table
+                .symbols
+                .intern(&format!("__fmt_arg_{}", *synth_counter));
+            *synth_counter += 1;
+            out.push((
+                StmtView::Let {
+                    name: sym,
+                    mutable: false,
+                    ty: TypeId::UNKNOWN,
+                    init: init_expr,
+                },
+                full_span,
+            ));
+            *arg_slot = table.pod.push_expr(ExprView::Var(sym), arg_span);
+        }
     }
 
     let mut arg_iter = fmt_args.into_iter();
@@ -178,4 +336,106 @@ pub(super) fn split_format_string(fmt: &str) -> Vec<FormatPiece> {
         pieces.push(FormatPiece::Literal(cur_lit));
     }
     pieces
+}
+
+/// Lowers `format!(fmt, args...)` into a zero-vtable `String::new()` + `push_str` / `__rux_push_int`
+/// builder sequence emitted into `out`.
+pub(super) fn emit_format_string_builder(
+    table: &mut AstTable,
+    fmt_str: &str,
+    fmt_span: Span,
+    full_span: Span,
+    args: &[(ExprId, bool)],
+    tmp_sym: SymbolId,
+    out: &mut Vec<(StmtView, Span)>,
+) {
+    let str_new = table.symbols.intern("String::new");
+    let init_call = table.pod.push_expr(
+        ExprView::Call {
+            callee: str_new,
+            list_start: 0,
+            arg_count: 0,
+        },
+        fmt_span,
+    );
+    out.push((
+        StmtView::Let {
+            name: tmp_sym,
+            mutable: true,
+            ty: TypeId::STRING,
+            init: init_call,
+        },
+        full_span,
+    ));
+
+    let push_str_sym = table.symbols.intern("String::push_str");
+    let push_int_sym = table.symbols.intern("__rux_push_int");
+    let pieces = split_format_string(fmt_str);
+    let mut arg_iter = args.iter().copied();
+    for piece in pieces {
+        match piece {
+            FormatPiece::Literal(lit) => {
+                if !lit.is_empty() {
+                    let s_var = table.pod.push_expr(ExprView::Var(tmp_sym), fmt_span);
+                    let lit_sym = table.symbols.intern(&lit);
+                    let lit_e = table.pod.push_expr(ExprView::StrLit(lit_sym), fmt_span);
+                    let (ls, lc) = table.pod.push_expr_list(&[s_var, lit_e]);
+                    let c = table.pod.push_expr(
+                        ExprView::Call {
+                            callee: push_str_sym,
+                            list_start: ls,
+                            arg_count: lc,
+                        },
+                        full_span,
+                    );
+                    out.push((StmtView::Expr(c), full_span));
+                }
+            }
+            FormatPiece::Placeholder => {
+                if let Some((arg_e, is_str)) = arg_iter.next() {
+                    if is_str {
+                        let pass_e = match table.pod.expr_node(arg_e).map(|(v, _)| v) {
+                            Some(ExprView::Var(sym)) => table.pod.push_expr(
+                                ExprView::Borrow {
+                                    kind: BorrowKind::Shared,
+                                    target: sym,
+                                },
+                                fmt_span,
+                            ),
+                            _ => arg_e,
+                        };
+                        let s_var = table.pod.push_expr(ExprView::Var(tmp_sym), fmt_span);
+                        let (ls, lc) = table.pod.push_expr_list(&[s_var, pass_e]);
+                        let c = table.pod.push_expr(
+                            ExprView::Call {
+                                callee: push_str_sym,
+                                list_start: ls,
+                                arg_count: lc,
+                            },
+                            full_span,
+                        );
+                        out.push((StmtView::Expr(c), full_span));
+                    } else {
+                        let mut_ref = table.pod.push_expr(
+                            ExprView::Borrow {
+                                kind: BorrowKind::Mutable,
+                                target: tmp_sym,
+                            },
+                            fmt_span,
+                        );
+                        let (ls, lc) = table.pod.push_expr_list(&[mut_ref, arg_e]);
+                        let c = table.pod.push_expr(
+                            ExprView::Call {
+                                callee: push_int_sym,
+                                list_start: ls,
+                                arg_count: lc,
+                            },
+                            full_span,
+                        );
+                        out.push((StmtView::Expr(c), full_span));
+                    }
+                }
+            }
+        }
+    }
 }

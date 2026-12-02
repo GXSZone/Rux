@@ -4,16 +4,49 @@
 //! Verifies enum variant validity (`E0599`) and match exhaustiveness (`E0004`) with Fix-It stubs.
 
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
+use super::type_info::describe_type;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm};
-use crate::core::{ExprId, Span, SymbolId, TypeKind};
+use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
+
+fn enums_compatible_for_match(table: &AstTable, scrut_eidx: usize, arm_enum: SymbolId) -> bool {
+    if arm_enum == SymbolId::NONE {
+        return true;
+    }
+    let Some(edef) = table.enums.get(scrut_eidx) else {
+        return false;
+    };
+    if edef.name == arm_enum {
+        return true;
+    }
+    let scrut_name = table.symbols.resolve(edef.name);
+    let arm_name = table.symbols.resolve(arm_enum);
+    if scrut_name == arm_name {
+        return true;
+    }
+    let is_opt = |n: &str| n == "Option" || n.starts_with("__Option_");
+    let is_res = |n: &str| n == "Result" || n.starts_with("__Result_");
+    if (is_opt(scrut_name) && is_opt(arm_name)) || (is_res(scrut_name) && is_res(arm_name)) {
+        return true;
+    }
+    scrut_name.ends_with(&format!("::{}", arm_name))
+        || arm_name.ends_with(&format!("::{}", scrut_name))
+}
 
 pub(super) fn resolve_enum_for_match(
     table: &AstTable,
     var_enums: &HashMap<SymbolId, usize>,
     scrutinee: ExprId,
+    scrut_ty: Option<TypeId>,
     arms: &[MatchArm],
 ) -> Option<usize> {
+    if let Some(sty) = scrut_ty {
+        if let TypeKind::Enum(idx) = sty.classify() {
+            if idx < table.enums.len() {
+                return Some(idx);
+            }
+        }
+    }
     for arm in arms {
         if arm.enum_name != SymbolId::NONE {
             if let Some(idx) = table.enums.iter().position(|e| e.name == arm.enum_name) {
@@ -42,6 +75,7 @@ pub(super) fn check_match_exhaustiveness(
     table: &AstTable,
     var_enums: &HashMap<SymbolId, usize>,
     scrutinee: ExprId,
+    scrut_ty: Option<TypeId>,
     arms: &[MatchArm],
     span: Span,
     report: &mut SemaReport,
@@ -50,8 +84,57 @@ pub(super) fn check_match_exhaustiveness(
         report.push_simple("E0004", "Non-exhaustive `match`: empty match arms".into(), span);
         return;
     }
+    let is_enum_variant_arm = |arm: &MatchArm| -> bool {
+        !arm.is_wildcard
+            && (arm.enum_name != SymbolId::NONE
+                || (arm.variant_name != SymbolId::NONE
+                    && table.symbols.resolve(arm.variant_name).parse::<i32>().is_err()))
+    };
+    if let Some(sty) = scrut_ty {
+        if !matches!(sty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+            match sty.classify() {
+                TypeKind::Enum(scrut_eidx) => {
+                    if let Some(bad_arm) = arms
+                        .iter()
+                        .find(|a| !a.is_wildcard && !enums_compatible_for_match(table, scrut_eidx, a.enum_name))
+                    {
+                        let actual_desc = describe_type(table, sty);
+                        let expected_desc = table.symbols.resolve(bad_arm.enum_name);
+                        report.push_simple(
+                            "E0308",
+                            format!(
+                                "Mismatched types in `match`: expected enum `{}`, found `{}`",
+                                expected_desc, actual_desc
+                            ),
+                            bad_arm.span,
+                        );
+                        return;
+                    }
+                }
+                _ => {
+                    if let Some(bad_arm) = arms.iter().find(|a| is_enum_variant_arm(a)) {
+                        let actual_desc = describe_type(table, sty);
+                        let expected_desc = if bad_arm.enum_name != SymbolId::NONE {
+                            format!("enum `{}`", table.symbols.resolve(bad_arm.enum_name))
+                        } else {
+                            "an enum".to_string()
+                        };
+                        report.push_simple(
+                            "E0308",
+                            format!(
+                                "Mismatched types in `match`: expected {}, found `{}`",
+                                expected_desc, actual_desc
+                            ),
+                            bad_arm.span,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let has_wildcard = arms.iter().any(|a| a.is_wildcard);
-    if let Some(enum_idx) = resolve_enum_for_match(table, var_enums, scrutinee, arms) {
+    if let Some(enum_idx) = resolve_enum_for_match(table, var_enums, scrutinee, scrut_ty, arms) {
         let edef: &EnumDef = &table.enums[enum_idx];
         let enum_label = table.symbols.resolve(edef.name);
         let variant_names: Vec<&str> = edef
