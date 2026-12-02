@@ -594,3 +594,79 @@ fn test_cast_and_unsigned_binop_roundtrip_and_hash() {
     let sig_u32 = table.signature("m", Some(&table.functions[0]));
     assert_ne!(sig_u8.semantic_hash, sig_u32.semantic_hash);
 }
+
+#[test]
+fn test_float_lit_unary_neg_and_cold_meta_contract() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+
+    let mut table = AstTable::default();
+    assert_eq!(table.cold.heap_bytes(), 0);
+
+    let pos_zero_idx = table.intern_float_const(0.0f64.to_bits());
+    let neg_zero_idx = table.intern_float_const((-0.0f64).to_bits());
+    assert_ne!(pos_zero_idx, neg_zero_idx);
+    assert_eq!(table.intern_float_const(0.0f64.to_bits()), pos_zero_idx);
+
+    let f32_bits = 3.5f32.to_bits() as u64;
+    let f32_idx = table.intern_float_const(f32_bits);
+    assert_eq!(table.float_const_bits(f32_idx), Some(f32_bits));
+
+    let e_f64 = table.pod.push_expr(
+        ExprView::FloatLit {
+            is_f64: true,
+            pool_idx: pos_zero_idx,
+        },
+        Span::new(0, 3),
+    );
+    let e_neg = table.pod.push_expr(ExprView::UnaryNeg(e_f64), Span::new(0, 4));
+    let e_f32 = table.pod.push_expr(
+        ExprView::FloatLit {
+            is_f64: false,
+            pool_idx: f32_idx,
+        },
+        Span::new(5, 8),
+    );
+
+    assert_eq!(
+        table.pod.expr_node(e_f64).map(|(v, _)| v),
+        Some(ExprView::FloatLit {
+            is_f64: true,
+            pool_idx: pos_zero_idx,
+        })
+    );
+    assert_eq!(
+        table.pod.expr_node(e_neg).map(|(v, _)| v),
+        Some(ExprView::UnaryNeg(e_f64))
+    );
+    assert_eq!(
+        table.pod.expr_node(e_f32).map(|(v, _)| v),
+        Some(ExprView::FloatLit {
+            is_f64: false,
+            pool_idx: f32_idx,
+        })
+    );
+
+    let fn_name = table.symbols.intern("fneg");
+    let (fs1, fl1) = table.pod.push_stmts(&[(StmtView::Return(e_f64), Span::new(0, 3))]);
+    table.functions.push(FunctionDef {
+        name: fn_name,
+        name_span: Span::new(0, 4),
+        params: vec![],
+        return_ty: TypeId::F64,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: fs1,
+        stmt_len: fl1,
+        span: Span::new(0, 4),
+    });
+    let sig_pos = table.signature("m", Some(&table.functions[0]));
+
+    let (fs2, fl2) = table.pod.push_stmts(&[(StmtView::Return(e_neg), Span::new(0, 4))]);
+    table.functions[0].stmt_start = fs2;
+    table.functions[0].stmt_len = fl2;
+    let sig_neg = table.signature("m", Some(&table.functions[0]));
+    assert_ne!(sig_pos.semantic_hash, sig_neg.semantic_hash);
+}

@@ -6,6 +6,7 @@
 //!   contiguous 16B SoA backing arrays with zero field pass-through leaks.
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
+use crate::core::cold_meta::AstColdMeta;
 use crate::core::{
     BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, SymbolInterner, TypeId, TypeKind,
 };
@@ -158,6 +159,11 @@ pub enum ExprView {
         expr: ExprId,
         ty: TypeId,
     },
+    FloatLit {
+        is_f64: bool,
+        pool_idx: u32,
+    },
+    UnaryNeg(ExprId),
 }
 
 impl PodExpr {
@@ -314,6 +320,22 @@ impl PodExpr {
                 b: ty.0,
                 c: 0,
             },
+            ExprView::FloatLit { is_f64, pool_idx } => Self {
+                tag: 24,
+                sub: is_f64 as u8,
+                aux: 0,
+                a: pool_idx,
+                b: 0,
+                c: 0,
+            },
+            ExprView::UnaryNeg(expr) => Self {
+                tag: 30,
+                sub: 0,
+                aux: 0,
+                a: expr.0,
+                b: 0,
+                c: 0,
+            },
         }
     }
 
@@ -399,6 +421,11 @@ impl PodExpr {
                 expr: ExprId(self.a),
                 ty: TypeId(self.b),
             },
+            24 => ExprView::FloatLit {
+                is_f64: self.sub != 0,
+                pool_idx: self.a,
+            },
+            30 => ExprView::UnaryNeg(ExprId(self.a)),
             _ => ExprView::Tombstone,
         }
     }
@@ -1192,9 +1219,20 @@ pub struct AstTable {
     pub fn_param_borrows: Vec<Vec<Option<BorrowKind>>>,
     pub fn_param_muts: Vec<Vec<bool>>,
     pub fn_ret_borrows: Vec<Option<BorrowKind>>,
+    pub cold: AstColdMeta,
 }
 
 impl AstTable {
+    #[inline]
+    pub fn intern_float_const(&mut self, bits: u64) -> u32 {
+        self.cold.intern_float(bits)
+    }
+
+    #[inline]
+    pub fn float_const_bits(&self, pool_idx: u32) -> Option<u64> {
+        self.cold.float_bits(pool_idx)
+    }
+
     #[inline]
     pub fn fn_attrs(&self, fn_idx: usize) -> FnAttrFlags {
         self.fn_attrs.get(fn_idx).copied().unwrap_or_default()

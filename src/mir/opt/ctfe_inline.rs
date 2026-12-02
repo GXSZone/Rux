@@ -233,7 +233,7 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                 max_l = max_l.max(target_label);
             }
             MirInst::Label(l) | MirInst::Jump(l) => max_l = max_l.max(l),
-            MirInst::PrintStr { .. } => {}
+            MirInst::PrintStr { .. } | MirInst::FloatOp(_) => {}
         }
     }
     (max_r, max_l)

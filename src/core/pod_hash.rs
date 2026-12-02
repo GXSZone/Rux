@@ -154,6 +154,7 @@ impl AstTable {
         buf.extend_from_slice(scope_name.as_bytes());
         buf.extend_from_slice(&self.interface_hash().to_le_bytes());
         self.pod.append_semantic_stream(&mut buf);
+        self.cold.append_semantic_stream(&mut buf);
         let (expr_cnt, stmt_cnt, _) = self.pod.footprint();
         let span_end = self
             .structs
@@ -412,6 +413,21 @@ impl AstTable {
                     out.push(23);
                     out.extend_from_slice(&ty.0.to_le_bytes());
                     stack.push(HashWork::Expr(expr));
+                }
+                ExprView::FloatLit { is_f64, pool_idx } => {
+                    out.push(24);
+                    out.push(u8::from(is_f64));
+                    if let Some(bits) = self.cold.float_bits(pool_idx) {
+                        out.push(1);
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    } else {
+                        out.push(0);
+                        out.extend_from_slice(&pool_idx.to_le_bytes());
+                    }
+                }
+                ExprView::UnaryNeg(inner) => {
+                    out.push(30);
+                    stack.push(HashWork::Expr(inner));
                 }
             }
         }

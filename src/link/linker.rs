@@ -438,6 +438,8 @@ impl StaticLinker {
                             rt.assert_fail()?,
                         )?;
                     }
+
+                    RelocTarget::FloatConst { .. } | RelocTarget::RuntimePrintFloat { .. } => {}
                 }
             }
         }
@@ -483,7 +485,8 @@ impl StaticLinker {
                     RelocTarget::RuntimePrintInt
                     | RelocTarget::RuntimePrintIntLn
                     | RelocTarget::RuntimePrintStr { .. }
-                    | RelocTarget::RuntimePrintDynStr => console_io = true,
+                    | RelocTarget::RuntimePrintDynStr
+                    | RelocTarget::RuntimePrintFloat { .. } => console_io = true,
                     RelocTarget::RuntimeFsWrite { .. } => fs_write = true,
                     RelocTarget::RuntimeFsSize { .. } => fs_size = true,
                     RelocTarget::RuntimeFsReadByte { .. } => fs_read_byte = true,
@@ -496,7 +499,8 @@ impl StaticLinker {
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
-                    | RelocTarget::ImageBaseAddr => {}
+                    | RelocTarget::ImageBaseAddr
+                    | RelocTarget::FloatConst { .. } => {}
                 }
             }
         }

@@ -495,6 +495,7 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                     target_label,
                 });
             }
+            MirInst::FloatOp(_) => out.push(inst),
         }
     }
     out
@@ -749,6 +750,7 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
                 target_label: map_l(target_label),
             },
             MirInst::Ret { src } => MirInst::Ret { src: map_v(src) },
+            MirInst::FloatOp(fop) => MirInst::FloatOp(fop),
         };
         out.push(mapped);
     }
@@ -771,6 +773,7 @@ mod tests {
             agg_slots: 16,
             strings,
             callees: Vec::new(),
+            float_consts: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };

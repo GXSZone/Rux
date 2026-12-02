@@ -404,6 +404,14 @@ impl<'a> ByteCursor<'a> {
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let s = self.data.get(self.pos..self.pos + 8).ok_or("EOF")?;
+        self.pos += 8;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(len).ok_or("Overflow")?;
         let s = self.data.get(self.pos..end).ok_or("EOF")?;
@@ -465,6 +473,16 @@ fn encode_reloc_target(buf: &mut Vec<u8>, target: &RelocTarget) {
         RelocTarget::RuntimeFsReadAll => buf.push(14),
         RelocTarget::RuntimeCliArgs => buf.push(15),
         RelocTarget::RuntimeAssertFail => buf.push(16),
+        RelocTarget::FloatConst { bits, is_f64 } => {
+            buf.push(17);
+            buf.push(u8::from(*is_f64));
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        RelocTarget::RuntimePrintFloat { is_f64, newline } => {
+            buf.push(18);
+            buf.push(u8::from(*is_f64));
+            buf.push(u8::from(*newline));
+        }
     }
 }
 
@@ -494,6 +512,14 @@ fn decode_reloc_target(cur: &mut ByteCursor<'_>) -> Result<RelocTarget, String> 
         14 => Ok(RelocTarget::RuntimeFsReadAll),
         15 => Ok(RelocTarget::RuntimeCliArgs),
         16 => Ok(RelocTarget::RuntimeAssertFail),
+        17 => Ok(RelocTarget::FloatConst {
+            is_f64: cur.read_u8()? != 0,
+            bits: cur.read_u64()?,
+        }),
+        18 => Ok(RelocTarget::RuntimePrintFloat {
+            is_f64: cur.read_u8()? != 0,
+            newline: cur.read_u8()? != 0,
+        }),
         _ => Err(format!("Unknown RelocTarget tag {}", tag)),
     }
 }
@@ -699,6 +725,8 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             tail,
         } => (22, 0, stmt_len, stmt_start, tail.0, 0),
         ExprView::Cast { expr, ty } => (23, 0, 0, expr.0, ty.0, 0),
+        ExprView::FloatLit { is_f64, pool_idx } => (24, is_f64 as u8, 0, pool_idx, 0, 0),
+        ExprView::UnaryNeg(expr) => (30, 0, 0, expr.0, 0, 0),
     };
     buf.push(tag);
     buf.push(sub);

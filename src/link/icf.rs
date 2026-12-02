@@ -53,6 +53,14 @@ enum CanonicalTarget {
     RuntimeFsReadAll,
     RuntimeCliArgs,
     RuntimeAssertFail,
+    FloatConst {
+        bits: u64,
+        is_f64: bool,
+    },
+    RuntimePrintFloat {
+        is_f64: bool,
+        newline: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +278,16 @@ fn canonicalize_relocs(
             RelocTarget::RuntimeFsReadAll => CanonicalTarget::RuntimeFsReadAll,
             RelocTarget::RuntimeCliArgs => CanonicalTarget::RuntimeCliArgs,
             RelocTarget::RuntimeAssertFail => CanonicalTarget::RuntimeAssertFail,
+            RelocTarget::FloatConst { bits, is_f64 } => CanonicalTarget::FloatConst {
+                bits: *bits,
+                is_f64: *is_f64,
+            },
+            RelocTarget::RuntimePrintFloat { is_f64, newline } => {
+                CanonicalTarget::RuntimePrintFloat {
+                    is_f64: *is_f64,
+                    newline: *newline,
+                }
+            }
         };
         out.push(CanonicalReloc {
             call_offset: reloc.call_offset,
@@ -363,6 +381,13 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
             CanonicalTarget::RuntimeFsReadAll => mix(&[16]),
             CanonicalTarget::RuntimeCliArgs => mix(&[17]),
             CanonicalTarget::RuntimeAssertFail => mix(&[18]),
+            CanonicalTarget::FloatConst { bits, is_f64 } => {
+                mix(&[19, u8::from(*is_f64)]);
+                mix(&bits.to_le_bytes());
+            }
+            CanonicalTarget::RuntimePrintFloat { is_f64, newline } => {
+                mix(&[20, u8::from(*is_f64), u8::from(*newline)]);
+            }
         }
     }
     h

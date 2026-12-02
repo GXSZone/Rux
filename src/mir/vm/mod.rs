@@ -865,7 +865,10 @@ impl MirVm {
                 MirInst::PrintInt { src, .. }
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => m.max(src as usize),
-                MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => m,
+                MirInst::PrintStr { .. }
+                | MirInst::Label(_)
+                | MirInst::Jump(_)
+                | MirInst::FloatOp(_) => m,
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
@@ -1176,6 +1179,7 @@ impl MirVm {
                     vm_stack.truncate(frame_base);
                     return ret;
                 }
+                MirInst::FloatOp(_) => {}
             }
             pc += 1;
         }

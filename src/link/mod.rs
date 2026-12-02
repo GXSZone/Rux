@@ -82,6 +82,8 @@ pub struct HostRuntimeCallbacks {
     pub cli_argc_fn: usize,
     pub cli_arg_at_fn: usize,
     pub test_fail_fn: usize,
+    pub print_f32_fn: usize,
+    pub print_f64_fn: usize,
 }
 
 #[derive(Debug, Clone, Default)]

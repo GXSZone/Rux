@@ -128,7 +128,10 @@ fn visit_inst_vregs(inst: MirInst, mut on_read: impl FnMut(u16), mut on_def: imp
         },
         MirInst::PrintInt { src, .. } | MirInst::Ret { src } => on_read(src),
         MirInst::JumpIfZero { cond_reg, .. } => on_read(cond_reg),
-        MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
+        MirInst::PrintStr { .. }
+        | MirInst::Label(_)
+        | MirInst::Jump(_)
+        | MirInst::FloatOp(_) => {}
     }
 }
 
@@ -1067,6 +1070,7 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
                     emit_rbp_disp(&mut code, EAX.hw, pdisp);
                 }
             },
+            MirInst::FloatOp(_) => {}
         }
         pc += 1;
     }

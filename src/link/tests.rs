@@ -210,6 +210,7 @@ fn test_image_layout_stats_and_active_win64_imports() {
                 MirInst::LoadImm { dst: 0, imm: 0 },
                 MirInst::Ret { src: 0 },
             ],
+            float_consts: Vec::new(),
             opt_stats: MirOptStats::default(),
         }],
         entry_index: 0,
@@ -285,6 +286,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
             }),
             MirInst::Ret { src: 1 },
         ],
+        float_consts: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let main_fn = MirFunction {
@@ -417,6 +419,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
             },
             MirInst::Ret { src: 14 },
         ],
+        float_consts: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -554,6 +557,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
             }),
             MirInst::Ret { src: 1 },
         ],
+        float_consts: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -580,6 +584,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
             MirInst::LoadImm { dst: 1, imm: 0 },
             MirInst::Ret { src: 1 },
         ],
+        float_consts: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let assert_mod = MirModule {
@@ -624,6 +629,7 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
             MirInst::LoadImm { dst: 0, imm: 42 },
             MirInst::Ret { src: 0 },
         ],
+        float_consts: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let mut name_to_fn = HashMap::new();

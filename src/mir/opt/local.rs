@@ -753,6 +753,7 @@ impl MirOptimizer {
                     slot_regs.clear();
                     slot_consts.clear();
                 }
+                MirInst::FloatOp(_) => out.push(inst),
             }
         }
         out
@@ -955,7 +956,10 @@ impl MirOptimizer {
                         }
                     },
                     MirInst::PrintInt { src, .. } => im.insert(src),
-                    MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
+                    MirInst::PrintStr { .. }
+                    | MirInst::Label(_)
+                    | MirInst::Jump(_)
+                    | MirInst::FloatOp(_) => {}
                     MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
                     MirInst::Ret { src } => im.insert(src),
                 }
@@ -1008,6 +1012,7 @@ mod tests {
             agg_slots: 16,
             strings,
             callees: Vec::new(),
+            float_consts: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };

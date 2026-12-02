@@ -3,6 +3,7 @@
 //! Boundary invariant: sole zero-dependency leaf module ($DP_1$) in the compiler matrix.
 //! Strictly downward-only: scalar primitives here never reference child submodules or upper layers.
 
+pub mod cold_meta;
 pub mod hash;
 pub mod mmap;
 pub mod pod_ast;
@@ -61,6 +62,7 @@ impl TypeId {
     pub const GENERIC_T: TypeId = TypeId(7);
     pub const STR: TypeId = TypeId(8);
     pub const BYTES: TypeId = TypeId(9);
+    pub const CHAR: TypeId = TypeId(10);
     pub const STRING: TypeId = TypeId(11);
     pub const U8: TypeId = TypeId(12);
     pub const U16: TypeId = TypeId(13);
@@ -68,6 +70,11 @@ impl TypeId {
     pub const U64: TypeId = TypeId(15);
     pub const USIZE: TypeId = TypeId(16);
     pub const ISIZE: TypeId = TypeId(17);
+    pub const F32: TypeId = TypeId(18);
+    pub const F64: TypeId = TypeId(19);
+    pub const I8: TypeId = TypeId(20);
+    pub const I16: TypeId = TypeId(21);
+    pub const NEVER: TypeId = TypeId(22);
     pub const VEC_I32: TypeId = TypeId(Self::VEC_BASE + Self::I32.0);
 
     const STRUCT_BASE: u32 = 1000;
@@ -86,7 +93,17 @@ impl TypeId {
 
     #[inline(always)]
     pub const fn is_integer(self) -> bool {
-        matches!(self.0, 2 | 3 | 12 | 13 | 14 | 15 | 16 | 17)
+        matches!(self.0, 2 | 3 | 12 | 13 | 14 | 15 | 16 | 17 | 20 | 21)
+    }
+
+    #[inline(always)]
+    pub const fn is_float(self) -> bool {
+        matches!(self.0, 18 | 19)
+    }
+
+    #[inline(always)]
+    pub const fn is_f64(self) -> bool {
+        self.0 == 19
     }
 
     #[inline(always)]
@@ -241,6 +258,7 @@ impl TypeId {
                 7 => "T",
                 8 => "&str",
                 9 => "&[u8]",
+                10 => "char",
                 11 => "String",
                 12 => "u8",
                 13 => "u16",
@@ -248,6 +266,11 @@ impl TypeId {
                 15 => "u64",
                 16 => "usize",
                 17 => "isize",
+                18 => "f32",
+                19 => "f64",
+                20 => "i8",
+                21 => "i16",
+                22 => "!",
                 _ => "Custom",
             };
             TypeKind::Primitive(label)
@@ -529,6 +552,8 @@ mod tests {
         for ty in [
             TypeId::I32,
             TypeId::I64,
+            TypeId::I8,
+            TypeId::I16,
             TypeId::U8,
             TypeId::U16,
             TypeId::U32,
@@ -537,15 +562,30 @@ mod tests {
             TypeId::ISIZE,
         ] {
             assert!(ty.is_integer());
+            assert!(!ty.is_float());
         }
+        assert!(TypeId::F32.is_float());
+        assert!(!TypeId::F32.is_f64());
+        assert!(!TypeId::F32.is_integer());
+        assert!(TypeId::F64.is_float());
+        assert!(TypeId::F64.is_f64());
+        assert!(!TypeId::F64.is_integer());
+        assert!(!TypeId::CHAR.is_integer());
+        assert!(!TypeId::NEVER.is_integer());
         assert!(!TypeId::BOOL.is_integer());
         assert!(!TypeId::STRING.is_integer());
+        assert_eq!(TypeId::CHAR.classify(), TypeKind::Primitive("char"));
         assert_eq!(TypeId::U8.classify(), TypeKind::Primitive("u8"));
         assert_eq!(TypeId::U16.classify(), TypeKind::Primitive("u16"));
         assert_eq!(TypeId::U32.classify(), TypeKind::Primitive("u32"));
         assert_eq!(TypeId::U64.classify(), TypeKind::Primitive("u64"));
         assert_eq!(TypeId::USIZE.classify(), TypeKind::Primitive("usize"));
         assert_eq!(TypeId::ISIZE.classify(), TypeKind::Primitive("isize"));
+        assert_eq!(TypeId::F32.classify(), TypeKind::Primitive("f32"));
+        assert_eq!(TypeId::F64.classify(), TypeKind::Primitive("f64"));
+        assert_eq!(TypeId::I8.classify(), TypeKind::Primitive("i8"));
+        assert_eq!(TypeId::I16.classify(), TypeKind::Primitive("i16"));
+        assert_eq!(TypeId::NEVER.classify(), TypeKind::Primitive("!"));
     }
 
     #[test]

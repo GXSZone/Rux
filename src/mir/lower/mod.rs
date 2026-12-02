@@ -224,6 +224,7 @@ impl<'a> FnLowerer<'a> {
             agg_slots: low.peak_agg.max(low.next_agg as usize),
             strings: low.strings,
             callees: low.callees,
+            float_consts: table.cold.float_consts.clone(),
             insts,
             opt_stats,
         }

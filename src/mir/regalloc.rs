@@ -294,7 +294,7 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
-                MirInst::PrintStr { .. } | MirInst::Label(_) => {}
+                MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::FloatOp(_) => {}
             }
         }
 

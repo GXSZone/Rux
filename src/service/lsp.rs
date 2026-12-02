@@ -316,6 +316,14 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
             }
         }
         ExprView::Cast { ty, .. } => ty,
+        ExprView::FloatLit { is_f64, .. } => {
+            if is_f64 {
+                TypeId::F64
+            } else {
+                TypeId::F32
+            }
+        }
+        ExprView::UnaryNeg(inner) => infer_expr_type(ast, inner, sym_types),
         ExprView::Tombstone => TypeId::UNKNOWN,
     }
 }

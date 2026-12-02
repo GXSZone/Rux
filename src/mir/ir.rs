@@ -155,6 +155,112 @@ pub enum MirPtrOp {
     },
 }
 
+/// Binary arithmetic operations for IEEE-754 `f32`/`f64` scalar values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// IEEE-754 comparison predicates producing a `0`/`1` integer boolean register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Scalar conversions and bit-casts between integer/bit-pattern GPRs and IEEE-754 float registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatCvtKind {
+    I32ToF32,
+    I32ToF64,
+    U32ToF32,
+    U32ToF64,
+    I64ToF32,
+    I64ToF64,
+    U64ToF32,
+    U64ToF64,
+    F32ToI32,
+    F64ToI32,
+    F32ToU32,
+    F64ToU32,
+    F32ToI64,
+    F64ToI64,
+    F32ToU64,
+    F64ToU64,
+    F32ToF64,
+    F64ToF32,
+    F32ToBits,
+    F32FromBits,
+    F64ToBits,
+    F64FromBits,
+}
+
+/// Three-address IEEE-754 `f32`/`f64` scalar operations inside `MirInst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirFloatOp {
+    LoadConst {
+        dst: u16,
+        pool_idx: u32,
+        is_f64: bool,
+    },
+    LoadParam {
+        dst: u16,
+        param_idx: u8,
+        is_f64: bool,
+    },
+    Bin {
+        op: FloatBinOp,
+        is_f64: bool,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Cmp {
+        op: FloatCmpOp,
+        is_f64: bool,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Neg {
+        is_f64: bool,
+        dst: u16,
+        src: u16,
+    },
+    Cvt {
+        kind: FloatCvtKind,
+        dst: u16,
+        src: u16,
+    },
+    StackLoad {
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+        is_f64: bool,
+    },
+    StackStore {
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+        src: u16,
+        is_f64: bool,
+    },
+    Print {
+        src: u16,
+        is_f64: bool,
+        newline: bool,
+    },
+}
+
 pub const MAX_CALL_ARGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +325,7 @@ pub enum MirInst {
         op: SysIntrinsic,
     },
     VecOp(MirVecOp),
+    FloatOp(MirFloatOp),
     PrintInt {
         src: u16,
         newline: bool,
@@ -245,6 +352,7 @@ pub struct MirFunction {
     pub agg_slots: usize,
     pub strings: Vec<String>,
     pub callees: Vec<String>,
+    pub float_consts: Vec<u64>,
     pub insts: Vec<MirInst>,
     pub opt_stats: MirOptStats,
 }
@@ -255,5 +363,28 @@ pub struct MirModule {
     pub entry_index: usize,
     pub sym_to_fn: HashMap<SymbolId, usize>,
     pub name_to_fn: HashMap<String, usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mir_inst_and_float_op_remain_copy() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<FloatBinOp>();
+        assert_copy::<FloatCmpOp>();
+        assert_copy::<FloatCvtKind>();
+        assert_copy::<MirFloatOp>();
+        assert_copy::<MirInst>();
+
+        let inst = MirInst::FloatOp(MirFloatOp::LoadConst {
+            dst: 0,
+            pool_idx: 1,
+            is_f64: true,
+        });
+        let copied = inst;
+        assert_eq!(inst, copied);
+    }
 }
 

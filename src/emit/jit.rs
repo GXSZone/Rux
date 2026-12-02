@@ -384,6 +384,8 @@ impl JitExecutor {
             cli_argc_fn: cli_c as usize,
             cli_arg_at_fn: cli_a as usize,
             test_fail_fn: t_fail as usize,
+            print_f32_fn: 0,
+            print_f64_fn: 0,
         }
     }
 

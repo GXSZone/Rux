@@ -119,6 +119,7 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::BoolLit(_)
         | ExprView::StrLit(_)
         | ExprView::ByteStrLit(_)
+        | ExprView::FloatLit { .. }
         | ExprView::Var(_)
         | ExprView::Borrow { .. }
         | ExprView::BorrowField { .. } => false,
@@ -126,6 +127,7 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::FieldAccess { base: e, .. }
         | ExprView::ArrayIndex { index: e, .. }
         | ExprView::SliceLen(e)
+        | ExprView::UnaryNeg(e)
         | ExprView::Cast { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
         ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
             expr_may_have_side_effect(table, lhs, depth + 1)

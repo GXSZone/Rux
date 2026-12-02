@@ -9,6 +9,7 @@
             agg_slots: 16,
             strings: Vec::new(),
             callees: Vec::new(),
+            float_consts: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };
