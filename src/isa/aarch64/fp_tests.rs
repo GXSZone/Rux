@@ -662,3 +662,112 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
     // 1.5 + 2.5 + 3.0 + (10 + 20) = 37
     assert_eq!(res, 37);
 }
+
+#[test]
+fn test_a64_load_store_float_from_ptr_in_verifier_vm() {
+    // Store f64(3.5) at ptr + 3 (unaligned packed!) and f32(2.5) at ptr + 11,
+    // reload via LoadFloatFromPtr, convert f32 -> f64, add, and return integer sum * 10 = 60.
+    let mf = MirFunction {
+        name_sym: SymbolId(121),
+        symbol_name: "float_ptr_exec".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: vec![
+            3.5_f64.to_bits(),
+            2.5_f32.to_bits() as u64,
+            10.0_f64.to_bits(),
+        ],
+        insts: vec![
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot: 4,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 0,
+                pool_idx: 0,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 1,
+                pool_idx: 1,
+                is_f64: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 2,
+                pool_idx: 2,
+                is_f64: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                ptr_slot: 4,
+                byte_offset: 3,
+                src: 0,
+                is_f64: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                ptr_slot: 4,
+                byte_offset: 11,
+                src: 1,
+                is_f64: false,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr {
+                dst: 3,
+                ptr_slot: 4,
+                byte_offset: 3,
+                is_f64: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr {
+                dst: 4,
+                ptr_slot: 4,
+                byte_offset: 11,
+                is_f64: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F32ToF64,
+                dst: 5,
+                src: 4,
+            }),
+            MirInst::FloatOp(MirFloatOp::Bin {
+                op: FloatBinOp::Add,
+                is_f64: true,
+                dst: 6,
+                lhs: 3,
+                rhs: 5,
+            }),
+            MirInst::FloatOp(MirFloatOp::Bin {
+                op: FloatBinOp::Mul,
+                is_f64: true,
+                dst: 7,
+                lhs: 6,
+                rhs: 2,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64ToI32,
+                dst: 8,
+                src: 7,
+            }),
+            MirInst::Ret { src: 8 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let obj_o0 = emit_object(&mf, false);
+    let img_o0 = link_a64_objects_with_rodata(&[obj_o0]);
+    let ret_o0 = Arm64VerifierVm::execute_at(&img_o0, 0, 0, 0).expect("VM failed");
+    assert_eq!(ret_o0, 60, "o2=false");
+
+    let mut o2_plan = build_o0_plan(&mf.insts);
+    for (idx, v) in [0u16, 1, 2, 3, 4, 5, 6, 7].iter().enumerate() {
+        let p = idx as u8;
+        o2_plan.fp_locations.insert(*v, RegLocation::Phys(p));
+        o2_plan.used_fp_pool_indices.push(p);
+    }
+    o2_plan.locations.insert(8, RegLocation::Phys(0));
+    o2_plan.used_pool_indices.push(0);
+    let obj_o2 = emit_object_with_plan(&mf, true, o2_plan);
+    let img_o2 = link_a64_objects_with_rodata(&[obj_o2]);
+    let ret_o2 = Arm64VerifierVm::execute_at(&img_o2, 0, 0, 0).expect("VM failed");
+    assert_eq!(ret_o2, 60, "o2=true");
+}

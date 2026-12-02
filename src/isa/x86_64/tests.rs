@@ -663,3 +663,164 @@ fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
     let obj_sysv_o2 = emit_object_with_plan(&fp_fn, AbiKind::SysV64, true, o2_plan);
     assert!(!obj_sysv_o2.code.windows(3).any(|w| w == [0xF3, 0x0F, 0x7F]));
 }
+
+#[test]
+fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
+    use crate::mir::FloatCvtKind;
+    let mf = MirFunction {
+        name_sym: SymbolId(42),
+        symbol_name: "byte_ptr_ops".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: vec![2.5_f64.to_bits(), 1.25_f32.to_bits() as u64],
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 0xFB },
+            MirInst::LoadImm { dst: 1, imm: -2 },
+            MirInst::LoadImm { dst: 2, imm: 0x1234 },
+            MirInst::PtrOp(MirPtrOp::StackStoreBytes {
+                base_slot: 0,
+                byte_offset: 0,
+                src: 0,
+                width_bytes: 1,
+            }),
+            MirInst::PtrOp(MirPtrOp::StackStoreBytes {
+                base_slot: 0,
+                byte_offset: 1,
+                src: 0,
+                width_bytes: 1,
+            }),
+            MirInst::PtrOp(MirPtrOp::StackStoreBytes {
+                base_slot: 0,
+                byte_offset: 2,
+                src: 2,
+                width_bytes: 2,
+            }),
+            MirInst::PtrOp(MirPtrOp::StackLoadBytes {
+                dst: 3,
+                base_slot: 0,
+                byte_offset: 1,
+                width_bytes: 1,
+                signed: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot: 4,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
+                dst_ptr_slot: 6,
+                src_ptr_slot: 4,
+            }),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                dst_ptr_slot: 8,
+                src_ptr_slot: 6,
+                static_bytes: 6,
+                index_reg: 1,
+                elem_bytes: 3,
+                has_index: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                dst_ptr_slot: 10,
+                src_ptr_slot: 8,
+                static_bytes: 0,
+                index_reg: 1,
+                elem_bytes: 0,
+                has_index: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+                ptr_slot: 10,
+                byte_offset: 0,
+                src: 2,
+                width_bytes: 2,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
+                dst: 4,
+                ptr_slot: 10,
+                byte_offset: 0,
+                width_bytes: 2,
+                signed: false,
+            }),
+            MirInst::FloatOp(MirFloatOp::LoadConst {
+                dst: 5,
+                pool_idx: 0,
+                is_f64: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                ptr_slot: 10,
+                byte_offset: 4,
+                src: 5,
+                is_f64: true,
+            }),
+            MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr {
+                dst: 6,
+                ptr_slot: 10,
+                byte_offset: 4,
+                is_f64: true,
+            }),
+            MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64ToI32,
+                dst: 7,
+                src: 6,
+            }),
+            MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                dst_ptr_slot: 12,
+                addr_reg: 2,
+            }),
+            MirInst::PtrOp(MirPtrOp::PtrToInt {
+                dst: 8,
+                ptr_slot: 12,
+            }),
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 9,
+                lhs: 3,
+                rhs: 4,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 10,
+                lhs: 9,
+                rhs: 7,
+            },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 11,
+                lhs: 10,
+                rhs: 8,
+            },
+            MirInst::Ret { src: 11 },
+        ],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let o0_plan = build_spill_only_plan(&mf.insts);
+    assert_eq!(o0_plan.vreg_float_kind(5), Some(true));
+    assert_eq!(o0_plan.vreg_float_kind(6), Some(true));
+    assert_eq!(o0_plan.vreg_float_kind(4), None);
+
+    for abi in [AbiKind::Win64, AbiKind::SysV64] {
+        for o2 in [false, true] {
+            let obj = emit_object(&mf, abi, o2);
+            assert!(obj.regalloc.vreg_float_kind(6) == Some(true));
+            assert!(obj.regalloc.locations.contains_key(&8));
+            // `movsxd rcx, eax` (48 63 C8) from OffsetBytes with index.
+            assert!(obj.code.windows(3).any(|w| w == [0x48, 0x63, 0xC8]));
+            // `movsx eax, byte ptr [rbp + disp]` (0F BE 45 / 0F BE 85) from StackLoadBytes i8.
+            assert!(obj
+                .code
+                .windows(3)
+                .any(|w| w == [0x0F, 0xBE, 0x45] || w == [0x0F, 0xBE, 0x85]));
+            // `movzx eax, word ptr [rdx]` (0F B7 02) from LoadFromPtrBytes u16.
+            assert!(obj.code.windows(3).any(|w| w == [0x0F, 0xB7, 0x02]));
+            // `mov byte ptr [rbp + disp], al` (88 45 / 88 85) avoids ah/ch/dh/bh encoding.
+            assert!(obj
+                .code
+                .windows(3)
+                .any(|w| w == [0x88, 0x45] || w == [0x88, 0x85] || w[..2] == [0x88, 0x45]));
+            // `movsd [rdx + 4], xmm*` (F2 ... 0F 11) from StoreFloatToPtr f64.
+            assert!(obj.code.windows(3).any(|w| w == [0xF2, 0x0F, 0x11] || w == [0xF2, 0x44, 0x0F]));
+        }
+    }
+}

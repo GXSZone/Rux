@@ -297,6 +297,80 @@ pub(super) const fn enc_ldrb_w_uoff(rt: u8, rn_sp: u8, byte_off: u16) -> u32 {
 }
 
 #[inline(always)]
+pub(super) const fn enc_ldrsb_w_uoff(rt: u8, rn_sp: u8, byte_off: u16) -> u32 {
+    0x39C0_0000
+        | (((byte_off as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_strh_w_uoff(rt: u8, rn_sp: u8, half_off: u16) -> u32 {
+    0x7900_0000
+        | (((half_off as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_ldrh_w_uoff(rt: u8, rn_sp: u8, half_off: u16) -> u32 {
+    0x7940_0000
+        | (((half_off as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_ldrsh_w_uoff(rt: u8, rn_sp: u8, half_off: u16) -> u32 {
+    0x79C0_0000
+        | (((half_off as u32) & 0x0FFF) << 10)
+        | (((rn_sp as u32) & 0x1F) << 5)
+        | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sub_x_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
+    0xD100_0000
+        | (((imm12 as u32) & 0x0FFF) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sxtw_x(rd: u8, rn: u8) -> u32 {
+    0x9340_7C00 | (((rn as u32) & 0x1F) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_uxtw_x(rd: u8, rn: u8) -> u32 {
+    0xD340_7C00 | (((rn as u32) & 0x1F) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_madd_x(rd: u8, rn: u8, rm: u8, ra: u8) -> u32 {
+    0x9B00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((ra as u32) & 0x1F) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_movz_x(rd: u8, imm16: u16, hw: u32) -> u32 {
+    0xD280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_movn_x(rd: u8, imm16: u16, hw: u32) -> u32 {
+    0x9280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_movk_x(rd: u8, imm16: u16, hw: u32) -> u32 {
+    0xF280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
 pub(super) const fn enc_add_x_from_sp_imm12(rd: u8, imm12: u16) -> u32 {
     0x9100_03E0 | (((imm12 as u32) & 0x0FFF) << 10) | ((rd as u32) & 0x1F)
 }
@@ -359,6 +433,29 @@ pub(super) fn emit_load_imm_w(code: &mut Vec<u8>, rd: u8, imm: i32) {
     } else {
         push_inst(code, enc_movz_w(rd, (u & 0xFFFF) as u16, 0));
         push_inst(code, enc_movk_w(rd, (u >> 16) as u16, 16));
+    }
+}
+
+/// Emits minimal `MOVZ` / `MOVN` / `MOVK` sequence to load any 64-bit signed immediate into `Xd`.
+pub(super) fn emit_load_imm_x(code: &mut Vec<u8>, rd: u8, val: i64) {
+    let u = val as u64;
+    if val >= 0 && u <= 0xFFFF_FFFF {
+        emit_load_imm_w(code, rd, u as i32);
+    } else if (-65536..0).contains(&val) {
+        push_inst(code, enc_movn_x(rd, (!u) as u16, 0));
+    } else {
+        let mut emitted = false;
+        for hw in 0..4u32 {
+            let chunk = ((u >> (hw * 16)) & 0xFFFF) as u16;
+            if chunk != 0 || (hw == 3 && !emitted) {
+                if !emitted {
+                    push_inst(code, enc_movz_x(rd, chunk, hw));
+                    emitted = true;
+                } else {
+                    push_inst(code, enc_movk_x(rd, chunk, hw));
+                }
+            }
+        }
     }
 }
 

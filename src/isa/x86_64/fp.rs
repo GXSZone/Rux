@@ -112,8 +112,8 @@ pub(super) fn cvt_src_float_kind(kind: FloatCvtKind) -> Option<bool> {
 pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
     let mut fp = HashMap::new();
     for &inst in mir {
-        if let MirInst::FloatOp(fop) = inst {
-            match fop {
+        match inst {
+            MirInst::FloatOp(fop) => match fop {
                 MirFloatOp::LoadConst { dst, is_f64, .. }
                 | MirFloatOp::LoadParam { dst, is_f64, .. }
                 | MirFloatOp::StackLoad { dst, is_f64, .. } => {
@@ -154,7 +154,14 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
                 | MirFloatOp::Print { src, is_f64, .. } => {
                     fp.entry(src).or_insert(is_f64);
                 }
+            },
+            MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr { dst, is_f64, .. }) => {
+                fp.insert(dst, is_f64);
             }
+            MirInst::PtrOp(MirPtrOp::StoreFloatToPtr { src, is_f64, .. }) => {
+                fp.entry(src).or_insert(is_f64);
+            }
+            _ => {}
         }
     }
     loop {

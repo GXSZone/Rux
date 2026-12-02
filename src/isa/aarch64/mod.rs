@@ -5,6 +5,7 @@
 
 mod enc;
 mod fp;
+mod ptr;
 mod sys;
 mod verifier;
 mod verifier_fp;
@@ -141,7 +142,21 @@ fn visit_inst_vregs(
                 has_index: true,
                 ..
             }
-            | MirPtrOp::AddrOfVecElem { index_reg, .. } => on_read(index_reg),
+            | MirPtrOp::AddrOfVecElem { index_reg, .. }
+            | MirPtrOp::OffsetBytes {
+                index_reg,
+                has_index: true,
+                ..
+            }
+            | MirPtrOp::StoreToPtrBytes { src: index_reg, .. }
+            | MirPtrOp::StackStoreBytes { src: index_reg, .. }
+            | MirPtrOp::PtrFromInt {
+                addr_reg: index_reg,
+                ..
+            } => on_read(index_reg),
+            MirPtrOp::LoadFromPtrBytes { dst, .. }
+            | MirPtrOp::StackLoadBytes { dst, .. }
+            | MirPtrOp::PtrToInt { dst, .. } => on_def(dst),
             _ => {}
         },
         MirInst::SysCall { dst, op } => {
@@ -311,13 +326,58 @@ fn collect_undef_read_vregs(mir: &[MirInst], fp_vregs: &HashMap<u16, bool>) -> V
         .collect()
 }
 
+fn ensure_o2_ptr_vregs(mir: &[MirInst], plan: &mut RegAllocPlan) {
+    let full_fp = fp::collect_fp_vregs(mir);
+    let mut fp_missing: Vec<(u16, bool)> = full_fp
+        .into_iter()
+        .filter(|(v, _)| !plan.fp_vregs.contains_key(v))
+        .collect();
+    fp_missing.sort_unstable_by_key(|(v, _)| *v);
+    for (v, is_f64) in fp_missing {
+        plan.fp_vregs.insert(v, is_f64);
+        plan.locations.remove(&v);
+        if !plan.fp_locations.contains_key(&v) {
+            plan.fp_locations
+                .insert(v, RegLocation::Spill(plan.fp_spill_slots as u16));
+            plan.fp_spill_slots += 1;
+        }
+    }
+
+    let max_vreg = max_vreg_in(mir, &plan.fp_vregs);
+    let mut seen_use = vec![false; max_vreg + 1];
+    let mut seen_def = vec![false; max_vreg + 1];
+    for &inst in mir {
+        visit_inst_vregs(
+            inst,
+            &plan.fp_vregs,
+            |r| seen_use[r as usize] = true,
+            |d| seen_def[d as usize] = true,
+        );
+    }
+    for vreg in 0..=max_vreg {
+        let v = vreg as u16;
+        if (seen_use[vreg] || seen_def[vreg])
+            && !plan.fp_vregs.contains_key(&v)
+            && !plan.locations.contains_key(&v)
+        {
+            plan.locations
+                .insert(v, RegLocation::Spill(plan.spill_slots as u16));
+            plan.spill_slots += 1;
+            plan.spilled_count += 1;
+        }
+    }
+}
+
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
-    let plan = if regalloc_o2 {
+    let mut plan = if regalloc_o2 {
         LinearScanRegAlloc::allocate(&mf.insts, IsaKind::AArch64)
     } else {
         build_o0_plan(&mf.insts)
     };
+    if regalloc_o2 {
+        ensure_o2_ptr_vregs(&mf.insts, &mut plan);
+    }
     emit_object_with_plan(mf, regalloc_o2, plan)
 }
 
@@ -429,6 +489,45 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 vec_slot,
                 ..
             }) => Some((ptr_slot as usize + 2).max(vec_slot as usize + 4)),
+            MirInst::PtrOp(
+                MirPtrOp::OffsetBytes {
+                    dst_ptr_slot,
+                    src_ptr_slot,
+                    ..
+                }
+                | MirPtrOp::CopyPtrSlot {
+                    dst_ptr_slot,
+                    src_ptr_slot,
+                },
+            ) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(
+                MirPtrOp::LoadFromPtrBytes { ptr_slot, .. }
+                | MirPtrOp::StoreToPtrBytes { ptr_slot, .. }
+                | MirPtrOp::LoadFloatFromPtr { ptr_slot, .. }
+                | MirPtrOp::StoreFloatToPtr { ptr_slot, .. }
+                | MirPtrOp::PtrFromInt {
+                    dst_ptr_slot: ptr_slot,
+                    ..
+                }
+                | MirPtrOp::PtrToInt { ptr_slot, .. },
+            ) => Some(ptr_slot as usize + 2),
+            MirInst::PtrOp(
+                MirPtrOp::StackLoadBytes {
+                    base_slot,
+                    byte_offset,
+                    width_bytes,
+                    ..
+                }
+                | MirPtrOp::StackStoreBytes {
+                    base_slot,
+                    byte_offset,
+                    width_bytes,
+                    ..
+                },
+            ) => {
+                let end_bytes = (byte_offset as usize).saturating_add(width_bytes.max(1) as usize);
+                Some(base_slot as usize + end_bytes.div_ceil(4))
+            }
             _ => None,
         })
         .max()
@@ -1097,7 +1196,17 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 | MirPtrOp::StackStoreBytes { .. }
                 | MirPtrOp::PtrFromInt { .. }
                 | MirPtrOp::PtrToInt { .. }
-                | MirPtrOp::CopyPtrSlot { .. } => {}
+                | MirPtrOp::CopyPtrSlot { .. } => {
+                    ptr::emit_byte_ptr_op(
+                        &mut code,
+                        &plan,
+                        pool,
+                        fp_spill_slot8_base,
+                        spill_word_base,
+                        agg_word_base,
+                        pop,
+                    );
+                }
             },
             MirInst::FloatOp(fop) => fp::emit_float_op(
                 &mut code,
