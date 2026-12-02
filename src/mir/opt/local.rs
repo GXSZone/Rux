@@ -5,7 +5,7 @@
 //! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
-use super::opt_passes::{pass_canonical_renumber, pass_jump_threading, pass_local_cse};
+use super::passes::{pass_canonical_renumber, pass_jump_threading, pass_local_cse};
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
 use crate::mir::{MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};

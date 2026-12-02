@@ -3,12 +3,178 @@
 
 use crate::core::pod_ast::{ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
-use super::super::agg_help::{fn_uses_agg_sret, is_str_like_ty, resolve_nested_agg_slot};
+use super::super::agg_help::{
+    fn_uses_agg_sret, is_str_like_ty, resolve_nested_agg_slot, resolve_struct_field_layout,
+    strip_mut_ref_target,
+};
 use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
-use super::super::ir::{MirInst, MirPtrOp, MAX_CALL_ARGS};
-use super::strip_mut_ref_target;
+use super::super::ir::{MirInst, MirPtrOp, MirVecOp, MAX_CALL_ARGS};
 
 impl<'a> FnLowerer<'a> {
+    pub(super) fn eval_temp_agg_borrowed_slot(
+        &mut self,
+        expr_id: ExprId,
+    ) -> Option<(u16, TypeId)> {
+        if let Some((ptr_slot, bare_ty)) = self.resolve_indirect_target(expr_id) {
+            let slots = self.agg_type_slots(bare_ty).max(1);
+            let shadow = self.alloc_agg(slots);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: shadow,
+                ptr_slot,
+                slot_count: slots,
+            }));
+            return Some((shadow, bare_ty));
+        }
+        if let Some((slot, ty)) =
+            resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, expr_id)
+        {
+            return Some((slot, ty));
+        }
+        let view = self.table.pod.expr_node(expr_id).map(|(v, _)| v)?;
+        match view {
+            ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)
+                if !self.allow_byte_slice_handle =>
+            {
+                let sidx = self.intern_str(self.table.symbols.resolve(sym));
+                let tmp = self.alloc_agg(4);
+                self.insts.push(MirInst::VecOp(MirVecOp::InitStaticStr {
+                    base_slot: tmp,
+                    str_idx: sidx,
+                }));
+                Some((tmp, TypeId::STR))
+            }
+            ExprView::Deref(inner) => self.eval_temp_agg_borrowed_slot(inner),
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "__elem_borrow" && arg_count >= 1 {
+                    if let Some(orig) = self.resolve_elem_borrow_path(expr_id) {
+                        if self.is_agg_ty(orig.target_ty) {
+                            return Some((orig.target_slot, orig.target_ty));
+                        }
+                    }
+                    let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                    return exprs
+                        .last()
+                        .and_then(|&e| self.eval_temp_agg_borrowed_slot(e));
+                }
+                if matches!(cname, "String::as_str" | "String::as_bytes") && arg_count >= 1 {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                    if let Some((slot, ty)) = self.eval_temp_agg_borrowed_slot(exprs[0]) {
+                        if is_str_like_ty(ty.strip_ref()) {
+                            return Some((slot, ty));
+                        }
+                    }
+                }
+                if cname == "HashMap::index" && arg_count >= 2 {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                    if let Some(layout) = self.resolve_map_layout(exprs[0]) {
+                        if layout.val_stride > 1 || self.is_agg_ty(layout.val_ty) {
+                            let tmp = self.alloc_agg(layout.val_stride);
+                            let _ = self.lower_temp_agg_with_ownership(
+                                expr_id,
+                                tmp,
+                                layout.val_ty,
+                                false,
+                            );
+                            return Some((tmp, layout.val_ty));
+                        }
+                    }
+                    return None;
+                }
+                let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
+                let tmp = self.alloc_agg(slots);
+                let owned = self.expr_owns_temp_agg(expr_id);
+                let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
+                if owned {
+                    self.push_stmt_temp_drop(tmp, ty, Some(expr_id));
+                }
+                Some((tmp, ty))
+            }
+            ExprView::ArrayIndex { base, index } => {
+                let &(bslot, bty) = self.agg_vars.get(&base)?;
+                match bty.classify() {
+                    TypeKind::Array(elem_ty, _) => {
+                        if !self.is_agg_ty(elem_ty) {
+                            return None;
+                        }
+                        let ir = (self.eval_expr_cb)(self, index);
+                        let stride = self.vec_elem_stride(elem_ty);
+                        let tmp_elem = self.alloc_agg(stride);
+                        self.load_stack_array_elem(bslot, ir, stride, tmp_elem);
+                        Some((tmp_elem, elem_ty))
+                    }
+                    TypeKind::Vec(elem_ty) => {
+                        if !self.is_agg_ty(elem_ty) {
+                            return None;
+                        }
+                        let ir = (self.eval_expr_cb)(self, index);
+                        let stride = self.vec_elem_stride(elem_ty);
+                        let tmp_elem = self.alloc_agg(stride);
+                        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
+                            dst_slot: tmp_elem,
+                            base_slot: bslot,
+                            index_reg: ir,
+                            stride_slots: stride,
+                        }));
+                        Some((tmp_elem, elem_ty))
+                    }
+                    _ => None,
+                }
+            }
+            ExprView::SliceIndex { base, index } => {
+                let (bslot, bty) = self.eval_temp_agg_borrowed_slot(base)?;
+                match bty.classify() {
+                    TypeKind::Array(elem_ty, _) => {
+                        if !self.is_agg_ty(elem_ty) {
+                            return None;
+                        }
+                        let ir = (self.eval_expr_cb)(self, index);
+                        let stride = self.vec_elem_stride(elem_ty);
+                        let tmp_elem = self.alloc_agg(stride);
+                        self.load_stack_array_elem(bslot, ir, stride, tmp_elem);
+                        Some((tmp_elem, elem_ty))
+                    }
+                    TypeKind::Vec(elem_ty) => {
+                        if !self.is_agg_ty(elem_ty) {
+                            return None;
+                        }
+                        let ir = (self.eval_expr_cb)(self, index);
+                        let stride = self.vec_elem_stride(elem_ty);
+                        let tmp_elem = self.alloc_agg(stride);
+                        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
+                            dst_slot: tmp_elem,
+                            base_slot: bslot,
+                            index_reg: ir,
+                            stride_slots: stride,
+                        }));
+                        Some((tmp_elem, elem_ty))
+                    }
+                    _ => None,
+                }
+            }
+            ExprView::FieldAccess { base, field } => {
+                let (bslot, bty) = self.eval_temp_agg_borrowed_slot(base)?;
+                let (fslot, fty) =
+                    resolve_struct_field_layout(self.table, self.all_modules, bty, field);
+                Some((bslot + fslot, fty))
+            }
+            _ => {
+                let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
+                let tmp = self.alloc_agg(slots);
+                let owned = self.expr_owns_temp_agg(expr_id);
+                let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
+                if owned {
+                    self.push_stmt_temp_drop(tmp, ty, Some(expr_id));
+                }
+                Some((tmp, ty))
+            }
+        }
+    }
+
     pub(super) fn eval_temp_agg_borrowed_slot_arr(
         &mut self,
         expr_id: ExprId,

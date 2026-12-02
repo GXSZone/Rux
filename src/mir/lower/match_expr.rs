@@ -4,11 +4,11 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use super::super::agg_help::{
     is_str_like_ty, resolve_arm_discriminant as help_resolve_arm_disc, resolve_nested_agg_slot,
+    strip_mut_ref_target,
 };
 use super::super::drop_lower::{emit_set_drop_flag, DropResource, DropScopeTracker};
 use super::super::fn_ctx::{FnLowerer, PtrOrigin};
 use super::super::ir::{MirInst, MirPtrOp};
-use super::strip_mut_ref_target;
 
 struct SavedArmBind {
     sym: SymbolId,

@@ -1,0 +1,490 @@
+//! Drop-scope registration and borrowed-field collection helpers
+//! for [super::super::super::fn_ctx::FnLowerer].
+
+use crate::core::pod_ast::{ExprView, StmtView};
+use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
+use crate::mir::agg_help::{is_str_like_ty, resolve_agg_root_and_rel_offset};
+use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
+use crate::mir::fn_ctx::FnLowerer;
+use std::collections::HashSet;
+
+impl<'a> FnLowerer<'a> {
+    pub(in crate::mir) fn count_var_drop_entries(&self, ty: TypeId, depth: usize) -> usize {
+        if depth >= 16 {
+            return 0;
+        }
+        match self.drop_resource_for_ty_depth(0, ty, depth) {
+            Some(DropResource::StructFields { struct_idx, .. }) => self
+                .table
+                .structs
+                .get(struct_idx)
+                .map(|s| {
+                    s.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|&(fi, f)| !self.struct_field_skips_drop(struct_idx, fi, f.ty))
+                        .map(|(_, f)| self.count_var_drop_entries(f.ty, depth + 1))
+                        .sum()
+                })
+                .unwrap_or(0),
+            Some(_) => 1,
+            None => 0,
+        }
+    }
+
+    pub(in crate::mir) fn register_var_drops_depth(
+        &mut self,
+        sym: SymbolId,
+        slot: u16,
+        rel_off: u16,
+        ty: TypeId,
+        depth: usize,
+    ) {
+        if depth >= 16 || (depth > 0 && self.borrowed_struct_fields.contains(&(sym, rel_off, ty))) {
+            return;
+        }
+        let Some(res) = self.drop_resource_for_ty_depth(slot, ty, depth) else {
+            return;
+        };
+        let target_depth = self
+            .var_scope_depths
+            .get(&sym)
+            .copied()
+            .unwrap_or_else(|| self.drop_tracker.depth().saturating_sub(1));
+        match res {
+            DropResource::StructFields { struct_idx, .. } => {
+                let fields: Vec<(u16, TypeId)> = self
+                    .table
+                    .structs
+                    .get(struct_idx)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter(|&(fi, f)| !self.struct_field_skips_drop(struct_idx, fi, f.ty))
+                            .map(|(_, f)| (f.slot_index as u16, f.ty))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (foff, fty) in fields {
+                    self.register_var_drops_depth(
+                        sym,
+                        slot + foff,
+                        rel_off + foff,
+                        fty,
+                        depth + 1,
+                    );
+                }
+            }
+            DropResource::UserDrop { struct_idx, .. } => {
+                let span = self
+                    .table
+                    .structs
+                    .get(struct_idx)
+                    .map(|s| s.total_slots as u16)
+                    .unwrap_or(1);
+                let key = (sym, slot, rel_off);
+                let fslot = if let Some(&existing) = self.var_drop_flags.get(&key) {
+                    existing
+                } else {
+                    let s = self.alloc_agg(1);
+                    self.var_drop_flags.insert(key, s);
+                    s
+                };
+                emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 1);
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, span, Some(fslot));
+            }
+            DropResource::PageBuffer { .. } | DropResource::VecWithDrop { .. } => {
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, 4, None);
+            }
+            DropResource::HashMap { .. } => {
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, 6, None);
+            }
+            DropResource::OptionPayload { payload_ty, .. } => {
+                let span = 1u16.saturating_add(self.vec_elem_stride(payload_ty));
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, span, None);
+            }
+            DropResource::EnumVariants { enum_idx, .. } => {
+                let span = self
+                    .table
+                    .enums
+                    .get(enum_idx)
+                    .map(|e| e.total_slots as u16)
+                    .unwrap_or(2);
+                let key = (sym, slot, rel_off);
+                let fslot = if let Some(&existing) = self.var_drop_flags.get(&key) {
+                    existing
+                } else {
+                    let s = self.alloc_agg(1);
+                    self.var_drop_flags.insert(key, s);
+                    s
+                };
+                emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 1);
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, span, Some(fslot));
+            }
+            DropResource::ArrayElems {
+                len,
+                elem_ty,
+                elem_stride,
+                ..
+            } => {
+                if self.borrowed_struct_fields.iter().any(|&(s, _, _)| s == sym) {
+                    let stride = elem_stride.max(1);
+                    for i in (0..len).rev() {
+                        let eoff = i.saturating_mul(stride);
+                        self.register_var_drops_depth(
+                            sym,
+                            slot.saturating_add(eoff),
+                            rel_off.saturating_add(eoff),
+                            elem_ty,
+                            depth + 1,
+                        );
+                    }
+                } else {
+                    let span = len.max(1).saturating_mul(elem_stride.max(1));
+                    self.drop_tracker
+                        .register_at_depth(target_depth, sym, res, span, None);
+                }
+            }
+        }
+    }
+
+    pub(in crate::mir) fn drop_resource_for_ty(&self, base_slot: u16, ty: TypeId) -> Option<DropResource> {
+        self.drop_resource_for_ty_depth(base_slot, ty, 0)
+    }
+
+    pub(in crate::mir) fn drop_resource_for_ty_depth(
+        &self,
+        base_slot: u16,
+        ty: TypeId,
+        depth: usize,
+    ) -> Option<DropResource> {
+        if depth >= 16 || ty.is_explicit_ref() {
+            return None;
+        }
+        if is_str_like_ty(ty) {
+            return Some(DropResource::PageBuffer {
+                base_slot,
+                elem_bytes: 1,
+            });
+        }
+        if let TypeKind::Vec(elem_ty) = ty.classify() {
+            if elem_ty == TypeId::U8 {
+                return Some(DropResource::PageBuffer {
+                    base_slot,
+                    elem_bytes: 1,
+                });
+            }
+            let stride = self.vec_elem_stride(elem_ty);
+            if self.drop_resource_for_ty_depth(0, elem_ty, depth + 1).is_some() {
+                return Some(DropResource::VecWithDrop {
+                    base_slot,
+                    elem_ty,
+                    elem_stride: stride,
+                });
+            }
+            return Some(DropResource::PageBuffer {
+                base_slot,
+                elem_bytes: stride * 4,
+            });
+        }
+        if let TypeKind::Map(k_ty, v_ty) = ty.classify() {
+            let key_is_string = is_str_like_ty(k_ty);
+            let key_owned_free = !k_ty.is_explicit_ref() && key_is_string;
+            let ks = if key_is_string { 4 } else { 1 };
+            let vs = self.vec_elem_stride(v_ty);
+            return Some(DropResource::HashMap {
+                base_slot,
+                key_is_string,
+                key_owned_free,
+                val_ty: v_ty,
+                val_stride: vs,
+                bucket_stride: 2 + ks + vs,
+            });
+        }
+        if let TypeKind::Array(elem_ty, len) = ty.classify() {
+            if self.drop_resource_for_ty_depth(0, elem_ty, depth + 1).is_some() {
+                return Some(DropResource::ArrayElems {
+                    base_slot,
+                    len: len as u16,
+                    elem_ty,
+                    elem_stride: self.vec_elem_stride(elem_ty),
+                });
+            }
+            return None;
+        }
+        if let TypeKind::Struct(sidx) = ty.classify() {
+            let sdef = self.table.structs.get(sidx)?;
+            if self.struct_has_direct_drop(sidx) {
+                if let Some((_, _, drop_fn)) = self.resolve_drop_fn_for_struct(sidx) {
+                    return Some(DropResource::UserDrop {
+                        base_slot,
+                        drop_fn_sym: drop_fn.name,
+                        struct_idx: sidx,
+                    });
+                }
+            }
+            let has_droppable_field = sdef.fields.iter().enumerate().any(|(fi, f)| {
+                !self.struct_field_skips_drop(sidx, fi, f.ty)
+                    && self
+                        .drop_resource_for_ty_depth(
+                            base_slot + f.slot_index as u16,
+                            f.ty,
+                            depth + 1,
+                        )
+                        .is_some()
+            });
+            if has_droppable_field {
+                return Some(DropResource::StructFields {
+                    base_slot,
+                    struct_idx: sidx,
+                });
+            }
+        }
+        if let TypeKind::Enum(eidx) = ty.classify() {
+            let edef = self.table.enums.get(eidx)?;
+            let has_droppable_payload = edef.variants.iter().any(|v| {
+                v.payload_types
+                    .iter()
+                    .any(|&pty| self.drop_resource_for_ty_depth(0, pty, depth + 1).is_some())
+            });
+            if has_droppable_payload {
+                return Some(DropResource::EnumVariants {
+                    tag_slot: base_slot,
+                    enum_idx: eidx,
+                });
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn register_var_drops_with_flags(
+        &mut self,
+        sym: SymbolId,
+        base_slot: u16,
+        ty: TypeId,
+    ) {
+        if self.drop_resource_for_ty(base_slot, ty).is_none() {
+            if let Some(pty) = self.enum_payload_tys.get(&sym).copied() {
+                if self.drop_resource_for_ty(base_slot + 1, pty).is_some() {
+                    let span = 1u16.saturating_add(self.vec_elem_stride(pty));
+                    self.drop_tracker.register(
+                        sym,
+                        DropResource::OptionPayload {
+                            tag_slot: base_slot,
+                            payload_ty: pty,
+                        },
+                        span,
+                        None,
+                    );
+                    return;
+                }
+            }
+        }
+        self.register_var_drops_depth(sym, base_slot, 0, ty, 0);
+    }
+
+    pub(in crate::mir) fn drop_resource_for_var(
+        &self,
+        sym: SymbolId,
+        base_slot: u16,
+        ty: TypeId,
+    ) -> Option<DropResource> {
+        if let Some(res) = self.drop_resource_for_ty(base_slot, ty) {
+            return Some(res);
+        }
+        if let Some(&pty) = self.enum_payload_tys.get(&sym) {
+            if self.drop_resource_for_ty(base_slot + 1, pty).is_some() {
+                return Some(DropResource::OptionPayload {
+                    tag_slot: base_slot,
+                    payload_ty: pty,
+                });
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn collect_borrowed_struct_fields(
+        &self,
+        expr_id: ExprId,
+        base_off: u16,
+        target_sym: SymbolId,
+        out: &mut HashSet<(SymbolId, u16, TypeId)>,
+        depth: usize,
+    ) {
+        if expr_id == ExprId::NONE || depth >= 16 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
+            return;
+        };
+        match view {
+            ExprView::StructInit {
+                struct_name,
+                list_start,
+                list_len,
+            } => {
+                if let Some((sidx, sdef)) = self.find_struct_by_name(struct_name) {
+                    let items = self.table.pod.expr_list(list_start, list_len);
+                    for (fi, &arg_e) in items.iter().enumerate() {
+                        if let Some(fdef) = sdef.fields.get(fi) {
+                            let foff = base_off + fdef.slot_index as u16;
+                            let decl_bor = self.table.struct_field_borrow(sidx, fi).is_some();
+                            if !self.is_type_copy_mir(fdef.ty)
+                                && (decl_bor || self.infer_expr_is_borrowed_agg(arg_e))
+                            {
+                                out.insert((target_sym, foff, fdef.ty));
+                            } else {
+                                self.collect_borrowed_struct_fields(
+                                    arg_e,
+                                    foff,
+                                    target_sym,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::Var(src_sym) => {
+                for &(s, off, fty) in &self.borrowed_struct_fields {
+                    if s == src_sym {
+                        out.insert((target_sym, base_off + off, fty));
+                    }
+                }
+            }
+            ExprView::FieldAccess { .. } => {
+                if let Some((root_sym, root_off)) = resolve_agg_root_and_rel_offset(
+                    self.table,
+                    self.all_modules,
+                    &self.agg_vars,
+                    expr_id,
+                ) {
+                    let span = self
+                        .infer_expr_agg_info(expr_id)
+                        .map(|(_, s)| s)
+                        .unwrap_or(u16::MAX);
+                    for &(s, off, fty) in &self.borrowed_struct_fields {
+                        if s == root_sym && off >= root_off && off < root_off.saturating_add(span)
+                        {
+                            out.insert((target_sym, base_off + (off - root_off), fty));
+                        }
+                    }
+                }
+            }
+            ExprView::Deref(inner) => {
+                self.collect_borrowed_struct_fields(inner, base_off, target_sym, out, depth + 1);
+            }
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
+                self.collect_borrowed_struct_fields(then_expr, base_off, target_sym, out, depth + 1);
+                if has_else && else_expr != ExprId::NONE {
+                    self.collect_borrowed_struct_fields(
+                        else_expr,
+                        base_off,
+                        target_sym,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprView::Match {
+                arm_start,
+                arm_count,
+                ..
+            } => {
+                for arm in self.table.pod.match_arms(arm_start, arm_count) {
+                    self.collect_borrowed_struct_fields(
+                        arm.body,
+                        base_off,
+                        target_sym,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } if tail != ExprId::NONE => {
+                let mut resolve_expr = tail;
+                for off in (0..stmt_len as usize).rev() {
+                    if let Some((ExprView::Var(tsym), _)) = self.table.pod.expr_node(resolve_expr) {
+                        if let Some((stmt, _)) =
+                            self.table.pod.stmt_node(StmtId(stmt_start + off as u32))
+                        {
+                            match stmt {
+                                StmtView::Let { name, init, .. } if name == tsym => {
+                                    resolve_expr = init;
+                                }
+                                StmtView::Move { source, dest } if dest == tsym => {
+                                    resolve_expr = ExprId::NONE;
+                                    for &(s, foff, fty) in &self.borrowed_struct_fields {
+                                        if s == source {
+                                            out.insert((target_sym, base_off + foff, fty));
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if resolve_expr != ExprId::NONE {
+                    self.collect_borrowed_struct_fields(
+                        resolve_expr,
+                        base_off,
+                        target_sym,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            } => {
+                if let Some((aty, _)) = self.infer_expr_agg_info(expr_id) {
+                    if let TypeKind::Array(elem_ty, _) = aty.classify() {
+                        let stride = self.vec_elem_stride(elem_ty);
+                        let items = self.table.pod.expr_list(list_start, list_len).to_vec();
+                        for (i, eid) in items.into_iter().enumerate() {
+                            let elem_off =
+                                base_off.saturating_add((i as u16).saturating_mul(stride));
+                            if !self.is_type_copy_mir(elem_ty)
+                                && (elem_ty.is_explicit_ref()
+                                    || self.infer_expr_is_borrowed_agg(eid))
+                            {
+                                out.insert((target_sym, elem_off, elem_ty));
+                            } else {
+                                self.collect_borrowed_struct_fields(
+                                    eid,
+                                    elem_off,
+                                    target_sym,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

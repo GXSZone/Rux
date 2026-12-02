@@ -8,7 +8,7 @@ use super::super::agg_help::{
 };
 use super::super::fn_ctx::FnLowerer;
 use super::super::ir::{MirInst, MirVecOp, SysIntrinsic};
-use super::super::vec_str::MirEmitView;
+use super::super::rt::RtEmitOp;
 
 impl<'a> FnLowerer<'a> {
     /// Lowers `ExprView::Cast` by masking `U8`/`U16` and passing through wider/signed integers.
@@ -101,12 +101,11 @@ impl<'a> FnLowerer<'a> {
             .map(|t| t.strip_ref())
             .is_some_and(|t| matches!(t, TypeId::U32 | TypeId::U64 | TypeId::USIZE));
         if !is_wide_unsigned {
-            MirEmitView {
-                insts: &mut self.insts,
-                next_reg: &mut self.next_reg,
-                next_lbl: &mut self.next_lbl,
-            }
-            .emit_push_int(dest_slot, val_reg, buf_slot);
+            self.emit_rt(RtEmitOp::PushInt {
+                dest_slot,
+                val_reg,
+                buf_slot,
+            });
             return;
         }
         let zero = self.alloc_reg();
@@ -140,26 +139,23 @@ impl<'a> FnLowerer<'a> {
             lhs: val_reg,
             rhs: ten,
         });
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-        }
-        .emit_push_int(dest_slot, hi, buf_slot);
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-        }
-        .emit_push_int(dest_slot, lo, buf_slot);
+        self.emit_rt(RtEmitOp::PushInt {
+            dest_slot,
+            val_reg: hi,
+            buf_slot,
+        });
+        self.emit_rt(RtEmitOp::PushInt {
+            dest_slot,
+            val_reg: lo,
+            buf_slot,
+        });
         self.insts.push(MirInst::Jump(l_done));
         self.insts.push(MirInst::Label(l_signed));
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-        }
-        .emit_push_int(dest_slot, val_reg, buf_slot);
+        self.emit_rt(RtEmitOp::PushInt {
+            dest_slot,
+            val_reg,
+            buf_slot,
+        });
         self.insts.push(MirInst::Label(l_done));
     }
 
@@ -317,12 +313,12 @@ impl<'a> FnLowerer<'a> {
                     .push(MirInst::VecOp(MirVecOp::Init { base_slot: tmp_slot }));
                 let lreg = self.alloc_reg();
                 self.insts.push(MirInst::SliceLen { dst: lreg, src: h });
-                MirEmitView {
-                    insts: &mut self.insts,
-                    next_reg: &mut self.next_reg,
-                    next_lbl: &mut self.next_lbl,
-                }
-                .emit_string_append(tmp_slot, true, h, lreg);
+                self.emit_rt(RtEmitOp::StringAppend {
+                    dest_slot: tmp_slot,
+                    is_lit: true,
+                    src_id: h,
+                    len_reg: lreg,
+                });
                 (tmp_slot, Some(tmp_slot))
             }
         }

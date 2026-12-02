@@ -1,0 +1,645 @@
+//! Per-function lowering state (`FnLowerer`) and AST resolution / MIR support helpers.
+//!
+//! Boundary invariant: acyclic DAG layer below `lower` and above `{agg_help, rt, ir}`.
+
+mod infer;
+
+use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};
+use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
+use super::agg_help::{
+    agg_type_slots as help_agg_type_slots, elem_stride as help_elem_stride,
+    fn_effective_return_ty, fn_uses_str_sret, is_option_enum_name, is_result_enum_name,
+    is_str_like_ty, map_callee_agg_type, resolve_ast_callee,
+    resolve_enum_discriminant as help_resolve_enum_disc, resolve_nested_agg_slot,
+    resolve_struct_field_layout, resolve_struct_field_slot,
+    resolve_vec_slot_and_elem as help_resolve_vec_slot,
+};
+use super::drop_lower::{DropResource, DropScopeTracker};
+use super::ir::MirInst;
+use super::rt::{
+    resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapEmitOp, MapLayout,
+    MirEmitView, RtEmitOp,
+};
+use std::collections::{HashMap, HashSet};
+
+pub(in crate::mir) struct SavedSymBinding {
+    var_reg: Option<u16>,
+    agg_var: Option<(u16, TypeId)>,
+    agg_var_slots: Option<u16>,
+    enum_payload_ty: Option<TypeId>,
+    is_ref_agg: bool,
+    borrowed_fields: Vec<(u16, TypeId)>,
+    elem_borrow_origin: Option<ElemBorrowOrigin>,
+    mut_ptr_var: Option<(u16, TypeId)>,
+    scalar_addr_slot: Option<u16>,
+    is_slice_var: bool,
+    is_dyn_slice: bool,
+    ptr_origin: Option<PtrOrigin>,
+    var_scope_depth: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::mir) enum PtrOrigin {
+    VReg(u16),
+    AggSlot(u16),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::mir) struct InlineRetTarget {
+    pub(in crate::mir) ret_reg: u16,
+    pub(in crate::mir) exit_label: u16,
+    pub(in crate::mir) dest_agg: Option<(u16, TypeId)>,
+}
+
+pub(in crate::mir) enum InlineBoundParam {
+    Agg(u16, TypeId, bool, Option<(TypeId, u16)>, Vec<(u16, TypeId)>),
+    Scalar(u16, Option<PtrOrigin>),
+    MutPtr(u16, TypeId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::mir) struct ElemBorrowHop {
+    pub(in crate::mir) vec_base_slot: u16,
+    pub(in crate::mir) index_reg: u16,
+    pub(in crate::mir) elem_stride: u16,
+    pub(in crate::mir) elem_shadow_slot: u16,
+    pub(in crate::mir) field_offset: u16,
+    pub(in crate::mir) is_stack_array: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::mir) struct ElemBorrowOrigin {
+    pub(in crate::mir) hops: Vec<ElemBorrowHop>,
+    pub(in crate::mir) target_slot: u16,
+    pub(in crate::mir) target_ty: TypeId,
+    pub(in crate::mir) is_mutable: bool,
+    pub(in crate::mir) host_writeback: Option<(SymbolId, u16)>,
+}
+
+/// Cohesive per-function MIR builder (eliminating split procedural lowering state).
+pub(in crate::mir) struct FnLowerer<'a> {
+    pub(in crate::mir) table: &'a AstTable,
+    pub(in crate::mir) all_modules: &'a [(String, AstTable)],
+    pub(in crate::mir) module_prefix: Option<&'a str>,
+    pub(in crate::mir) is_main_fn: bool,
+    pub(in crate::mir) import_aliases: HashMap<String, String>,
+    pub(in crate::mir) var_regs: HashMap<SymbolId, u16>,
+    pub(in crate::mir) var_tys: HashMap<SymbolId, TypeId>,
+    pub(in crate::mir) agg_vars: HashMap<SymbolId, (u16, TypeId)>,
+    pub(in crate::mir) agg_var_slots: HashMap<SymbolId, u16>,
+    pub(in crate::mir) enum_payload_tys: HashMap<SymbolId, TypeId>,
+    pub(in crate::mir) ref_agg_vars: HashSet<SymbolId>,
+    pub(in crate::mir) mut_ptr_vars: HashMap<SymbolId, (u16, TypeId)>,
+    pub(in crate::mir) addr_taken_scalars: HashSet<SymbolId>,
+    pub(in crate::mir) scalar_addr_slots: HashMap<SymbolId, u16>,
+    pub(in crate::mir) escaping_mut_params: HashSet<SymbolId>,
+    pub(in crate::mir) reassigned_vars: HashSet<SymbolId>,
+    pub(in crate::mir) borrowed_struct_fields: HashSet<(SymbolId, u16, TypeId)>,
+    pub(in crate::mir) elem_borrow_depth: u16,
+    pub(in crate::mir) elem_borrow_origins: HashMap<SymbolId, ElemBorrowOrigin>,
+    pub(in crate::mir) slice_vars: HashSet<SymbolId>,
+    pub(in crate::mir) pure_lit_slice_vars: HashSet<SymbolId>,
+    pub(in crate::mir) static_only_slice_vars: HashSet<SymbolId>,
+    pub(in crate::mir) dyn_slice_vars: HashSet<SymbolId>,
+    pub(in crate::mir) promoted_dyn_str_vars: HashSet<SymbolId>,
+    pub(in crate::mir) allow_byte_slice_handle: bool,
+    pub(in crate::mir) own_agg_dest: bool,
+    pub(in crate::mir) sret_target: Option<(u16, TypeId, u16)>,
+    pub(in crate::mir) ptr_origins: HashMap<SymbolId, PtrOrigin>,
+    pub(in crate::mir) mut_ref_param_writebacks: Vec<(u16, u16, u16)>,
+    pub(in crate::mir) shadowed_regs: Vec<u16>,
+    pub(in crate::mir) strings: Vec<String>,
+    pub(in crate::mir) callees: Vec<String>,
+    pub(in crate::mir) loop_stack: Vec<(u16, u16, usize)>,
+    pub(in crate::mir) drop_tracker: DropScopeTracker,
+    pub(in crate::mir) var_scope_depths: HashMap<SymbolId, usize>,
+    pub(in crate::mir) var_drop_flags: HashMap<(SymbolId, u16, u16), u16>,
+    pub(in crate::mir) active_drop_slots: HashSet<(u16, usize)>,
+    pub(in crate::mir) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
+    pub(in crate::mir) inline_ret_stack: Vec<InlineRetTarget>,
+    pub(in crate::mir) next_reg: u16,
+    pub(in crate::mir) reg_floor: u16,
+    pub(in crate::mir) next_agg: u16,
+    pub(in crate::mir) peak_agg: usize,
+    pub(in crate::mir) next_lbl: u16,
+    pub(in crate::mir) insts: Vec<MirInst>,
+    pub(in crate::mir) eval_expr_cb: fn(&mut FnLowerer<'a>, ExprId) -> u16,
+    pub(in crate::mir) eval_agg_cb: fn(&mut FnLowerer<'a>, ExprId, u16, TypeId) -> u16,
+    pub(in crate::mir) eval_stmts_cb: fn(&mut FnLowerer<'a>, usize, usize, bool) -> u16,
+    pub(in crate::mir) eval_stmts_tracked_cb:
+        fn(&mut FnLowerer<'a>, usize, usize, Option<&mut HashMap<SymbolId, SavedSymBinding>>) -> u16,
+    pub(in crate::mir) emit_drop_cb: fn(&mut FnLowerer<'a>, DropResource, usize),
+    pub(in crate::mir) inline_drop_cb: fn(
+        &mut FnLowerer<'a>,
+        &'a AstTable,
+        Option<&'a str>,
+        &'a FunctionDef,
+        Vec<InlineBoundParam>,
+        Option<(u16, TypeId)>,
+    ) -> u16,
+}
+
+impl<'a> FnLowerer<'a> {
+    #[inline(always)]
+    pub(in crate::mir) fn alloc_reg(&mut self) -> u16 {
+        let r = self.next_reg;
+        self.next_reg = self.next_reg.saturating_add(1);
+        r
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn alloc_agg(&mut self, slots: u16) -> u16 {
+        let b = self.next_agg;
+        self.next_agg = self.next_agg.saturating_add(slots.max(1));
+        self.peak_agg = self.peak_agg.max(self.next_agg as usize);
+        b
+    }
+
+    pub(in crate::mir) fn recycle_dead_temp_regs(&mut self, keep_last: u16) {
+        if self.next_reg < 140 {
+            return;
+        }
+        let mut floor = self.reg_floor.max(keep_last.saturating_add(1));
+        for &r in self.var_regs.values() {
+            floor = floor.max(r.saturating_add(1));
+        }
+        for &r in &self.shadowed_regs {
+            floor = floor.max(r.saturating_add(1));
+        }
+        for po in self.ptr_origins.values() {
+            if let PtrOrigin::VReg(r) = *po {
+                floor = floor.max(r.saturating_add(1));
+            }
+        }
+        for it in &self.inline_ret_stack {
+            floor = floor.max(it.ret_reg.saturating_add(1));
+        }
+        for orig in self.elem_borrow_origins.values() {
+            for hop in &orig.hops {
+                floor = floor.max(hop.index_reg.saturating_add(1));
+            }
+        }
+        if floor < self.next_reg {
+            self.next_reg = floor;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn get_or_alloc_var(&mut self, sym: SymbolId) -> u16 {
+        if let Some(&r) = self.var_regs.get(&sym) {
+            r
+        } else {
+            let r = self.alloc_reg();
+            self.var_regs.insert(sym, r);
+            r
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn alloc_label(&mut self) -> u16 {
+        let l = self.next_lbl;
+        self.next_lbl += 1;
+        l
+    }
+
+    pub(in crate::mir) fn intern_str(&mut self, s: &str) -> u16 {
+        if let Some(i) = self.strings.iter().position(|x| x == s) {
+            return i as u16;
+        }
+        let id = self.strings.len() as u16;
+        self.strings.push(s.to_string());
+        id
+    }
+
+    pub(in crate::mir) fn intern_callee(&mut self, raw_callee: &str) -> u16 {
+        let resolved = if raw_callee.contains("::") {
+            raw_callee.to_string()
+        } else if let Some(aliased) = self.import_aliases.get(raw_callee) {
+            aliased.clone()
+        } else if let Some(pfx) = self.module_prefix {
+            if !pfx.is_empty()
+                && self
+                    .table
+                    .functions
+                    .iter()
+                    .any(|f| self.table.symbols.resolve(f.name) == raw_callee)
+            {
+                format!("{}::{}", pfx, raw_callee)
+            } else {
+                raw_callee.to_string()
+            }
+        } else {
+            raw_callee.to_string()
+        };
+
+        if let Some(i) = self.callees.iter().position(|x| x == &resolved) {
+            return i as u16;
+        }
+        let id = self.callees.len() as u16;
+        self.callees.push(resolved);
+        id
+    }
+
+    pub(in crate::mir) fn find_struct_by_name(&self, name: SymbolId) -> Option<(usize, &'a StructDef)> {
+        self.table
+            .structs
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == name)
+    }
+
+    pub(in crate::mir) fn find_enum_by_name(&self, name: SymbolId) -> Option<(usize, &'a EnumDef)> {
+        self.table
+            .enums
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == name)
+    }
+
+    pub(in crate::mir) fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u16 {
+        resolve_struct_field_slot(self.table, self.all_modules, sty, field)
+    }
+
+    pub(in crate::mir) fn resolve_ast_callee(
+        &self,
+        callee_sym: SymbolId,
+    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+        resolve_ast_callee(
+            self.table,
+            self.module_prefix,
+            self.all_modules,
+            &self.import_aliases,
+            callee_sym,
+        )
+    }
+
+    pub(in crate::mir) fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u16)> {
+        map_callee_agg_type(self.table, ctable, cty)
+    }
+
+    pub(in crate::mir) fn resolve_vec_slot_and_elem(&self, expr_id: ExprId) -> (u16, TypeId) {
+        help_resolve_vec_slot(self.table, self.all_modules, &self.agg_vars, expr_id)
+    }
+
+    pub(in crate::mir) fn resolve_vec_slot(&self, expr_id: ExprId) -> u16 {
+        self.resolve_vec_slot_and_elem(expr_id).0
+    }
+
+    pub(in crate::mir) fn vec_elem_stride(&self, elem_ty: TypeId) -> u16 {
+        help_elem_stride(self.table, elem_ty)
+    }
+
+    pub(in crate::mir) fn vec_elem_stride_for_expr(&self, expr_id: ExprId) -> u16 {
+        let (_, elem_ty) = self.resolve_vec_slot_and_elem(expr_id);
+        self.vec_elem_stride(elem_ty)
+    }
+
+    pub(in crate::mir) fn resolve_map_layout(&self, expr_id: ExprId) -> Option<MapLayout> {
+        help_resolve_map_layout(self.table, self.all_modules, &self.agg_vars, expr_id)
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_rt(&mut self, op: RtEmitOp) -> u16 {
+        MirEmitView::new(&mut self.insts, &mut self.next_reg, &mut self.next_lbl).emit(op)
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_map(&mut self, op: MapEmitOp) -> u16 {
+        HashMapBuilder::new(
+            &mut self.insts,
+            &mut self.next_reg,
+            &mut self.next_lbl,
+            &mut self.next_agg,
+            &mut self.peak_agg,
+        )
+        .emit(op)
+    }
+
+    pub(in crate::mir) fn agg_type_slots(&self, ty: TypeId) -> u16 {
+        help_agg_type_slots(self.table, ty)
+    }
+
+    pub(in crate::mir) fn resolve_enum_discriminant(&self, enum_name: SymbolId, variant: SymbolId) -> i32 {
+        help_resolve_enum_disc(self.table, enum_name, variant)
+    }
+
+    pub(in crate::mir) fn resolve_drop_fn_for_struct(
+        &self,
+        struct_idx: usize,
+    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+        let sdef = self.table.structs.get(struct_idx)?;
+        let sname = self.table.symbols.resolve(sdef.name);
+        let drop_name = format!("{}::drop", sname);
+        if let Some(f) = self
+            .table
+            .functions
+            .iter()
+            .find(|f| self.table.symbols.resolve(f.name) == drop_name)
+        {
+            return Some((self.table, self.module_prefix, f));
+        }
+        for (mname, mtable) in self.all_modules {
+            if let Some(f) = mtable
+                .functions
+                .iter()
+                .find(|f| mtable.symbols.resolve(f.name) == drop_name)
+            {
+                let pfx = if mname == "__entry__" {
+                    None
+                } else {
+                    Some(mname.as_str())
+                };
+                return Some((mtable, pfx, f));
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn struct_has_direct_drop(&self, sidx: usize) -> bool {
+        let Some(sdef) = self.table.structs.get(sidx) else {
+            return false;
+        };
+        self.table.struct_has_drop(sidx)
+            || self.table.trait_impls.iter().any(|imp| {
+                imp.struct_name == sdef.name && self.table.symbols.resolve(imp.trait_name) == "Drop"
+            })
+    }
+
+    pub(in crate::mir) fn is_agg_ty(&self, ty: TypeId) -> bool {
+        if ty == TypeId::MUT_REF_I32 {
+            return false;
+        }
+        if ty.borrow_kind() == Some(BorrowKind::Mutable) || is_str_like_ty(ty) {
+            return true;
+        }
+        match ty.classify() {
+            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|e| e.max_payload_slots > 0)
+                .unwrap_or(false),
+            TypeKind::ArrayI32(n) => n > 1,
+            TypeKind::Array(elem, n) => {
+                n > 1 || elem.borrow_kind() == Some(BorrowKind::Mutable) || self.is_agg_ty(elem)
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::mir) fn is_dyn_subslice_expr(&self, expr_id: ExprId) -> bool {
+        let Some((ExprView::SubSlice { base, .. }, _)) = self.table.pod.expr_node(expr_id) else {
+            return false;
+        };
+        if !self.allow_byte_slice_handle {
+            return true;
+        }
+        if let Some((_, bty)) =
+            resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, base)
+        {
+            if is_str_like_ty(bty) {
+                return true;
+            }
+        }
+        matches!(self.infer_expr_agg_info(base), Some((bty, _)) if is_str_like_ty(bty))
+    }
+
+    pub(in crate::mir) fn lower_owned_agg_into_slots(
+        &mut self,
+        expr_id: ExprId,
+        dest_base: u16,
+        dest_ty: TypeId,
+    ) -> u16 {
+        let prev = self.own_agg_dest;
+        self.own_agg_dest = true;
+        let r = (self.eval_agg_cb)(self, expr_id, dest_base, dest_ty);
+        self.own_agg_dest = prev;
+        r
+    }
+
+    pub(in crate::mir) fn lower_temp_agg_with_ownership(
+        &mut self,
+        expr_id: ExprId,
+        dest_base: u16,
+        dest_ty: TypeId,
+        owned: bool,
+    ) -> u16 {
+        let prev = self.own_agg_dest;
+        self.own_agg_dest = owned;
+        let r = (self.eval_agg_cb)(self, expr_id, dest_base, dest_ty);
+        self.own_agg_dest = prev;
+        r
+    }
+
+    pub(in crate::mir) fn is_promoted_dyn_str_let(
+        &self,
+        name: SymbolId,
+        ty: TypeId,
+        init: ExprId,
+    ) -> bool {
+        if !self.promoted_dyn_str_vars.contains(&name) {
+            return false;
+        }
+        matches!(ty, TypeId::STR | TypeId::BYTES)
+            || (ty == TypeId::UNKNOWN
+                && (self.is_slice_handle_expr(init)
+                    || self.is_dyn_slice_source_expr(init)
+                    || (matches!(self.infer_expr_agg_info(init), Some((t, _)) if is_str_like_ty(t))
+                        && self.infer_expr_is_borrowed_agg(init))))
+    }
+
+    pub(in crate::mir) fn is_dyn_slice_source_expr(&self, expr_id: ExprId) -> bool {
+        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
+            return false;
+        };
+        match view {
+            ExprView::Var(s) if self.dyn_slice_vars.contains(&s) => true,
+            ExprView::SubSlice { .. } => self.is_dyn_subslice_expr(expr_id),
+            ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
+                self.dyn_slice_vars.contains(&sym)
+            }
+            ExprView::Deref(inner) => self.is_dyn_slice_source_expr(inner),
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
+                self.is_dyn_slice_source_expr(then_expr)
+                    || (has_else
+                        && else_expr != ExprId::NONE
+                        && self.is_dyn_slice_source_expr(else_expr))
+            }
+            ExprView::Match {
+                arm_start,
+                arm_count,
+                ..
+            } => {
+                let arms = self.table.pod.match_arms(arm_start, arm_count);
+                arms.iter().any(|arm| self.is_dyn_slice_source_expr(arm.body))
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                if tail == ExprId::NONE {
+                    return false;
+                }
+                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
+                    if let Some((_, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym)
+                    {
+                        return self.is_dyn_slice_source_expr(linit);
+                    }
+                }
+                self.is_dyn_slice_source_expr(tail)
+            }
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "__rux_str_trim" {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count);
+                    return exprs
+                        .first()
+                        .map(|&a| {
+                            matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
+                        })
+                        .unwrap_or(false);
+                }
+                if matches!(cname, "String::as_str" | "String::as_bytes") {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count);
+                    return exprs
+                        .first()
+                        .map(|&a| {
+                            matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
+                                || self.is_dyn_slice_source_expr(a)
+                        })
+                        .unwrap_or(false);
+                }
+                if let Some((ctable, _, f)) = self.resolve_ast_callee(callee) {
+                    if fn_uses_str_sret(ctable, self.all_modules, f) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::mir) fn record_shadowed_sym(
+        &mut self,
+        name: SymbolId,
+        shadowed_syms: &mut HashMap<SymbolId, SavedSymBinding>,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(e) = shadowed_syms.entry(name) {
+            let borrowed_fields: Vec<(u16, TypeId)> = self
+                .borrowed_struct_fields
+                .iter()
+                .filter_map(|&(s, off, ty)| if s == name { Some((off, ty)) } else { None })
+                .collect();
+            let prev = SavedSymBinding {
+                var_reg: self.var_regs.get(&name).copied(),
+                agg_var: self.agg_vars.get(&name).copied(),
+                agg_var_slots: self.agg_var_slots.get(&name).copied(),
+                enum_payload_ty: self.enum_payload_tys.get(&name).copied(),
+                is_ref_agg: self.ref_agg_vars.contains(&name),
+                borrowed_fields,
+                elem_borrow_origin: self.elem_borrow_origins.get(&name).cloned(),
+                mut_ptr_var: self.mut_ptr_vars.get(&name).copied(),
+                scalar_addr_slot: self.scalar_addr_slots.get(&name).copied(),
+                is_slice_var: self.slice_vars.contains(&name),
+                is_dyn_slice: self.dyn_slice_vars.contains(&name),
+                ptr_origin: self.ptr_origins.get(&name).copied(),
+                var_scope_depth: self.var_scope_depths.get(&name).copied(),
+            };
+            if let Some(r) = prev.var_reg {
+                self.shadowed_regs.push(r);
+            }
+            if let Some(ref orig) = prev.elem_borrow_origin {
+                for hop in &orig.hops {
+                    self.shadowed_regs.push(hop.index_reg);
+                }
+            }
+            e.insert(prev);
+        }
+    }
+
+    pub(in crate::mir) fn restore_shadowed_syms(
+        &mut self,
+        shadowed_syms: HashMap<SymbolId, SavedSymBinding>,
+        saved_shadowed_regs_len: usize,
+    ) {
+        for (sym, saved) in shadowed_syms {
+            if let Some(r) = saved.var_reg {
+                self.var_regs.insert(sym, r);
+            } else {
+                self.var_regs.remove(&sym);
+            }
+            if let Some(agg) = saved.agg_var {
+                self.agg_vars.insert(sym, agg);
+            } else {
+                self.agg_vars.remove(&sym);
+            }
+            if let Some(slots) = saved.agg_var_slots {
+                self.agg_var_slots.insert(sym, slots);
+            } else {
+                self.agg_var_slots.remove(&sym);
+            }
+            if let Some(pty) = saved.enum_payload_ty {
+                self.enum_payload_tys.insert(sym, pty);
+            } else {
+                self.enum_payload_tys.remove(&sym);
+            }
+            if saved.is_ref_agg {
+                self.ref_agg_vars.insert(sym);
+            } else {
+                self.ref_agg_vars.remove(&sym);
+            }
+            self.borrowed_struct_fields.retain(|&(s, _, _)| s != sym);
+            for (off, ty) in saved.borrowed_fields {
+                self.borrowed_struct_fields.insert((sym, off, ty));
+            }
+            if let Some(orig) = saved.elem_borrow_origin {
+                self.elem_borrow_origins.insert(sym, orig);
+            } else {
+                self.elem_borrow_origins.remove(&sym);
+            }
+            if let Some(mp) = saved.mut_ptr_var {
+                self.mut_ptr_vars.insert(sym, mp);
+            } else {
+                self.mut_ptr_vars.remove(&sym);
+            }
+            if let Some(ss) = saved.scalar_addr_slot {
+                self.scalar_addr_slots.insert(sym, ss);
+            } else {
+                self.scalar_addr_slots.remove(&sym);
+            }
+            if saved.is_slice_var {
+                self.slice_vars.insert(sym);
+            } else {
+                self.slice_vars.remove(&sym);
+            }
+            if saved.is_dyn_slice {
+                self.dyn_slice_vars.insert(sym);
+            } else {
+                self.dyn_slice_vars.remove(&sym);
+            }
+            if let Some(po) = saved.ptr_origin {
+                self.ptr_origins.insert(sym, po);
+            } else {
+                self.ptr_origins.remove(&sym);
+            }
+            if let Some(sd) = saved.var_scope_depth {
+                self.var_scope_depths.insert(sym, sd);
+            } else {
+                self.var_scope_depths.remove(&sym);
+            }
+        }
+        self.shadowed_regs.truncate(saved_shadowed_regs_len);
+    }
+}

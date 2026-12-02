@@ -1,0 +1,610 @@
+//! Scalar expression lowering methods for [super::super::fn_ctx::FnLowerer].
+
+use crate::core::pod_ast::ExprView;
+use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
+use super::super::agg_help::{
+    call_exprs_pass_agg, fn_effective_return_ty, fn_uses_str_sret, is_str_like_ty,
+    resolve_nested_agg_slot, resolve_struct_field_layout,
+};
+use super::super::drop_lower::DropScopeTracker;
+use super::super::fn_ctx::{FnLowerer, PtrOrigin};
+use super::super::ir::{MirInst, MirVecOp};
+use std::collections::HashMap;
+
+impl<'a> FnLowerer<'a> {
+    pub(super) fn lower_expr(&mut self, expr_id: ExprId) -> u16 {
+        let Some((expr, _)) = self.table.pod.expr_node(expr_id) else {
+            return 0;
+        };
+        match expr {
+            ExprView::IntLit(v) => {
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: d, imm: v });
+                d
+            }
+            ExprView::BoolLit(b) => {
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst: d,
+                    imm: i32::from(b),
+                });
+                d
+            }
+            ExprView::StrLit(sym) | ExprView::ByteStrLit(sym) => {
+                let sidx = self.intern_str(self.table.symbols.resolve(sym));
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadByteSlice {
+                    dst: d,
+                    str_idx: sidx,
+                });
+                d
+            }
+            ExprView::SliceLen(inner) => {
+                if let Some((bslot, bty)) = self.eval_temp_agg_borrowed_slot_arr(inner) {
+                    if is_str_like_ty(bty) || matches!(bty.classify(), TypeKind::Vec(_)) {
+                        let d = self.alloc_reg();
+                        self.insts.push(MirInst::StackLoad {
+                            dst: d,
+                            base_slot: bslot + 2,
+                            index_reg: 0,
+                            has_index: false,
+                        });
+                        return d;
+                    }
+                    if let TypeKind::ArrayI32(n) | TypeKind::Array(_, n) = bty.classify() {
+                        let d = self.alloc_reg();
+                        self.insts.push(MirInst::LoadImm {
+                            dst: d,
+                            imm: n as i32,
+                        });
+                        return d;
+                    }
+                }
+                let s = self.lower_expr(inner);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::SliceLen { dst: d, src: s });
+                d
+            }
+            ExprView::SliceIndex { base, index } => {
+                let ir = self.lower_expr(index);
+                if let Some((bslot, bty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
+                    let d = self.alloc_reg();
+                    if let TypeKind::Vec(elem) = bty.classify() {
+                        if elem == TypeId::U8 {
+                            self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                                dst: d,
+                                base_slot: bslot,
+                                index_reg: ir,
+                            }));
+                        } else {
+                            self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                                dst: d,
+                                base_slot: bslot,
+                                index_reg: ir,
+                            }));
+                        }
+                        return d;
+                    }
+                    if matches!(bty.classify(), TypeKind::ArrayI32(_) | TypeKind::Array(_, _)) {
+                        self.insts.push(MirInst::StackLoad {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                            has_index: true,
+                        });
+                        return d;
+                    }
+                    if is_str_like_ty(bty) {
+                        self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                        }));
+                        return d;
+                    }
+                    let sr = self.lower_expr(base);
+                    self.insts.push(MirInst::SliceLoadByte {
+                        dst: d,
+                        slice: sr,
+                        index: ir,
+                    });
+                    return d;
+                }
+                let sr = self.lower_expr(base);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::SliceLoadByte {
+                    dst: d,
+                    slice: sr,
+                    index: ir,
+                });
+                d
+            }
+            ExprView::SubSlice { base, start, end } => self.lower_subslice_expr(base, start, end),
+            ExprView::Try(inner) => self.lower_try_expr(inner),
+            ExprView::EnumInit {
+                enum_name, variant, ..
+            } => {
+                let discr = self.resolve_enum_discriminant(enum_name, variant);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst: d,
+                    imm: discr,
+                });
+                d
+            }
+            ExprView::Match {
+                scrutinee,
+                arm_start,
+                arm_count,
+            } => self.lower_match(scrutinee, arm_start, arm_count),
+            ExprView::Var(s) => {
+                if let Some(sslot) = self.scalar_addr_slots.get(&s).copied() {
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: sslot,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    d
+                } else {
+                    self.var_regs.get(&s).copied().unwrap_or(0)
+                }
+            }
+            ExprView::Borrow { target: s, .. } => {
+                self.var_regs.get(&s).copied().unwrap_or(0)
+            }
+            ExprView::BorrowField { base, field, .. } => {
+                if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
+                    let fslot = self.resolve_field_slot(sty, field);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot + fslot,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    d
+                } else {
+                    0
+                }
+            }
+            ExprView::Deref(t) => {
+                if let Some(d) = self.lower_indirect_scalar_deref(t) {
+                    return d;
+                }
+                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(t) {
+                    match self.ptr_origins.get(&sym).copied() {
+                        Some(PtrOrigin::AggSlot(slot)) => {
+                            let d = self.alloc_reg();
+                            self.insts.push(MirInst::StackLoad {
+                                dst: d,
+                                base_slot: slot,
+                                index_reg: 0,
+                                has_index: false,
+                            });
+                            return d;
+                        }
+                        Some(PtrOrigin::VReg(r)) => return r,
+                        None => {}
+                    }
+                }
+                self.lower_expr(t)
+            }
+            ExprView::FieldAccess { base, field } => {
+                if let Some(d) = self.lower_indirect_scalar_field(base, field) {
+                    return d;
+                }
+                if let Some((bslot, sty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
+                    let (fslot, _) =
+                        resolve_struct_field_layout(self.table, self.all_modules, sty, field);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot + fslot,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    return d;
+                }
+                self.lower_expr(base)
+            }
+            ExprView::ArrayIndex { base, index } => {
+                if !self.agg_vars.contains_key(&base) {
+                    if let Some(d) = self.lower_indirect_scalar_index(base, index) {
+                        return d;
+                    }
+                }
+                let ir = self.lower_expr(index);
+                let (bslot, vec_elem) = self
+                    .agg_vars
+                    .get(&base)
+                    .map(|&(s, ty)| match ty.classify() {
+                        TypeKind::Vec(elem) => (s, Some(elem)),
+                        _ => (s, None),
+                    })
+                    .unwrap_or((0, None));
+                let d = self.alloc_reg();
+                if let Some(elem) = vec_elem {
+                    if elem == TypeId::U8 {
+                        self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                        }));
+                    } else {
+                        self.insts.push(MirInst::VecOp(MirVecOp::Get {
+                            dst: d,
+                            base_slot: bslot,
+                            index_reg: ir,
+                        }));
+                    }
+                } else {
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot,
+                        index_reg: ir,
+                        has_index: true,
+                    });
+                }
+                d
+            }
+            ExprView::Cast { expr, ty } => self.lower_cast_expr(expr, ty),
+            ExprView::Binary { op, lhs, rhs } => {
+                let op = self.resolve_binop_unsigned(op, lhs, rhs);
+                let lr = self.lower_expr(lhs);
+                let rr = self.lower_expr(rhs);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::BinOp {
+                    op,
+                    dst: d,
+                    lhs: lr,
+                    rhs: rr,
+                });
+                d
+            }
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                let callee_name = self.table.symbols.resolve(callee);
+                if callee_name == "__elem_borrow" {
+                    if let Some(&last_arg) = exprs.last() {
+                        return self.lower_expr(last_arg);
+                    }
+                    return 0;
+                }
+                if callee_name == "Vec::push" && exprs.len() >= 2 {
+                    let (bslot, elem_ty, writeback) =
+                        if let Some((slot, vty, wb)) = self.resolve_mut_agg_target(exprs[0]) {
+                            let ety = match vty.classify() {
+                                TypeKind::Vec(e) => e,
+                                _ => TypeId::I32,
+                            };
+                            (slot, ety, wb)
+                        } else {
+                            let (s, e) = self.resolve_vec_slot_and_elem(exprs[0]);
+                            (s, e, None)
+                        };
+                    let inferred = self.infer_expr_agg_info(exprs[1]);
+                    let eff_ty =
+                        if elem_ty.is_explicit_ref()
+                            || matches!(elem_ty.classify(), TypeKind::Struct(_) | TypeKind::Enum(_))
+                        {
+                            elem_ty
+                        } else if let Some((inf_ty, _)) = inferred {
+                            inf_ty
+                        } else {
+                            elem_ty
+                        };
+                    let stride = self.vec_elem_stride(eff_ty);
+                    if stride > 1 || self.is_agg_ty(eff_ty) {
+                        let tmp = self.alloc_agg(stride);
+                        if eff_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+                            let _ = self.emit_store_mut_ptr(exprs[1], tmp);
+                        } else {
+                            let own_elem = !eff_ty.is_explicit_ref();
+                            let _ = self.lower_temp_agg_with_ownership(exprs[1], tmp, eff_ty, own_elem);
+                        }
+                        self.insts.push(MirInst::VecOp(MirVecOp::PushSlots {
+                            base_slot: bslot,
+                            src_slot: tmp,
+                            stride_slots: stride,
+                        }));
+                    } else {
+                        let vr = self.lower_expr(exprs[1]);
+                        if eff_ty == TypeId::U8 {
+                            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
+                                base_slot: bslot,
+                                byte_reg: vr,
+                            }));
+                        } else {
+                            self.insts.push(MirInst::VecOp(MirVecOp::Push {
+                                base_slot: bslot,
+                                val_reg: vr,
+                            }));
+                        }
+                    }
+                    if let Some(wb) = writeback {
+                        self.emit_indirect_or_elem_writeback(&wb);
+                    }
+                    return 0;
+                }
+                if callee_name == "String::push_str" && exprs.len() >= 2 {
+                    let (bslot, writeback) =
+                        if let Some((slot, _, wb)) = self.resolve_mut_agg_target(exprs[0]) {
+                            (slot, wb)
+                        } else {
+                            (self.resolve_vec_slot(exprs[0]), None)
+                        };
+                    if !self.append_str_arg_with_arr(bslot, exprs[1]) {
+                        self.lower_string_push_str(bslot, exprs[1]);
+                    }
+                    if let Some(wb) = writeback {
+                        self.emit_indirect_or_elem_writeback(&wb);
+                    }
+                    return 0;
+                }
+                if callee_name == "String::push_byte" && exprs.len() >= 2 {
+                    let (bslot, writeback) =
+                        if let Some((slot, _, wb)) = self.resolve_mut_agg_target(exprs[0]) {
+                            (slot, wb)
+                        } else {
+                            (self.resolve_vec_slot(exprs[0]), None)
+                        };
+                    let br = self.lower_expr(exprs[1]);
+                    self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
+                        base_slot: bslot,
+                        byte_reg: br,
+                    }));
+                    if let Some(wb) = writeback {
+                        self.emit_indirect_or_elem_writeback(&wb);
+                    }
+                    return 0;
+                }
+                if matches!(callee_name, "String::as_bytes" | "String::as_str") {
+                    return 0;
+                }
+                if callee_name == "String::byte_at" && exprs.len() >= 2 {
+                    let (bslot, tmp_agg) = self.resolve_or_eval_vec_slot(exprs[0]);
+                    let ir = self.lower_expr(exprs[1]);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::VecOp(MirVecOp::GetByte {
+                        dst: d,
+                        base_slot: bslot,
+                        index_reg: ir,
+                    }));
+                    if let Some((tmp_ty, tmp_slot)) = tmp_agg {
+                        if let Some(res) = self.drop_resource_for_ty(tmp_slot, tmp_ty) {
+                            self.emit_drop_resource(res, 0);
+                        }
+                    }
+                    return d;
+                }
+                if matches!(callee_name, "Vec::len" | "String::len") && !exprs.is_empty() {
+                    if let Some((_, bty)) = resolve_nested_agg_slot(
+                        self.table,
+                        self.all_modules,
+                        &self.agg_vars,
+                        exprs[0],
+                    ) {
+                        if let TypeKind::ArrayI32(n) | TypeKind::Array(_, n) = bty.classify() {
+                            let d = self.alloc_reg();
+                            self.insts.push(MirInst::LoadImm {
+                                dst: d,
+                                imm: n as i32,
+                            });
+                            return d;
+                        }
+                    }
+                    let (bslot, tmp_agg) = self.resolve_or_eval_vec_slot(exprs[0]);
+                    let d = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: d,
+                        base_slot: bslot + 2,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    if let Some((tmp_ty, tmp_slot)) = tmp_agg {
+                        if let Some(res) = self.drop_resource_for_ty(tmp_slot, tmp_ty) {
+                            self.emit_drop_resource(res, 0);
+                        }
+                    }
+                    return d;
+                }
+                if matches!(callee_name, "Vec::clear" | "String::clear") && !exprs.is_empty() {
+                    let (bslot, elem_ty, writeback) =
+                        if let Some((slot, vty, wb)) = self.resolve_mut_agg_target(exprs[0]) {
+                            let ety = match vty.classify() {
+                                TypeKind::Vec(e) => e,
+                                _ => TypeId::I32,
+                            };
+                            (slot, ety, wb)
+                        } else {
+                            let (s, e) = self.resolve_vec_slot_and_elem(exprs[0]);
+                            (s, e, None)
+                        };
+                    if callee_name == "Vec::clear"
+                        && self.drop_resource_for_ty(0, elem_ty).is_some()
+                    {
+                        let stride = self.vec_elem_stride(elem_ty);
+                        self.emit_drop_vec_elements(bslot, elem_ty, stride, 0);
+                    }
+                    let z = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
+                    self.insts.push(MirInst::StackStore {
+                        base_slot: bslot + 2,
+                        index_reg: 0,
+                        has_index: false,
+                        src: z,
+                    });
+                    if let Some(wb) = writeback {
+                        self.emit_indirect_or_elem_writeback(&wb);
+                    }
+                    return z;
+                }
+                if callee_name == "Vec::pop" && !exprs.is_empty() {
+                    let (bslot, elem_ty, writeback) =
+                        if let Some((slot, vty, wb)) = self.resolve_mut_agg_target(exprs[0]) {
+                            let ety = match vty.classify() {
+                                TypeKind::Vec(e) => e,
+                                _ => TypeId::I32,
+                            };
+                            (slot, ety, wb)
+                        } else {
+                            let (s, e) = self.resolve_vec_slot_and_elem(exprs[0]);
+                            (s, e, None)
+                        };
+                    let stride = self.vec_elem_stride(elem_ty);
+                    let tmp = self.alloc_agg(1 + stride);
+                    self.lower_dyn_pop(bslot, tmp, stride);
+                    if let Some(wb) = writeback {
+                        self.emit_indirect_or_elem_writeback(&wb);
+                    }
+                    if let Some(vres) = self.drop_resource_for_ty(tmp + 1, elem_ty) {
+                        let tag_r = self.alloc_reg();
+                        self.insts.push(MirInst::StackLoad {
+                            dst: tag_r,
+                            base_slot: tmp,
+                            index_reg: 0,
+                            has_index: false,
+                        });
+                        let lskip = self.alloc_label();
+                        self.insts.push(MirInst::JumpIfZero {
+                            cond_reg: tag_r,
+                            target_label: lskip,
+                        });
+                        self.emit_drop_resource(vres, 0);
+                        self.insts.push(MirInst::Label(lskip));
+                    }
+                    return 0;
+                }
+                if callee_name.starts_with("HashMap::") {
+                    if let Some(r) = self.lower_hashmap_call(callee_name, &exprs, None) {
+                        return r;
+                    }
+                }
+                if let Some(sys_dst) = self.try_lower_sys_intrinsic(callee_name, &exprs) {
+                    return sys_dst;
+                }
+                if let Some(arr_dst) = self.try_lower_str_builtin_with_arr(callee_name, &exprs, None)
+                {
+                    return arr_dst;
+                }
+                if let Some(builtin_dst) = self.try_lower_builtin_call(callee_name, &exprs, None) {
+                    return builtin_dst;
+                }
+                if self.inline_ret_stack.len() < 8 {
+                    if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
+                        let eff_ret = fn_effective_return_ty(ctable, f);
+                        let inline_agg_ret = if eff_ret == TypeId::MUT_REF_I32 {
+                            Some((TypeId::MUT_REF_I32, 2))
+                        } else {
+                            self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
+                                if fn_uses_str_sret(ctable, self.all_modules, f) {
+                                    Some((TypeId::STR, 4))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some((ret_ty, ret_slots)) = inline_agg_ret {
+                            let tmp = self.alloc_agg(ret_slots);
+                            let r = self.lower_inline_fn_call(
+                                ctable,
+                                cprefix,
+                                f,
+                                &exprs,
+                                Some((tmp, ret_ty)),
+                            );
+                            self.push_stmt_temp_drop(tmp, ret_ty, None);
+                            return r;
+                        }
+                        let needs_agg_inline = f.receiver_struct.is_some()
+                            || f.params.iter().any(|&(_, pty)| {
+                                self.map_callee_agg_type(ctable, pty).is_some()
+                                    || self.is_agg_ty(pty)
+                                    || pty == TypeId::MUT_REF_I32
+                            })
+                            || call_exprs_pass_agg(
+                                self.table,
+                                self.all_modules,
+                                &self.agg_vars,
+                                &exprs,
+                            )
+                            || exprs
+                                .iter()
+                                .any(|&eid| self.infer_expr_agg_info(eid).is_some());
+                        if needs_agg_inline {
+                            return self.lower_inline_fn_call(ctable, cprefix, f, &exprs, None);
+                        }
+                    }
+                }
+                return self.lower_noninline_call(callee_name, callee, &exprs, None);
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                let saved_shadowed_regs_len = self.shadowed_regs.len();
+                let mut shadowed_syms = HashMap::new();
+                self.drop_tracker.push_frame();
+                self.stmt_temp_drop_frames.push(Vec::new());
+                let mut last = (self.eval_stmts_tracked_cb)(
+                    self,
+                    stmt_start as usize,
+                    stmt_len as usize,
+                    Some(&mut shadowed_syms),
+                );
+                if tail != ExprId::NONE {
+                    last = self.lower_expr(tail);
+                }
+                self.flush_top_stmt_temp_drops();
+                self.stmt_temp_drop_frames.pop();
+                self.pop_drops();
+                self.restore_shadowed_syms(shadowed_syms, saved_shadowed_regs_len);
+                last
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                let d = self.alloc_reg();
+                let le = self.alloc_label();
+                let ld = self.alloc_label();
+                self.stmt_temp_drop_frames.push(Vec::new());
+                let cr = self.lower_expr(cond);
+                self.flush_top_stmt_temp_drops();
+                self.stmt_temp_drop_frames.pop();
+                self.insts.push(MirInst::JumpIfZero {
+                    cond_reg: cr,
+                    target_label: if has_else { le } else { ld },
+                });
+                let snap_before = self.drop_tracker.clone();
+                let tr = self.lower_expr(then_expr);
+                self.insts.push(MirInst::MoveReg { dst: d, src: tr });
+                let snap_after_then = self.drop_tracker.clone();
+                let snap_after_else = if has_else && else_expr != ExprId::NONE {
+                    self.insts.push(MirInst::Jump(ld));
+                    self.insts.push(MirInst::Label(le));
+                    self.drop_tracker = snap_before.clone();
+                    let er = self.lower_expr(else_expr);
+                    self.insts.push(MirInst::MoveReg { dst: d, src: er });
+                    self.drop_tracker.clone()
+                } else {
+                    snap_before.clone()
+                };
+                self.drop_tracker =
+                    DropScopeTracker::reconcile_branch(snap_before, snap_after_then, snap_after_else);
+                self.insts.push(MirInst::Label(ld));
+                d
+            }
+            _ => 0,
+        }
+    }
+}

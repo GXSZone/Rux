@@ -3,23 +3,15 @@
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax`, `sema`, `isa`, and `emit`).
 
 mod agg_help;
-mod ctfe_inline;
 mod drop_lower;
 mod fn_ctx;
-mod hashmap;
 mod ir;
 mod lower;
 pub mod opt;
-mod opt_passes;
 pub mod regalloc;
+mod rt;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_r10;
-#[cfg(test)]
-#[path = "lower/tests_r12.rs"]
-mod tests_r12;
-mod vec_str;
 pub mod vm;
 
 pub use ir::*;
@@ -141,7 +133,7 @@ impl MirLowerer {
             name_to_fn,
         };
         if opt == OptLevel::O2 {
-            ctfe_inline::optimize_mir_module(&mut module);
+            opt::optimize_mir_module(&mut module);
         }
         module
     }
@@ -206,7 +198,7 @@ impl MirLowerer {
             name_to_fn,
         };
         if opt == OptLevel::O2 {
-            ctfe_inline::optimize_mir_module(&mut module);
+            opt::optimize_mir_module(&mut module);
         }
         module
     }

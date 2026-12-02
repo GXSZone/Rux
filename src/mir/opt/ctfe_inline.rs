@@ -14,7 +14,7 @@ const CTFE_MAX_DEPTH: usize = 64;
 const INLINE_MAX_INSTS: usize = 36;
 const MAX_SAFE_VREG: usize = 16_384;
 
-pub(super) fn optimize_mir_module(module: &mut MirModule) {
+pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
     if module.functions.len() <= 1 && !has_self_calls(module) {
         return;
     }

@@ -1,509 +1,9 @@
-//! Per-function lowering state (`FnLowerer`) and AST resolution / MIR support helpers.
-//!
-//! Boundary invariant: acyclic DAG layer below `lower` and above `{agg_help, vec_str, hashmap, ir}`.
+//! Aggregate type, ownership, and slice-handle inference helpers for [super::FnLowerer].
 
-use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};
-use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
-use super::agg_help::{
-    agg_type_slots as help_agg_type_slots, elem_stride as help_elem_stride,
-    fn_effective_return_ty, fn_uses_str_sret, is_option_enum_name, is_result_enum_name,
-    is_str_like_ty, map_callee_agg_type, resolve_ast_callee,
-    resolve_enum_discriminant as help_resolve_enum_disc, resolve_nested_agg_slot,
-    resolve_struct_field_layout, resolve_struct_field_slot,
-    resolve_vec_slot_and_elem as help_resolve_vec_slot,
-};
-use super::drop_lower::{DropResource, DropScopeTracker};
-use super::hashmap::{resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapLayout};
-use super::ir::MirInst;
-use super::vec_str::MirEmitView;
-use std::collections::{HashMap, HashSet};
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum PtrOrigin {
-    VReg(u16),
-    AggSlot(u16),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct InlineRetTarget {
-    pub(super) ret_reg: u16,
-    pub(super) exit_label: u16,
-    pub(super) dest_agg: Option<(u16, TypeId)>,
-}
-
-pub(super) enum InlineBoundParam {
-    Agg(u16, TypeId, bool, Option<(TypeId, u16)>, Vec<(u16, TypeId)>),
-    Scalar(u16, Option<PtrOrigin>),
-    MutPtr(u16, TypeId),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ElemBorrowHop {
-    pub(super) vec_base_slot: u16,
-    pub(super) index_reg: u16,
-    pub(super) elem_stride: u16,
-    pub(super) elem_shadow_slot: u16,
-    pub(super) field_offset: u16,
-    pub(super) is_stack_array: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ElemBorrowOrigin {
-    pub(super) hops: Vec<ElemBorrowHop>,
-    pub(super) target_slot: u16,
-    pub(super) target_ty: TypeId,
-    pub(super) is_mutable: bool,
-    pub(super) host_writeback: Option<(SymbolId, u16)>,
-}
-
-/// Cohesive per-function MIR builder (eliminating split procedural lowering state).
-pub(super) struct FnLowerer<'a> {
-    pub(super) table: &'a AstTable,
-    pub(super) all_modules: &'a [(String, AstTable)],
-    pub(super) module_prefix: Option<&'a str>,
-    pub(super) is_main_fn: bool,
-    pub(super) import_aliases: HashMap<String, String>,
-    pub(super) var_regs: HashMap<SymbolId, u16>,
-    pub(super) var_tys: HashMap<SymbolId, TypeId>,
-    pub(super) agg_vars: HashMap<SymbolId, (u16, TypeId)>,
-    pub(super) agg_var_slots: HashMap<SymbolId, u16>,
-    pub(super) enum_payload_tys: HashMap<SymbolId, TypeId>,
-    pub(super) ref_agg_vars: HashSet<SymbolId>,
-    pub(super) mut_ptr_vars: HashMap<SymbolId, (u16, TypeId)>,
-    pub(super) addr_taken_scalars: HashSet<SymbolId>,
-    pub(super) scalar_addr_slots: HashMap<SymbolId, u16>,
-    pub(super) escaping_mut_params: HashSet<SymbolId>,
-    pub(super) reassigned_vars: HashSet<SymbolId>,
-    pub(super) borrowed_struct_fields: HashSet<(SymbolId, u16, TypeId)>,
-    pub(super) elem_borrow_depth: u16,
-    pub(super) elem_borrow_origins: HashMap<SymbolId, ElemBorrowOrigin>,
-    pub(super) slice_vars: HashSet<SymbolId>,
-    pub(super) pure_lit_slice_vars: HashSet<SymbolId>,
-    pub(super) static_only_slice_vars: HashSet<SymbolId>,
-    pub(super) dyn_slice_vars: HashSet<SymbolId>,
-    pub(super) promoted_dyn_str_vars: HashSet<SymbolId>,
-    pub(super) allow_byte_slice_handle: bool,
-    pub(super) own_agg_dest: bool,
-    pub(super) sret_target: Option<(u16, TypeId, u16)>,
-    pub(super) ptr_origins: HashMap<SymbolId, PtrOrigin>,
-    pub(super) mut_ref_param_writebacks: Vec<(u16, u16, u16)>,
-    pub(super) shadowed_regs: Vec<u16>,
-    pub(super) strings: Vec<String>,
-    pub(super) callees: Vec<String>,
-    pub(super) loop_stack: Vec<(u16, u16, usize)>,
-    pub(super) drop_tracker: DropScopeTracker,
-    pub(super) var_scope_depths: HashMap<SymbolId, usize>,
-    pub(super) var_drop_flags: HashMap<(SymbolId, u16, u16), u16>,
-    pub(super) active_drop_slots: HashSet<(u16, usize)>,
-    pub(super) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
-    pub(super) inline_ret_stack: Vec<InlineRetTarget>,
-    pub(super) next_reg: u16,
-    pub(super) reg_floor: u16,
-    pub(super) next_agg: u16,
-    pub(super) peak_agg: usize,
-    pub(super) next_lbl: u16,
-    pub(super) insts: Vec<MirInst>,
-    pub(super) eval_expr_cb: fn(&mut FnLowerer<'a>, ExprId) -> u16,
-    pub(super) eval_agg_cb: fn(&mut FnLowerer<'a>, ExprId, u16, TypeId) -> u16,
-    pub(super) eval_stmts_cb: fn(&mut FnLowerer<'a>, usize, usize, bool) -> u16,
-    pub(super) emit_drop_cb: fn(&mut FnLowerer<'a>, DropResource, usize),
-    pub(super) inline_drop_cb: fn(
-        &mut FnLowerer<'a>,
-        &'a AstTable,
-        Option<&'a str>,
-        &'a FunctionDef,
-        Vec<InlineBoundParam>,
-        Option<(u16, TypeId)>,
-    ) -> u16,
-}
+use super::*;
 
 impl<'a> FnLowerer<'a> {
-    #[inline(always)]
-    pub(super) fn alloc_reg(&mut self) -> u16 {
-        let r = self.next_reg;
-        self.next_reg = self.next_reg.saturating_add(1);
-        r
-    }
-
-    #[inline(always)]
-    pub(super) fn alloc_agg(&mut self, slots: u16) -> u16 {
-        let b = self.next_agg;
-        self.next_agg = self.next_agg.saturating_add(slots.max(1));
-        self.peak_agg = self.peak_agg.max(self.next_agg as usize);
-        b
-    }
-
-    pub(super) fn recycle_dead_temp_regs(&mut self, keep_last: u16) {
-        if self.next_reg < 140 {
-            return;
-        }
-        let mut floor = self.reg_floor.max(keep_last.saturating_add(1));
-        for &r in self.var_regs.values() {
-            floor = floor.max(r.saturating_add(1));
-        }
-        for &r in &self.shadowed_regs {
-            floor = floor.max(r.saturating_add(1));
-        }
-        for po in self.ptr_origins.values() {
-            if let PtrOrigin::VReg(r) = *po {
-                floor = floor.max(r.saturating_add(1));
-            }
-        }
-        for it in &self.inline_ret_stack {
-            floor = floor.max(it.ret_reg.saturating_add(1));
-        }
-        for orig in self.elem_borrow_origins.values() {
-            for hop in &orig.hops {
-                floor = floor.max(hop.index_reg.saturating_add(1));
-            }
-        }
-        if floor < self.next_reg {
-            self.next_reg = floor;
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn get_or_alloc_var(&mut self, sym: SymbolId) -> u16 {
-        if let Some(&r) = self.var_regs.get(&sym) {
-            r
-        } else {
-            let r = self.alloc_reg();
-            self.var_regs.insert(sym, r);
-            r
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn alloc_label(&mut self) -> u16 {
-        let l = self.next_lbl;
-        self.next_lbl += 1;
-        l
-    }
-
-    pub(super) fn intern_str(&mut self, s: &str) -> u16 {
-        if let Some(i) = self.strings.iter().position(|x| x == s) {
-            return i as u16;
-        }
-        let id = self.strings.len() as u16;
-        self.strings.push(s.to_string());
-        id
-    }
-
-    pub(super) fn intern_callee(&mut self, raw_callee: &str) -> u16 {
-        let resolved = if raw_callee.contains("::") {
-            raw_callee.to_string()
-        } else if let Some(aliased) = self.import_aliases.get(raw_callee) {
-            aliased.clone()
-        } else if let Some(pfx) = self.module_prefix {
-            if !pfx.is_empty()
-                && self
-                    .table
-                    .functions
-                    .iter()
-                    .any(|f| self.table.symbols.resolve(f.name) == raw_callee)
-            {
-                format!("{}::{}", pfx, raw_callee)
-            } else {
-                raw_callee.to_string()
-            }
-        } else {
-            raw_callee.to_string()
-        };
-
-        if let Some(i) = self.callees.iter().position(|x| x == &resolved) {
-            return i as u16;
-        }
-        let id = self.callees.len() as u16;
-        self.callees.push(resolved);
-        id
-    }
-
-    pub(super) fn find_struct_by_name(&self, name: SymbolId) -> Option<(usize, &'a StructDef)> {
-        self.table
-            .structs
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == name)
-    }
-
-    pub(super) fn find_enum_by_name(&self, name: SymbolId) -> Option<(usize, &'a EnumDef)> {
-        self.table
-            .enums
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == name)
-    }
-
-    pub(super) fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u16 {
-        resolve_struct_field_slot(self.table, self.all_modules, sty, field)
-    }
-
-    pub(super) fn resolve_ast_callee(
-        &self,
-        callee_sym: SymbolId,
-    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
-        resolve_ast_callee(
-            self.table,
-            self.module_prefix,
-            self.all_modules,
-            &self.import_aliases,
-            callee_sym,
-        )
-    }
-
-    pub(super) fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u16)> {
-        map_callee_agg_type(self.table, ctable, cty)
-    }
-
-    pub(super) fn resolve_vec_slot_and_elem(&self, expr_id: ExprId) -> (u16, TypeId) {
-        help_resolve_vec_slot(self.table, self.all_modules, &self.agg_vars, expr_id)
-    }
-
-    pub(super) fn resolve_vec_slot(&self, expr_id: ExprId) -> u16 {
-        self.resolve_vec_slot_and_elem(expr_id).0
-    }
-
-    pub(super) fn vec_elem_stride(&self, elem_ty: TypeId) -> u16 {
-        help_elem_stride(self.table, elem_ty)
-    }
-
-    pub(super) fn vec_elem_stride_for_expr(&self, expr_id: ExprId) -> u16 {
-        let (_, elem_ty) = self.resolve_vec_slot_and_elem(expr_id);
-        self.vec_elem_stride(elem_ty)
-    }
-
-    pub(super) fn resolve_map_layout(&self, expr_id: ExprId) -> Option<MapLayout> {
-        help_resolve_map_layout(self.table, self.all_modules, &self.agg_vars, expr_id)
-    }
-
-    #[inline]
-    pub(super) fn map_builder(&mut self) -> HashMapBuilder<'_> {
-        HashMapBuilder {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-            next_agg: &mut self.next_agg,
-            peak_agg: &mut self.peak_agg,
-        }
-    }
-
-    pub(super) fn agg_type_slots(&self, ty: TypeId) -> u16 {
-        help_agg_type_slots(self.table, ty)
-    }
-
-    pub(super) fn resolve_enum_discriminant(&self, enum_name: SymbolId, variant: SymbolId) -> i32 {
-        help_resolve_enum_disc(self.table, enum_name, variant)
-    }
-
-    pub(super) fn resolve_drop_fn_for_struct(
-        &self,
-        struct_idx: usize,
-    ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
-        let sdef = self.table.structs.get(struct_idx)?;
-        let sname = self.table.symbols.resolve(sdef.name);
-        let drop_name = format!("{}::drop", sname);
-        if let Some(f) = self
-            .table
-            .functions
-            .iter()
-            .find(|f| self.table.symbols.resolve(f.name) == drop_name)
-        {
-            return Some((self.table, self.module_prefix, f));
-        }
-        for (mname, mtable) in self.all_modules {
-            if let Some(f) = mtable
-                .functions
-                .iter()
-                .find(|f| mtable.symbols.resolve(f.name) == drop_name)
-            {
-                let pfx = if mname == "__entry__" {
-                    None
-                } else {
-                    Some(mname.as_str())
-                };
-                return Some((mtable, pfx, f));
-            }
-        }
-        None
-    }
-
-    pub(super) fn struct_has_direct_drop(&self, sidx: usize) -> bool {
-        let Some(sdef) = self.table.structs.get(sidx) else {
-            return false;
-        };
-        self.table.struct_has_drop(sidx)
-            || self.table.trait_impls.iter().any(|imp| {
-                imp.struct_name == sdef.name && self.table.symbols.resolve(imp.trait_name) == "Drop"
-            })
-    }
-
-    pub(super) fn is_agg_ty(&self, ty: TypeId) -> bool {
-        if ty == TypeId::MUT_REF_I32 {
-            return false;
-        }
-        if ty.borrow_kind() == Some(BorrowKind::Mutable) || is_str_like_ty(ty) {
-            return true;
-        }
-        match ty.classify() {
-            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
-            TypeKind::Enum(eidx) => self
-                .table
-                .enums
-                .get(eidx)
-                .map(|e| e.max_payload_slots > 0)
-                .unwrap_or(false),
-            TypeKind::ArrayI32(n) => n > 1,
-            TypeKind::Array(elem, n) => {
-                n > 1 || elem.borrow_kind() == Some(BorrowKind::Mutable) || self.is_agg_ty(elem)
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn is_dyn_subslice_expr(&self, expr_id: ExprId) -> bool {
-        let Some((ExprView::SubSlice { base, .. }, _)) = self.table.pod.expr_node(expr_id) else {
-            return false;
-        };
-        if !self.allow_byte_slice_handle {
-            return true;
-        }
-        if let Some((_, bty)) =
-            resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, base)
-        {
-            if is_str_like_ty(bty) {
-                return true;
-            }
-        }
-        matches!(self.infer_expr_agg_info(base), Some((bty, _)) if is_str_like_ty(bty))
-    }
-
-    pub(super) fn lower_owned_agg_into_slots(
-        &mut self,
-        expr_id: ExprId,
-        dest_base: u16,
-        dest_ty: TypeId,
-    ) -> u16 {
-        let prev = self.own_agg_dest;
-        self.own_agg_dest = true;
-        let r = (self.eval_agg_cb)(self, expr_id, dest_base, dest_ty);
-        self.own_agg_dest = prev;
-        r
-    }
-
-    pub(super) fn lower_temp_agg_with_ownership(
-        &mut self,
-        expr_id: ExprId,
-        dest_base: u16,
-        dest_ty: TypeId,
-        owned: bool,
-    ) -> u16 {
-        let prev = self.own_agg_dest;
-        self.own_agg_dest = owned;
-        let r = (self.eval_agg_cb)(self, expr_id, dest_base, dest_ty);
-        self.own_agg_dest = prev;
-        r
-    }
-
-    pub(super) fn is_promoted_dyn_str_let(
-        &self,
-        name: SymbolId,
-        ty: TypeId,
-        init: ExprId,
-    ) -> bool {
-        if !self.promoted_dyn_str_vars.contains(&name) {
-            return false;
-        }
-        matches!(ty, TypeId::STR | TypeId::BYTES)
-            || (ty == TypeId::UNKNOWN
-                && (self.is_slice_handle_expr(init)
-                    || self.is_dyn_slice_source_expr(init)
-                    || (matches!(self.infer_expr_agg_info(init), Some((t, _)) if is_str_like_ty(t))
-                        && self.infer_expr_is_borrowed_agg(init))))
-    }
-
-    pub(super) fn is_dyn_slice_source_expr(&self, expr_id: ExprId) -> bool {
-        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
-            return false;
-        };
-        match view {
-            ExprView::Var(s) if self.dyn_slice_vars.contains(&s) => true,
-            ExprView::SubSlice { .. } => self.is_dyn_subslice_expr(expr_id),
-            ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
-                self.dyn_slice_vars.contains(&sym)
-            }
-            ExprView::Deref(inner) => self.is_dyn_slice_source_expr(inner),
-            ExprView::If {
-                then_expr,
-                else_expr,
-                has_else,
-                ..
-            } => {
-                self.is_dyn_slice_source_expr(then_expr)
-                    || (has_else
-                        && else_expr != ExprId::NONE
-                        && self.is_dyn_slice_source_expr(else_expr))
-            }
-            ExprView::Match {
-                arm_start,
-                arm_count,
-                ..
-            } => {
-                let arms = self.table.pod.match_arms(arm_start, arm_count);
-                arms.iter().any(|arm| self.is_dyn_slice_source_expr(arm.body))
-            }
-            ExprView::Block {
-                stmt_start,
-                stmt_len,
-                tail,
-            } => {
-                if tail == ExprId::NONE {
-                    return false;
-                }
-                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
-                    if let Some((_, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym)
-                    {
-                        return self.is_dyn_slice_source_expr(linit);
-                    }
-                }
-                self.is_dyn_slice_source_expr(tail)
-            }
-            ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            } => {
-                let cname = self.table.symbols.resolve(callee);
-                if cname == "__rux_str_trim" {
-                    let exprs = self.table.pod.expr_list(list_start, arg_count);
-                    return exprs
-                        .first()
-                        .map(|&a| {
-                            matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
-                        })
-                        .unwrap_or(false);
-                }
-                if matches!(cname, "String::as_str" | "String::as_bytes") {
-                    let exprs = self.table.pod.expr_list(list_start, arg_count);
-                    return exprs
-                        .first()
-                        .map(|&a| {
-                            matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
-                                || self.is_dyn_slice_source_expr(a)
-                        })
-                        .unwrap_or(false);
-                }
-                if let Some((ctable, _, f)) = self.resolve_ast_callee(callee) {
-                    if fn_uses_str_sret(ctable, self.all_modules, f) {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn find_block_let_init(
+    pub(super) fn find_block_let_init(
         &self,
         stmt_start: u32,
         stmt_len: u16,
@@ -546,7 +46,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn infer_expr_is_borrowed_agg(&self, expr_id: ExprId) -> bool {
+    pub(in crate::mir) fn infer_expr_is_borrowed_agg(&self, expr_id: ExprId) -> bool {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return false;
         };
@@ -555,7 +55,7 @@ impl<'a> FnLowerer<'a> {
             ExprView::Borrow { .. } | ExprView::BorrowField { .. } => true,
             ExprView::Deref(inner) => self.infer_expr_is_borrowed_agg(inner),
             ExprView::FieldAccess { base, .. } => {
-                if let Some((rsym, roff)) = super::agg_help::resolve_agg_root_and_rel_offset(
+                if let Some((rsym, roff)) = crate::mir::agg_help::resolve_agg_root_and_rel_offset(
                     self.table,
                     self.all_modules,
                     &self.agg_vars,
@@ -569,7 +69,7 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
-                if super::agg_help::resolve_field_path_struct_borrow(
+                if crate::mir::agg_help::resolve_field_path_struct_borrow(
                     self.table,
                     self.all_modules,
                     &self.agg_vars,
@@ -652,7 +152,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn expr_owns_temp_agg(&self, expr_id: ExprId) -> bool {
+    pub(in crate::mir) fn expr_owns_temp_agg(&self, expr_id: ExprId) -> bool {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return false;
         };
@@ -696,7 +196,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
                     if let Some((_, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym) {
                         return !self.infer_expr_is_borrowed_agg(linit)
-                            && !super::agg_help::expr_has_borrow_root(self.table, linit);
+                            && !crate::mir::agg_help::expr_has_borrow_root(self.table, linit);
                     }
                 }
                 self.expr_owns_temp_agg(tail)
@@ -729,7 +229,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn expr_has_mixed_agg_ownership(&self, expr_id: ExprId) -> bool {
+    pub(in crate::mir) fn expr_has_mixed_agg_ownership(&self, expr_id: ExprId) -> bool {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return false;
         };
@@ -782,7 +282,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn root_var_sym(&self, mut expr_id: ExprId) -> Option<SymbolId> {
+    pub(in crate::mir) fn root_var_sym(&self, mut expr_id: ExprId) -> Option<SymbolId> {
         for _ in 0..16 {
             match self.table.pod.expr_node(expr_id).map(|(v, _)| v)? {
                 ExprView::Var(sym) => return Some(sym),
@@ -793,7 +293,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn root_var_sym_with_borrow(&self, mut expr_id: ExprId) -> Option<SymbolId> {
+    pub(in crate::mir) fn root_var_sym_with_borrow(&self, mut expr_id: ExprId) -> Option<SymbolId> {
         for _ in 0..16 {
             match self.table.pod.expr_node(expr_id).map(|(v, _)| v)? {
                 ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => return Some(sym),
@@ -813,7 +313,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn infer_init_enum_payload_ty(&self, expr_id: ExprId) -> Option<TypeId> {
+    pub(in crate::mir) fn infer_init_enum_payload_ty(&self, expr_id: ExprId) -> Option<TypeId> {
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
@@ -907,25 +407,23 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn copy_agg_slots(&mut self, src_base: u16, dst_base: u16, count: u16) -> u16 {
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-        }
-        .emit_copy_slots(src_base, dst_base, count)
+    pub(in crate::mir) fn copy_agg_slots(&mut self, src_base: u16, dst_base: u16, count: u16) -> u16 {
+        self.emit_rt(RtEmitOp::CopySlots {
+            src_base,
+            dst_base,
+            count,
+        })
     }
 
-    pub(super) fn lower_dyn_pop(&mut self, vslot: u16, dst_opt_slot: u16, stride: u16) {
-        MirEmitView {
-            insts: &mut self.insts,
-            next_reg: &mut self.next_reg,
-            next_lbl: &mut self.next_lbl,
-        }
-        .emit_dyn_pop(vslot, dst_opt_slot, stride);
+    pub(in crate::mir) fn lower_dyn_pop(&mut self, vslot: u16, dst_opt_slot: u16, stride: u16) {
+        self.emit_rt(RtEmitOp::DynPop {
+            vslot,
+            dst_opt_slot,
+            stride,
+        });
     }
 
-    pub(super) fn extract_str_arg(&mut self, expr_id: ExprId) -> Option<u16> {
+    pub(in crate::mir) fn extract_str_arg(&mut self, expr_id: ExprId) -> Option<u16> {
         match self.table.pod.expr_node(expr_id).map(|(v, _)| v) {
             Some(ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)) => {
                 Some(self.intern_str(self.table.symbols.resolve(sym)))
@@ -948,7 +446,7 @@ impl<'a> FnLowerer<'a> {
             .unwrap_or(0) as u32
     }
 
-    pub(super) fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u16)> {
+    pub(in crate::mir) fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u16)> {
         self.infer_expr_agg_info_masked(expr_id, &HashSet::new(), 0)
     }
 
@@ -1382,7 +880,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn is_slice_handle_expr(&self, expr_id: ExprId) -> bool {
+    pub(in crate::mir) fn is_slice_handle_expr(&self, expr_id: ExprId) -> bool {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return false;
         };
@@ -1465,7 +963,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Infers the aggregate payload `TypeId` carried by `Some(x)` / `Ok(x)` from a `match` scrutinee.
-    pub(super) fn infer_scrutinee_payload_agg_ty(&self, scrutinee: ExprId) -> Option<TypeId> {
+    pub(in crate::mir) fn infer_scrutinee_payload_agg_ty(&self, scrutinee: ExprId) -> Option<TypeId> {
         let val_ty = match self.table.pod.expr_node(scrutinee)?.0 {
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
                 self.enum_payload_tys.get(&sym).copied()?
@@ -1535,7 +1033,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn is_type_copy_mir(&self, ty: TypeId) -> bool {
+    pub(in crate::mir) fn is_type_copy_mir(&self, ty: TypeId) -> bool {
         self.is_type_copy_mir_depth(ty, 0)
     }
 
@@ -1590,7 +1088,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn agg_contains_str_like(&self, ty: TypeId, depth: usize) -> bool {
+    pub(in crate::mir) fn agg_contains_str_like(&self, ty: TypeId, depth: usize) -> bool {
         if depth > 16 || ty.is_explicit_ref() {
             return false;
         }

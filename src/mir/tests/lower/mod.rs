@@ -1118,3 +1118,5 @@ fn test_r5_print_vec_of_strings_nested_field_and_slice_handle_outputs_text() {
 
     assert_audited_o0_o2(&t, 0, "hello_rux\nelem_field\nslice_txt\ntemp_branch\n");
 }
+
+mod builtin;
