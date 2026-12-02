@@ -1,11 +1,11 @@
 ﻿//! Scope, branch snapshot, loop backedge, NLL release, and causal diagnostic
 //! state management for `rux::sema::borrow`.
 //!
-//! Boundary invariant: strictly downward-only on `super::{diagnostic, type_info}`
-//! and `crate::core` (never imports `super::borrow`).
+//! Boundary invariant: strictly downward-only on `super::super::{diagnostic, type_info}`
+//! and `crate::core` (never imports `super::mod` or sibling borrow submodules).
 
-use super::diagnostic::{DiagnosticLabel, SemaReport};
-use super::type_info::{
+use super::super::diagnostic::{DiagnosticLabel, SemaReport};
+use super::super::type_info::{
     infer_expr_type_with, infer_match_payload_info_with, is_struct_non_copy, is_type_copy,
     lookup_var_type_maps, DynBitSet,
 };
@@ -14,14 +14,14 @@ use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MutBorrowOrigin {
-    pub(super) sym: SymbolId,
-    pub(super) decl_depth: usize,
-    pub(super) is_non_ref_local: bool,
+pub(in crate::sema) struct MutBorrowOrigin {
+    pub(in crate::sema) sym: SymbolId,
+    pub(in crate::sema) decl_depth: usize,
+    pub(in crate::sema) is_non_ref_local: bool,
 }
 
 #[derive(Clone)]
-pub(super) struct BranchStateSnapshot {
+pub(in crate::sema) struct BranchStateSnapshot {
     pub(super) moved_vars: DynBitSet,
     pub(super) move_origins: HashMap<u32, Span>,
     pub(super) nested_moved_paths: HashMap<(SymbolId, Vec<SymbolId>), Span>,
@@ -94,7 +94,7 @@ pub(super) struct ScopeVarEntry {
     pub(super) shadowed: Option<ShadowedVarState>,
 }
 
-pub(super) struct BorrowChecker {
+pub(in crate::sema) struct BorrowChecker {
     pub(super) mutable_vars: DynBitSet,
     pub(super) shared_loans: DynBitSet,
     pub(super) mutable_loans: DynBitSet,
@@ -133,7 +133,7 @@ pub(super) struct BorrowChecker {
 }
 
 impl BorrowChecker {
-    pub(super) fn new() -> Self {
+    pub(super) fn new_checker() -> Self {
         Self {
             mutable_vars: DynBitSet::new(),
             shared_loans: DynBitSet::new(),
@@ -733,6 +733,25 @@ impl BorrowChecker {
             .find(|((b, _), _)| *b == base)
             .map(|(_, &sp)| sp)
     }
+
+    pub(super) fn nested_child_moved(&self, base: SymbolId, prefix: &[SymbolId]) -> Option<Span> {
+        self.nested_moved_paths
+            .iter()
+            .find(|((b, path), _)| {
+                *b == base && path.len() > prefix.len() && path.starts_with(prefix)
+            })
+            .map(|(_, &sp)| sp)
+    }
+
+    pub(super) fn nested_ancestor_moved(&self, base: SymbolId, target: &[SymbolId]) -> Option<Span> {
+        self.nested_moved_paths
+            .iter()
+            .find(|((b, path), _)| {
+                *b == base && target.len() >= path.len() && target.starts_with(path)
+            })
+            .map(|(_, &sp)| sp)
+    }
+
 
     #[inline]
     pub(super) fn record_use(

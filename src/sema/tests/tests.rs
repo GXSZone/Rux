@@ -1,6 +1,7 @@
-use super::*;
-use crate::core::pod_ast::{FnAttrFlags, FunctionDef, StructDef, StructFieldDef};
-use crate::core::BinaryOp;
+use super::{
+    AstTable, BinaryOp, BorrowKind, ExprView, FnAttrFlags, FunctionDef, SemaAnalyzer, Span,
+    StmtView, StructDef, StructFieldDef, SymbolId, TypeId,
+};
 
 fn make_fn(table: &mut AstTable, name: &str, stmts: Vec<(StmtView, Span)>) -> usize {
     let sym = table.symbols.intern(name);

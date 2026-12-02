@@ -1,14 +1,13 @@
 //! Ownership scanning, path extraction, and move/borrow argument
 //! classification helpers for `rux::sema`.
 //!
-//! Boundary invariant: strictly downward-only on `super::{borrow, diagnostic, type_info}`
+//! Boundary invariant: strictly downward-only on `super::{borrow, diagnostic, type_info}`,
 //! and `crate::core` (never imports `super` analyzer entrypoints).
 
-use super::borrow::BorrowChecker;
-use super::borrow_scope::MutBorrowOrigin;
+use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp};
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::type_info::{is_struct_non_copy, is_type_copy};
-use crate::core::pod_ast::{AstTable, ExprView, MatchArm, StmtView};
+use super::type_info::{extract_field_path_shared, is_struct_non_copy, is_type_copy};
+use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
 
@@ -94,7 +93,7 @@ pub(super) fn scan_last_uses(
             }
             StmtView::Move { source, dest } => {
                 let anchor = effective_anchor_for(source, depth_anchors, sym_depths);
-                checker.record_use(source, idx, anchor);
+                checker.flow(FlowOp::RecordUse(source, idx, anchor));
                 let prev = sym_depths.insert(dest, cur_depth);
                 saved_depths.push((dest, prev));
             }
@@ -103,7 +102,7 @@ pub(super) fn scan_last_uses(
             }
             StmtView::FieldAssign { base, value, .. } => {
                 let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
-                checker.record_use(base, idx, anchor);
+                checker.flow(FlowOp::RecordUse(base, idx, anchor));
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
             StmtView::PathFieldAssign { target_expr, value } => {
@@ -112,13 +111,13 @@ pub(super) fn scan_last_uses(
             }
             StmtView::IndexAssign { base, index, value } => {
                 let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
-                checker.record_use(base, idx, anchor);
+                checker.flow(FlowOp::RecordUse(base, idx, anchor));
                 scan_expr(table, index, idx, depth_anchors, sym_depths, checker);
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
             StmtView::DerefAssign { target, value } => {
                 let anchor = effective_anchor_for(target, depth_anchors, sym_depths);
-                checker.record_use(target, idx, anchor);
+                checker.flow(FlowOp::RecordUse(target, idx, anchor));
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
             StmtView::While {
@@ -211,11 +210,11 @@ fn scan_expr(
     match expr {
         ExprView::Var(s) | ExprView::Borrow { target: s, .. } => {
             let anchor = effective_anchor_for(s, depth_anchors, sym_depths);
-            checker.record_use(s, stmt_idx, anchor);
+            checker.flow(FlowOp::RecordUse(s, stmt_idx, anchor));
         }
         ExprView::BorrowField { base, .. } => {
             let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
-            checker.record_use(base, stmt_idx, anchor);
+            checker.flow(FlowOp::RecordUse(base, stmt_idx, anchor));
         }
         ExprView::Deref(t)
         | ExprView::FieldAccess { base: t, .. }
@@ -231,7 +230,7 @@ fn scan_expr(
         }
         ExprView::ArrayIndex { base, index } => {
             let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
-            checker.record_use(base, stmt_idx, anchor);
+            checker.flow(FlowOp::RecordUse(base, stmt_idx, anchor));
             scan_expr(table, index, stmt_idx, depth_anchors, sym_depths, checker);
         }
         ExprView::SliceIndex { base, index } => {
@@ -490,7 +489,7 @@ pub(super) fn emit_borrow_move_error(
 ) {
     let aname = table.symbols.resolve(arg_sym);
     let mut labels = Vec::new();
-    if let Some(decl_sp) = checker.decl_span(arg_sym) {
+    if let Some(decl_sp) = match checker.query(table, BorrowQuery::DeclSpan(arg_sym)) { BorrowQueryResult::Span(s) => s, _ => None } {
         labels.push(DiagnosticLabel {
             span: decl_sp,
             message: format!("[1] `{}` is declared as a borrowed reference here", aname),
@@ -611,7 +610,7 @@ pub(super) fn extract_field_path(
     table: &AstTable,
     expr_id: ExprId,
 ) -> Option<(SymbolId, Vec<SymbolId>)> {
-    super::type_info::extract_field_path_shared(table, expr_id)
+    extract_field_path_shared(table, expr_id)
 }
 
 pub(super) fn stmts_diverge(table: &AstTable, start: usize, len: usize) -> bool {
@@ -755,7 +754,7 @@ pub(super) fn should_move_var_for_let(
         let eff_ty = if ty != TypeId::UNKNOWN {
             Some(ty)
         } else {
-            checker.infer_expr_type(table, init)
+            match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }
         };
         let non_copy = eff_ty.is_some_and(|t| {
             !matches!(
@@ -770,7 +769,7 @@ pub(super) fn should_move_var_for_let(
     }
     match table.pod.expr_node(init).map(|(v, _)| v) {
         Some(ExprView::Var(src_sym)) => {
-            if checker.is_ref_var(src_sym) {
+            if matches!(checker.query(table, BorrowQuery::IsRefVar(src_sym)), BorrowQueryResult::Bool(true)) {
                 if ty != TypeId::UNKNOWN
                     && !matches!(
                         ty,
@@ -782,7 +781,7 @@ pub(super) fn should_move_var_for_let(
                 }
                 return CallArgOwnership::None;
             }
-            if checker.var_is_non_copy(table, src_sym) {
+            if matches!(checker.query(table, BorrowQuery::VarIsNonCopy(src_sym)), BorrowQueryResult::Bool(true)) {
                 return CallArgOwnership::Move(src_sym);
             }
             if ty != TypeId::UNKNOWN && !is_type_copy(table, ty) {
@@ -797,7 +796,7 @@ pub(super) fn should_move_var_for_let(
             let eff_ty = if ty != TypeId::UNKNOWN {
                 Some(ty)
             } else {
-                checker.infer_expr_type(table, init)
+                match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }
             };
             let non_copy = eff_ty.is_some_and(|t| {
                 !matches!(
@@ -808,9 +807,8 @@ pub(super) fn should_move_var_for_let(
             if !non_copy {
                 return CallArgOwnership::None;
             }
-            if checker.is_ref_var(base_sym)
-                || checker
-                    .field_ref_kind_along_path(table, base_sym, &fields)
+            if matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                || match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                     .is_some()
             {
                 if ty != TypeId::UNKNOWN {
@@ -821,12 +819,11 @@ pub(super) fn should_move_var_for_let(
             CallArgOwnership::MoveField(base_sym, fields)
         }
         Some(ExprView::Deref(inner)) => {
-            let non_copy_deref = checker
-                .infer_expr_type(table, init)
+            let non_copy_deref = match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }
                 .is_some_and(|t| t != TypeId::UNKNOWN && !is_type_copy(table, t.strip_ref()));
             if non_copy_deref {
                 if let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(inner) {
-                    if checker.is_ref_var(src_sym) {
+                    if matches!(checker.query(table, BorrowQuery::IsRefVar(src_sym)), BorrowQueryResult::Bool(true)) {
                         return CallArgOwnership::BorrowToOwned(src_sym);
                     }
                 }
@@ -920,7 +917,7 @@ fn classify_call_arg_ownership(
                 }
             }
         }
-        if checker.infer_expr_type(table, arg_expr).is_some_and(|t| {
+        if match checker.query(table, BorrowQuery::InferExprType(arg_expr)) { BorrowQueryResult::Type(t) => t, _ => None }.is_some_and(|t| {
             !matches!(
                 t,
                 TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
@@ -954,7 +951,7 @@ fn classify_call_arg_ownership(
                             _ => !is_type_copy(table, param_ty),
                         };
                         if param_non_copy {
-                            if checker.is_ref_var(arg_sym) {
+                            if matches!(checker.query(table, BorrowQuery::IsRefVar(arg_sym)), BorrowQueryResult::Bool(true)) {
                                 return CallArgOwnership::BorrowToOwned(arg_sym);
                             }
                             return CallArgOwnership::Move(arg_sym);
@@ -963,7 +960,7 @@ fn classify_call_arg_ownership(
                     }
                 }
             }
-            if checker.var_is_non_copy(table, arg_sym) {
+            if matches!(checker.query(table, BorrowQuery::VarIsNonCopy(arg_sym)), BorrowQueryResult::Bool(true)) {
                 return CallArgOwnership::Move(arg_sym);
             }
             CallArgOwnership::None
@@ -993,9 +990,8 @@ fn classify_call_arg_ownership(
                             _ => !is_type_copy(table, param_ty),
                         };
                         if param_non_copy {
-                            if checker.is_ref_var(base_sym)
-                                || checker
-                                    .field_ref_kind_along_path(table, base_sym, &fields)
+                            if matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                                || match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                                     .is_some()
                             {
                                 return CallArgOwnership::BorrowToOwned(base_sym);
@@ -1006,13 +1002,11 @@ fn classify_call_arg_ownership(
                     }
                 }
             }
-            if checker
-                .infer_expr_type(table, arg_expr)
+            if match checker.query(table, BorrowQuery::InferExprType(arg_expr)) { BorrowQueryResult::Type(t) => t, _ => None }
                 .is_some_and(|t| !is_type_copy(table, t))
             {
-                if checker.is_ref_var(base_sym)
-                    || checker
-                        .field_ref_kind_along_path(table, base_sym, &fields)
+                if matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                    || match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                         .is_some()
                 {
                     return CallArgOwnership::BorrowToOwned(base_sym);
@@ -1061,10 +1055,10 @@ pub(super) fn apply_call_arg_ownership(
     match classify_call_arg_ownership(table, callee, arg_idx, arg_expr, checker) {
         CallArgOwnership::None => {}
         CallArgOwnership::Move(arg_sym) => {
-            checker.mark_var_moved(table, arg_sym, sp, report);
+            checker.check(table, BorrowCheckOp::MarkVarMoved { source: arg_sym, span: sp }, report);
         }
         CallArgOwnership::MoveField(base_sym, fields) => {
-            checker.mark_field_path_moved(table, base_sym, &fields, sp, report);
+            checker.check(table, BorrowCheckOp::MarkFieldPathMoved { base: base_sym, fields: &fields, span: sp }, report);
         }
         CallArgOwnership::MoveIndex(idx_root) => {
             emit_index_move_error(table, idx_root, sp, report);
@@ -1101,7 +1095,7 @@ pub(super) fn consume_collection_value_arg(
         });
     let fallback_unknown = expected_ty.is_none();
     if expected_ty.is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable))
-        && checker.expr_borrowed_kind(table, arg_expr, 0) == Some(BorrowKind::Shared)
+        && match checker.query(table, BorrowQuery::ExprBorrowedKind(arg_expr, 0)) { BorrowQueryResult::Borrow(b) => b, _ => None } == Some(BorrowKind::Shared)
     {
         report.push_simple(
             "E0596",
@@ -1116,8 +1110,7 @@ pub(super) fn consume_collection_value_arg(
     if let Some(idx_root) = extract_index_root(table, arg_expr) {
         let is_non_copy = expected_non_copy
             || (fallback_unknown
-                && checker
-                    .infer_expr_type(table, arg_expr)
+                && match checker.query(table, BorrowQuery::InferExprType(arg_expr)) { BorrowQueryResult::Type(t) => t, _ => None }
                     .is_some_and(|t| !is_type_copy(table, t)));
         if is_non_copy {
             emit_index_move_error(table, idx_root, sp, report);
@@ -1127,24 +1120,18 @@ pub(super) fn consume_collection_value_arg(
     match view {
         ExprView::Var(arg_sym) => {
             let is_non_copy = expected_non_copy
-                || (fallback_unknown && checker.underlying_type_is_non_copy(table, arg_sym));
-            if checker.is_ref_var(arg_sym) {
+                || (fallback_unknown && matches!(checker.query(table, BorrowQuery::UnderlyingTypeIsNonCopy(arg_sym)), BorrowQueryResult::Bool(true)));
+            if matches!(checker.query(table, BorrowQuery::IsRefVar(arg_sym)), BorrowQueryResult::Bool(true)) {
                 if is_non_copy {
                     emit_borrow_move_error(table, arg_sym, Some(callee), sp, checker, report);
                 } else if expected_ty
                     .is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable))
-                    && checker.ref_kind(arg_sym) == Some(BorrowKind::Mutable)
+                    && match checker.query(table, BorrowQuery::RefKind(arg_sym)) { BorrowQueryResult::Borrow(b) => b, _ => None } == Some(BorrowKind::Mutable)
                 {
-                    checker.acquire_container_mut_handle_loan(
-                        table,
-                        container_sym,
-                        arg_sym,
-                        sp,
-                        report,
-                    );
+                    checker.check(table, BorrowCheckOp::AcquireContainerMutHandleLoan { container_sym: container_sym, arg_sym: arg_sym, span: sp }, report);
                 }
-            } else if is_non_copy || checker.var_is_non_copy(table, arg_sym) {
-                checker.mark_var_moved(table, arg_sym, sp, report);
+            } else if is_non_copy || matches!(checker.query(table, BorrowQuery::VarIsNonCopy(arg_sym)), BorrowQueryResult::Bool(true)) {
+                checker.check(table, BorrowCheckOp::MarkVarMoved { source: arg_sym, span: sp }, report);
             }
         }
         ExprView::FieldAccess { .. } => {
@@ -1153,18 +1140,16 @@ pub(super) fn consume_collection_value_arg(
             };
             let is_non_copy = expected_non_copy
                 || (fallback_unknown
-                    && checker
-                        .infer_expr_type(table, arg_expr)
+                    && match checker.query(table, BorrowQuery::InferExprType(arg_expr)) { BorrowQueryResult::Type(t) => t, _ => None }
                         .is_some_and(|t| !is_type_copy(table, t)));
             if is_non_copy {
-                if checker.is_ref_var(base_sym)
-                    || checker
-                        .field_ref_kind_along_path(table, base_sym, &fields)
+                if matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                    || match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                         .is_some()
                 {
                     emit_borrow_move_error(table, base_sym, Some(callee), sp, checker, report);
                 } else {
-                    checker.mark_field_path_moved(table, base_sym, &fields, sp, report);
+                    checker.check(table, BorrowCheckOp::MarkFieldPathMoved { base: base_sym, fields: &fields, span: sp }, report);
                 }
             }
         }
@@ -1186,7 +1171,7 @@ pub(super) fn check_owned_rvalue_move(
     report: &mut SemaReport,
 ) {
     if let Some(idx_root) = extract_index_root(table, value) {
-        if checker.infer_expr_type(table, value).is_some_and(|t| {
+        if match checker.query(table, BorrowQuery::InferExprType(value)) { BorrowQueryResult::Type(t) => t, _ => None }.is_some_and(|t| {
             !matches!(
                 t,
                 TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
@@ -1196,36 +1181,33 @@ pub(super) fn check_owned_rvalue_move(
         }
         return;
     }
-    let target_non_copy = target_sym.is_some_and(|t| checker.var_is_non_copy(table, t));
+    let target_non_copy = target_sym.is_some_and(|t| matches!(checker.query(table, BorrowQuery::VarIsNonCopy(t)), BorrowQueryResult::Bool(true)));
     match table.pod.expr_node(value).map(|(v, _)| v) {
         Some(ExprView::Var(src_sym)) => {
             if Some(src_sym) != target_sym {
-                if checker.is_ref_var(src_sym) && target_non_copy {
+                if matches!(checker.query(table, BorrowQuery::IsRefVar(src_sym)), BorrowQueryResult::Bool(true)) && target_non_copy {
                     emit_borrow_move_error(table, src_sym, None, sp, checker, report);
-                } else if !checker.is_ref_var(src_sym) && checker.var_is_non_copy(table, src_sym) {
-                    checker.mark_var_moved(table, src_sym, sp, report);
+                } else if !matches!(checker.query(table, BorrowQuery::IsRefVar(src_sym)), BorrowQueryResult::Bool(true)) && matches!(checker.query(table, BorrowQuery::VarIsNonCopy(src_sym)), BorrowQueryResult::Bool(true)) {
+                    checker.check(table, BorrowCheckOp::MarkVarMoved { source: src_sym, span: sp }, report);
                 }
             }
         }
         Some(ExprView::FieldAccess { .. }) => {
             if let Some((base_sym, fields)) = extract_field_path(table, value) {
-                let non_copy = checker
-                    .infer_expr_type(table, value)
+                let non_copy = match checker.query(table, BorrowQuery::InferExprType(value)) { BorrowQueryResult::Type(t) => t, _ => None }
                     .is_some_and(|t| !is_type_copy(table, t));
                 if non_copy {
-                    if (checker.is_ref_var(base_sym)
-                        || checker
-                            .field_ref_kind_along_path(table, base_sym, &fields)
+                    if (matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                        || match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                             .is_some())
                         && target_non_copy
                     {
                         emit_borrow_move_error(table, base_sym, None, sp, checker, report);
-                    } else if !checker.is_ref_var(base_sym)
-                        && checker
-                            .field_ref_kind_along_path(table, base_sym, &fields)
+                    } else if !matches!(checker.query(table, BorrowQuery::IsRefVar(base_sym)), BorrowQueryResult::Bool(true))
+                        && match checker.query(table, BorrowQuery::FieldRefKindAlongPath(base_sym, &fields)) { BorrowQueryResult::Borrow(b) => b, _ => None }
                             .is_none()
                     {
-                        checker.mark_field_path_moved(table, base_sym, &fields, sp, report);
+                        checker.check(table, BorrowCheckOp::MarkFieldPathMoved { base: base_sym, fields: &fields, span: sp }, report);
                     }
                 }
             }
@@ -1234,472 +1216,3 @@ pub(super) fn check_owned_rvalue_move(
     }
 }
 
-fn push_unique_origin(out: &mut Vec<MutBorrowOrigin>, orig: MutBorrowOrigin) {
-    if !out.contains(&orig) {
-        out.push(orig);
-    }
-}
-
-fn ty_may_contain_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    if ty.borrow_kind() == Some(BorrowKind::Mutable) {
-        return true;
-    }
-    match ty.classify() {
-        TypeKind::Vec(e) | TypeKind::Array(e, _) => ty_may_contain_mut_ref(table, e, depth + 1),
-        TypeKind::Map(_, v) => ty_may_contain_mut_ref(table, v, depth + 1),
-        TypeKind::Struct(sidx) => table.structs.get(sidx).is_some_and(|s| {
-            s.fields.iter().enumerate().any(|(fi, f)| {
-                table.struct_field_borrow(sidx, fi) == Some(BorrowKind::Mutable)
-                    || ty_may_contain_mut_ref(table, f.ty, depth + 1)
-            })
-        }),
-        TypeKind::Enum(eidx) => table.enums.get(eidx).is_some_and(|e| {
-            e.variants.iter().any(|v| {
-                v.payload_types
-                    .iter()
-                    .any(|&p| ty_may_contain_mut_ref(table, p, depth + 1))
-            })
-        }),
-        _ => false,
-    }
-}
-
-fn fn_ret_may_contain_mut_ref(table: &AstTable, callee: SymbolId) -> bool {
-    let Some(fn_idx) = table.functions.iter().position(|f| f.name == callee) else {
-        return false;
-    };
-    table.ret_borrow(fn_idx) == Some(BorrowKind::Mutable)
-        || ty_may_contain_mut_ref(table, table.functions[fn_idx].return_ty, 0)
-}
-
-pub(super) fn extract_store_root_sym(table: &AstTable, mut expr_id: ExprId) -> Option<SymbolId> {
-    for _ in 0..32 {
-        match table.pod.expr_node(expr_id).map(|(v, _)| v)? {
-            ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => return Some(sym),
-            ExprView::BorrowField { base, .. }
-            | ExprView::ArrayIndex { base, .. } => return Some(base),
-            ExprView::FieldAccess { base, .. }
-            | ExprView::SliceIndex { base, .. }
-            | ExprView::Deref(base) => expr_id = base,
-            ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            } if table.symbols.resolve(callee) == "__elem_borrow" && arg_count >= 1 => {
-                expr_id = *table.pod.expr_list(list_start, arg_count).last()?;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn collect_expr_mut_origins(
-    table: &AstTable,
-    expr_id: ExprId,
-    checker: &BorrowChecker,
-    out: &mut Vec<MutBorrowOrigin>,
-    depth: usize,
-) {
-    if expr_id == ExprId::NONE || depth >= 24 {
-        return;
-    }
-    for &o in checker.get_expr_mut_origins(expr_id) {
-        push_unique_origin(out, o);
-    }
-    let Some((view, _)) = table.pod.expr_node(expr_id) else {
-        return;
-    };
-    match view {
-        ExprView::Borrow {
-            kind: BorrowKind::Mutable,
-            target,
-        }
-        | ExprView::BorrowField {
-            kind: BorrowKind::Mutable,
-            base: target,
-            ..
-        } => {
-            for &o in checker.mut_origins_of(target) {
-                push_unique_origin(out, o);
-            }
-            push_unique_origin(out, checker.make_mut_origin(target));
-        }
-        ExprView::Var(sym) => {
-            for &o in checker.mut_origins_of(sym) {
-                push_unique_origin(out, o);
-            }
-            if checker.var_scope_depth(sym) == 0
-                && checker.ref_kind(sym) == Some(BorrowKind::Mutable)
-            {
-                push_unique_origin(out, checker.make_mut_origin(sym));
-            }
-        }
-        ExprView::Deref(base) | ExprView::Try(base) => {
-            collect_expr_mut_origins(table, base, checker, out, depth + 1);
-        }
-        ExprView::FieldAccess { base, .. } | ExprView::SliceIndex { base, .. } => {
-            let may_contain = checker.infer_expr_type(table, expr_id).is_none_or(|t| {
-                matches!(t, TypeId::UNKNOWN | TypeId::GENERIC_T)
-                    || ty_may_contain_mut_ref(table, t, 0)
-            });
-            if may_contain {
-                collect_expr_mut_origins(table, base, checker, out, depth + 1);
-            }
-        }
-        ExprView::ArrayIndex { base, .. } => {
-            let may_contain = checker.infer_expr_type(table, expr_id).is_none_or(|t| {
-                matches!(t, TypeId::UNKNOWN | TypeId::GENERIC_T)
-                    || ty_may_contain_mut_ref(table, t, 0)
-            });
-            if may_contain {
-                for &o in checker.mut_origins_of(base) {
-                    push_unique_origin(out, o);
-                }
-            }
-        }
-        ExprView::ArrayLit {
-            list_start,
-            list_len,
-        }
-        | ExprView::StructInit {
-            list_start,
-            list_len,
-            ..
-        } => {
-            for &e in table.pod.expr_list(list_start, list_len) {
-                collect_expr_mut_origins(table, e, checker, out, depth + 1);
-            }
-        }
-        ExprView::EnumInit {
-            list_start,
-            payload_len,
-            ..
-        } => {
-            for &e in table.pod.expr_list(list_start, payload_len as u16) {
-                collect_expr_mut_origins(table, e, checker, out, depth + 1);
-            }
-        }
-        ExprView::If {
-            then_expr,
-            else_expr,
-            has_else,
-            ..
-        } => {
-            collect_expr_mut_origins(table, then_expr, checker, out, depth + 1);
-            if has_else {
-                collect_expr_mut_origins(table, else_expr, checker, out, depth + 1);
-            }
-        }
-        ExprView::Match {
-            arm_start,
-            arm_count,
-            ..
-        } => {
-            for arm in table.pod.match_arms(arm_start, arm_count) {
-                collect_expr_mut_origins(table, arm.body, checker, out, depth + 1);
-            }
-        }
-        ExprView::Block { tail, .. } => {
-            collect_expr_mut_origins(table, tail, checker, out, depth + 1);
-        }
-        ExprView::Call {
-            callee,
-            list_start,
-            arg_count,
-        } => {
-            let cname = table.symbols.resolve(callee);
-            let args = table.pod.expr_list(list_start, arg_count);
-            if cname == "__elem_borrow" {
-                for &e in args {
-                    collect_expr_mut_origins(table, e, checker, out, depth + 1);
-                }
-            } else if cname == "HashMap::get" {
-                if let Some(&first) = args.first() {
-                    collect_expr_mut_origins(table, first, checker, out, depth + 1);
-                }
-            } else if fn_ret_may_contain_mut_ref(table, callee) {
-                for &e in args {
-                    collect_expr_mut_origins(table, e, checker, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn record_let_mut_origins(
-    table: &AstTable,
-    name: SymbolId,
-    init: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, init, checker, &mut origins, 0);
-    checker.set_mut_origins(name, origins);
-}
-
-pub(super) fn update_assign_mut_origins(
-    table: &AstTable,
-    target: SymbolId,
-    value: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, value, checker, &mut origins, 0);
-    checker.set_mut_origins(target, origins);
-}
-
-pub(super) fn merge_store_mut_origins(
-    table: &AstTable,
-    target_sym: SymbolId,
-    value: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, value, checker, &mut origins, 0);
-    checker.merge_mut_origins(target_sym, &origins);
-}
-
-pub(super) fn merge_deref_mut_origins(
-    table: &AstTable,
-    target: SymbolId,
-    value: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, value, checker, &mut origins, 0);
-    if !origins.is_empty() {
-        let host_syms: Vec<SymbolId> = checker
-            .mut_origins_of(target)
-            .iter()
-            .map(|o| o.sym)
-            .collect();
-        for hsym in host_syms {
-            checker.merge_mut_origins(hsym, &origins);
-        }
-        checker.merge_mut_origins(target, &origins);
-    }
-}
-
-fn path_has_deref_or_mut_ref_prefix(
-    table: &AstTable,
-    mut expr_id: ExprId,
-    checker: &BorrowChecker,
-) -> bool {
-    let mut is_leaf = true;
-    for _ in 0..32 {
-        let Some((view, _)) = table.pod.expr_node(expr_id) else {
-            return false;
-        };
-        if !is_leaf
-            && checker
-                .infer_expr_type(table, expr_id)
-                .is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable))
-        {
-            return true;
-        }
-        match view {
-            ExprView::Deref(_) => return true,
-            ExprView::FieldAccess { base, field } => {
-                if !is_leaf {
-                    if let Some(bty) = checker.infer_expr_type(table, base) {
-                        if let TypeKind::Struct(sidx) = bty.classify() {
-                            if let Some(sdef) = table.structs.get(sidx) {
-                                if let Some(fi) = sdef.fields.iter().position(|f| f.name == field) {
-                                    if table.struct_field_borrow(sidx, fi)
-                                        == Some(BorrowKind::Mutable)
-                                    {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                is_leaf = false;
-                expr_id = base;
-            }
-            ExprView::SliceIndex { base, .. } => {
-                is_leaf = false;
-                expr_id = base;
-            }
-            ExprView::ArrayIndex { base, .. } => {
-                return checker.is_ref_var(base);
-            }
-            ExprView::Var(sym) => {
-                return checker.is_ref_var(sym);
-            }
-            ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            } if table.symbols.resolve(callee) == "__elem_borrow" && arg_count >= 1 => {
-                is_leaf = false;
-                let Some(&last) = table.pod.expr_list(list_start, arg_count).last() else {
-                    return false;
-                };
-                expr_id = last;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-pub(super) fn check_and_merge_direct_assign_origins(
-    table: &AstTable,
-    base: SymbolId,
-    value: ExprId,
-    sp: Span,
-    checker: &mut BorrowChecker,
-    report: &mut SemaReport,
-) {
-    let deref_write = checker.is_ref_var(base);
-    check_mut_escape_store(table, base, value, sp, checker, report, deref_write);
-    if deref_write {
-        merge_deref_mut_origins(table, base, value, checker);
-    } else {
-        merge_store_mut_origins(table, base, value, checker);
-    }
-}
-
-pub(super) fn check_and_merge_path_assign_origins(
-    table: &AstTable,
-    target_expr: ExprId,
-    value: ExprId,
-    sp: Span,
-    checker: &mut BorrowChecker,
-    report: &mut SemaReport,
-) {
-    let Some(root_sym) = extract_store_root_sym(table, target_expr) else {
-        return;
-    };
-    let deref_write =
-        checker.is_ref_var(root_sym) || path_has_deref_or_mut_ref_prefix(table, target_expr, checker);
-    check_mut_escape_store(table, root_sym, value, sp, checker, report, deref_write);
-    if deref_write {
-        merge_deref_mut_origins(table, root_sym, value, checker);
-    } else {
-        merge_store_mut_origins(table, root_sym, value, checker);
-    }
-}
-
-pub(super) fn record_block_mut_origins(
-    table: &AstTable,
-    block_expr: ExprId,
-    tail: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    if tail != ExprId::NONE {
-        collect_expr_mut_origins(table, tail, checker, &mut origins, 0);
-    }
-    checker.set_expr_mut_origins(block_expr, origins);
-}
-
-pub(super) fn bind_match_arm_mut_origins(
-    table: &AstTable,
-    scrutinee: ExprId,
-    arm: &MatchArm,
-    mut_mask: u8,
-    ref_mask: u8,
-    checker: &mut BorrowChecker,
-) {
-    let mut base_origins = Vec::new();
-    collect_expr_mut_origins(table, scrutinee, checker, &mut base_origins, 0);
-    let scrut_root_origin = extract_store_root_sym(table, scrutinee)
-        .filter(|&root| checker.is_non_ref_declared_local(root))
-        .map(|root| checker.make_mut_origin(root));
-    let cnt = (arm.binding_count as usize).min(arm.bindings.len());
-    for bi in 0..cnt {
-        let bsym = arm.bindings[bi];
-        if bsym == SymbolId::NONE {
-            continue;
-        }
-        let mut origins = base_origins.clone();
-        let is_ref_mut = (ref_mask & (1u8 << bi)) != 0 && (mut_mask & (1u8 << bi)) != 0;
-        if is_ref_mut {
-            if let Some(ro) = scrut_root_origin {
-                push_unique_origin(&mut origins, ro);
-            }
-        }
-        if !origins.is_empty() {
-            checker.merge_mut_origins(bsym, &origins);
-        }
-    }
-}
-
-pub(super) fn record_match_arm_mut_origins(
-    table: &AstTable,
-    match_expr: ExprId,
-    arm_body: ExprId,
-    checker: &mut BorrowChecker,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, arm_body, checker, &mut origins, 0);
-    if !origins.is_empty() {
-        checker.extend_expr_mut_origins(match_expr, &origins);
-    }
-}
-
-pub(super) fn check_mut_escape_return(
-    table: &AstTable,
-    expr_id: ExprId,
-    sp: Span,
-    checker: &BorrowChecker,
-    report: &mut SemaReport,
-) {
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, expr_id, checker, &mut origins, 0);
-    let mut reported = Vec::new();
-    for orig in origins {
-        if orig.is_non_ref_local && !reported.contains(&orig.sym) {
-            reported.push(orig.sym);
-            let name = table.symbols.resolve(orig.sym);
-            report.push_simple(
-                "E0515",
-                format!(
-                    "Cannot return value referencing local variable `{}`",
-                    name
-                ),
-                sp,
-            );
-        }
-    }
-}
-
-pub(super) fn check_mut_escape_store(
-    table: &AstTable,
-    target_sym: SymbolId,
-    value: ExprId,
-    sp: Span,
-    checker: &BorrowChecker,
-    report: &mut SemaReport,
-    deref_write: bool,
-) {
-    if target_sym == SymbolId::NONE || !checker.is_declared_var(target_sym) {
-        return;
-    }
-    let dst_depth = checker.min_effective_store_depth(target_sym, deref_write);
-    let mut origins = Vec::new();
-    collect_expr_mut_origins(table, value, checker, &mut origins, 0);
-    let mut reported = Vec::new();
-    for orig in origins {
-        if orig.is_non_ref_local
-            && dst_depth < orig.decl_depth
-            && !reported.contains(&orig.sym)
-        {
-            reported.push(orig.sym);
-            let name = table.symbols.resolve(orig.sym);
-            report.push_simple(
-                "E0597",
-                format!("`{}` does not live long enough", name),
-                sp,
-            );
-        }
-    }
-}

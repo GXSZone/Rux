@@ -2,8 +2,8 @@
 //!
 //! Extracted from `borrow.rs` to keep modules concise and serve as the landing zone for M2-B `Cast` checks.
 
-use super::borrow_scope::{ActiveLoanOrigin, BorrowChecker};
-use super::diagnostic::SemaReport;
+use super::scope::{ActiveLoanOrigin, BorrowChecker};
+use super::super::diagnostic::SemaReport;
 use crate::core::pod_ast::AstTable;
 use crate::core::{BorrowKind, Span, SymbolId};
 
