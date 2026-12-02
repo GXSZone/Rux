@@ -113,7 +113,8 @@ pub(super) fn scan_last_uses(
                 checker.flow(FlowOp::RecordUse(base, idx, anchor));
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
-            StmtView::PathFieldAssign { target_expr, value } => {
+            StmtView::PathFieldAssign { target_expr, value }
+            | StmtView::RawDerefAssign { ptr_expr: target_expr, value } => {
                 scan_expr(table, target_expr, idx, depth_anchors, sym_depths, checker);
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }

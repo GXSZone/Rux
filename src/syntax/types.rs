@@ -476,6 +476,16 @@ impl<'a> PodParser<'a> {
                     "i32".to_string()
                 }
             }
+            TypeKind::Union(uidx) => self
+                .table
+                .union_def(uidx)
+                .map(|u| self.table.symbols.resolve(u.name).to_string())
+                .unwrap_or_else(|| "i32".to_string()),
+            TypeKind::RawPtr { inner, mutable } => format!(
+                "{}{}",
+                if mutable { "*mut " } else { "*const " },
+                self.type_id_to_rust_src(inner)
+            ),
         }
     }
 

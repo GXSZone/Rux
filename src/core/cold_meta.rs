@@ -4,6 +4,22 @@
 //! storing out-of-line constant pools and future cold extension tables with zero upfront
 //! heap allocation (`Vec::new()`).
 
+use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
+use crate::core::{Span, StructFieldDef, SymbolId, SymbolInterner};
+
+/// Union declaration descriptor stored in cold metadata (`AstColdMeta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionDef {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub fields: Vec<StructFieldDef>,
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub total_slots: u32,
+    pub repr: ReprSpec,
+    pub span: Span,
+}
+
 /// Cold metadata storage attached to `AstTable`.
 ///
 /// All backing vectors initialize empty with zero heap allocation until populated.
@@ -15,6 +31,14 @@ pub struct AstColdMeta {
     pub attr_blobs: Vec<u64>,
     /// Reserved cold generic/lifetime span table for upcoming type-system waves.
     pub cold_spans: Vec<u32>,
+    /// Representation specs indexed by `struct_idx`.
+    pub struct_reprs: Vec<ReprSpec>,
+    /// Representation specs indexed by `enum_idx`.
+    pub enum_reprs: Vec<ReprSpec>,
+    /// Declared union types indexed by `TypeKind::Union(idx)`.
+    pub unions: Vec<UnionDef>,
+    /// Per-function `unsafe` qualifiers indexed by `fn_idx`.
+    pub fn_is_unsafe: Vec<bool>,
 }
 
 impl AstColdMeta {
@@ -25,7 +49,126 @@ impl AstColdMeta {
             float_consts: Vec::new(),
             attr_blobs: Vec::new(),
             cold_spans: Vec::new(),
+            struct_reprs: Vec::new(),
+            enum_reprs: Vec::new(),
+            unions: Vec::new(),
+            fn_is_unsafe: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn struct_repr(&self, struct_idx: usize) -> ReprSpec {
+        self.struct_reprs.get(struct_idx).copied().unwrap_or_else(ReprSpec::rust)
+    }
+
+    pub fn set_struct_repr(&mut self, struct_idx: usize, repr: ReprSpec) {
+        if self.struct_reprs.len() <= struct_idx {
+            self.struct_reprs.resize(struct_idx + 1, ReprSpec::rust());
+        }
+        self.struct_reprs[struct_idx] = repr;
+    }
+
+    #[inline]
+    pub fn enum_repr(&self, enum_idx: usize) -> ReprSpec {
+        self.enum_reprs.get(enum_idx).copied().unwrap_or_else(ReprSpec::rust)
+    }
+
+    pub fn set_enum_repr(&mut self, enum_idx: usize, repr: ReprSpec) {
+        if self.enum_reprs.len() <= enum_idx {
+            self.enum_reprs.resize(enum_idx + 1, ReprSpec::rust());
+        }
+        self.enum_reprs[enum_idx] = repr;
+    }
+
+    #[inline]
+    pub fn union_def(&self, union_idx: usize) -> Option<&UnionDef> {
+        self.unions.get(union_idx)
+    }
+
+    #[inline]
+    pub fn find_union_index(&self, name: SymbolId) -> Option<usize> {
+        self.unions.iter().position(|u| u.name == name)
+    }
+
+    #[inline]
+    pub fn last_union_span_end(&self) -> Option<u32> {
+        self.unions.last().map(|u| u.span.end)
+    }
+
+    pub(super) fn append_union_interface_stream(
+        &self,
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+    ) {
+        for udef in &self.unions {
+            let uname = symbols.resolve(udef.name).as_bytes();
+            out.extend_from_slice(&(uname.len() as u32).to_le_bytes());
+            out.extend_from_slice(uname);
+            out.extend_from_slice(&udef.size_bytes.to_le_bytes());
+            out.extend_from_slice(&udef.align_bytes.to_le_bytes());
+            Self::append_repr_bytes(out, udef.repr);
+            out.extend_from_slice(&(udef.fields.len() as u32).to_le_bytes());
+            for field in &udef.fields {
+                let fname = symbols.resolve(field.name).as_bytes();
+                out.extend_from_slice(&(fname.len() as u32).to_le_bytes());
+                out.extend_from_slice(fname);
+                out.extend_from_slice(&field.ty.0.to_le_bytes());
+                out.extend_from_slice(&field.offset_bytes.to_le_bytes());
+            }
+        }
+    }
+
+    pub fn push_union(&mut self, def: UnionDef) -> usize {
+        let idx = self.unions.len();
+        self.unions.push(def);
+        idx
+    }
+
+    #[inline]
+    pub fn fn_is_unsafe(&self, fn_idx: usize) -> bool {
+        self.fn_is_unsafe.get(fn_idx).copied().unwrap_or(false)
+    }
+
+    pub fn set_fn_unsafe(&mut self, fn_idx: usize, is_unsafe: bool) {
+        if self.fn_is_unsafe.len() <= fn_idx {
+            self.fn_is_unsafe.resize(fn_idx + 1, false);
+        }
+        self.fn_is_unsafe[fn_idx] = is_unsafe;
+    }
+
+    pub(super) fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
+        out.push(match repr.kind {
+            ReprKind::Rust => 0,
+            ReprKind::C => 1,
+            ReprKind::Transparent => 2,
+        });
+        match repr.packed {
+            Some(p) => {
+                out.push(1);
+                out.extend_from_slice(&p.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match repr.align {
+            Some(a) => {
+                out.push(1);
+                out.extend_from_slice(&a.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.push(match repr.int_repr {
+            None => 0,
+            Some(ReprInt::U8) => 1,
+            Some(ReprInt::I8) => 2,
+            Some(ReprInt::U16) => 3,
+            Some(ReprInt::I16) => 4,
+            Some(ReprInt::U32) => 5,
+            Some(ReprInt::I32) => 6,
+            Some(ReprInt::U64) => 7,
+            Some(ReprInt::I64) => 8,
+            Some(ReprInt::Usize) => 9,
+            Some(ReprInt::Isize) => 10,
+        });
     }
 
     /// Interns an IEEE-754 bit pattern into `float_consts`, preserving exact bit identity
@@ -48,7 +191,13 @@ impl AstColdMeta {
 
     /// Appends canonical cold metadata bytes into a semantic hash stream.
     pub fn append_semantic_stream(&self, out: &mut Vec<u8>) {
-        if self.float_consts.is_empty() && self.attr_blobs.is_empty() && self.cold_spans.is_empty()
+        if self.float_consts.is_empty()
+            && self.attr_blobs.is_empty()
+            && self.cold_spans.is_empty()
+            && self.struct_reprs.is_empty()
+            && self.enum_reprs.is_empty()
+            && self.unions.is_empty()
+            && self.fn_is_unsafe.is_empty()
         {
             return;
         }
@@ -65,6 +214,31 @@ impl AstColdMeta {
         for &sp in &self.cold_spans {
             out.extend_from_slice(&sp.to_le_bytes());
         }
+        out.extend_from_slice(&(self.struct_reprs.len() as u32).to_le_bytes());
+        for &repr in &self.struct_reprs {
+            Self::append_repr_bytes(out, repr);
+        }
+        out.extend_from_slice(&(self.enum_reprs.len() as u32).to_le_bytes());
+        for &repr in &self.enum_reprs {
+            Self::append_repr_bytes(out, repr);
+        }
+        out.extend_from_slice(&(self.unions.len() as u32).to_le_bytes());
+        for u in &self.unions {
+            out.extend_from_slice(&u.name.0.to_le_bytes());
+            out.extend_from_slice(&u.size_bytes.to_le_bytes());
+            out.extend_from_slice(&u.align_bytes.to_le_bytes());
+            Self::append_repr_bytes(out, u.repr);
+            out.extend_from_slice(&(u.fields.len() as u32).to_le_bytes());
+            for f in &u.fields {
+                out.extend_from_slice(&f.name.0.to_le_bytes());
+                out.extend_from_slice(&f.ty.0.to_le_bytes());
+                out.extend_from_slice(&f.offset_bytes.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.fn_is_unsafe.len() as u32).to_le_bytes());
+        for &u in &self.fn_is_unsafe {
+            out.push(u8::from(u));
+        }
     }
 
     /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
@@ -73,6 +247,10 @@ impl AstColdMeta {
         self.float_consts.capacity() * std::mem::size_of::<u64>()
             + self.attr_blobs.capacity() * std::mem::size_of::<u64>()
             + self.cold_spans.capacity() * std::mem::size_of::<u32>()
+            + self.struct_reprs.capacity() * std::mem::size_of::<ReprSpec>()
+            + self.enum_reprs.capacity() * std::mem::size_of::<ReprSpec>()
+            + self.unions.capacity() * std::mem::size_of::<UnionDef>()
+            + self.fn_is_unsafe.capacity() * std::mem::size_of::<bool>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.
@@ -84,6 +262,14 @@ impl AstColdMeta {
         self.attr_blobs.shrink_to_fit();
         self.cold_spans.clear();
         self.cold_spans.shrink_to_fit();
+        self.struct_reprs.clear();
+        self.struct_reprs.shrink_to_fit();
+        self.enum_reprs.clear();
+        self.enum_reprs.shrink_to_fit();
+        self.unions.clear();
+        self.unions.shrink_to_fit();
+        self.fn_is_unsafe.clear();
+        self.fn_is_unsafe.shrink_to_fit();
         let after = self.heap_bytes();
         before.saturating_sub(after)
     }
@@ -127,6 +313,49 @@ mod tests {
         cold_reordered.intern_float(pos_zero);
         cold_reordered.append_semantic_stream(&mut stream_b);
         assert_ne!(stream_a, stream_b);
+
+        assert!(cold.reclaim() > 0);
+        assert_eq!(cold.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn test_cold_meta_a2_repr_union_and_unsafe_flags() {
+        let mut cold = AstColdMeta::new();
+        assert_eq!(cold.heap_bytes(), 0);
+        assert_eq!(cold.struct_repr(0), ReprSpec::rust());
+        assert_eq!(cold.enum_repr(0), ReprSpec::rust());
+        assert!(!cold.fn_is_unsafe(0));
+        assert!(cold.union_def(0).is_none());
+
+        cold.set_struct_repr(1, ReprSpec::c());
+        assert_eq!(cold.struct_repr(0), ReprSpec::rust());
+        assert_eq!(cold.struct_repr(1), ReprSpec::c());
+
+        let mut u8_repr = ReprSpec::rust();
+        u8_repr.int_repr = Some(ReprInt::U8);
+        cold.set_enum_repr(0, u8_repr);
+        assert_eq!(cold.enum_repr(0), u8_repr);
+
+        let u_idx = cold.push_union(UnionDef {
+            name: SymbolId(42),
+            name_span: Span::new(0, 5),
+            fields: vec![],
+            size_bytes: 8,
+            align_bytes: 8,
+            total_slots: 2,
+            repr: ReprSpec::c(),
+            span: Span::new(0, 20),
+        });
+        assert_eq!(u_idx, 0);
+        assert_eq!(cold.union_def(0).map(|u| u.name), Some(SymbolId(42)));
+
+        cold.set_fn_unsafe(2, true);
+        assert!(!cold.fn_is_unsafe(1));
+        assert!(cold.fn_is_unsafe(2));
+
+        let mut stream = Vec::new();
+        cold.append_semantic_stream(&mut stream);
+        assert!(!stream.is_empty());
 
         assert!(cold.reclaim() > 0);
         assert_eq!(cold.heap_bytes(), 0);

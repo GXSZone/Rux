@@ -65,9 +65,11 @@ impl<'a> FnLowerer<'a> {
             TypeKind::Primitive(lbl) => lbl,
             TypeKind::Struct(_) => "struct",
             TypeKind::Enum(_) => "enum",
+            TypeKind::Union(_) => "union",
             TypeKind::ArrayI32(_) | TypeKind::Array(_, _) => "array",
             TypeKind::Vec(_) => "vec",
             TypeKind::Map(_, _) => "map",
+            TypeKind::RawPtr { .. } => "ptr",
         };
         let symbol_name = if func.is_generic {
             format!("{}$mono_{}", prefixed, mono_suffix)

@@ -466,10 +466,15 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
             .get(eidx)
             .map(|e| e.total_slots as u16)
             .unwrap_or(2),
+        TypeKind::Union(uidx) => table
+            .union_def(uidx)
+            .map(|u| u.total_slots as u16)
+            .unwrap_or(2),
         TypeKind::ArrayI32(n) => n.max(1) as u16,
         TypeKind::Array(elem, n) => (n.max(1) as u16).saturating_mul(elem_stride(table, elem)),
         TypeKind::Primitive(_) if ty.strip_ref().is_f64() => 2,
         TypeKind::Primitive(_) => 1,
+        TypeKind::RawPtr { .. } => 2,
         TypeKind::Vec(_) => 4,
         TypeKind::Map(_, _) => 6,
     }
@@ -480,9 +485,12 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
         return 2;
     }
     match elem_ty.classify() {
-        TypeKind::Struct(_) | TypeKind::Enum(_) => agg_type_slots(table, elem_ty),
+        TypeKind::Struct(_) | TypeKind::Enum(_) | TypeKind::Union(_) => {
+            agg_type_slots(table, elem_ty)
+        }
         TypeKind::ArrayI32(n) => (n as u16).max(1),
         TypeKind::Array(elem, n) => (n as u16).max(1).saturating_mul(elem_stride(table, elem)),
+        TypeKind::RawPtr { .. } => 2,
         TypeKind::Vec(_) => 4,
         TypeKind::Map(_, _) => 6,
         TypeKind::Primitive(_) if is_str_like_ty(elem_ty) => 4,
@@ -861,7 +869,11 @@ fn scan_stmts_has_dyn_str_source(
                 visited,
                 depth + 1,
             ),
-            StmtView::IndexAssign { index, value, .. } => {
+            StmtView::IndexAssign { index, value, .. }
+            | StmtView::RawDerefAssign {
+                ptr_expr: index,
+                value,
+            } => {
                 scan_expr_has_dyn_str_source(
                     table,
                     all_modules,

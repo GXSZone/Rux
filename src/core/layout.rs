@@ -300,8 +300,8 @@ where
 /// - Fat pointers (`STR` / `BYTES`): `(16, 8)`
 /// - Rux heap descriptors (`STRING` / `VEC` / `MAP`): `(16, 8)` (4-slot descriptor)
 pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
-    // Check explicit thin references before `classify()`, because `classify()` strips refs.
-    if ty.is_explicit_ref() {
+    // Check explicit thin references and raw pointers before `classify()`, because `classify()` strips refs.
+    if ty.is_explicit_ref() || ty.is_raw_ptr() {
         return Some((8, 8));
     }
     match ty {
@@ -316,6 +316,7 @@ pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
         _ => {}
     }
     match ty.classify() {
+        TypeKind::RawPtr { .. } => Some((8, 8)),
         TypeKind::Vec(_) | TypeKind::Map(_, _) => Some((16, 8)),
         TypeKind::ArrayI32(len) => u32::try_from(len)
             .ok()

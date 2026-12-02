@@ -1088,6 +1088,16 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
                     push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
                 }
+                MirPtrOp::OffsetBytes { .. }
+                | MirPtrOp::LoadFromPtrBytes { .. }
+                | MirPtrOp::StoreToPtrBytes { .. }
+                | MirPtrOp::LoadFloatFromPtr { .. }
+                | MirPtrOp::StoreFloatToPtr { .. }
+                | MirPtrOp::StackLoadBytes { .. }
+                | MirPtrOp::StackStoreBytes { .. }
+                | MirPtrOp::PtrFromInt { .. }
+                | MirPtrOp::PtrToInt { .. }
+                | MirPtrOp::CopyPtrSlot { .. } => {}
             },
             MirInst::FloatOp(fop) => fp::emit_float_op(
                 &mut code,

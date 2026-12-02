@@ -1054,9 +1054,9 @@ impl<'a> FnLowerer<'a> {
             return false;
         }
         match ty.classify() {
-            TypeKind::Primitive(_) | TypeKind::ArrayI32(_) => true,
+            TypeKind::Primitive(_) | TypeKind::ArrayI32(_) | TypeKind::RawPtr { .. } => true,
             TypeKind::Array(elem, _) => self.is_type_copy_mir_depth(elem, depth + 1),
-            TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
+            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
             TypeKind::Struct(sidx) => {
                 if self.struct_has_direct_drop(sidx) {
                     return false;

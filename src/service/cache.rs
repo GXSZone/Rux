@@ -761,7 +761,16 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
         } => (22, 0, stmt_len, stmt_start, tail.0, 0),
         ExprView::Cast { expr, ty } => (23, 0, 0, expr.0, ty.0, 0),
         ExprView::FloatLit { is_f64, pool_idx } => (24, is_f64 as u8, 0, pool_idx, 0, 0),
+        ExprView::UnsafeBlock(b) => (25, 0, 0, b.0, 0, 0),
+        ExprView::RawAddrOf { is_mut, target } => (26, is_mut as u8, 0, target.0, 0, 0),
+        ExprView::SizeOf(ty) => (28, 0, 0, ty.0, 0, 0),
+        ExprView::AlignOf(ty) => (28, 1, 0, ty.0, 0, 0),
         ExprView::UnaryNeg(expr) => (30, 0, 0, expr.0, 0, 0),
+        ExprView::UnionInit {
+            union_name,
+            field,
+            value,
+        } => (31, 0, 0, union_name.0, field.0, value.0),
     };
     buf.push(tag);
     buf.push(sub);
@@ -803,6 +812,7 @@ fn push_pod_stmt_bytes(buf: &mut Vec<u8>, view: StmtView) {
         StmtView::PathFieldAssign { target_expr, value } => {
             (14, 0, 0, target_expr.0, value.0, 0)
         }
+        StmtView::RawDerefAssign { ptr_expr, value } => (15, 0, 0, ptr_expr.0, value.0, 0),
     };
     buf.push(tag);
     buf.push(flags);

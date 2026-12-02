@@ -154,7 +154,8 @@ fn scan_stmts_for_dyn_str(
             | StmtView::Expr(value) => {
                 scan_expr_for_dyn_str(table, value, state, depth + 1);
             }
-            StmtView::IndexAssign { index, value, .. } => {
+            StmtView::IndexAssign { index, value, .. }
+            | StmtView::RawDerefAssign { ptr_expr: index, value } => {
                 scan_expr_for_dyn_str(table, index, state, depth + 1);
                 scan_expr_for_dyn_str(table, value, state, depth + 1);
             }
@@ -797,6 +798,10 @@ fn scan_stmts_non_scalar_slice_uses(
             }
             StmtView::PathFieldAssign {
                 target_expr, value, ..
+            }
+            | StmtView::RawDerefAssign {
+                ptr_expr: target_expr,
+                value,
             } => {
                 scan_expr_non_scalar_slice_uses(table, target_expr, false, disqualified, depth + 1);
                 scan_expr_non_scalar_slice_uses(table, value, false, disqualified, depth + 1);

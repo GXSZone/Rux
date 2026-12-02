@@ -583,6 +583,10 @@ impl SemaAnalyzer {
                 StmtView::Print { value, .. } | StmtView::Expr(value) => {
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
                 }
+                StmtView::RawDerefAssign { ptr_expr, value } => {
+                    check_expr_in(table, view_masks, ptr_expr, in_loop, Self::check_stmts, checker, report);
+                    check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                }
             }
             checker.flow(FlowOp::ReleaseExpiredNll(idx));
         }

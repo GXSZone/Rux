@@ -94,6 +94,10 @@ pub(super) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             .get(eidx)
             .map(|e| table.symbols.resolve(e.name).to_string())
             .unwrap_or_else(|| format!("enum#{}", eidx)),
+        TypeKind::Union(uidx) => table
+            .union_def(uidx)
+            .map(|u| table.symbols.resolve(u.name).to_string())
+            .unwrap_or_else(|| format!("union#{}", uidx)),
         TypeKind::ArrayI32(n) => format!("[i32; {}]", n),
         TypeKind::Array(elem, n) => format!("[{}; {}]", describe_type(table, elem), n),
         TypeKind::Vec(elem) => format!("Vec<{}>", describe_type(table, elem)),
@@ -101,6 +105,11 @@ pub(super) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             "HashMap<{}, {}>",
             describe_type(table, k),
             describe_type(table, v)
+        ),
+        TypeKind::RawPtr { inner, mutable } => format!(
+            "{}{}",
+            if mutable { "*mut " } else { "*const " },
+            describe_type(table, inner)
         ),
     }
 }
@@ -173,7 +182,8 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
             .unwrap_or(true),
         TypeKind::Struct(sidx) => !is_struct_non_copy(table, sidx),
         TypeKind::Primitive(_) => ty != TypeId::STRING && ty != TypeId::MUT_REF_I32,
-        TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
+        TypeKind::RawPtr { .. } => true,
+        TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
     }
 }
 

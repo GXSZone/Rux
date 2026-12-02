@@ -153,6 +153,74 @@ pub enum MirPtrOp {
         index_reg: u16,
         stride_slots: u16,
     },
+    /// Computes `dst_ptr = src_ptr + static_bytes + (has_index ? (regs[index_reg] as i64) * elem_bytes : 0)`.
+    OffsetBytes {
+        dst_ptr_slot: u16,
+        src_ptr_slot: u16,
+        static_bytes: i32,
+        index_reg: u16,
+        elem_bytes: u32,
+        has_index: bool,
+    },
+    /// Byte-accurate scalar integer load from `*(ptr_slot + byte_offset)` for 1/2/4/8-byte widths.
+    LoadFromPtrBytes {
+        dst: u16,
+        ptr_slot: u16,
+        byte_offset: u32,
+        width_bytes: u8,
+        signed: bool,
+    },
+    /// Byte-accurate scalar integer store to `*(ptr_slot + byte_offset)` for 1/2/4/8-byte widths.
+    StoreToPtrBytes {
+        ptr_slot: u16,
+        byte_offset: u32,
+        src: u16,
+        width_bytes: u8,
+    },
+    /// Byte-accurate IEEE-754 float load from `*(ptr_slot + byte_offset)`.
+    LoadFloatFromPtr {
+        dst: u16,
+        ptr_slot: u16,
+        byte_offset: u32,
+        is_f64: bool,
+    },
+    /// Byte-accurate IEEE-754 float store to `*(ptr_slot + byte_offset)`.
+    StoreFloatToPtr {
+        ptr_slot: u16,
+        byte_offset: u32,
+        src: u16,
+        is_f64: bool,
+    },
+    /// Byte-accurate scalar integer load from `agg_slots[base_slot] + byte_offset`.
+    StackLoadBytes {
+        dst: u16,
+        base_slot: u16,
+        byte_offset: u32,
+        width_bytes: u8,
+        signed: bool,
+    },
+    /// Byte-accurate scalar integer store to `agg_slots[base_slot] + byte_offset`.
+    StackStoreBytes {
+        base_slot: u16,
+        byte_offset: u32,
+        src: u16,
+        width_bytes: u8,
+    },
+    /// Converts integer address register `addr_reg` into 64-bit pointer slot `dst_ptr_slot`.
+    PtrFromInt {
+        dst_ptr_slot: u16,
+        addr_reg: u16,
+    },
+    /// Converts 64-bit pointer slot `ptr_slot` into integer register `dst`.
+    PtrToInt {
+        dst: u16,
+        ptr_slot: u16,
+    },
+    /// Copies 64-bit pointer value from `src_ptr_slot` to `dst_ptr_slot`.
+    CopyPtrSlot {
+        dst_ptr_slot: u16,
+        src_ptr_slot: u16,
+    },
 }
 
 /// Binary arithmetic operations for IEEE-754 `f32`/`f64` scalar values.
@@ -376,7 +444,74 @@ mod tests {
         assert_copy::<FloatCmpOp>();
         assert_copy::<FloatCvtKind>();
         assert_copy::<MirFloatOp>();
+        assert_copy::<MirPtrOp>();
         assert_copy::<MirInst>();
+
+        let ptr_ops = [
+            MirPtrOp::OffsetBytes {
+                dst_ptr_slot: 0,
+                src_ptr_slot: 2,
+                static_bytes: -4,
+                index_reg: 1,
+                elem_bytes: 8,
+                has_index: true,
+            },
+            MirPtrOp::LoadFromPtrBytes {
+                dst: 3,
+                ptr_slot: 0,
+                byte_offset: 1,
+                width_bytes: 2,
+                signed: true,
+            },
+            MirPtrOp::StoreToPtrBytes {
+                ptr_slot: 0,
+                byte_offset: 2,
+                src: 3,
+                width_bytes: 1,
+            },
+            MirPtrOp::LoadFloatFromPtr {
+                dst: 4,
+                ptr_slot: 0,
+                byte_offset: 8,
+                is_f64: true,
+            },
+            MirPtrOp::StoreFloatToPtr {
+                ptr_slot: 0,
+                byte_offset: 8,
+                src: 4,
+                is_f64: false,
+            },
+            MirPtrOp::StackLoadBytes {
+                dst: 5,
+                base_slot: 4,
+                byte_offset: 3,
+                width_bytes: 1,
+                signed: false,
+            },
+            MirPtrOp::StackStoreBytes {
+                base_slot: 4,
+                byte_offset: 3,
+                src: 5,
+                width_bytes: 2,
+            },
+            MirPtrOp::PtrFromInt {
+                dst_ptr_slot: 6,
+                addr_reg: 7,
+            },
+            MirPtrOp::PtrToInt {
+                dst: 8,
+                ptr_slot: 6,
+            },
+            MirPtrOp::CopyPtrSlot {
+                dst_ptr_slot: 8,
+                src_ptr_slot: 6,
+            },
+        ];
+        for op in ptr_ops {
+            let wrapped = MirInst::PtrOp(op);
+            let copied = wrapped;
+            assert_eq!(wrapped, copied);
+        }
 
         let inst = MirInst::FloatOp(MirFloatOp::LoadConst {
             dst: 0,

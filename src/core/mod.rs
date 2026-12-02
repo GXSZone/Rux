@@ -48,8 +48,10 @@ pub enum TypeKind {
     ArrayI32(usize),
     Array(TypeId, usize),
     Enum(usize),
+    Union(usize),
     Vec(TypeId),
     Map(TypeId, TypeId),
+    RawPtr { inner: TypeId, mutable: bool },
 }
 
 impl TypeId {
@@ -81,6 +83,7 @@ impl TypeId {
     const STRUCT_BASE: u32 = 1000;
     const ARRAY_I32_BASE: u32 = 2000;
     const ENUM_BASE: u32 = 10_000;
+    const UNION_BASE: u32 = 20_000;
     const VEC_BASE: u32 = 30_000;
     const MAP_BASE: u32 = 0x0400_0000;
     const MAP_STRIDE: u32 = 45_000;
@@ -131,6 +134,11 @@ impl TypeId {
         TypeId(Self::ENUM_BASE + idx)
     }
 
+    #[inline(always)]
+    pub const fn union_type(idx: u32) -> TypeId {
+        TypeId(Self::UNION_BASE + idx)
+    }
+
     #[inline]
     pub fn vec_of(elem: TypeId) -> TypeId {
         if elem.0 < Self::MAP_BASE - Self::VEC_BASE {
@@ -161,6 +169,47 @@ impl TypeId {
             };
         }
         TypeId(Self::INTERNED_TAG | type_arena::intern_ref(inner.0, kind as u8))
+    }
+
+    #[inline]
+    pub fn raw_ptr_of(inner: TypeId, mutable: bool) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_raw_ptr(inner.0, mutable))
+    }
+
+    #[inline]
+    pub fn is_raw_ptr(self) -> bool {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            return matches!(type_arena::lookup(idx), Some((5 | 6, _, _)));
+        }
+        false
+    }
+
+    #[inline]
+    pub fn is_mut_raw_ptr(self) -> bool {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            return matches!(type_arena::lookup(idx), Some((6, _, _)));
+        }
+        false
+    }
+
+    #[inline]
+    pub fn strip_one_raw_ptr(self) -> Option<(TypeId, bool)> {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            return match type_arena::lookup(idx) {
+                Some((5, inner, _)) => Some((TypeId(inner), false)),
+                Some((6, inner, _)) => Some((TypeId(inner), true)),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    #[inline]
+    pub fn is_pointer_like(self) -> bool {
+        self.is_explicit_ref() || self.is_raw_ptr()
     }
 
     #[inline]
@@ -228,6 +277,14 @@ impl TypeId {
                 Some((0, elem, _)) => TypeKind::Vec(TypeId(elem)),
                 Some((1, k, v)) => TypeKind::Map(TypeId(k), TypeId(v)),
                 Some((2, elem, len)) => TypeKind::Array(TypeId(elem), len as usize),
+                Some((5, inner, _)) => TypeKind::RawPtr {
+                    inner: TypeId(inner),
+                    mutable: false,
+                },
+                Some((6, inner, _)) => TypeKind::RawPtr {
+                    inner: TypeId(inner),
+                    mutable: true,
+                },
                 _ => TypeKind::Primitive("Custom"),
             };
         }
@@ -241,6 +298,8 @@ impl TypeId {
             TypeKind::Primitive("Custom")
         } else if target.0 >= Self::VEC_BASE {
             TypeKind::Vec(TypeId(target.0 - Self::VEC_BASE))
+        } else if target.0 >= Self::UNION_BASE {
+            TypeKind::Union((target.0 - Self::UNION_BASE) as usize)
         } else if target.0 >= Self::ENUM_BASE {
             TypeKind::Enum((target.0 - Self::ENUM_BASE) as usize)
         } else if target.0 >= Self::ARRAY_I32_BASE && target.0 < Self::ENUM_BASE {
@@ -353,6 +412,14 @@ mod type_arena {
         })
     }
 
+    pub(super) fn intern_raw_ptr(inner: u32, mutable: bool) -> u32 {
+        intern(RawEntry {
+            kind: if mutable { 6 } else { 5 },
+            first: inner,
+            second: 0,
+        })
+    }
+
     pub(super) fn lookup(idx: usize) -> Option<(u8, u32, u32)> {
         let guard = arena().read().unwrap_or_else(|e| e.into_inner());
         guard
@@ -367,6 +434,15 @@ mod type_arena {
 pub struct Span {
     pub start: u32,
     pub end: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructFieldDef {
+    pub name: SymbolId,
+    pub ty: TypeId,
+    pub offset_bytes: u32,
+    pub slot_index: u32,
+    pub span: Span,
 }
 
 impl Span {
@@ -660,5 +736,75 @@ mod tests {
         let arr_bytes = TypeId::array_of(TypeId::BYTES, 2);
         assert_eq!(arr_bytes.classify(), TypeKind::Array(TypeId::BYTES, 2));
         assert_ne!(arr_str, arr_bytes);
+    }
+
+    #[test]
+    fn test_raw_ptr_and_union_type_isolation() {
+        let u0 = TypeId::union_type(0);
+        let u9 = TypeId::union_type(9);
+        assert_eq!(u0.classify(), TypeKind::Union(0));
+        assert_eq!(u9.classify(), TypeKind::Union(9));
+        assert_ne!(u0, TypeId::enum_type(0));
+        assert_ne!(u0, TypeId::VEC_I32);
+
+        let p_const = TypeId::raw_ptr_of(TypeId::I32, false);
+        let p_mut = TypeId::raw_ptr_of(TypeId::I32, true);
+        assert_ne!(p_const, p_mut);
+        assert_eq!(p_const, TypeId::raw_ptr_of(TypeId::I32, false));
+        assert_eq!(p_mut, TypeId::raw_ptr_of(TypeId::I32, true));
+
+        assert!(p_const.is_raw_ptr());
+        assert!(!p_const.is_mut_raw_ptr());
+        assert!(p_mut.is_raw_ptr());
+        assert!(p_mut.is_mut_raw_ptr());
+        assert!(p_const.is_pointer_like());
+        assert!(p_mut.is_pointer_like());
+        assert!(TypeId::REF_I32.is_pointer_like());
+        assert!(TypeId::MUT_REF_I32.is_pointer_like());
+        assert!(!TypeId::I32.is_pointer_like());
+
+        assert_eq!(p_const.strip_one_raw_ptr(), Some((TypeId::I32, false)));
+        assert_eq!(p_mut.strip_one_raw_ptr(), Some((TypeId::I32, true)));
+        assert_eq!(TypeId::REF_I32.strip_one_raw_ptr(), None);
+
+        // Raw pointers must never be treated as safe references.
+        assert_eq!(p_const.borrow_kind(), None);
+        assert_eq!(p_mut.borrow_kind(), None);
+        assert!(!p_const.is_explicit_ref());
+        assert!(!p_mut.is_explicit_ref());
+        assert_eq!(p_const.strip_one_ref(), p_const);
+        assert_eq!(p_mut.strip_one_ref(), p_mut);
+        assert_eq!(p_const.strip_ref(), p_const);
+        assert_eq!(p_mut.strip_ref(), p_mut);
+
+        assert_eq!(
+            p_const.classify(),
+            TypeKind::RawPtr {
+                inner: TypeId::I32,
+                mutable: false
+            }
+        );
+        assert_eq!(
+            p_mut.classify(),
+            TypeKind::RawPtr {
+                inner: TypeId::I32,
+                mutable: true
+            }
+        );
+
+        let ref_to_raw = TypeId::ref_of_elem(p_const, BorrowKind::Shared);
+        assert!(ref_to_raw.is_explicit_ref());
+        assert!(!ref_to_raw.is_raw_ptr());
+        assert_eq!(ref_to_raw.strip_ref(), p_const);
+        assert_eq!(
+            ref_to_raw.classify(),
+            TypeKind::RawPtr {
+                inner: TypeId::I32,
+                mutable: false
+            }
+        );
+
+        assert_eq!(crate::core::layout::primitive_size_align(p_const), Some((8, 8)));
+        assert_eq!(crate::core::layout::primitive_size_align(p_mut), Some((8, 8)));
     }
 }

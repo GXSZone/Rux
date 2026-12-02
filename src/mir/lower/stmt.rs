@@ -1002,6 +1002,9 @@ impl<'a> FnLowerer<'a> {
                         last = self.lower_expr(e);
                     }
                 }
+                StmtView::RawDerefAssign { ptr_expr, value } => {
+                    let _ = (self.lower_expr(ptr_expr), self.lower_expr(value));
+                }
             }
             if matches!(stmt, StmtView::Return(_)) {
                 if let Some(top) = self.stmt_temp_drop_frames.last_mut() {

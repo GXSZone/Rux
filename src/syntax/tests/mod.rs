@@ -29,7 +29,11 @@ pub(super) fn collect_stmt_calls_and_vars(table: &AstTable, start: usize, len: u
                 collect_expr_calls(table, index, callees);
                 collect_expr_calls(table, value, callees);
             }
-            StmtView::PathFieldAssign { target_expr, value } => {
+            StmtView::PathFieldAssign { target_expr, value }
+            | StmtView::RawDerefAssign {
+                ptr_expr: target_expr,
+                value,
+            } => {
                 collect_expr_calls(table, target_expr, callees);
                 collect_expr_calls(table, value, callees);
             }

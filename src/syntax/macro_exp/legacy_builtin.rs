@@ -122,12 +122,17 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::FloatLit { .. }
         | ExprView::Var(_)
         | ExprView::Borrow { .. }
-        | ExprView::BorrowField { .. } => false,
+        | ExprView::BorrowField { .. }
+        | ExprView::SizeOf(_)
+        | ExprView::AlignOf(_) => false,
         ExprView::Deref(e)
         | ExprView::FieldAccess { base: e, .. }
         | ExprView::ArrayIndex { index: e, .. }
         | ExprView::SliceLen(e)
         | ExprView::UnaryNeg(e)
+        | ExprView::UnsafeBlock(e)
+        | ExprView::RawAddrOf { target: e, .. }
+        | ExprView::UnionInit { value: e, .. }
         | ExprView::Cast { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
         ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
             expr_may_have_side_effect(table, lhs, depth + 1)

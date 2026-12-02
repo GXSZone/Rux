@@ -323,7 +323,17 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
                 TypeId::F32
             }
         }
-        ExprView::UnaryNeg(inner) => infer_expr_type(ast, inner, sym_types),
+        ExprView::UnaryNeg(inner) | ExprView::UnsafeBlock(inner) => {
+            infer_expr_type(ast, inner, sym_types)
+        }
+        ExprView::RawAddrOf { is_mut, target } => {
+            TypeId::raw_ptr_of(infer_expr_type(ast, target, sym_types), is_mut)
+        }
+        ExprView::SizeOf(_) | ExprView::AlignOf(_) => TypeId::USIZE,
+        ExprView::UnionInit { union_name, .. } => ast
+            .find_union_by_name(union_name)
+            .map(|i| TypeId::union_type(i as u32))
+            .unwrap_or(TypeId::UNIT),
         ExprView::Tombstone => TypeId::UNKNOWN,
     }
 }

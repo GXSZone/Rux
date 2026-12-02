@@ -1149,6 +1149,16 @@ impl MirVm {
                             vm_stack[ps + 1] = 0;
                         }
                     }
+                    MirPtrOp::OffsetBytes { .. }
+                    | MirPtrOp::LoadFromPtrBytes { .. }
+                    | MirPtrOp::StoreToPtrBytes { .. }
+                    | MirPtrOp::LoadFloatFromPtr { .. }
+                    | MirPtrOp::StoreFloatToPtr { .. }
+                    | MirPtrOp::StackLoadBytes { .. }
+                    | MirPtrOp::StackStoreBytes { .. }
+                    | MirPtrOp::PtrFromInt { .. }
+                    | MirPtrOp::PtrToInt { .. }
+                    | MirPtrOp::CopyPtrSlot { .. } => {}
                 },
                 MirInst::VecOp(vop) => {
                     let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];

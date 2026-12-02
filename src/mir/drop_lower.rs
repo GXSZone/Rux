@@ -464,6 +464,10 @@ fn scan_stmts_for_reassigned(
             | StmtView::Expr(init) => {
                 scan_expr_for_reassigned(table, init, out, depth + 1);
             }
+            StmtView::RawDerefAssign { ptr_expr, value } => {
+                scan_expr_for_reassigned(table, ptr_expr, out, depth + 1);
+                scan_expr_for_reassigned(table, value, out, depth + 1);
+            }
             StmtView::IfStmt {
                 cond,
                 then_start,

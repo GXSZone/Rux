@@ -574,7 +574,11 @@ fn scan_stmt_free(
             scan_expr_free(table, index, scoped_scalars, bound, seen_out, out);
             scan_expr_free(table, value, scoped_scalars, bound, seen_out, out);
         }
-        StmtView::PathFieldAssign { target_expr, value } => {
+        StmtView::PathFieldAssign { target_expr, value }
+        | StmtView::RawDerefAssign {
+            ptr_expr: target_expr,
+            value,
+        } => {
             scan_expr_free(table, target_expr, scoped_scalars, bound, seen_out, out);
             scan_expr_free(table, value, scoped_scalars, bound, seen_out, out);
         }

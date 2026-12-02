@@ -7,6 +7,8 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 use crate::core::cold_meta::AstColdMeta;
+pub use crate::core::cold_meta::UnionDef;
+pub use crate::core::StructFieldDef;
 use crate::core::{
     BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, SymbolInterner, TypeId, TypeKind,
 };
@@ -164,6 +166,11 @@ pub enum ExprView {
         pool_idx: u32,
     },
     UnaryNeg(ExprId),
+    UnsafeBlock(ExprId),
+    RawAddrOf { is_mut: bool, target: ExprId },
+    SizeOf(TypeId),
+    AlignOf(TypeId),
+    UnionInit { union_name: SymbolId, field: SymbolId, value: ExprId },
 }
 
 impl PodExpr {
@@ -328,13 +335,15 @@ impl PodExpr {
                 b: 0,
                 c: 0,
             },
-            ExprView::UnaryNeg(expr) => Self {
-                tag: 30,
-                sub: 0,
-                aux: 0,
-                a: expr.0,
-                b: 0,
-                c: 0,
+            ExprView::UnaryNeg(expr) => Self { tag: 30, sub: 0, aux: 0, a: expr.0, b: 0, c: 0 },
+            ExprView::UnsafeBlock(b) => Self { tag: 25, sub: 0, aux: 0, a: b.0, b: 0, c: 0 },
+            ExprView::RawAddrOf { is_mut, target } => Self {
+                tag: 26, sub: is_mut as u8, aux: 0, a: target.0, b: 0, c: 0,
+            },
+            ExprView::SizeOf(ty) => Self { tag: 28, sub: 0, aux: 0, a: ty.0, b: 0, c: 0 },
+            ExprView::AlignOf(ty) => Self { tag: 28, sub: 1, aux: 0, a: ty.0, b: 0, c: 0 },
+            ExprView::UnionInit { union_name, field, value } => Self {
+                tag: 31, sub: 0, aux: 0, a: union_name.0, b: field.0, c: value.0,
             },
         }
     }
@@ -425,7 +434,15 @@ impl PodExpr {
                 is_f64: self.sub != 0,
                 pool_idx: self.a,
             },
+            25 => ExprView::UnsafeBlock(ExprId(self.a)),
+            26 => ExprView::RawAddrOf { is_mut: self.sub != 0, target: ExprId(self.a) },
+            28 => {
+                if self.sub == 0 { ExprView::SizeOf(TypeId(self.a)) } else { ExprView::AlignOf(TypeId(self.a)) }
+            }
             30 => ExprView::UnaryNeg(ExprId(self.a)),
+            31 => ExprView::UnionInit {
+                union_name: SymbolId(self.a), field: SymbolId(self.b), value: ExprId(self.c),
+            },
             _ => ExprView::Tombstone,
         }
     }
@@ -504,6 +521,10 @@ pub enum StmtView {
     Expr(ExprId),
     PathFieldAssign {
         target_expr: ExprId,
+        value: ExprId,
+    },
+    RawDerefAssign {
+        ptr_expr: ExprId,
         value: ExprId,
     },
 }
@@ -631,12 +652,10 @@ impl PodStmt {
                 c: 0,
             },
             StmtView::PathFieldAssign { target_expr, value } => Self {
-                tag: 14,
-                flags: 0,
-                aux: 0,
-                a: target_expr.0,
-                b: value.0,
-                c: 0,
+                tag: 14, flags: 0, aux: 0, a: target_expr.0, b: value.0, c: 0,
+            },
+            StmtView::RawDerefAssign { ptr_expr, value } => Self {
+                tag: 15, flags: 0, aux: 0, a: ptr_expr.0, b: value.0, c: 0,
             },
         }
     }
@@ -694,6 +713,7 @@ impl PodStmt {
                 target_expr: ExprId(self.a),
                 value: ExprId(self.b),
             },
+            15 => StmtView::RawDerefAssign { ptr_expr: ExprId(self.a), value: ExprId(self.b) },
             _ => StmtView::Expr(ExprId(self.a)),
         }
     }
@@ -713,15 +733,6 @@ impl PodStmt {
 pub struct ImportDecl {
     pub module_name: SymbolId,
     pub item_name: Option<SymbolId>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StructFieldDef {
-    pub name: SymbolId,
-    pub ty: TypeId,
-    pub offset_bytes: u32,
-    pub slot_index: u32,
     pub span: Span,
 }
 
@@ -839,6 +850,7 @@ pub struct FunctionSignature {
 impl FunctionSignature {
     pub const FN_FLAG_TEST: u16 = 1 << 0;
     pub const FN_FLAG_CFG_TEST: u16 = 1 << 1;
+    pub const FN_FLAG_UNSAFE: u16 = 1 << 2;
 
     #[inline(always)]
     pub const fn fn_flags(self) -> u16 {
@@ -853,6 +865,11 @@ impl FunctionSignature {
     #[inline(always)]
     pub const fn is_cfg_test_fn(self) -> bool {
         (self._reserved & Self::FN_FLAG_CFG_TEST) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_unsafe_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_UNSAFE) != 0
     }
 }
 
@@ -1330,6 +1347,51 @@ impl AstTable {
         self.struct_field_borrows[struct_idx] = borrows;
     }
 
+    #[inline]
+    pub fn struct_repr(&self, struct_idx: usize) -> crate::core::layout::ReprSpec {
+        self.cold.struct_repr(struct_idx)
+    }
+
+    #[inline]
+    pub fn set_struct_repr(&mut self, struct_idx: usize, repr: crate::core::layout::ReprSpec) {
+        self.cold.set_struct_repr(struct_idx, repr);
+    }
+
+    #[inline]
+    pub fn enum_repr(&self, enum_idx: usize) -> crate::core::layout::ReprSpec {
+        self.cold.enum_repr(enum_idx)
+    }
+
+    #[inline]
+    pub fn set_enum_repr(&mut self, enum_idx: usize, repr: crate::core::layout::ReprSpec) {
+        self.cold.set_enum_repr(enum_idx, repr);
+    }
+
+    #[inline]
+    pub fn fn_is_unsafe(&self, fn_idx: usize) -> bool {
+        self.cold.fn_is_unsafe(fn_idx)
+    }
+
+    #[inline]
+    pub fn set_fn_unsafe(&mut self, fn_idx: usize, is_unsafe: bool) {
+        self.cold.set_fn_unsafe(fn_idx, is_unsafe);
+    }
+
+    #[inline]
+    pub fn union_def(&self, union_idx: usize) -> Option<&UnionDef> {
+        self.cold.union_def(union_idx)
+    }
+
+    #[inline]
+    pub fn push_union(&mut self, def: UnionDef) -> usize {
+        self.cold.push_union(def)
+    }
+
+    #[inline]
+    pub fn find_union_by_name(&self, name: SymbolId) -> Option<usize> {
+        self.cold.find_union_index(name)
+    }
+
     pub fn format_type(&self, ty: TypeId) -> String {
         let stripped = ty.strip_ref();
         if stripped != ty {
@@ -1350,10 +1412,19 @@ impl AstTable {
                 .get(idx)
                 .map(|def| self.symbols.resolve(def.name).to_string())
                 .unwrap_or_else(|| "Enum".to_string()),
+            TypeKind::Union(idx) => self
+                .union_def(idx)
+                .map(|def| self.symbols.resolve(def.name).to_string())
+                .unwrap_or_else(|| "Union".to_string()),
             TypeKind::ArrayI32(len) => format!("[i32; {}]", len),
             TypeKind::Array(elem, len) => format!("[{}; {}]", self.format_type(elem), len),
             TypeKind::Vec(elem) => format!("Vec<{}>", self.format_type(elem)),
             TypeKind::Map(k, v) => format!("HashMap<{}, {}>", self.format_type(k), self.format_type(v)),
+            TypeKind::RawPtr { inner, mutable } => format!(
+                "{}{}",
+                if mutable { "*mut " } else { "*const " },
+                self.format_type(inner)
+            ),
             TypeKind::Primitive(label) => label.to_string(),
         }
     }

@@ -612,6 +612,21 @@ impl MirOptimizer {
                             *index_reg = resolve(*index_reg, &copies);
                             invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
+                        crate::mir::MirPtrOp::OffsetBytes { .. }
+                        | crate::mir::MirPtrOp::LoadFromPtrBytes { .. }
+                        | crate::mir::MirPtrOp::StoreToPtrBytes { .. }
+                        | crate::mir::MirPtrOp::LoadFloatFromPtr { .. }
+                        | crate::mir::MirPtrOp::StoreFloatToPtr { .. }
+                        | crate::mir::MirPtrOp::StackLoadBytes { .. }
+                        | crate::mir::MirPtrOp::StackStoreBytes { .. }
+                        | crate::mir::MirPtrOp::PtrFromInt { .. }
+                        | crate::mir::MirPtrOp::PtrToInt { .. }
+                        | crate::mir::MirPtrOp::CopyPtrSlot { .. } => {
+                            slot_regs.clear();
+                            slot_consts.clear();
+                            consts.clear();
+                            copies.clear();
+                        }
                     }
                     out.push(MirInst::PtrOp(pop));
                 }

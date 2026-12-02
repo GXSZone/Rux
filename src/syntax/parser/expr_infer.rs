@@ -89,6 +89,23 @@ impl<'a> PodParser<'a> {
                         .collect()
                 })
                 .unwrap_or_else(|| format!("E{}", eidx)),
+            TypeKind::Union(uidx) => self
+                .table
+                .union_def(uidx)
+                .map(|ud| {
+                    self.table
+                        .symbols
+                        .resolve(ud.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("U{}", uidx)),
+            TypeKind::RawPtr { inner, mutable } => format!(
+                "{}_{}",
+                if mutable { "MutPtr" } else { "Ptr" },
+                self.format_type_mangle(inner)
+            ),
         }
     }
 
@@ -140,7 +157,8 @@ impl<'a> PodParser<'a> {
                 })
                 .unwrap_or(true),
             TypeKind::Primitive(_) => ty != TypeId::STRING && ty != TypeId::MUT_REF_I32,
-            TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
+            TypeKind::RawPtr { .. } => true,
+            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
         }
     }
 
@@ -161,6 +179,12 @@ impl<'a> PodParser<'a> {
                 .get(eidx)
                 .map(|d| d.total_slots.max(1))
                 .unwrap_or(1),
+            TypeKind::Union(uidx) => self
+                .table
+                .union_def(uidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::RawPtr { .. } => 2,
             TypeKind::ArrayI32(alen) => (alen as u32).max(1),
             TypeKind::Array(elem, alen) => (alen as u32).max(1).saturating_mul(self.type_slots(elem)),
             TypeKind::Vec(_) => 4,

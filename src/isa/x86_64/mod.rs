@@ -1187,6 +1187,16 @@ fn emit_object_with_plan(
                     code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + pdisp], rax
                     emit_rbp_disp(&mut code, EAX.hw, pdisp);
                 }
+                MirPtrOp::OffsetBytes { .. }
+                | MirPtrOp::LoadFromPtrBytes { .. }
+                | MirPtrOp::StoreToPtrBytes { .. }
+                | MirPtrOp::LoadFloatFromPtr { .. }
+                | MirPtrOp::StoreFloatToPtr { .. }
+                | MirPtrOp::StackLoadBytes { .. }
+                | MirPtrOp::StackStoreBytes { .. }
+                | MirPtrOp::PtrFromInt { .. }
+                | MirPtrOp::PtrToInt { .. }
+                | MirPtrOp::CopyPtrSlot { .. } => {}
             },
             MirInst::FloatOp(fop) => fp::emit_float_op(
                 &mut code,

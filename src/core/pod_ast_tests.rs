@@ -670,3 +670,141 @@ fn test_float_lit_unary_neg_and_cold_meta_contract() {
     let sig_neg = table.signature("m", Some(&table.functions[0]));
     assert_ne!(sig_pos.semantic_hash, sig_neg.semantic_hash);
 }
+
+#[test]
+fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+    assert_eq!(std::mem::size_of::<PodStmt>(), 16);
+    assert_eq!(std::mem::size_of::<FunctionSignature>(), 64);
+
+    let mut table = AstTable::default();
+    let u_sym = table.symbols.intern("Bits");
+    let f_sym = table.symbols.intern("raw");
+    let v_expr = table.pod.push_expr(ExprView::IntLit(7), Span::new(0, 1));
+    let ptr_expr = table.pod.push_expr(
+        ExprView::RawAddrOf {
+            is_mut: true,
+            target: v_expr,
+        },
+        Span::new(2, 8),
+    );
+    let blk_expr = table.pod.push_expr(ExprView::UnsafeBlock(v_expr), Span::new(9, 15));
+    let sz_expr = table.pod.push_expr(ExprView::SizeOf(TypeId::U64), Span::new(16, 20));
+    let al_expr = table.pod.push_expr(ExprView::AlignOf(TypeId::U64), Span::new(21, 25));
+    let uinit_expr = table.pod.push_expr(
+        ExprView::UnionInit {
+            union_name: u_sym,
+            field: f_sym,
+            value: v_expr,
+        },
+        Span::new(26, 35),
+    );
+
+    assert_eq!(
+        table.pod.expr_node(ptr_expr).map(|(v, _)| v),
+        Some(ExprView::RawAddrOf {
+            is_mut: true,
+            target: v_expr
+        })
+    );
+    assert_eq!(
+        table.pod.expr_node(blk_expr).map(|(v, _)| v),
+        Some(ExprView::UnsafeBlock(v_expr))
+    );
+    assert_eq!(
+        table.pod.expr_node(sz_expr).map(|(v, _)| v),
+        Some(ExprView::SizeOf(TypeId::U64))
+    );
+    assert_eq!(
+        table.pod.expr_node(al_expr).map(|(v, _)| v),
+        Some(ExprView::AlignOf(TypeId::U64))
+    );
+    assert_eq!(
+        table.pod.expr_node(uinit_expr).map(|(v, _)| v),
+        Some(ExprView::UnionInit {
+            union_name: u_sym,
+            field: f_sym,
+            value: v_expr,
+        })
+    );
+
+    let (st_idx, st_len) = table.pod.push_stmts(&[(
+        StmtView::RawDerefAssign {
+            ptr_expr,
+            value: v_expr,
+        },
+        Span::new(36, 42),
+    )]);
+    assert_eq!(
+        table.pod.stmt_node(StmtId(st_idx)).map(|(s, _)| s),
+        Some(StmtView::RawDerefAssign {
+            ptr_expr,
+            value: v_expr,
+        })
+    );
+
+    let snapshot = table.pod.encode_ruxast_snapshot();
+    assert!(validate_ruxast_bytes(&snapshot).is_ok());
+    assert_eq!(
+        read_mapped_stmt(&snapshot, StmtId(st_idx)),
+        Some(StmtView::RawDerefAssign {
+            ptr_expr,
+            value: v_expr,
+        })
+    );
+
+    let fn_sym = table.symbols.intern("unsafe_fn");
+    table.functions.push(FunctionDef {
+        name: fn_sym,
+        name_span: Span::new(0, 9),
+        params: vec![],
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: st_idx,
+        stmt_len: st_len,
+        span: Span::new(0, 45),
+    });
+    let sig_safe = table.signature("m", Some(&table.functions[0]));
+    let iface_safe = table.interface_hash();
+    assert!(!sig_safe.is_unsafe_fn());
+
+    table.set_fn_unsafe(0, true);
+    let sig_unsafe = table.signature("m", Some(&table.functions[0]));
+    let iface_unsafe = table.interface_hash();
+    assert!(sig_unsafe.is_unsafe_fn());
+    assert_eq!(sig_unsafe.fn_flags() & FunctionSignature::FN_FLAG_UNSAFE, FunctionSignature::FN_FLAG_UNSAFE);
+    assert_ne!(sig_safe.semantic_hash, sig_unsafe.semantic_hash);
+    assert_ne!(iface_safe, iface_unsafe);
+
+    let st_sym = table.symbols.intern("BoxPair");
+    table.structs.push(StructDef {
+        name: st_sym,
+        name_span: Span::new(0, 7),
+        fields: vec![],
+        size_bytes: 0,
+        align_bytes: 1,
+        total_slots: 0,
+        is_copy: true,
+        span: Span::new(0, 12),
+    });
+    let iface_with_struct = table.interface_hash();
+    table.set_struct_repr(0, crate::core::layout::ReprSpec::c());
+    assert_ne!(iface_with_struct, table.interface_hash());
+    let u_ty = TypeId::union_type(table.push_union(UnionDef {
+        name: u_sym,
+        name_span: Span::new(0, 4),
+        fields: vec![],
+        size_bytes: 4,
+        align_bytes: 4,
+        total_slots: 1,
+        repr: crate::core::layout::ReprSpec::c(),
+        span: Span::new(0, 10),
+    }) as u32);
+    assert_eq!(table.format_type(u_ty), "Bits");
+    assert_eq!(table.format_type(TypeId::raw_ptr_of(u_ty, true)), "*mut Bits");
+    assert_eq!(table.format_type(TypeId::raw_ptr_of(u_ty, false)), "*const Bits");
+}

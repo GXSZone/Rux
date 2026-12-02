@@ -224,6 +224,10 @@ fn scan_stmts_for_self_fields(
             StmtView::DerefAssign { value, .. } => {
                 scan_expr_for_self(table, sidx, self_sym, value, r_mask, w_mask, edges);
             }
+            StmtView::RawDerefAssign { ptr_expr, value } => {
+                scan_expr_for_self(table, sidx, self_sym, ptr_expr, r_mask, w_mask, edges);
+                scan_expr_for_self(table, sidx, self_sym, value, r_mask, w_mask, edges);
+            }
             StmtView::While {
                 cond,
                 body_start,

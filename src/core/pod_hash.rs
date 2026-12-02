@@ -2,10 +2,11 @@
 //!
 //! Extracted from `pod_ast.rs` to keep modules concise while preserving `AstTable` encapsulation.
 
+use crate::core::cold_meta::AstColdMeta;
 use crate::core::hash::fnv1a_64;
 use crate::core::pod_ast::{
-    AstTable, EnumDef, FnAttrFlags, FunctionDef, FunctionSignature, ImportDecl, StmtView,
-    StructDef, TraitDef, TraitImplDef, ExprView, MAX_MATCH_BINDINGS,
+    AstTable, EnumDef, ExprView, FnAttrFlags, FunctionDef, FunctionSignature, ImportDecl, StmtView,
+    StructDef, TraitDef, TraitImplDef, MAX_MATCH_BINDINGS,
 };
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId};
 use std::collections::HashSet;
@@ -60,6 +61,7 @@ impl AstTable {
         buf.push(b'S');
         for (idx, sdef) in self.structs.iter().enumerate() {
             self.write_struct_bytes(&mut buf, sdef);
+            AstColdMeta::append_repr_bytes(&mut buf, self.cold.struct_repr(idx));
             buf.push(u8::from(self.struct_has_drop(idx)));
             for fi in 0..sdef.fields.len() {
                 let bcode = match self.struct_field_borrow(idx, fi) {
@@ -71,9 +73,12 @@ impl AstTable {
             }
         }
         buf.push(b'E');
-        for edef in &self.enums {
+        for (idx, edef) in self.enums.iter().enumerate() {
             self.write_enum_bytes(&mut buf, edef);
+            AstColdMeta::append_repr_bytes(&mut buf, self.cold.enum_repr(idx));
         }
+        buf.push(b'U');
+        self.cold.append_union_interface_stream(&self.symbols, &mut buf);
         buf.push(b'T');
         for tdef in &self.traits {
             self.write_trait_bytes(&mut buf, tdef);
@@ -161,6 +166,7 @@ impl AstTable {
             .last()
             .map(|s| s.span.end)
             .or_else(|| self.enums.last().map(|e| e.span.end))
+            .or_else(|| self.cold.last_union_span_end())
             .unwrap_or(0);
         sig.semantic_hash = fnv1a_64(&buf);
         sig.expr_count = expr_cnt as u32;
@@ -429,6 +435,31 @@ impl AstTable {
                     out.push(30);
                     stack.push(HashWork::Expr(inner));
                 }
+                ExprView::UnsafeBlock(inner) => {
+                    out.push(25);
+                    stack.push(HashWork::Expr(inner));
+                }
+                ExprView::RawAddrOf { is_mut, target } => {
+                    out.push(26);
+                    out.push(u8::from(is_mut));
+                    stack.push(HashWork::Expr(target));
+                }
+                ExprView::SizeOf(ty) => {
+                    out.push(28);
+                    out.push(0);
+                    out.extend_from_slice(&ty.0.to_le_bytes());
+                }
+                ExprView::AlignOf(ty) => {
+                    out.push(28);
+                    out.push(1);
+                    out.extend_from_slice(&ty.0.to_le_bytes());
+                }
+                ExprView::UnionInit { union_name, field, value } => {
+                    out.push(31);
+                    self.write_sym_bytes(out, union_name);
+                    self.write_sym_bytes(out, field);
+                    stack.push(HashWork::Expr(value));
+                }
             }
         }
     }
@@ -548,6 +579,11 @@ impl AstTable {
                             self.hash_fn_expr(target_expr, visited_stmts, visited_exprs, out);
                             self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
                         }
+                        StmtView::RawDerefAssign { ptr_expr, value } => {
+                            out.push(15);
+                            self.hash_fn_expr(ptr_expr, visited_stmts, visited_exprs, out);
+                            self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
+                        }
                     }
                 }
             }
@@ -589,7 +625,10 @@ impl AstTable {
         for &(_, ty) in func.params.iter().skip(4) {
             extra_hash = extra_hash.wrapping_mul(16777619) ^ ty.0;
         }
-        let fn_flags = u16::from(attrs.is_test) | (u16::from(attrs.is_cfg_test) << 1);
+        let is_unsafe = fn_idx.is_some_and(|i| self.cold.fn_is_unsafe(i));
+        let fn_flags = u16::from(attrs.is_test)
+            | (u16::from(attrs.is_cfg_test) << 1)
+            | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 };
         FunctionSignature {
             name_hash: fnv1a_64(name_str.as_bytes()),
             semantic_hash: fnv1a_64(&buf),
@@ -620,6 +659,7 @@ impl AstTable {
         out.push(u8::from(func.is_generic));
         out.push(u8::from(attrs.is_test));
         out.push(u8::from(attrs.is_cfg_test));
+        out.push(u8::from(fn_idx != usize::MAX && self.cold.fn_is_unsafe(fn_idx)));
         match func.receiver_struct {
             Some(rs) => {
                 out.push(1);
