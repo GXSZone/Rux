@@ -195,6 +195,7 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
         spill_slots,
         phys_assigned_count: 0,
         spilled_count: spill_slots,
+        ..Default::default()
     }
 }
 

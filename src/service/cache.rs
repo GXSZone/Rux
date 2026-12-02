@@ -650,6 +650,7 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 spill_slots,
                 phys_assigned_count,
                 spilled_count,
+                ..Default::default()
             },
         });
     }

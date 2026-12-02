@@ -19,6 +19,13 @@ pub struct LiveInterval {
     pub end: usize,
 }
 
+/// Register allocation output shared across `mir::regalloc` and `isa::{x86_64, aarch64}`.
+///
+/// FP pool index convention:
+/// - `x86_64` leaf (`!has_calls`): `0..12` -> `xmm4..xmm15` (`xmm0..xmm3` reserved for ABI/scratch)
+/// - `x86_64` non-leaf (`has_calls`): `0..10` -> `xmm6..xmm15` (Win64 callee-saved; SysV64 caller-saved around calls)
+/// - `AArch64` leaf (`!has_calls`): `0..21` -> `d8..d28` (`d29..d31` scratch, `d0..d7` ABI)
+/// - `AArch64` non-leaf (`has_calls`): `0..8` -> `d8..d15` (AAPCS64 callee-saved 64-bit)
 #[derive(Debug, Clone, Default)]
 pub struct RegAllocPlan {
     pub has_calls: bool,
@@ -27,6 +34,14 @@ pub struct RegAllocPlan {
     pub spill_slots: usize,
     pub phys_assigned_count: usize,
     pub spilled_count: usize,
+    /// Physical FP register or 8-byte spill slot assignments for floating-point VRegs.
+    pub fp_locations: HashMap<u16, RegLocation>,
+    /// Sorted list of physical FP pool indices used in this function (for prologue/call saves).
+    pub used_fp_pool_indices: Vec<u8>,
+    /// Number of 8-byte FP spill slots required beyond GP spill slots.
+    pub fp_spill_slots: usize,
+    /// Maps each floating-point VReg to its width (`false` = `f32`, `true` = `f64`).
+    pub fp_vregs: HashMap<u16, bool>,
 }
 
 impl RegAllocPlan {
@@ -36,6 +51,20 @@ impl RegAllocPlan {
             .get(&vreg)
             .copied()
             .unwrap_or(RegLocation::Spill(0))
+    }
+
+    #[inline]
+    pub fn fp_loc_of(&self, vreg: u16) -> RegLocation {
+        self.fp_locations
+            .get(&vreg)
+            .copied()
+            .unwrap_or(RegLocation::Spill(0))
+    }
+
+    /// Returns `Some(true)` for `f64`, `Some(false)` for `f32`, or `None` for integer/GP VRegs.
+    #[inline]
+    pub fn vreg_float_kind(&self, vreg: u16) -> Option<bool> {
+        self.fp_vregs.get(&vreg).copied()
     }
 }
 
@@ -136,6 +165,10 @@ impl LinearScanRegAlloc {
             spill_slots: next_spill as usize,
             phys_assigned_count,
             spilled_count,
+            fp_locations: HashMap::new(),
+            used_fp_pool_indices: Vec::new(),
+            fp_spill_slots: 0,
+            fp_vregs: HashMap::new(),
         }
     }
 

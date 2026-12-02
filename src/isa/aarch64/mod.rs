@@ -233,6 +233,7 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
         spill_slots: count,
         phys_assigned_count: 0,
         spilled_count: count,
+        ..Default::default()
     }
 }
 
