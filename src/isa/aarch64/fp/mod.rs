@@ -1,5 +1,9 @@
 //! AArch64 (ARMv8-A A64) VFP floating-point (`f32`/`f64`) machine-code encoder and AAPCS64 ABI helpers.
 
+pub(super) mod verifier;
+#[cfg(test)]
+mod tests;
+
 use super::enc::{
     emit_agg_addr_x, emit_load_imm_w, emit_str_sp_word, emit_str_sp_x, enc_add_x_from_sp_imm12,
     enc_add_x_lsl, enc_adr_x, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12, enc_csel_w, enc_cset_w,

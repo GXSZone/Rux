@@ -1,4 +1,4 @@
-﻿use super::*;
+﻿use super::super::*;
 use crate::core::SymbolId;
 use crate::mir::{FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirOptStats};
 
@@ -907,7 +907,7 @@ fn test_a64_wave_a3_64bit_zero_bloat_atomics_asm_and_verifier_vm() {
         inline_hint: Default::default(), is_cold: false,
     };
 
-    let o0_plan = super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
+    let o0_plan = super::super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
     assert!(o0_plan.has_64bit_vreg);
     assert!(o0_plan.is_wide_vreg(18));
 

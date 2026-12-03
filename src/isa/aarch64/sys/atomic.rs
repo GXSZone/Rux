@@ -1,6 +1,6 @@
 //! Native ARMv8.0 LL/SC & acquire/release atomic instruction encoding for `isa::aarch64`.
 
-use super::enc::{
+use super::super::enc::{
     emit_agg_addr_x, emit_str_sp_word, emit_str_sp_x, enc_add_w_reg, enc_add_x_reg, enc_and_w,
     enc_and_x, enc_b, enc_b_cond, enc_cbnz_w, enc_cmp_w_reg, enc_cmp_x_reg, enc_eor_w, enc_eor_x,
     enc_ldr_w_uoff, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_mov_x, enc_movz_w, enc_orr_w, enc_orr_x,
@@ -82,7 +82,7 @@ fn needs_release(ord: AtomicOrdering) -> bool {
 }
 
 /// Emits ARMv8.0 LL/SC and barrier sequences for `MirAtomicOp` (`width_bytes` in `{1, 4, 8}`).
-pub(super) fn emit_atomic_op(
+pub(in super::super) fn emit_atomic_op(
     code: &mut Vec<u8>,
     plan: &RegAllocPlan,
     pool: &[(u8, bool)],

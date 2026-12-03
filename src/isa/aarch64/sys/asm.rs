@@ -1,6 +1,6 @@
 //! Deterministic micro-assembler for `MirInst::InlineAsm` on `isa::aarch64`.
 
-use super::enc::{
+use super::super::enc::{
     emit_load_imm_w, emit_load_imm_x, emit_sp_add, emit_sp_sub, enc_add_w_imm12, enc_add_w_reg,
     enc_add_x_imm12, enc_add_x_reg, enc_eor_w, enc_eor_x, enc_ldr_x_sp, enc_mov_w, enc_mov_x,
     enc_str_x_sp, enc_sub_w_imm12, enc_sub_w_reg, enc_sub_x_imm12, enc_sub_x_reg, phys_of,
@@ -289,7 +289,7 @@ fn encode_single_line(code: &mut Vec<u8>, raw_line: &str) -> Result<(), String> 
 }
 
 /// Emits AArch64 machine code for `MirInst::InlineAsm`.
-pub(super) fn emit_inline_asm(
+pub(in super::super) fn emit_inline_asm(
     code: &mut Vec<u8>,
     plan: &RegAllocPlan,
     pool: &[(u8, bool)],

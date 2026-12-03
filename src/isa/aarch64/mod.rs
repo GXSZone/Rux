@@ -3,14 +3,12 @@
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `x86_64`, `link`, `emit`, and `service`.
 
-mod asm;
-mod atomic;
 mod enc;
 mod fp;
 mod ptr;
 mod sys;
 mod verifier;
-mod verifier_fp;
+mod verifier_sys;
 mod wide64;
 pub use enc::*;
 pub use verifier::{Arm64ExecReport, Arm64VerifierVm};
@@ -1160,7 +1158,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 );
             }
             MirInst::AtomicOp(aop) => {
-                atomic::emit_atomic_op(
+                sys::atomic::emit_atomic_op(
                     &mut code,
                     &plan,
                     pool,
@@ -1171,7 +1169,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             }
             MirInst::InlineAsm { spec_idx } => {
                 let spec = &mf.inline_asms[spec_idx as usize];
-                asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
+                sys::asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
             MirInst::Intrinsic(iop) => {
                 ptr::emit_intrinsic_op(
@@ -1257,7 +1255,5 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
     }
 }
 
-#[cfg(test)]
-mod fp_tests;
 #[cfg(test)]
 mod tests;

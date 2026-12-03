@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 /// Minimal host interface implemented by the AArch64 verifier CPU so `verifier_fp`
 /// depends on no sibling module.
-pub(super) trait FpVmHost {
+pub(in super::super) trait FpVmHost {
     fn pc(&self) -> usize;
     fn advance_pc(&mut self);
     fn read_x_zr(&self, reg: u8) -> u64;
@@ -83,7 +83,7 @@ fn set_fp_cmp_flags<H: FpVmHost>(host: &mut H, ord: Option<Ordering>) {
 
 /// Decodes and executes a VFP / SIMD scalar FP instruction against `host`.
 /// Returns `Ok(true)` if handled (advancing `pc`), or `Ok(false)` otherwise.
-pub(super) fn step_fp_inst<H: FpVmHost>(host: &mut H, inst: u32) -> Result<bool, String> {
+pub(in super::super) fn step_fp_inst<H: FpVmHost>(host: &mut H, inst: u32) -> Result<bool, String> {
     let pc = host.pc();
 
     // 1. FP Load/Store Pair: STP / LDP (S/D)

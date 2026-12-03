@@ -1,5 +1,8 @@
 //! AArch64 unsigned ALU/comparison encoding and M2-B `SysIntrinsic` lowering helpers.
 
+pub(super) mod asm;
+pub(super) mod atomic;
+
 use super::enc::{
     emit_agg_addr_x, emit_load_imm_w, enc_add_x_lsl, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12,
     enc_cmp_w_reg, enc_csel_w, enc_cset_w, enc_ldr_w_uoff, enc_movz_w, enc_msub_w,
