@@ -23,9 +23,10 @@ impl<'a> PodParser<'a> {
         }
         self.advance();
         let mut depth = 1usize;
+        let mut paren = 0usize;
         let mut expect_param = true;
         while !self.is_eof() && depth > 0 {
-            if depth == 1 && self.try_parse_lifetime_sym().is_some() {
+            if depth == 1 && paren == 0 && self.try_parse_lifetime_sym().is_some() {
                 expect_param = false;
                 continue;
             }
@@ -34,9 +35,11 @@ impl<'a> PodParser<'a> {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Gt => depth -= 1,
                 TokenKind::Shr => depth = depth.saturating_sub(2),
-                TokenKind::Comma if depth == 1 => expect_param = true,
-                TokenKind::Colon if depth == 1 => expect_param = false,
-                TokenKind::Ident if depth == 1 && expect_param => {
+                TokenKind::LParen => paren += 1,
+                TokenKind::RParen => paren = paren.saturating_sub(1),
+                TokenKind::Comma if depth == 1 && paren == 0 => expect_param = true,
+                TokenKind::Colon if depth == 1 && paren == 0 => expect_param = false,
+                TokenKind::Ident if depth == 1 && paren == 0 && expect_param => {
                     params.push(self.lex_at(tok_idx).to_string());
                     expect_param = false;
                 }
@@ -575,6 +578,7 @@ impl<'a> PodParser<'a> {
             target_name: target.target_prefix.clone(),
             trait_name: trait_name_str.clone(),
             assoc_type_srcs: HashMap::new(),
+            assoc_type_params: HashMap::new(),
         });
 
         let mut pending_attrs = ParsedAttrFlags::default();
@@ -759,10 +763,25 @@ impl<'a> PodParser<'a> {
             }
         } else if let TypeKind::Struct(sidx) = p_ty.classify() {
             self.local_structs.insert(p_sym, sidx);
+            if let Some(&(cidx, _, ref fn_name)) = self.closure_env_by_struct.get(&sidx) {
+                self.closure_vars.insert(
+                    p_sym,
+                    crate::syntax::state::ClosureBinding {
+                        fn_name: fn_name.clone(),
+                        env_struct_idx: Some(sidx),
+                        closure_idx: cidx,
+                        fn_ptr_adapter: None,
+                    },
+                );
+            }
         } else if let TypeKind::Union(uidx) = p_ty.classify() {
             self.local_unions.insert(p_sym, uidx);
         } else {
-            self.scoped_scalars.insert(p_sym);
+            if p_ty.is_fn_ptr() {
+                self.fn_ptr_vars.insert(p_sym, p_ty);
+            } else {
+                self.scoped_scalars.insert(p_sym);
+            }
             if p_ty != TypeId::UNKNOWN {
                 self.scalar_var_types.insert(p_sym, p_ty);
             }
@@ -790,6 +809,9 @@ impl<'a> PodParser<'a> {
         self.last_closure_expr = None;
         self.scoped_scalars.clear();
         self.scalar_var_types.clear();
+        self.fn_ptr_vars.clear();
+        self.tuple_lit_types.clear();
+        self.expected_fn_sig = None;
         self.pending_stmts.clear();
         let saved_active_generics = self.active_generic_params.clone();
         self.active_generic_params.clear();

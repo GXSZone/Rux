@@ -3,7 +3,6 @@
 
 use crate::core::pod_ast::{ExprView, MatchArm, StmtView};
 use crate::core::{ExprId, Span, SymbolId, TypeId};
-use crate::syntax::generics::{build_closure_items, collect_closure_free_vars};
 use crate::syntax::lexer::{Token, TokenKind};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{build_ordered_struct_init, emit_for_range_loop, emit_vec_push_stmt};
@@ -369,10 +368,19 @@ impl<'a> PodParser<'a> {
         )
     }
 
-    pub(super) fn parse_closure_expr(&mut self, start_tok: Token, empty_pipes: bool) -> ExprId {
+    pub(super) fn parse_closure_expr(
+        &mut self,
+        start_span: Span,
+        empty_pipes: bool,
+        is_move: bool,
+    ) -> ExprId {
+        let expected_sig = self.expected_fn_sig.take();
+        let outer_locals = self.collect_outer_scope_locals();
+        let scope_snap = self.snapshot_scope();
+
         let mut params = Vec::new();
-        let mut newly_added_params = Vec::new();
         if !empty_pipes {
+            let mut param_idx = 0usize;
             while !self.is_eof() && self.peek().kind != TokenKind::Pipe {
                 if self.peek().kind == TokenKind::KwMut {
                     self.advance();
@@ -381,56 +389,65 @@ impl<'a> PodParser<'a> {
                 let p_sym = self.intern_at(p_idx);
                 let p_ty = if self.peek().kind == TokenKind::Colon {
                     self.advance();
-                    self.parse_type()
+                    self.parse_elem_type_preserving_borrow()
+                } else if let Some((ref exp_params, _)) = expected_sig {
+                    exp_params.get(param_idx).copied().unwrap_or(TypeId::I32)
                 } else {
                     TypeId::I32
                 };
-                if self.scoped_scalars.insert(p_sym) {
-                    newly_added_params.push(p_sym);
-                }
+                self.register_closure_param_in_scope(p_sym, p_ty);
                 params.push((p_sym, p_ty));
+                param_idx += 1;
                 if self.peek().kind == TokenKind::Comma {
                     self.advance();
                 }
             }
             self.expect(TokenKind::Pipe, "`|`");
         }
-        let return_ty = if self.peek().kind == TokenKind::Arrow {
+
+        let explicit_return_ty = if self.peek().kind == TokenKind::Arrow {
             self.advance();
-            self.parse_type()
+            Some(self.parse_elem_type_preserving_borrow())
         } else {
-            TypeId::I32
+            expected_sig
+                .as_ref()
+                .map(|(_, exp_ret)| *exp_ret)
+                .filter(|ty| *ty != TypeId::UNKNOWN)
         };
 
-        let (body_stmts, end_pos) = if self.peek().kind == TokenKind::LBrace {
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let (mut body_stmts, end_pos) = if self.peek().kind == TokenKind::LBrace {
             let block_hook = self.parse_stmt_block;
             let (stmts, sp) = block_hook(self);
             (stmts, sp.end)
         } else {
             let body_e = self.parse_sub_expr(0);
             let e_sp = self.span_of(body_e);
-            (vec![(crate::core::pod_ast::StmtView::Return(body_e), e_sp)], e_sp.end)
+            let mut stmts = std::mem::take(&mut self.pending_stmts);
+            stmts.push((crate::core::pod_ast::StmtView::Return(body_e), e_sp));
+            (stmts, e_sp.end)
         };
-        for p in newly_added_params {
-            self.scoped_scalars.remove(&p);
+        if !self.pending_stmts.is_empty() {
+            let mut extra = std::mem::take(&mut self.pending_stmts);
+            extra.append(&mut body_stmts);
+            body_stmts = extra;
         }
+        self.pending_stmts = saved_pending;
 
-        let free_vars = collect_closure_free_vars(
-            &self.table,
-            &body_stmts,
-            &params,
-            &self.scoped_scalars,
-        );
+        let return_ty =
+            explicit_return_ty.unwrap_or_else(|| self.infer_closure_return_ty(&body_stmts));
+        self.restore_scope(scope_snap);
+
         let cid = self.synth_counter;
         self.synth_counter += 1;
-        let full_sp = Span::new(start_tok.span.start, end_pos);
-        let (binding, init_expr) = build_closure_items(
-            &mut self.table,
+        let full_sp = Span::new(start_span.start, end_pos);
+        let (binding, init_expr) = self.synthesize_closure(
             cid,
             params,
             return_ty,
             body_stmts,
-            free_vars,
+            &outer_locals,
+            is_move,
             full_sp,
         );
         self.last_closure_expr = Some((init_expr, binding));

@@ -3,7 +3,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, and `state`.
 
-use crate::core::cold_meta::UnionDef;
+use crate::core::cold_meta::{FnPtrSig, TupleMeta, UnionDef};
 use crate::core::layout::{
     resolve_type_size_align, ComputedLayout, FieldLayoutInput, LayoutEngine, LayoutOptions,
     ReprKind, ReprSpec,
@@ -24,6 +24,22 @@ pub(in crate::syntax) struct ParsedStructField {
 
 impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn resolve_composite_layout(&self, ty: TypeId) -> Option<(u32, u32)> {
+        if let Some(tidx) = ty.tuple_idx() {
+            return self
+                .table
+                .cold
+                .tuple_meta(tidx)
+                .map(|m| (m.size_bytes, m.align_bytes.max(1)));
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            return self
+                .table
+                .cold
+                .closure_meta(cidx)
+                .and_then(|c| c.env_struct_idx)
+                .and_then(|sidx| self.table.structs.get(sidx))
+                .map(|s| (s.size_bytes, s.align_bytes.max(1)));
+        }
         match ty.classify() {
             TypeKind::Struct(sidx) => self
                 .table
@@ -89,6 +105,13 @@ impl<'a> PodParser<'a> {
     fn contains_sub_word_type(&self, ty: TypeId, depth: usize) -> bool {
         if depth > 16 || ty.is_explicit_ref() {
             return false;
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            return self.table.cold.tuple_meta(tidx).is_some_and(|m| {
+                m.elem_types
+                    .iter()
+                    .any(|&et| self.contains_sub_word_type(et, depth + 1))
+            });
         }
         if matches!(
             ty,
@@ -382,6 +405,12 @@ impl<'a> PodParser<'a> {
                     "Ref_i32".to_string()
                 } else if ty == TypeId::MUT_REF_I32 {
                     "MutRef_i32".to_string()
+                } else if let Some(tidx) = ty.tuple_idx() {
+                    format!("Tup_{}", tidx)
+                } else if let Some(fidx) = ty.fn_ptr_idx() {
+                    format!("FnPtr_{}", fidx)
+                } else if let Some(cidx) = ty.closure_idx() {
+                    format!("Clos_{}", cidx)
                 } else if let Some(pidx) = ty.assoc_proj_idx() {
                     format!("AssocProj_{}", pidx)
                 } else if let Some(bidx) = ty.impl_trait_idx() {
@@ -461,6 +490,23 @@ impl<'a> PodParser<'a> {
         if ty.atomic_info().is_some() {
             return false;
         }
+        if ty.is_fn_ptr() {
+            return true;
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            return self
+                .table
+                .cold
+                .tuple_meta(tidx)
+                .is_some_and(|m| m.is_copy);
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            return self
+                .table
+                .cold
+                .closure_meta(cidx)
+                .is_some_and(|m| m.is_copy);
+        }
         if ty.is_integer()
             || ty.is_float()
             || matches!(
@@ -504,6 +550,27 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn type_slots(&self, ty: TypeId) -> u32 {
+        if ty.is_fn_ptr() {
+            return 2;
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            return self
+                .table
+                .cold
+                .tuple_meta(tidx)
+                .map(|m| m.size_bytes.div_ceil(4).max(1))
+                .unwrap_or(1);
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            return self
+                .table
+                .cold
+                .closure_meta(cidx)
+                .and_then(|c| c.env_struct_idx)
+                .and_then(|sidx| self.table.structs.get(sidx))
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1);
+        }
         if ty.borrow_kind() == Some(BorrowKind::Mutable) {
             return 2;
         }
@@ -546,6 +613,97 @@ impl<'a> PodParser<'a> {
             }
             TypeKind::Primitive(_) => 1,
         }
+    }
+
+    pub(in crate::syntax) fn intern_tuple_type(
+        &mut self,
+        elem_types: Vec<TypeId>,
+        span: Span,
+    ) -> TypeId {
+        if elem_types.is_empty() {
+            return TypeId::UNIT;
+        }
+        if let Some(&cached) = self.tuple_types_by_elems.get(&elem_types) {
+            return cached;
+        }
+        let inputs: Vec<FieldLayoutInput> = elem_types
+            .iter()
+            .map(|&et| {
+                let (sz, al) = self.resolve_field_size_align(et, None);
+                FieldLayoutInput::new(et, sz, al)
+            })
+            .collect();
+        let layout = LayoutEngine::compute_struct_layout(
+            ReprSpec::of(ReprKind::Rust),
+            &inputs,
+            LayoutOptions {
+                preserve_decl_order: true,
+            },
+        )
+        .unwrap_or(ComputedLayout {
+            size_bytes: 0,
+            align_bytes: 1,
+            total_slots: 0,
+            field_offsets: vec![0; inputs.len()],
+            field_slots: vec![0; inputs.len()],
+            is_zst: true,
+        });
+        let is_copy = elem_types.iter().all(|&t| self.is_copy_type_syntax(t));
+        let tuple_ty = self.table.cold.intern_tuple(TupleMeta {
+            elem_types: elem_types.clone(),
+            elem_offsets: layout.field_offsets,
+            size_bytes: layout.size_bytes,
+            align_bytes: layout.align_bytes.max(1),
+            is_copy,
+            span,
+        });
+        self.tuple_types_by_elems.insert(elem_types, tuple_ty);
+        tuple_ty
+    }
+
+    pub(in crate::syntax) fn ensure_fn_item_ptr_type(
+        &mut self,
+        fn_sym: SymbolId,
+    ) -> Option<TypeId> {
+        if let Some(&cached) = self.fn_item_ptr_types.get(&fn_sym) {
+            return Some(cached);
+        }
+        let fn_idx = self.table.functions.iter().position(|f| f.name == fn_sym)?;
+        let fdef = &self.table.functions[fn_idx];
+        let param_borrows = self.table.fn_param_borrows.get(fn_idx).cloned().unwrap_or_default();
+        let param_types: Vec<TypeId> = fdef
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, ty))| {
+                if ty.is_explicit_ref() {
+                    ty
+                } else if let Some(Some(bk)) = param_borrows.get(i).copied() {
+                    TypeId::ref_of_elem(ty, bk)
+                } else {
+                    ty
+                }
+            })
+            .collect();
+        let ret_bor = self.table.fn_ret_borrows.get(fn_idx).copied().flatten();
+        let return_ty = if fdef.return_ty.is_explicit_ref() {
+            fdef.return_ty
+        } else if let Some(bk) = ret_bor {
+            TypeId::ref_of_elem(fdef.return_ty, bk)
+        } else {
+            fdef.return_ty
+        };
+        let is_unsafe = self.table.cold.fn_is_unsafe(fn_idx);
+        let span = fdef.span;
+        let fp_ty = self.table.cold.intern_fn_ptr(FnPtrSig {
+            param_types,
+            return_ty,
+            is_unsafe,
+            hrtb_lifetimes: Vec::new(),
+            span,
+        });
+        self.fn_item_ptr_types.insert(fn_sym, fp_ty);
+        Some(fp_ty)
     }
 
     pub(in crate::syntax) fn ensure_option_enum(&mut self, inner_ty: TypeId) -> usize {

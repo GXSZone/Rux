@@ -2,7 +2,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `state`, `ty::mono_resolve`, `sugar`, and `lexer`.
 
-use crate::core::cold_meta::{AssocProjMeta, ImplTraitBoundsMeta};
+use crate::core::cold_meta::{AssocProjMeta, FnPtrSig, ImplTraitBoundsMeta};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{ParseError, PodParser};
@@ -369,7 +369,81 @@ impl<'a> PodParser<'a> {
         })
     }
 
+    fn combine_ty_borrow(ty: TypeId, bor: Option<BorrowKind>) -> TypeId {
+        if ty.is_explicit_ref() {
+            return ty;
+        }
+        match bor {
+            Some(bk) => TypeId::ref_of_elem(ty, bk),
+            None => ty,
+        }
+    }
+
+    fn parse_fn_ptr_type(
+        &mut self,
+        is_unsafe: bool,
+        hrtb_lifetimes: Vec<SymbolId>,
+        start_pos: u32,
+    ) -> TypeId {
+        let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
+        self.expect(TokenKind::LParen, "`(`");
+        let mut param_types = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                continue;
+            }
+            if Self::is_ident_like(self.peek().kind) && self.peek_n(1).kind == TokenKind::Colon {
+                self.advance();
+                self.advance();
+            }
+            param_types.push(self.parse_elem_type_preserving_borrow());
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        let rp = self.expect(TokenKind::RParen, "`)`");
+        let mut end_pos = rp.span.end.max(fn_tok.span.end);
+        let return_ty = if self.peek().kind == TokenKind::Arrow {
+            self.advance();
+            let prev_ret = self.in_return_type_pos;
+            self.in_return_type_pos = true;
+            let rty = self.parse_elem_type_preserving_borrow();
+            self.in_return_type_pos = prev_ret;
+            end_pos = self.previous_tok_end(end_pos);
+            rty
+        } else {
+            TypeId::UNIT
+        };
+        self.table.cold.intern_fn_ptr(FnPtrSig {
+            param_types,
+            return_ty,
+            is_unsafe,
+            hrtb_lifetimes,
+            span: Span::new(start_pos, end_pos),
+        })
+    }
+
     pub(in crate::syntax) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
+        if self.peek().kind == TokenKind::KwFor && self.peek_n(1).kind == TokenKind::Lt {
+            let start_pos = self.peek().span.start;
+            let hrtb = self.parse_hrtb_lifetimes();
+            let is_unsafe = if self.peek().kind == TokenKind::KwUnsafe {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            return (self.parse_fn_ptr_type(is_unsafe, hrtb, start_pos), None);
+        }
+        if self.peek().kind == TokenKind::KwUnsafe && self.peek_n(1).kind == TokenKind::KwFn {
+            let start_pos = self.advance().span.start;
+            return (self.parse_fn_ptr_type(true, Vec::new(), start_pos), None);
+        }
+        if self.peek().kind == TokenKind::KwFn {
+            let start_pos = self.peek().span.start;
+            return (self.parse_fn_ptr_type(false, Vec::new(), start_pos), None);
+        }
         if self.peek().kind == TokenKind::Lt {
             return (self.parse_qualified_assoc_proj_type(), None);
         }
@@ -403,7 +477,7 @@ impl<'a> PodParser<'a> {
             return (TypeId::raw_ptr_of(inner, mutable), None);
         }
         if self.peek().kind == TokenKind::LParen {
-            self.advance();
+            let lp = self.advance();
             if self.peek().kind == TokenKind::RParen {
                 self.advance();
                 return (TypeId::UNIT, None);
@@ -411,22 +485,19 @@ impl<'a> PodParser<'a> {
             let (first, first_bor) = self.parse_type_with_borrow();
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
-                if self.peek().kind == TokenKind::RParen {
-                    self.advance();
-                    return (first, first_bor);
+                let mut elem_types = vec![Self::combine_ty_borrow(first, first_bor)];
+                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+                    let (et, ebor) = self.parse_type_with_borrow();
+                    elem_types.push(Self::combine_ty_borrow(et, ebor));
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
                 }
-                let (second, second_bor) = self.parse_type_with_borrow();
-                if self.peek().kind == TokenKind::Comma {
-                    self.advance();
-                }
-                self.expect(TokenKind::RParen, "`)`");
-                let sidx = self.ensure_tuple2_struct_with_borrows(
-                    first,
-                    first_bor,
-                    second,
-                    second_bor,
-                );
-                return (TypeId::struct_type(sidx as u32), None);
+                let rp = self.expect(TokenKind::RParen, "`)`");
+                let tup_ty = self.intern_tuple_type(elem_types, Span::new(lp.span.start, rp.span.end));
+                return (tup_ty, None);
             }
             self.expect(TokenKind::RParen, "`)`");
             return (first, first_bor);
@@ -458,6 +529,9 @@ impl<'a> PodParser<'a> {
                     || inner.atomic_info().is_some()
                     || inner == TypeId::ORDERING
                     || inner.is_raw_ptr()
+                    || inner.is_fn_ptr()
+                    || inner.is_tuple()
+                    || inner.is_closure_ty()
                     || inner == TypeId::GENERIC_T
                     || inner.is_self_type()
                     || inner.is_assoc_proj()
@@ -505,6 +579,9 @@ impl<'a> PodParser<'a> {
                 || inner.atomic_info().is_some()
                 || inner == TypeId::ORDERING
                 || inner.is_raw_ptr()
+                || inner.is_fn_ptr()
+                || inner.is_tuple()
+                || inner.is_closure_ty()
                 || inner == TypeId::GENERIC_T
                 || inner.is_self_type()
                 || inner.is_assoc_proj()
@@ -561,8 +638,38 @@ impl<'a> PodParser<'a> {
             let proj_sp = Span::new(first_tok.span.start, end_pos);
             if raw_ty == "Self" {
                 if let Some(ctx) = self.current_impl.clone() {
-                    let bound_src = ctx.assoc_type_srcs.get(&assoc_str).cloned();
-                    let resolved_ty = bound_src.as_deref().map(|s| self.parse_type_from_str(s));
+                    let known = self.known_impl_assoc_srcs.get(&(ctx.target_ty, assoc_str.clone()));
+                    let bound_src = ctx
+                        .assoc_type_srcs
+                        .get(&assoc_str)
+                        .cloned()
+                        .or_else(|| known.map(|(s, _)| s.clone()));
+                    let gat_param_names = ctx
+                        .assoc_type_params
+                        .get(&assoc_str)
+                        .cloned()
+                        .or_else(|| known.map(|(_, p)| p.clone()))
+                        .unwrap_or_default();
+                    let resolved_ty = bound_src.as_deref().map(|s| {
+                        if !gat_args.is_empty() && !gat_param_names.is_empty() {
+                            let mut substituted = String::with_capacity(s.len());
+                            for tok in s.split_whitespace() {
+                                if !substituted.is_empty() {
+                                    substituted.push(' ');
+                                }
+                                if let Some(pidx) = gat_param_names.iter().position(|p| p == tok) {
+                                    if let Some(&arg_ty) = gat_args.get(pidx) {
+                                        substituted.push_str(&self.type_id_to_rust_src(arg_ty));
+                                        continue;
+                                    }
+                                }
+                                substituted.push_str(tok);
+                            }
+                            self.parse_type_from_str(&substituted)
+                        } else {
+                            self.parse_type_from_str(s)
+                        }
+                    });
                     let trait_sym = ctx
                         .trait_name
                         .as_deref()

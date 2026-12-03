@@ -99,7 +99,7 @@ mod tests {\n\
     #[test]
     fn test_parse_m1_b2b_features_and_fused_iterators() {
         use crate::core::pod_ast::{ExprView, StmtView};
-        use crate::core::{StmtId, TypeId, TypeKind};
+        use crate::core::{StmtId, TypeId};
 
         let src = r#"
 use std::collections::HashMap;
@@ -165,8 +165,8 @@ fn demo() -> i32 {
 "#;
         let table = PodParser::parse_module(src).expect("M1-B2B showcase must parse cleanly");
         assert!(
-            table.structs.iter().any(|s| table.symbols.resolve(s.name) == "__Tuple2_i32_i32"),
-            "Expected synthetic __Tuple2_i32_i32 struct"
+            table.cold.tuples().iter().any(|t| t.elem_types == [TypeId::I32, TypeId::I32]),
+            "Expected interned (i32, i32) TupleMeta"
         );
         let demo_fn = table
             .functions
@@ -178,7 +178,7 @@ fn demo() -> i32 {
             .iter()
             .find(|f| table.symbols.resolve(f.name) == "make_pair")
             .expect("make_pair function");
-        assert!(matches!(make_pair_fn.return_ty.classify(), TypeKind::Struct(_)));
+        assert!(make_pair_fn.return_ty.is_tuple());
 
         let mut saw_while = false;
         let mut saw_push_int = false;

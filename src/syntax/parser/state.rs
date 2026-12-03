@@ -1,6 +1,6 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
-use crate::core::cold_meta::{InlineHint, LangItem, UnionDef};
+use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, UnionDef};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -14,6 +14,7 @@ pub(in crate::syntax) struct ImplTargetContext {
     pub(in crate::syntax) target_name: String,
     pub(in crate::syntax) trait_name: Option<String>,
     pub(in crate::syntax) assoc_type_srcs: HashMap<String, String>,
+    pub(in crate::syntax) assoc_type_params: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +78,8 @@ pub(in crate::syntax) struct GenericTemplate {
 pub(in crate::syntax) struct ClosureBinding {
     pub(in crate::syntax) fn_name: String,
     pub(in crate::syntax) env_struct_idx: Option<usize>,
+    pub(in crate::syntax) closure_idx: u32,
+    pub(in crate::syntax) fn_ptr_adapter: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +203,13 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) last_closure_expr: Option<(ExprId, ClosureBinding)>,
     pub(in crate::syntax) scoped_scalars: HashSet<SymbolId>,
     pub(in crate::syntax) scalar_var_types: HashMap<SymbolId, TypeId>,
+    pub(in crate::syntax) fn_ptr_vars: HashMap<SymbolId, TypeId>,
+    pub(in crate::syntax) fn_item_ptr_types: HashMap<SymbolId, TypeId>,
+    pub(in crate::syntax) tuple_lit_types: HashMap<ExprId, TypeId>,
+    pub(in crate::syntax) tuple_types_by_elems: HashMap<Vec<TypeId>, TypeId>,
+    pub(in crate::syntax) closure_env_by_struct: HashMap<usize, (u32, ClosureFnKind, String)>,
+    pub(in crate::syntax) known_impl_assoc_srcs: HashMap<(TypeId, String), (String, Vec<String>)>,
+    pub(in crate::syntax) expected_fn_sig: Option<(Vec<TypeId>, TypeId)>,
     pub(in crate::syntax) match_type_hints: HashMap<ExprId, TypeId>,
     pub(in crate::syntax) pending_stmts: Vec<(StmtView, Span)>,
     pub(in crate::syntax) in_expr_block: bool,
@@ -294,6 +304,13 @@ impl<'a> PodParser<'a> {
             last_closure_expr: None,
             scoped_scalars: HashSet::new(),
             scalar_var_types: HashMap::new(),
+            fn_ptr_vars: HashMap::new(),
+            fn_item_ptr_types: HashMap::new(),
+            tuple_lit_types: HashMap::new(),
+            tuple_types_by_elems: HashMap::new(),
+            closure_env_by_struct: HashMap::new(),
+            known_impl_assoc_srcs: HashMap::new(),
+            expected_fn_sig: None,
             match_type_hints: HashMap::new(),
             pending_stmts: Vec::new(),
             in_expr_block: false,
@@ -334,6 +351,10 @@ impl<'a> PodParser<'a> {
         sub.trait_impl_candidates = self.trait_impl_candidates.clone();
         sub.monomorphized_trait_methods = self.monomorphized_trait_methods.clone();
         sub.known_assoc_type_names = self.known_assoc_type_names.clone();
+        sub.fn_item_ptr_types = self.fn_item_ptr_types.clone();
+        sub.tuple_types_by_elems = self.tuple_types_by_elems.clone();
+        sub.closure_env_by_struct = self.closure_env_by_struct.clone();
+        sub.known_impl_assoc_srcs = self.known_impl_assoc_srcs.clone();
         sub.synth_counter = self.synth_counter;
         sub
     }
@@ -349,6 +370,10 @@ impl<'a> PodParser<'a> {
         self.trait_impl_candidates = sub.trait_impl_candidates;
         self.monomorphized_trait_methods = sub.monomorphized_trait_methods;
         self.known_assoc_type_names = sub.known_assoc_type_names;
+        self.fn_item_ptr_types = sub.fn_item_ptr_types;
+        self.tuple_types_by_elems = sub.tuple_types_by_elems;
+        self.closure_env_by_struct = sub.closure_env_by_struct;
+        self.known_impl_assoc_srcs = sub.known_impl_assoc_srcs;
         self.synth_counter = sub.synth_counter;
         self.errors.extend(sub.errors);
     }

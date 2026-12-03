@@ -271,7 +271,7 @@ struct Holder { p: (i32, &Vec<String>) }
 fn take_shared(t: ((i32, &Vec<String>), i32)) -> i32 { t.1 }
 fn take_mut(mut t: ((i32, &mut Vec<String>), i32)) -> i32 { t.1 }
 fn make_tup(r: &Result<String, &str>) -> ((i32, &Result<String, &str>), i32) { ((1, r), 2) }
-fn move_tup(s: &String) -> i32 {
+fn move_tup(s: String) -> i32 {
     let t1 = ((1, s), 2);
     let t2 = t1;
     t2.1
@@ -280,21 +280,23 @@ fn move_tup(s: &String) -> i32 {
     let table = PodParser::parse_module(src).expect("R18 tuple borrow syntax must parse");
     let mut has_shared_tup = false;
     let mut has_mut_tup = false;
-    for (sidx, sd) in table.structs.iter().enumerate() {
-        let name = table.symbols.resolve(sd.name);
-        if name == "__Tuple2_i32_Ref_Vec_String" {
-            has_shared_tup = true;
-            assert_eq!(table.struct_field_borrow(sidx, 0), None);
-            assert_eq!(table.struct_field_borrow(sidx, 1), Some(BorrowKind::Shared));
-        } else if name == "__Tuple2_i32_MutRef_Vec_String" {
-            has_mut_tup = true;
-            assert_eq!(table.struct_field_borrow(sidx, 0), None);
-            assert_eq!(table.struct_field_borrow(sidx, 1), Some(BorrowKind::Mutable));
-            assert!(!sd.is_copy);
+    for t in table.cold.tuples() {
+        if t.elem_types.len() == 2 && t.elem_types[0] == TypeId::I32 {
+            if t.elem_types[1].borrow_kind() == Some(BorrowKind::Shared)
+                && matches!(t.elem_types[1].strip_ref().classify(), TypeKind::Vec(TypeId::STRING))
+            {
+                has_shared_tup = true;
+                assert!(t.is_copy);
+            } else if t.elem_types[1].borrow_kind() == Some(BorrowKind::Mutable)
+                && matches!(t.elem_types[1].strip_ref().classify(), TypeKind::Vec(TypeId::STRING))
+            {
+                has_mut_tup = true;
+                assert!(!t.is_copy);
+            }
         }
     }
-    assert!(has_shared_tup, "expected __Tuple2_i32_Ref_Vec_String");
-    assert!(has_mut_tup, "expected __Tuple2_i32_MutRef_Vec_String");
+    assert!(has_shared_tup, "expected (i32, &Vec<String>) TupleMeta");
+    assert!(has_mut_tup, "expected (i32, &mut Vec<String>) TupleMeta");
 
     let move_fn = table
         .functions

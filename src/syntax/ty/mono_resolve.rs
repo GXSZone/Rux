@@ -3,7 +3,7 @@
 //! Boundary invariant: depends strictly one-way on `state`, `ty::generics`, `sugar`, and `lexer`.
 
 use crate::core::cold_meta::LangItem;
-use crate::core::pod_ast::{ExprView, StructDef, StructFieldDef};
+use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, TypeId, TypeKind};
 use crate::syntax::generics::{
     build_monomorphized_fn_source, build_monomorphized_source, build_trait_default_method_source,
@@ -13,101 +13,6 @@ use crate::syntax::state::{ImplTargetContext, PodParser};
 use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
-    fn effective_tuple_field_borrow(ty: TypeId, bor: Option<BorrowKind>) -> Option<BorrowKind> {
-        bor.or_else(|| ty.borrow_kind())
-    }
-
-    fn format_tuple_elem_mangle(&self, ty: TypeId, bor: Option<BorrowKind>) -> String {
-        let base = self.format_type_mangle(ty);
-        if matches!(ty, TypeId::STR | TypeId::BYTES) && bor == Some(BorrowKind::Shared) {
-            return base;
-        }
-        match bor {
-            Some(BorrowKind::Shared) => format!("Ref_{}", base),
-            Some(BorrowKind::Mutable) => format!("MutRef_{}", base),
-            _ => base,
-        }
-    }
-
-    pub(in crate::syntax) fn ensure_tuple2_struct_with_borrows(
-        &mut self,
-        ty_a: TypeId,
-        bor_a: Option<BorrowKind>,
-        ty_b: TypeId,
-        bor_b: Option<BorrowKind>,
-    ) -> usize {
-        let eff_bor_a = Self::effective_tuple_field_borrow(ty_a, bor_a);
-        let eff_bor_b = Self::effective_tuple_field_borrow(ty_b, bor_b);
-        let field_ty_a = if bor_a.is_none() && eff_bor_a.is_some() && ty_a.is_explicit_ref() {
-            ty_a.strip_one_ref()
-        } else {
-            ty_a
-        };
-        let field_ty_b = if bor_b.is_none() && eff_bor_b.is_some() && ty_b.is_explicit_ref() {
-            ty_b.strip_one_ref()
-        } else {
-            ty_b
-        };
-        let name_str = format!(
-            "__Tuple2_{}_{}",
-            self.format_tuple_elem_mangle(field_ty_a, eff_bor_a),
-            self.format_tuple_elem_mangle(field_ty_b, eff_bor_b)
-        );
-        if let Some((idx, _)) = self.lookup_struct_by_name(&name_str) {
-            return idx;
-        }
-        let name = self.table.symbols.intern(&name_str);
-        let f0 = self.table.symbols.intern("_0");
-        let f1 = self.table.symbols.intern("_1");
-        let slots_a = if eff_bor_a == Some(BorrowKind::Mutable) {
-            2
-        } else {
-            self.type_slots(field_ty_a)
-        };
-        let slots_b = if eff_bor_b == Some(BorrowKind::Mutable) {
-            2
-        } else {
-            self.type_slots(field_ty_b)
-        };
-        let total_slots = (slots_a + slots_b).max(1);
-        let is_copy = self.is_copy_type_syntax(field_ty_a)
-            && eff_bor_a != Some(BorrowKind::Mutable)
-            && self.is_copy_type_syntax(field_ty_b)
-            && eff_bor_b != Some(BorrowKind::Mutable);
-        let zsp = Span::new(0, 0);
-        let sidx = self.table.structs.len();
-        self.table.structs.push(StructDef {
-            name,
-            name_span: zsp,
-            fields: vec![
-                StructFieldDef {
-                    name: f0,
-                    ty: field_ty_a,
-                    offset_bytes: 0,
-                    slot_index: 0,
-                    span: zsp,
-                },
-                StructFieldDef {
-                    name: f1,
-                    ty: field_ty_b,
-                    offset_bytes: slots_a * 4,
-                    slot_index: slots_a,
-                    span: zsp,
-                },
-            ],
-            size_bytes: total_slots * 4,
-            align_bytes: 4,
-            total_slots,
-            is_copy,
-            span: zsp,
-        });
-        if eff_bor_a.is_some() || eff_bor_b.is_some() {
-            self.table
-                .set_struct_field_borrows(sidx, vec![eff_bor_a, eff_bor_b]);
-        }
-        sidx
-    }
-
     pub(in crate::syntax) fn ensure_monomorphized(
         &mut self,
         tmpl_name: &str,
@@ -166,6 +71,43 @@ impl<'a> PodParser<'a> {
         }
         if ty == TypeId::MUT_REF_I32 {
             return "&mut i32".to_string();
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            if let Some(meta) = self.table.cold.tuple_meta(tidx) {
+                let parts: Vec<String> = meta
+                    .elem_types
+                    .iter()
+                    .map(|&e| self.type_id_to_rust_src(e))
+                    .collect();
+                if parts.len() == 1 {
+                    return format!("({},)", parts[0]);
+                }
+                return format!("({})", parts.join(", "));
+            }
+        }
+        if let Some(fidx) = ty.fn_ptr_idx() {
+            if let Some(sig) = self.table.cold.fn_ptr_sig(fidx) {
+                let params: Vec<String> = sig
+                    .param_types
+                    .iter()
+                    .map(|&p| self.type_id_to_rust_src(p))
+                    .collect();
+                let pfx = if sig.is_unsafe { "unsafe fn" } else { "fn" };
+                if sig.return_ty == TypeId::UNIT {
+                    return format!("{}({})", pfx, params.join(", "));
+                }
+                return format!(
+                    "{}({}) -> {}",
+                    pfx,
+                    params.join(", "),
+                    self.type_id_to_rust_src(sig.return_ty)
+                );
+            }
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            if let Some(meta) = self.table.cold.closure_meta(cidx) {
+                return self.table.symbols.resolve(meta.env_struct_name).to_string();
+            }
         }
         match ty.classify() {
             TypeKind::Primitive(lbl) => {
@@ -310,6 +252,25 @@ impl<'a> PodParser<'a> {
                     format!("&{}", f_ty)
                 };
             }
+            Some(ExprView::Closure { closure_idx, .. }) => {
+                if let Some(meta) = self.table.cold.closure_meta(closure_idx) {
+                    return self.table.symbols.resolve(meta.env_struct_name).to_string();
+                }
+            }
+            Some(ExprView::TupleLit {
+                list_start,
+                list_len,
+            }) => {
+                if let Some(&tty) = self.tuple_lit_types.get(&expr) {
+                    return self.type_id_to_rust_src(tty);
+                }
+                let elems = self.table.pod.expr_list(list_start, list_len).to_vec();
+                let parts: Vec<String> = elems.iter().map(|&e| self.infer_expr_type_src(e)).collect();
+                if parts.len() == 1 {
+                    return format!("({},)", parts[0]);
+                }
+                return format!("({})", parts.join(", "));
+            }
             Some(ExprView::Call { callee, .. })
                 if matches!(
                     self.table.symbols.resolve(callee),
@@ -393,6 +354,7 @@ impl<'a> PodParser<'a> {
                 target_name: sname.clone(),
                 trait_name: None,
                 assoc_type_srcs: HashMap::new(),
+                assoc_type_params: HashMap::new(),
             }
         });
 

@@ -63,7 +63,7 @@ impl<'a> PodParser<'a> {
         self.pending_close_gt || matches!(self.peek().kind, TokenKind::Gt | TokenKind::Shr)
     }
 
-    fn parse_hrtb_lifetimes(&mut self) -> Vec<SymbolId> {
+    pub(in crate::syntax::ty) fn parse_hrtb_lifetimes(&mut self) -> Vec<SymbolId> {
         let mut lifetimes = Vec::new();
         if self.peek().kind != TokenKind::KwFor || self.peek_n(1).kind != TokenKind::Lt {
             return lifetimes;
@@ -410,7 +410,16 @@ impl<'a> PodParser<'a> {
                     break;
                 }
                 self.advance(); // `:`
-                let (bounds, lifetime_bounds) = self.parse_trait_bound_list();
+                let (mut bounds, lifetime_bounds) = self.parse_trait_bound_list();
+                if !hrtb_lifetimes.is_empty() {
+                    for b in &mut bounds {
+                        for &lt in &hrtb_lifetimes {
+                            if !b.higher_ranked_lifetimes.contains(&lt) {
+                                b.higher_ranked_lifetimes.push(lt);
+                            }
+                        }
+                    }
+                }
                 let pred_end = self.previous_tok_end(pred_start.end);
                 preds.push(WherePredicateSpec {
                     target_ty,

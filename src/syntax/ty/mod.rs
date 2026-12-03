@@ -1,5 +1,8 @@
 //! Type parsing, generic monomorphization, and closure capture analysis for `rux::syntax`.
 
+pub(in crate::syntax) mod closure;
+mod closure_rewrite;
+mod closure_scan;
 pub(in crate::syntax) mod generics;
 mod mono_resolve;
 mod parse_type;

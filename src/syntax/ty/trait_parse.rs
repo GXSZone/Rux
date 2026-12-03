@@ -4,7 +4,7 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
 //! `state`, and `ty::generics`.
 
-use crate::core::cold_meta::{AssocTypeSpec, TraitMethodSig};
+use crate::core::cold_meta::{AssocTypeSpec, GenericParamKind, TraitMethodSig};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::snapshot_body_tokens;
 use crate::syntax::lexer::TokenKind;
@@ -62,7 +62,7 @@ impl<'a> PodParser<'a> {
         } else {
             Vec::new()
         };
-        let where_clauses = self.parse_where_clauses();
+        let mut where_clauses = self.parse_where_clauses();
         let default_ty = if self.peek().kind == TokenKind::Eq {
             self.advance();
             let ty_start = self.cursor;
@@ -76,6 +76,7 @@ impl<'a> PodParser<'a> {
         } else {
             None
         };
+        where_clauses.extend(self.parse_where_clauses());
         self.active_generic_params = saved_active;
         let semi = self.expect(TokenKind::Semi, "`;`");
         AssocTypeSpec {
@@ -101,7 +102,13 @@ impl<'a> PodParser<'a> {
 
         let saved_active = self.active_generic_params.clone();
         let generic_params = self.parse_generic_params_spec();
-        let where_clauses = self.parse_where_clauses();
+        let gat_type_params: Vec<String> = generic_params
+            .iter()
+            .filter(|p| p.kind == GenericParamKind::Type)
+            .map(|p| self.table.symbols.resolve(p.name).to_string())
+            .collect();
+        let mut where_clauses = self.parse_where_clauses();
+        let mut captured_src: Option<String> = None;
         let assigned_ty = if self.peek().kind == TokenKind::Eq {
             self.advance();
             let ty_start = self.cursor;
@@ -110,14 +117,27 @@ impl<'a> PodParser<'a> {
             let src = self.capture_type_tokens_as_string(ty_start, ty_end);
             if !src.is_empty() {
                 assoc_srcs.insert(raw_name.clone(), src.clone());
+                captured_src = Some(src.clone());
                 if let Some(ref mut ctx) = self.current_impl {
-                    ctx.assoc_type_srcs.insert(raw_name, src);
+                    ctx.assoc_type_srcs.insert(raw_name.clone(), src);
                 }
             }
             Some(ty)
         } else {
             None
         };
+        if let Some(target_ty) = self.current_impl.as_ref().map(|c| c.target_ty) {
+            if let Some(src) = captured_src {
+                self.known_impl_assoc_srcs
+                    .insert((target_ty, raw_name.clone()), (src, gat_type_params.clone()));
+            }
+        }
+        if !gat_type_params.is_empty() {
+            if let Some(ref mut ctx) = self.current_impl {
+                ctx.assoc_type_params.insert(raw_name, gat_type_params);
+            }
+        }
+        where_clauses.extend(self.parse_where_clauses());
         self.active_generic_params = saved_active;
         let semi = self.expect(TokenKind::Semi, "`;`");
         AssocTypeSpec {

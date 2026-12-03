@@ -67,13 +67,27 @@ impl<'a> PodParser<'a> {
         } else if self.result_vars.contains(&sym) {
             self.lookup_enum_by_name("Result")
                 .map(|(i, _)| TypeId::enum_type(i as u32))
+        } else if let Some(&fpty) = self.fn_ptr_vars.get(&sym) {
+            Some(fpty)
         } else if let Some(&sty) = self.scalar_var_types.get(&sym) {
             Some(sty)
         } else if self.scoped_scalars.contains(&sym) {
             Some(TypeId::I32)
+        } else if let Some(&fity) = self.fn_item_ptr_types.get(&sym) {
+            Some(fity)
         } else {
             None
         }
+    }
+
+    fn resolve_tuple_field_ty(&self, ty: TypeId, field: SymbolId) -> Option<TypeId> {
+        let tidx = ty.strip_ref().tuple_idx()?;
+        let fname = self.table.symbols.resolve(field);
+        let idx = fname.strip_prefix('_').and_then(|s| s.parse::<usize>().ok())?;
+        self.table
+            .cold
+            .tuple_meta(tidx)
+            .and_then(|m| m.elem_types.get(idx).copied())
     }
 
     fn resolve_expr_type_inner(
@@ -110,6 +124,23 @@ impl<'a> PodParser<'a> {
             ExprView::UnsafeBlock(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::FieldAccess { base, field } => {
                 let base_ty = self.resolve_expr_type_inner(base, overrides, depth + 1)?;
+                if let Some(elem_ty) = self.resolve_tuple_field_ty(base_ty, field) {
+                    return Some(elem_ty);
+                }
+                if let Some(sidx) = base_ty
+                    .strip_ref()
+                    .closure_idx()
+                    .and_then(|cidx| self.table.cold.closure_meta(cidx)?.env_struct_idx)
+                {
+                    return self
+                        .table
+                        .structs
+                        .get(sidx)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field)
+                        .map(|f| f.ty);
+                }
                 match base_ty.classify() {
                     TypeKind::Struct(sidx) => self
                         .table
@@ -138,10 +169,11 @@ impl<'a> PodParser<'a> {
                         return None;
                     }
                 } else {
-                    self.local_structs
-                        .get(&base)
-                        .map(|&s| TypeId::struct_type(s as u32))?
+                    self.resolve_sym_type_with_overrides(base, overrides)?
                 };
+                if let Some(elem_ty) = self.resolve_tuple_field_ty(bty, field) {
+                    return Some(elem_ty);
+                }
                 let TypeKind::Struct(sidx) = bty.classify() else {
                     return None;
                 };
@@ -602,6 +634,36 @@ impl<'a> PodParser<'a> {
                         None
                     }
                 }),
+            ExprView::Closure { closure_idx, .. } => Some(TypeId::closure_ty(closure_idx)),
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => {
+                if list_len == 0 {
+                    return Some(TypeId::UNIT);
+                }
+                if overrides.is_empty() {
+                    if let Some(&tty) = self.tuple_lit_types.get(&expr) {
+                        return Some(tty);
+                    }
+                }
+                let elems = self.table.pod.expr_list(list_start, list_len);
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    elem_tys.push(
+                        self.resolve_elem_expr_type_with_overrides(e, overrides, depth + 1)
+                            .unwrap_or(TypeId::I32),
+                    );
+                }
+                self.tuple_types_by_elems.get(&elem_tys).copied()
+            }
+            ExprView::FnPtrCall { fn_expr, .. } => {
+                let fn_ty = self.resolve_expr_type_inner(fn_expr, overrides, depth + 1)?;
+                fn_ty
+                    .fn_ptr_idx()
+                    .and_then(|idx| self.table.cold.fn_ptr_sig(idx))
+                    .map(|sig| sig.return_ty)
+            }
             _ => None,
         }
     }
@@ -679,7 +741,15 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
-        match self.resolve_expr_type(expr)?.classify() {
+        let ty = self.resolve_expr_type(expr)?;
+        if let Some(cidx) = ty.strip_ref().closure_idx() {
+            return self
+                .table
+                .cold
+                .closure_meta(cidx)
+                .and_then(|m| m.env_struct_idx);
+        }
+        match ty.classify() {
             TypeKind::Struct(sidx) => Some(sidx),
             _ => None,
         }
@@ -732,6 +802,9 @@ impl<'a> PodParser<'a> {
             ExprView::Var(sym) => self.ref_param_kinds.get(&sym).copied(),
             ExprView::FieldAccess { base, field } => {
                 let bty = self.resolve_expr_type(base)?;
+                if let Some(elem_ty) = self.resolve_tuple_field_ty(bty, field) {
+                    return elem_ty.borrow_kind();
+                }
                 let TypeKind::Struct(sidx) = bty.classify() else {
                     return None;
                 };

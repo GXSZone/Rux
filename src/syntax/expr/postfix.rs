@@ -23,7 +23,7 @@ enum InfixOpKind {
     Bin(BinaryOp),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ExprFrame {
     Prefix {
         kind: PrefixOpKind,
@@ -33,9 +33,9 @@ enum ExprFrame {
         open_span: Span,
         outer_min_prec: u8,
     },
-    TupleSecond {
+    TupleElems {
         open_span: Span,
-        first: ExprId,
+        elems: Vec<ExprId>,
         outer_min_prec: u8,
     },
     Infix {
@@ -123,7 +123,7 @@ impl<'a> PodParser<'a> {
                     mut min_prec,
                 } => {
                     expr = self.apply_postfix_loop(expr);
-                    while let Some(ExprFrame::Prefix { kind, tok_span }) = stack.last().copied() {
+                    while let Some(ExprFrame::Prefix { kind, tok_span }) = stack.last().cloned() {
                         stack.pop();
                         expr = self.wrap_prefix_op(kind, tok_span, expr);
                     }
@@ -276,18 +276,22 @@ impl<'a> PodParser<'a> {
                                 if self.peek().kind == TokenKind::Comma {
                                     self.advance();
                                     if self.peek().kind == TokenKind::RParen {
-                                        self.advance();
+                                        let rp = self.advance();
+                                        let tup_expr = self.build_tuple_literal(
+                                            vec![expr],
+                                            Span::new(open_span.start, rp.span.end),
+                                        );
                                         next_step = ParseStep::AfterPostfix {
-                                            expr,
+                                            expr: tup_expr,
                                             min_prec: outer_min_prec,
                                         };
                                         break;
                                     }
                                     self.expected_float_ty = None;
                                     self.expected_int_ty = None;
-                                    stack.push(ExprFrame::TupleSecond {
+                                    stack.push(ExprFrame::TupleElems {
                                         open_span,
-                                        first: expr,
+                                        elems: vec![expr],
                                         outer_min_prec,
                                     });
                                     next_step = ParseStep::ParseOperand { min_prec: 0 };
@@ -300,18 +304,29 @@ impl<'a> PodParser<'a> {
                                 };
                                 break;
                             }
-                            Some(ExprFrame::TupleSecond {
+                            Some(ExprFrame::TupleElems {
                                 open_span,
-                                first,
+                                mut elems,
                                 outer_min_prec,
                             }) => {
+                                elems.push(expr);
                                 if self.peek().kind == TokenKind::Comma {
                                     self.advance();
+                                    if self.peek().kind != TokenKind::RParen {
+                                        self.expected_float_ty = None;
+                                        self.expected_int_ty = None;
+                                        stack.push(ExprFrame::TupleElems {
+                                            open_span,
+                                            elems,
+                                            outer_min_prec,
+                                        });
+                                        next_step = ParseStep::ParseOperand { min_prec: 0 };
+                                        break;
+                                    }
                                 }
                                 let rp = self.expect(TokenKind::RParen, "`)`");
-                                let tup_expr = self.build_tuple2_literal(
-                                    first,
-                                    expr,
+                                let tup_expr = self.build_tuple_literal(
+                                    elems,
                                     Span::new(open_span.start, rp.span.end),
                                 );
                                 next_step = ParseStep::AfterPostfix {
@@ -425,32 +440,39 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn build_tuple2_literal(&mut self, first: ExprId, second: ExprId, sp: Span) -> ExprId {
-        let mut ty_a = self.infer_expr_type_hint(first);
-        if let Some((ExprView::Borrow { target, .. }, _)) = self.table.pod.expr_node(first) {
-            if let Some(inner_bk) = self.ref_param_kinds.get(&target).copied() {
-                ty_a = TypeId::ref_of_elem(ty_a, inner_bk);
+    fn build_tuple_literal(&mut self, elems: Vec<ExprId>, sp: Span) -> ExprId {
+        let mut elem_types = Vec::with_capacity(elems.len());
+        for &el in &elems {
+            let mut ty = self.resolve_elem_expr_type_preserving_borrow(el).unwrap_or_else(|| {
+                let base = self.infer_expr_type_hint(el);
+                if let Some(bk) = self.infer_expr_borrow_hint(el) {
+                    TypeId::ref_of_elem(base, bk)
+                } else {
+                    base
+                }
+            });
+            if let Some((ExprView::Borrow { kind, target }, _)) = self.table.pod.expr_node(el) {
+                if let Some(inner_bk) = self.ref_param_kinds.get(&target).copied() {
+                    let inner = self
+                        .resolve_expr_type(el)
+                        .unwrap_or(TypeId::I32);
+                    let wrapped = TypeId::ref_of_elem(inner, inner_bk);
+                    ty = TypeId::ref_of_elem(wrapped, kind);
+                }
             }
+            elem_types.push(ty);
         }
-        let bor_a = self.infer_expr_borrow_hint(first);
-        let mut ty_b = self.infer_expr_type_hint(second);
-        if let Some((ExprView::Borrow { target, .. }, _)) = self.table.pod.expr_node(second) {
-            if let Some(inner_bk) = self.ref_param_kinds.get(&target).copied() {
-                ty_b = TypeId::ref_of_elem(ty_b, inner_bk);
-            }
-        }
-        let bor_b = self.infer_expr_borrow_hint(second);
-        let sidx = self.ensure_tuple2_struct_with_borrows(ty_a, bor_a, ty_b, bor_b);
-        let struct_name = self.table.structs[sidx].name;
-        let (list_start, list_len) = self.table.pod.push_expr_list(&[first, second]);
-        self.table.pod.push_expr(
-            ExprView::StructInit {
-                struct_name,
+        let tuple_ty = self.intern_tuple_type(elem_types, sp);
+        let (list_start, list_len) = self.table.pod.push_expr_list(&elems);
+        let eid = self.table.pod.push_expr(
+            ExprView::TupleLit {
                 list_start,
                 list_len,
             },
             sp,
-        )
+        );
+        self.tuple_lit_types.insert(eid, tuple_ty);
+        eid
     }
 
     pub(in crate::syntax) fn apply_postfix_loop(&mut self, mut expr: ExprId) -> ExprId {
@@ -779,11 +801,16 @@ impl<'a> PodParser<'a> {
                             let (args, rp_end) = self.parse_paren_args();
                             let sp = Span::new(self.span_of(expr).start, rp_end);
                             let mut full = Vec::with_capacity(1 + args.len());
-                            if c_bind.env_struct_idx.is_some() {
-                                full.push(expr);
-                            }
+                            let target_name = if let Some(ref adapter) = c_bind.fn_ptr_adapter {
+                                adapter.as_str()
+                            } else {
+                                if c_bind.env_struct_idx.is_some() {
+                                    full.push(expr);
+                                }
+                                c_bind.fn_name.as_str()
+                            };
                             full.extend_from_slice(&args);
-                            let callee_sym = self.table.symbols.intern(&c_bind.fn_name);
+                            let callee_sym = self.table.symbols.intern(target_name);
                             let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
                             expr = self.table.pod.push_expr(
                                 ExprView::Call {
@@ -793,6 +820,52 @@ impl<'a> PodParser<'a> {
                                 },
                                 sp,
                             );
+                            continue;
+                        }
+                    }
+                    if let Some(expr_ty) = self.resolve_expr_type(expr) {
+                        if let Some(sig_idx) = expr_ty.fn_ptr_idx() {
+                            let expected = self
+                                .table
+                                .cold
+                                .fn_ptr_sig(sig_idx)
+                                .map(|s| s.param_types.clone())
+                                .unwrap_or_default();
+                            let (args, rp_end) = self.parse_paren_args_with_expected(&expected);
+                            let sp = Span::new(self.span_of(expr).start, rp_end);
+                            let (list_start, arg_count) = self.table.pod.push_expr_list(&args);
+                            expr = self.table.pod.push_expr(
+                                ExprView::FnPtrCall {
+                                    fn_expr: expr,
+                                    list_start,
+                                    arg_count,
+                                },
+                                sp,
+                            );
+                            continue;
+                        }
+                        let closure_call_name = if let Some(cidx) = expr_ty.closure_idx() {
+                            self.table.cold.closure_meta(cidx).map(|m| {
+                                let nm = if m.call_fn_name != crate::core::SymbolId::NONE {
+                                    m.call_fn_name
+                                } else if m.call_mut_fn_name != crate::core::SymbolId::NONE {
+                                    m.call_mut_fn_name
+                                } else {
+                                    m.call_once_fn_name
+                                };
+                                self.table.symbols.resolve(nm).to_string()
+                            })
+                        } else if let TypeKind::Struct(sidx) = expr_ty.classify() {
+                            self.closure_env_by_struct
+                                .get(&sidx)
+                                .map(|(_, _, nm)| nm.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(call_name) = closure_call_name {
+                            let (args, rp_end) = self.parse_paren_args();
+                            let sp = Span::new(self.span_of(expr).start, rp_end);
+                            expr = self.push_recv_call(&call_name, expr, &args, sp);
                             continue;
                         }
                     }

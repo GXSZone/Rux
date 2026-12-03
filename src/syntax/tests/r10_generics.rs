@@ -136,12 +136,12 @@ fn main() {
         .iter()
         .find(|f| table.symbols.resolve(f.name).starts_with("swap_pair__mono"))
         .expect("swap_pair mono function");
-    let TypeKind::Struct(ret_sidx) = swap_mono.return_ty.classify() else {
-        panic!("Expected swapped tuple struct return");
-    };
-    let ret_sd = &table.structs[ret_sidx];
-    assert_eq!(ret_sd.fields[0].ty, TypeId::STR);
-    assert_eq!(ret_sd.fields[1].ty, TypeId::I32);
+    let ret_tidx = swap_mono
+        .return_ty
+        .tuple_idx()
+        .expect("Expected swapped tuple return");
+    let ret_tuple = &table.cold.tuples()[ret_tidx as usize];
+    assert_eq!(ret_tuple.elem_types, vec![TypeId::STR, TypeId::I32]);
 }
 
 #[test]

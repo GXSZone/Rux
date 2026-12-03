@@ -31,6 +31,7 @@ impl<'a> PodParser<'a> {
         let prev_exp_ptr = self.expected_ptr_ty;
         let prev_exp_atomic = self.expected_atomic_ty;
         let prev_exp_transmute = self.expected_transmute_ty;
+        let prev_exp_fn = self.expected_fn_sig.take();
         let expr_hook = self.parse_expr_hook;
         let mut args = Vec::new();
         let mut idx = 0usize;
@@ -45,6 +46,10 @@ impl<'a> PodParser<'a> {
             self.expected_ptr_ty = exp.filter(|t| t.is_raw_ptr());
             self.expected_atomic_ty = exp.filter(|t| t.atomic_info().is_some());
             self.expected_transmute_ty = exp.filter(|&t| t != TypeId::UNKNOWN);
+            self.expected_fn_sig = exp
+                .and_then(|t| t.fn_ptr_idx())
+                .and_then(|fidx| self.table.cold.fn_ptr_sig(fidx))
+                .map(|s| (s.param_types.clone(), s.return_ty));
             args.push(expr_hook(self, 0));
             idx += 1;
             if self.peek().kind == TokenKind::Comma {
@@ -56,6 +61,7 @@ impl<'a> PodParser<'a> {
         self.expected_ptr_ty = prev_exp_ptr;
         self.expected_atomic_ty = prev_exp_atomic;
         self.expected_transmute_ty = prev_exp_transmute;
+        self.expected_fn_sig = prev_exp_fn;
         let rp = self.expect(TokenKind::RParen, "`)`");
         (args, rp.span.end)
     }
@@ -788,8 +794,47 @@ impl<'a> PodParser<'a> {
         if ty.is_impl_trait() && eff_ty != ty {
             ty = eff_ty;
         }
+        if eff_ty.is_fn_ptr() {
+            self.fn_ptr_vars.insert(name, eff_ty);
+        } else if let Some(cidx) = eff_ty.closure_idx() {
+            if let Some(meta) = self.table.cold.closure_meta(cidx).cloned() {
+                let fn_sym = if meta.call_fn_name != SymbolId::NONE {
+                    meta.call_fn_name
+                } else if meta.call_mut_fn_name != SymbolId::NONE {
+                    meta.call_mut_fn_name
+                } else {
+                    meta.call_once_fn_name
+                };
+                let fn_name = self.table.symbols.resolve(fn_sym).to_string();
+                let fn_ptr_adapter = (meta.fn_ptr_adapter_name != SymbolId::NONE)
+                    .then(|| self.table.symbols.resolve(meta.fn_ptr_adapter_name).to_string());
+                self.closure_vars.insert(
+                    name,
+                    crate::syntax::state::ClosureBinding {
+                        fn_name,
+                        env_struct_idx: meta.env_struct_idx,
+                        closure_idx: cidx,
+                        fn_ptr_adapter,
+                    },
+                );
+                if let Some(sidx) = meta.env_struct_idx {
+                    self.local_structs.insert(name, sidx);
+                }
+            }
+        }
         if let TypeKind::Struct(sidx) = eff_ty.classify() {
             self.local_structs.insert(name, sidx);
+            if let Some(&(cidx, _, ref fn_name)) = self.closure_env_by_struct.get(&sidx) {
+                self.closure_vars.insert(
+                    name,
+                    crate::syntax::state::ClosureBinding {
+                        fn_name: fn_name.clone(),
+                        env_struct_idx: Some(sidx),
+                        closure_idx: cidx,
+                        fn_ptr_adapter: None,
+                    },
+                );
+            }
         } else if let TypeKind::Union(uidx) = eff_ty.classify() {
             self.local_unions.insert(name, uidx);
         } else if let TypeKind::Enum(eidx) = eff_ty.classify() {
@@ -943,6 +988,7 @@ impl<'a> PodParser<'a> {
             && !self.map_vars.contains_key(&name)
             && !self.string_vars.contains(&name)
             && !self.slice_vars.contains(&name)
+            && !self.fn_ptr_vars.contains_key(&name)
         {
             self.scoped_scalars.insert(name);
             if ty != TypeId::UNKNOWN {

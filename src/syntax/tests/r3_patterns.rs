@@ -663,13 +663,14 @@ fn test_all() -> i32 {
     assert_eq!(sp_def.fields[1].slot_index, 4);
     assert!(sp_def.is_copy, "SlicePair with &str/&[u8] fields must remain Copy");
 
-    let tup_def = table
-        .structs
+    let tup_meta = table
+        .cold
+        .tuples()
         .iter()
-        .find(|s| table.symbols.resolve(s.name) == "__Tuple2_i32_Str")
-        .expect("__Tuple2_i32_Str tuple");
-    assert_eq!(tup_def.total_slots, 5, "(i32, &str) must occupy 1 + 4 = 5 slots");
-    assert!(tup_def.is_copy);
+        .find(|t| t.elem_types == [TypeId::I32, TypeId::STR])
+        .expect("(i32, &str) TupleMeta");
+    assert_eq!(tup_meta.elem_offsets.len(), 2);
+    assert!(tup_meta.is_copy, "(i32, &str) tuple must remain Copy");
 
     let opt_def = table
         .enums
