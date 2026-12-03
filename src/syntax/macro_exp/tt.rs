@@ -475,6 +475,7 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Comma => Some(","),
         TokenKind::Dot => Some("."),
         TokenKind::DotDot => Some(".."),
+        TokenKind::DotDotDot => Some("..."),
         TokenKind::DotDotEq => Some("..="),
         TokenKind::Arrow => Some("->"),
         TokenKind::FatArrow => Some("=>"),

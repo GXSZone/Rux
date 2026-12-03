@@ -77,7 +77,12 @@ fn check_fn_ptr_coercion(
                 return;
             }
             if let Some(act_sig) = table.cold.fn_ptr_sig(act_sig_idx) {
-                if !fn_sigs_compatible(table, exp_sig, act_sig) {
+                let (exp_abi, exp_var) = table.cold.fn_ptr_abi(exp_sig_idx);
+                let (act_abi, act_var) = table.cold.fn_ptr_abi(act_sig_idx);
+                if exp_abi != act_abi
+                    || exp_var != act_var
+                    || !fn_sigs_compatible(table, exp_sig, act_sig)
+                {
                     report.push_simple(
                         "E0308",
                         format!(
@@ -109,6 +114,7 @@ fn check_fn_ptr_coercion(
 
     if let Some((ExprView::Var(sym), _)) = table.pod.expr_node(value) {
         if !env.is_declared_var(sym) {
+            let (exp_abi, exp_var) = table.cold.fn_ptr_abi(exp_sig_idx);
             if let Some((fn_idx, func)) = table
                 .functions
                 .iter()
@@ -116,6 +122,16 @@ fn check_fn_ptr_coercion(
                 .find(|(_, f)| f.name == sym)
             {
                 let fn_is_unsafe = table.cold.fn_attrs(fn_idx).is_unsafe;
+                let fn_abi = table
+                    .cold
+                    .pools()
+                    .ext
+                    .view()
+                    .fn_exports
+                    .iter()
+                    .find(|e| e.fn_idx == fn_idx as u32)
+                    .map(|e| e.abi)
+                    .unwrap_or_default();
                 let params_match = func.params.len() == exp_sig.param_types.len()
                     && func
                         .params
@@ -124,11 +140,45 @@ fn check_fn_ptr_coercion(
                         .all(|(&(_, actual_p), &exp_p)| callable_elem_types_compat(table, exp_p, actual_p, false));
                 let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, func.return_ty, false);
                 let safety_ok = !fn_is_unsafe || exp_sig.is_unsafe;
-                if !params_match || !ret_match || !safety_ok {
+                if !params_match || !ret_match || !safety_ok || fn_abi != exp_abi || exp_var {
                     report.push_simple(
                         "E0308",
                         format!(
                             "Mismatched function signature in {}: function `{}` cannot coerce to `{}`",
+                            context,
+                            table.symbols.resolve(sym),
+                            describe_type(table, expected)
+                        ),
+                        span,
+                    );
+                }
+            } else if let Some(ef) = table
+                .cold
+                .pools()
+                .ext
+                .view()
+                .extern_fns
+                .iter()
+                .find(|ef| ef.local_name == sym)
+            {
+                let params_match = ef.params.len() == exp_sig.param_types.len()
+                    && ef
+                        .params
+                        .iter()
+                        .zip(exp_sig.param_types.iter())
+                        .all(|(&actual_p, &exp_p)| callable_elem_types_compat(table, exp_p, actual_p, false));
+                let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, ef.return_ty, false);
+                let safety_ok = !ef.is_unsafe || exp_sig.is_unsafe;
+                if !params_match
+                    || !ret_match
+                    || !safety_ok
+                    || ef.abi != exp_abi
+                    || ef.is_variadic != exp_var
+                {
+                    report.push_simple(
+                        "E0308",
+                        format!(
+                            "Mismatched extern function signature in {}: `{}` cannot coerce to `{}`",
                             context,
                             table.symbols.resolve(sym),
                             describe_type(table, expected)
@@ -366,7 +416,20 @@ pub(in crate::sema) fn check_fn_ptr_call_sig(
             span,
         );
     }
-    if args.len() != sig.param_types.len() {
+    let (_, is_variadic) = table.cold.fn_ptr_abi(sig_idx);
+    if is_variadic {
+        if args.len() < sig.param_types.len() {
+            report.push_simple(
+                "E0401",
+                format!(
+                    "Variadic function pointer expects at least {} argument(s), but {} were supplied",
+                    sig.param_types.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+    } else if args.len() != sig.param_types.len() {
         report.push_simple(
             "E0401",
             format!(
@@ -485,11 +548,11 @@ fn callable_elem_types_compat(
                 .zip(at.elem_types.iter())
                 .all(|(&e, &a)| callable_elem_types_compat(table, e, a, allow_ref_downgrade));
     }
-    if let (Some(ef), Some(af)) = (
-        expected.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
-        actual.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
-    ) {
-        return fn_sigs_compatible(table, ef, af);
+    if let (Some(ei), Some(ai)) = (expected.fn_ptr_idx(), actual.fn_ptr_idx()) {
+        if let (Some(ef), Some(af)) = (table.cold.fn_ptr_sig(ei), table.cold.fn_ptr_sig(ai)) {
+            return table.cold.fn_ptr_abi(ei) == table.cold.fn_ptr_abi(ai)
+                && fn_sigs_compatible(table, ef, af);
+        }
     }
     false
 }

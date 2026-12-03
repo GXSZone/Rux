@@ -305,6 +305,7 @@ pub(super) fn check_expr_ctx(
     } = ctx;
     match expr {
         ExprView::Var(sym) => {
+            super::extern_check::check_extern_static_read(table, sym, sp, checker, report);
             checker.check(
                 table,
                 BorrowCheckOp::CheckVarRead { sym, span: sp },
@@ -438,6 +439,7 @@ pub(super) fn check_expr_ctx(
             checker.flow(FlowOp::ExitUnsafe);
         }
         ExprView::RawAddrOf { is_mut, target } => {
+            super::extern_check::check_extern_static_raw_addr(table, is_mut, target, sp, checker, report);
             check_type_op(table, checker, TypeCheckOp::RawAddrOf { is_mut, target, span: sp }, report);
         }
         ExprView::UnionInit { union_name, field, value } => {

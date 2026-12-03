@@ -76,7 +76,15 @@ impl<'a> PodParser<'a> {
         } else if let Some(&fity) = self.fn_item_ptr_types.get(&sym) {
             Some(fity)
         } else {
-            None
+            self.table
+                .cold
+                .pools()
+                .ext
+                .view()
+                .extern_statics
+                .iter()
+                .find(|st| st.local_name == sym)
+                .map(|st| st.ty)
         }
     }
 
@@ -511,6 +519,17 @@ impl<'a> PodParser<'a> {
                                 .iter()
                                 .find(|f| f.name == callee)
                                 .map(|f| f.return_ty)
+                                .or_else(|| {
+                                    self.table
+                                        .cold
+                                        .pools()
+                                        .ext
+                                        .view()
+                                        .extern_fns
+                                        .iter()
+                                        .find(|ef| ef.local_name == callee)
+                                        .map(|ef| ef.return_ty)
+                                })
                                 .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
                         }
                     }

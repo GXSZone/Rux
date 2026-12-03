@@ -1,0 +1,293 @@
+//! Target-aware `#[cfg(...)]` and `cfg!(...)` predicate evaluator backed by
+//! [`crate::core::ext_meta::CfgEnv`].
+
+use crate::core::cold_meta::CrateAttrQuery;
+use crate::core::ext_meta::CfgEnv;
+use crate::core::pod_ast::AstTable;
+use crate::syntax::lexer::{Token, TokenKind};
+
+/// Evaluation mode for `test` predicates inside `#[cfg(...)]` vs `cfg!(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::syntax) enum CfgEvalMode {
+    /// Default single-pass module parse mode: keeps both `#[cfg(test)]` and
+    /// `#[cfg(not(test))]` items while tagging `is_cfg_test`.
+    AttrDualTest,
+    /// Strict target/flag mode: evaluates `test` directly from `CfgEnv::test_mode`.
+    Strict,
+}
+
+/// Immutable token stream view for evaluating `cfg` predicates without
+/// introducing a module dependency back onto `parser::state`.
+pub(in crate::syntax) struct CfgTokenView<'a> {
+    pub(in crate::syntax) source: &'a str,
+    pub(in crate::syntax) tokens: &'a [Token],
+    pub(in crate::syntax) token_lexemes: Option<&'a [String]>,
+    pub(in crate::syntax) cfg_env: &'a CfgEnv,
+    pub(in crate::syntax) table: &'a AstTable,
+}
+
+impl<'a> CfgTokenView<'a> {
+    #[inline]
+    fn peek(&self, cursor: usize) -> Token {
+        self.tokens.get(cursor).copied().unwrap_or(Token {
+            kind: TokenKind::Eof,
+            span: crate::core::Span::new(0, 0),
+        })
+    }
+
+    #[inline]
+    fn lex_at(&self, idx: usize) -> &str {
+        if let Some(lexemes) = self.token_lexemes {
+            if let Some(s) = lexemes.get(idx) {
+                return s.as_str();
+            }
+        }
+        self.tokens
+            .get(idx)
+            .map(|t| t.lexeme(self.source))
+            .unwrap_or("")
+    }
+
+    fn strip_attr_quotes(raw: &str) -> &str {
+        raw.trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw)
+    }
+
+    fn skip_balanced_parens(&self, cursor: &mut usize) {
+        if self.peek(*cursor).kind != TokenKind::LParen {
+            return;
+        }
+        *cursor += 1;
+        let mut depth = 1usize;
+        while *cursor < self.tokens.len() && depth > 0 {
+            let kind = self.tokens[*cursor].kind;
+            *cursor += 1;
+            match kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                TokenKind::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn eval_atom(&self, key: &str, value: Option<&str>) -> bool {
+        if key == "feature" {
+            if let Some(feat) = value {
+                return self.cfg_env.matches_atom("feature", Some(feat))
+                    || self
+                        .table
+                        .cold
+                        .query_crate_attr(CrateAttrQuery::Feature(feat));
+            }
+        }
+        self.cfg_env.matches_atom(key, value)
+    }
+
+    fn eval_predicate(&self, cursor: &mut usize, mode: CfgEvalMode) -> (Option<bool>, bool) {
+        let tok_idx = *cursor;
+        let tok = self.peek(tok_idx);
+        if tok.kind == TokenKind::Eof {
+            return (Some(false), false);
+        }
+        *cursor += 1;
+        let key = self.lex_at(tok_idx).to_string();
+        if tok.kind != TokenKind::Ident {
+            return (Some(false), false);
+        }
+        match key.as_str() {
+            "all" if self.peek(*cursor).kind == TokenKind::LParen => {
+                *cursor += 1;
+                let mut has_unknown_test = false;
+                let mut disabled = false;
+                let mut saw_test = false;
+                while self.peek(*cursor).kind != TokenKind::Eof
+                    && self.peek(*cursor).kind != TokenKind::RParen
+                {
+                    if self.peek(*cursor).kind == TokenKind::Comma {
+                        *cursor += 1;
+                        continue;
+                    }
+                    let (res, is_t) = self.eval_predicate(cursor, mode);
+                    saw_test |= is_t;
+                    match res {
+                        Some(false) => disabled = true,
+                        None => has_unknown_test = true,
+                        Some(true) => {}
+                    }
+                }
+                if self.peek(*cursor).kind == TokenKind::RParen {
+                    *cursor += 1;
+                }
+                if disabled {
+                    (Some(false), false)
+                } else if has_unknown_test {
+                    (None, saw_test)
+                } else {
+                    (Some(true), saw_test)
+                }
+            }
+            "any" if self.peek(*cursor).kind == TokenKind::LParen => {
+                *cursor += 1;
+                let mut enabled = false;
+                let mut has_unknown_test = false;
+                let mut saw_test = false;
+                while self.peek(*cursor).kind != TokenKind::Eof
+                    && self.peek(*cursor).kind != TokenKind::RParen
+                {
+                    if self.peek(*cursor).kind == TokenKind::Comma {
+                        *cursor += 1;
+                        continue;
+                    }
+                    let (res, is_t) = self.eval_predicate(cursor, mode);
+                    saw_test |= is_t;
+                    match res {
+                        Some(true) => enabled = true,
+                        None => has_unknown_test = true,
+                        Some(false) => {}
+                    }
+                }
+                if self.peek(*cursor).kind == TokenKind::RParen {
+                    *cursor += 1;
+                }
+                if enabled {
+                    (Some(true), saw_test)
+                } else if has_unknown_test {
+                    (None, saw_test)
+                } else {
+                    (Some(false), false)
+                }
+            }
+            "not" if self.peek(*cursor).kind == TokenKind::LParen => {
+                *cursor += 1;
+                let (inner, _) = if self.peek(*cursor).kind != TokenKind::RParen {
+                    self.eval_predicate(cursor, mode)
+                } else {
+                    (Some(false), false)
+                };
+                while self.peek(*cursor).kind != TokenKind::Eof
+                    && self.peek(*cursor).kind != TokenKind::RParen
+                {
+                    *cursor += 1;
+                }
+                if self.peek(*cursor).kind == TokenKind::RParen {
+                    *cursor += 1;
+                }
+                match inner {
+                    Some(b) => (Some(!b), false),
+                    None => (None, false),
+                }
+            }
+            "test" => match mode {
+                CfgEvalMode::AttrDualTest => (None, true),
+                CfgEvalMode::Strict => (Some(self.cfg_env.test_mode), self.cfg_env.test_mode),
+            },
+            "true" => (Some(true), false),
+            "false" => (Some(false), false),
+            _ => {
+                if self.peek(*cursor).kind == TokenKind::Eq {
+                    *cursor += 1;
+                    let vidx = *cursor;
+                    let vtok = self.peek(vidx);
+                    if vtok.kind != TokenKind::Eof {
+                        *cursor += 1;
+                    }
+                    let val = if vtok.kind == TokenKind::StrLit {
+                        Self::strip_attr_quotes(self.lex_at(vidx)).to_string()
+                    } else {
+                        self.lex_at(vidx).to_string()
+                    };
+                    (Some(self.eval_atom(&key, Some(&val))), false)
+                } else {
+                    self.skip_balanced_parens(cursor);
+                    (Some(self.eval_atom(&key, None)), false)
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a `#[cfg(...)]` predicate starting right after the opening `(`.
+///
+/// Consumes through the matching `)` and returns `(enabled_opt, is_cfg_test)`.
+pub(in crate::syntax) fn eval_cfg_attr_tokens(
+    view: &CfgTokenView<'_>,
+    cursor: &mut usize,
+    mode: CfgEvalMode,
+) -> (Option<bool>, bool) {
+    let (res, is_test_cfg) = view.eval_predicate(cursor, mode);
+    let mut pdepth = 1usize;
+    while view.peek(*cursor).kind != TokenKind::Eof && pdepth > 0 {
+        let kind = view.tokens[*cursor].kind;
+        *cursor += 1;
+        match kind {
+            TokenKind::LParen => pdepth += 1,
+            TokenKind::RParen => pdepth -= 1,
+            _ => {}
+        }
+    }
+    (res, is_test_cfg)
+}
+
+/// Evaluates a `#[cfg_attr(pred, ...)]` predicate starting right after the opening `(`.
+///
+/// Leaves `*cursor` positioned at the first token of the nested attribute (or past `)`
+/// when the predicate evaluated to `false`).
+pub(in crate::syntax) fn eval_cfg_attr_guard(
+    view: &CfgTokenView<'_>,
+    cursor: &mut usize,
+    mode: CfgEvalMode,
+) -> (bool, bool) {
+    let (res, is_test_cfg) = view.eval_predicate(cursor, mode);
+    let enabled = res != Some(false);
+    if view.peek(*cursor).kind == TokenKind::Comma {
+        *cursor += 1;
+    }
+    if !enabled {
+        let mut pdepth = 1usize;
+        while view.peek(*cursor).kind != TokenKind::Eof && pdepth > 0 {
+            let kind = view.tokens[*cursor].kind;
+            *cursor += 1;
+            match kind {
+                TokenKind::LParen => pdepth += 1,
+                TokenKind::RParen => pdepth -= 1,
+                _ => {}
+            }
+        }
+    }
+    (enabled, is_test_cfg)
+}
+
+/// Evaluates a `cfg!(...)` macro invocation starting at `!` through its closing delimiter.
+pub(in crate::syntax) fn eval_cfg_macro_tokens(
+    view: &CfgTokenView<'_>,
+    cursor: &mut usize,
+) -> (bool, u32) {
+    let mut end_pos = view.peek(*cursor).span.end;
+    if view.peek(*cursor).kind == TokenKind::Bang {
+        *cursor += 1;
+    }
+    let open = view.peek(*cursor);
+    let close_kind = match open.kind {
+        TokenKind::LParen => TokenKind::RParen,
+        TokenKind::LBracket => TokenKind::RBracket,
+        TokenKind::LBrace => TokenKind::RBrace,
+        _ => return (false, open.span.end),
+    };
+    *cursor += 1;
+    let (res, _) = view.eval_predicate(cursor, CfgEvalMode::Strict);
+    let mut depth = 1usize;
+    while view.peek(*cursor).kind != TokenKind::Eof && depth > 0 {
+        let tok = view.tokens[*cursor];
+        *cursor += 1;
+        end_pos = tok.span.end;
+        if tok.kind == open.kind {
+            depth += 1;
+        } else if tok.kind == close_kind {
+            depth -= 1;
+        }
+    }
+    (res.unwrap_or(false), end_pos)
+}

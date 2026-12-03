@@ -158,18 +158,35 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             .collect();
         return format!("({})", elems.join(", "));
     }
-    if let Some(sig) = ty.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)) {
-        let params: Vec<String> = sig
-            .param_types
-            .iter()
-            .map(|&p| describe_type(table, p))
-            .collect();
-        let pfx = if sig.is_unsafe { "unsafe fn" } else { "fn" };
-        return if sig.return_ty == TypeId::UNIT {
-            format!("{}({})", pfx, params.join(", "))
-        } else {
-            format!("{}({}) -> {}", pfx, params.join(", "), describe_type(table, sig.return_ty))
-        };
+    if let Some(sig_idx) = ty.fn_ptr_idx() {
+        if let Some(sig) = table.cold.fn_ptr_sig(sig_idx) {
+            let mut params: Vec<String> = sig
+                .param_types
+                .iter()
+                .map(|&p| describe_type(table, p))
+                .collect();
+            let (abi, is_var) = table.cold.fn_ptr_abi(sig_idx);
+            if is_var {
+                params.push("...".to_string());
+            }
+            let unsafe_pfx = if sig.is_unsafe { "unsafe " } else { "" };
+            let abi_pfx = if abi.is_c_abi() {
+                format!("extern \"{}\" ", abi.as_str())
+            } else {
+                String::new()
+            };
+            return if sig.return_ty == TypeId::UNIT {
+                format!("{}{}fn({})", unsafe_pfx, abi_pfx, params.join(", "))
+            } else {
+                format!(
+                    "{}{}fn({}) -> {}",
+                    unsafe_pfx,
+                    abi_pfx,
+                    params.join(", "),
+                    describe_type(table, sig.return_ty)
+                )
+            };
+        }
     }
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);

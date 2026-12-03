@@ -3,10 +3,11 @@
 //! Boundary invariant: depends strictly one-way on `state`, `ty::mono_resolve`, `sugar`, and `lexer`.
 
 use crate::core::cold_meta::{AssocProjMeta, FnPtrSig, ImplTraitBoundsMeta};
+use crate::core::ext_meta::ExternAbi;
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{ParseError, PodParser};
-use crate::syntax::sugar::{ensure_builtin_enum, resolve_prelude_variant};
+use crate::syntax::sugar::ensure_builtin_enum;
 
 pub(in crate::syntax) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
     match name {
@@ -425,16 +426,32 @@ impl<'a> PodParser<'a> {
     fn parse_fn_ptr_type(
         &mut self,
         is_unsafe: bool,
+        abi: ExternAbi,
         hrtb_lifetimes: Vec<SymbolId>,
         start_pos: u32,
     ) -> TypeId {
         let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
         self.expect(TokenKind::LParen, "`(`");
         let mut param_types = Vec::new();
+        let mut is_variadic = false;
         while !self.is_eof() && self.peek().kind != TokenKind::RParen {
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
                 continue;
+            }
+            if self.peek().kind == TokenKind::DotDotDot {
+                let dtok = self.advance();
+                is_variadic = true;
+                if !abi.is_c_abi() {
+                    self.errors.push(ParseError {
+                        message: "variadic `...` is only allowed on `extern \"C\"` function pointer types".to_string(),
+                        span: dtok.span,
+                    });
+                }
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                }
+                break;
             }
             if Self::is_ident_like(self.peek().kind) && self.peek_n(1).kind == TokenKind::Colon {
                 self.advance();
@@ -458,13 +475,43 @@ impl<'a> PodParser<'a> {
         } else {
             TypeId::UNIT
         };
-        self.table.cold.intern_fn_ptr(FnPtrSig {
-            param_types,
-            return_ty,
-            is_unsafe,
-            hrtb_lifetimes,
-            span: Span::new(start_pos, end_pos),
-        })
+        self.table.cold.intern_fn_ptr_with_abi(
+            FnPtrSig {
+                param_types,
+                return_ty,
+                is_unsafe,
+                hrtb_lifetimes,
+                span: Span::new(start_pos, end_pos),
+            },
+            abi,
+            is_variadic,
+        )
+    }
+
+    fn parse_fn_ptr_abi_prefix(&mut self) -> ExternAbi {
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
+            self.advance();
+            if self.peek().kind == TokenKind::StrLit {
+                let (atok, aidx) = self.advance_idx();
+                let raw = self.lex_at(aidx);
+                let trimmed = raw
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw)
+                    .to_string();
+                if let Some(abi) = ExternAbi::parse(&trimmed) {
+                    return abi;
+                }
+                self.errors.push(ParseError {
+                    message: format!("Unsupported ABI `{}`", trimmed),
+                    span: atok.span,
+                });
+                return ExternAbi::C;
+            }
+            return ExternAbi::C;
+        }
+        ExternAbi::Rust
     }
 
     pub(in crate::syntax) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
@@ -477,15 +524,25 @@ impl<'a> PodParser<'a> {
             } else {
                 false
             };
-            return (self.parse_fn_ptr_type(is_unsafe, hrtb, start_pos), None);
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(is_unsafe, abi, hrtb, start_pos), None);
         }
-        if self.peek().kind == TokenKind::KwUnsafe && self.peek_n(1).kind == TokenKind::KwFn {
+        if self.peek().kind == TokenKind::KwUnsafe
+            && (self.peek_n(1).kind == TokenKind::KwFn
+                || (self.peek_n(1).kind == TokenKind::Ident && self.peek_n_lex(1) == "extern"))
+        {
             let start_pos = self.advance().span.start;
-            return (self.parse_fn_ptr_type(true, Vec::new(), start_pos), None);
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(true, abi, Vec::new(), start_pos), None);
+        }
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
+            let start_pos = self.peek().span.start;
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(false, abi, Vec::new(), start_pos), None);
         }
         if self.peek().kind == TokenKind::KwFn {
             let start_pos = self.peek().span.start;
-            return (self.parse_fn_ptr_type(false, Vec::new(), start_pos), None);
+            return (self.parse_fn_ptr_type(false, crate::core::ext_meta::ExternAbi::Rust, Vec::new(), start_pos), None);
         }
         if self.peek().kind == TokenKind::Lt {
             return (self.parse_qualified_assoc_proj_type(), None);
@@ -1006,85 +1063,5 @@ impl<'a> PodParser<'a> {
             }
         };
         (ty, None)
-    }
-
-    pub(in crate::syntax) fn parse_enum_pattern(&mut self) -> (SymbolId, SymbolId, [SymbolId; 8], u8, u8, u8) {
-        let mut enum_name = SymbolId::NONE;
-        let variant_name;
-        let mut bindings = [SymbolId::NONE; 8];
-        let mut binding_count = 0u8;
-        let mut mut_mask = 0u8;
-        let mut ref_mask = 0u8;
-
-        let (_, p_idx) = self.advance_idx();
-        let raw_first = self.lex_at(p_idx).to_string();
-        if self.peek().kind == TokenKind::ColonColon {
-            let mut segs = vec![raw_first.clone()];
-            while self.peek().kind == TokenKind::ColonColon {
-                self.advance();
-                let (_, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
-                segs.push(self.lex_at(v_idx).to_string());
-            }
-            let last_var = segs.pop().unwrap();
-            let base_path = segs.join("::");
-            let short_base = crate::syntax::ty::async_prim::strip_async_std_prefix(&base_path);
-            if short_base == "Option" || short_base == "Result" {
-                let _ = ensure_builtin_enum(&mut self.table, short_base);
-                enum_name = self.table.symbols.intern(short_base);
-            } else if short_base == "Poll" {
-                let _ = self.ensure_poll_enum(TypeId::I32);
-                enum_name = self.table.symbols.intern("Poll");
-            } else {
-                enum_name = self.table.symbols.intern(&base_path);
-            }
-            variant_name = self.table.symbols.intern(&last_var);
-        } else if let Some((e_str, v_str, _)) = resolve_prelude_variant(&raw_first) {
-            let _ = ensure_builtin_enum(&mut self.table, e_str);
-            enum_name = self.table.symbols.intern(e_str);
-            variant_name = self.table.symbols.intern(v_str);
-        } else {
-            variant_name = self.table.symbols.intern(&raw_first);
-        }
-
-        if self.peek().kind == TokenKind::LParen {
-            self.advance();
-            while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                let mut is_mut_bind = false;
-                let mut is_ref_bind = false;
-                loop {
-                    if matches!(self.peek().kind, TokenKind::KwMut | TokenKind::Amp) {
-                        if self.peek().kind == TokenKind::KwMut {
-                            is_mut_bind = true;
-                        }
-                        self.advance();
-                    } else if self.peek().kind == TokenKind::Ident && self.peek_lex() == "ref" {
-                        is_ref_bind = true;
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                let (_, b_idx) = self.expect_idx(TokenKind::Ident, "pattern binding");
-                if (binding_count as usize) < bindings.len() {
-                    if self.lex_at(b_idx) == "_" {
-                        bindings[binding_count as usize] = SymbolId::NONE;
-                    } else {
-                        bindings[binding_count as usize] = self.intern_at(b_idx);
-                        if is_mut_bind {
-                            mut_mask |= 1u8 << binding_count;
-                        }
-                        if is_ref_bind {
-                            ref_mask |= 1u8 << binding_count;
-                        }
-                    }
-                    binding_count += 1;
-                }
-                if self.peek().kind == TokenKind::Comma {
-                    self.advance();
-                }
-            }
-            self.expect(TokenKind::RParen, "`)`");
-        }
-        (enum_name, variant_name, bindings, binding_count, mut_mask, ref_mask)
     }
 }

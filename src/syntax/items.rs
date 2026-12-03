@@ -17,6 +17,21 @@ use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 
 impl<'a> PodParser<'a> {
     pub fn parse_module(source: &'a str) -> Result<AstTable, Vec<ParseError>> {
+        Self::parse_module_inner(source, None)
+    }
+
+    /// Parses `source` while evaluating `#[cfg(...)]` and `cfg!(...)` against `cfg_env`.
+    pub fn parse_module_with_cfg(
+        source: &'a str,
+        cfg_env: &crate::core::ext_meta::CfgEnv,
+    ) -> Result<AstTable, Vec<ParseError>> {
+        Self::parse_module_inner(source, Some(cfg_env))
+    }
+
+    fn parse_module_inner(
+        source: &'a str,
+        cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+    ) -> Result<AstTable, Vec<ParseError>> {
         let mut p = match crate::syntax::macro_exp::expand_source_tokens_scoped(source) {
             Ok(Some((tokens, lexemes))) => Self::new(
                 source,
@@ -47,6 +62,9 @@ impl<'a> PodParser<'a> {
                 }]);
             }
         };
+        if let Some(env) = cfg_env {
+            p = p.with_cfg_env(env.clone());
+        }
         p.parse_item_sequence(false);
         if p.errors.is_empty() {
             Ok(p.table)
@@ -110,8 +128,20 @@ impl<'a> PodParser<'a> {
                 {
                     self.parse_async_function(attrs)
                 }
-                TokenKind::KwFn | TokenKind::KwUnsafe => self.parse_function(attrs),
-                TokenKind::Ident if self.peek_lex() == "extern" => self.parse_function(attrs),
+                TokenKind::KwFn | TokenKind::KwUnsafe => {
+                    if self.is_extern_block_start() {
+                        self.parse_extern_block(attrs);
+                    } else {
+                        self.parse_function(attrs);
+                    }
+                }
+                TokenKind::Ident if self.peek_lex() == "extern" => {
+                    if self.is_extern_block_start() {
+                        self.parse_extern_block(attrs);
+                    } else {
+                        self.parse_function(attrs);
+                    }
+                }
                 _ => {
                     let (tok, tok_idx) = self.advance_idx();
                     let found = self.lex_at(tok_idx).to_string();

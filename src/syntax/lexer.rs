@@ -61,6 +61,7 @@ pub enum TokenKind {
     Comma,
     Dot,
     DotDot,
+    DotDotDot,
     DotDotEq,
     Arrow,
     FatArrow,
@@ -412,6 +413,9 @@ impl<'a> SwarLexer<'a> {
                     if self.pos < self.src.len() && self.src[self.pos] == b'=' {
                         self.pos += 1;
                         TokenKind::DotDotEq
+                    } else if self.pos < self.src.len() && self.src[self.pos] == b'.' {
+                        self.pos += 1;
+                        TokenKind::DotDotDot
                     } else {
                         TokenKind::DotDot
                     }
