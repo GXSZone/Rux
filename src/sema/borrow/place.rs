@@ -6,7 +6,9 @@
 
 use super::scope::BorrowChecker;
 use super::super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::super::types::{describe_type, extract_field_path_shared, struct_has_drop_impl};
+use super::super::types::{
+    describe_type, extract_field_path_shared, parse_tuple_field_index, struct_has_drop_impl,
+};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
@@ -66,7 +68,37 @@ impl BorrowChecker {
             return;
         }
         let fname = table.symbols.resolve(field);
-        if let TypeKind::Union(uidx) = ty.classify() {
+        let eff_ty = ty.strip_ref();
+        if let Some(tmeta) = eff_ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+            if parse_tuple_field_index(fname).is_some_and(|idx| idx < tmeta.elem_types.len()) {
+                return;
+            }
+            report.push_simple(
+                "E0609",
+                format!(
+                    "No field `{}` on tuple `{}`",
+                    fname,
+                    describe_type(table, eff_ty)
+                ),
+                span,
+            );
+            return;
+        }
+        if let Some(cmeta) = eff_ty.closure_idx().and_then(|i| table.cold.closure_meta(i)) {
+            if let Some(sidx) = cmeta.env_struct_idx {
+                if table
+                    .structs
+                    .get(sidx)
+                    .is_some_and(|sd| sd.fields.iter().any(|f| f.name == field))
+                {
+                    return;
+                }
+            }
+            if cmeta.captures.iter().any(|c| c.name == field) {
+                return;
+            }
+        }
+        if let TypeKind::Union(uidx) = eff_ty.classify() {
             let Some(udef) = table.cold.union_def(uidx) else {
                 return;
             };

@@ -256,13 +256,15 @@ impl BorrowChecker {
     ) {
         if let Some((ExprView::Match { scrutinee, .. }, _)) = table.pod.expr_node(expr_id) {
             if let Some((ExprView::Var(scrut_sym), _)) = table.pod.expr_node(scrutinee) {
-                if let Some(&(bit, kind)) = self.holder_loans.get(&scrut_sym) {
-                    self.holder_loans.insert(dest, (bit, kind));
-                    self.loan_origins.entry(bit).or_insert(ActiveLoanOrigin {
-                        loan_span: span,
-                        holder: Some(dest),
-                        kind,
-                    });
+                if let Some(loans) = self.holder_loans.get(&scrut_sym).cloned() {
+                    for (bit, kind) in loans {
+                        self.push_holder_loan(dest, bit, kind);
+                        self.loan_origins.entry(bit).or_insert(ActiveLoanOrigin {
+                            loan_span: span,
+                            holder: Some(dest),
+                            kind,
+                        });
+                    }
                 }
             }
         }

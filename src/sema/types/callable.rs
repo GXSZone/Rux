@@ -1,0 +1,476 @@
+//! Type-compatibility validation for tuples (`TupleLit`), bare function pointers
+//! (`FnPtr`, `FnPtrCall`), and capturing-closure-to-`fn(...)` coercion rejection (`E0308`).
+
+use super::super::diagnostic::SemaReport;
+use super::compat::{describe_type, infer_concrete_ty, SemaBorrowEnv};
+use crate::core::cold_meta::{ClosureMeta, FnPtrSig};
+use crate::core::pod_ast::{AstTable, ExprView};
+use crate::core::{BorrowKind, ExprId, Span, TypeId, TypeKind};
+
+/// Validates expected `FnPtr` or `Tuple` assignment/call-argument/return compatibility (`E0308`).
+pub(in crate::sema) fn check_fn_ptr_or_tuple_assign(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expected: TypeId,
+    value: ExprId,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    if expected == TypeId::UNKNOWN || value == ExprId::NONE {
+        return;
+    }
+    if let Some(sig_idx) = expected.fn_ptr_idx() {
+        check_fn_ptr_coercion(table, env, expected, sig_idx, value, span, context, report);
+        return;
+    }
+    if let Some(tidx) = expected.tuple_idx() {
+        check_tuple_assign_compat(table, env, expected, tidx, value, span, context, report);
+        return;
+    }
+    // Also reject passing a `TupleLit` when a non-tuple concrete expected type is given.
+    if let Some((ExprView::TupleLit { .. }, _)) = table.pod.expr_node(value) {
+        if !matches!(expected, TypeId::GENERIC_T | TypeId::NEVER) && !expected.is_self_type() {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched types in {}: expected `{}`, found tuple",
+                    context,
+                    describe_type(table, expected)
+                ),
+                span,
+            );
+        }
+    }
+}
+
+fn check_fn_ptr_coercion(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expected: TypeId,
+    exp_sig_idx: u32,
+    value: ExprId,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    let Some(exp_sig) = table.cold.fn_ptr_sig(exp_sig_idx) else {
+        return;
+    };
+
+    if let Some((ExprView::Closure { closure_idx, .. }, _)) = table.pod.expr_node(value) {
+        if let Some(cmeta) = table.cold.closure_meta(closure_idx) {
+            check_closure_to_fn_ptr(table, expected, exp_sig, cmeta, span, context, report);
+        }
+        return;
+    }
+
+    if let Some(act_ty) = env.infer_expr_ty(table, value) {
+        if let Some(cidx) = act_ty.closure_idx() {
+            if let Some(cmeta) = table.cold.closure_meta(cidx) {
+                check_closure_to_fn_ptr(table, expected, exp_sig, cmeta, span, context, report);
+            }
+            return;
+        }
+        if let Some(act_sig_idx) = act_ty.fn_ptr_idx() {
+            if act_sig_idx == exp_sig_idx {
+                return;
+            }
+            if let Some(act_sig) = table.cold.fn_ptr_sig(act_sig_idx) {
+                if !fn_sigs_compatible(table, exp_sig, act_sig) {
+                    report.push_simple(
+                        "E0308",
+                        format!(
+                            "Mismatched function pointer types in {}: expected `{}`, found `{}`",
+                            context,
+                            describe_type(table, expected),
+                            describe_type(table, act_ty)
+                        ),
+                        span,
+                    );
+                }
+            }
+            return;
+        }
+        if !matches!(act_ty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER) {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched types in {}: expected `{}`, found `{}`",
+                    context,
+                    describe_type(table, expected),
+                    describe_type(table, act_ty)
+                ),
+                span,
+            );
+            return;
+        }
+    }
+
+    if let Some((ExprView::Var(sym), _)) = table.pod.expr_node(value) {
+        if !env.is_declared_var(sym) {
+            if let Some((fn_idx, func)) = table
+                .functions
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == sym)
+            {
+                let fn_is_unsafe = table.cold.fn_is_unsafe(fn_idx);
+                let params_match = func.params.len() == exp_sig.param_types.len()
+                    && func
+                        .params
+                        .iter()
+                        .zip(exp_sig.param_types.iter())
+                        .all(|(&(_, actual_p), &exp_p)| callable_elem_types_compat(table, exp_p, actual_p));
+                let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, func.return_ty);
+                let safety_ok = !fn_is_unsafe || exp_sig.is_unsafe;
+                if !params_match || !ret_match || !safety_ok {
+                    report.push_simple(
+                        "E0308",
+                        format!(
+                            "Mismatched function signature in {}: function `{}` cannot coerce to `{}`",
+                            context,
+                            table.symbols.resolve(sym),
+                            describe_type(table, expected)
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_closure_to_fn_ptr(
+    table: &AstTable,
+    expected: TypeId,
+    exp_sig: &FnPtrSig,
+    cmeta: &ClosureMeta,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    if !cmeta.captures.is_empty() {
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in {}: closures can only be coerced to `{}` if they do not capture any variables",
+                context,
+                describe_type(table, expected)
+            ),
+            span,
+        );
+        return;
+    }
+    let params_match = cmeta.param_types.len() == exp_sig.param_types.len()
+        && cmeta
+            .param_types
+            .iter()
+            .zip(exp_sig.param_types.iter())
+            .all(|(&actual_p, &exp_p)| callable_elem_types_compat(table, exp_p, actual_p));
+    let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, cmeta.return_ty);
+    if !params_match || !ret_match {
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched closure signature in {}: expected `{}`, found closure with {} parameter(s) returning `{}`",
+                context,
+                describe_type(table, expected),
+                cmeta.param_types.len(),
+                describe_type(table, cmeta.return_ty)
+            ),
+            span,
+        );
+    }
+}
+
+fn fn_sigs_compatible(table: &AstTable, expected: &FnPtrSig, actual: &FnPtrSig) -> bool {
+    if actual.is_unsafe && !expected.is_unsafe {
+        return false;
+    }
+    if expected.param_types.len() != actual.param_types.len() {
+        return false;
+    }
+    expected
+        .param_types
+        .iter()
+        .zip(actual.param_types.iter())
+        .all(|(&e, &a)| callable_elem_types_compat(table, e, a))
+        && callable_elem_types_compat(table, expected.return_ty, actual.return_ty)
+}
+
+fn check_tuple_assign_compat(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expected: TypeId,
+    exp_tidx: u32,
+    value: ExprId,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    let Some(exp_meta) = table.cold.tuple_meta(exp_tidx) else {
+        return;
+    };
+
+    if let Some((ExprView::TupleLit { list_start, list_len }, _)) = table.pod.expr_node(value) {
+        if list_len as usize != exp_meta.elem_types.len() {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched tuple arity in {}: expected `{}` ({} element(s)), found tuple with {} element(s)",
+                    context,
+                    describe_type(table, expected),
+                    exp_meta.elem_types.len(),
+                    list_len
+                ),
+                span,
+            );
+            return;
+        }
+        let items = table.pod.expr_list(list_start, list_len);
+        for (&exp_elem, &item_eid) in exp_meta.elem_types.iter().zip(items.iter()) {
+            check_value_against_expected(table, env, exp_elem, item_eid, span, context, report);
+        }
+        return;
+    }
+
+    if let Some(act_ty) = infer_concrete_ty(table, env, value) {
+        if act_ty == expected {
+            return;
+        }
+        if let Some(act_tidx) = act_ty.tuple_idx() {
+            if let Some(act_meta) = table.cold.tuple_meta(act_tidx) {
+                let compat = exp_meta.elem_types.len() == act_meta.elem_types.len()
+                    && exp_meta
+                        .elem_types
+                        .iter()
+                        .zip(act_meta.elem_types.iter())
+                        .all(|(&e, &a)| callable_elem_types_compat(table, e, a));
+                if !compat {
+                    report.push_simple(
+                        "E0308",
+                        format!(
+                            "Mismatched tuple types in {}: expected `{}`, found `{}`",
+                            context,
+                            describe_type(table, expected),
+                            describe_type(table, act_ty)
+                        ),
+                        span,
+                    );
+                }
+            }
+            return;
+        }
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in {}: expected `{}`, found `{}`",
+                context,
+                describe_type(table, expected),
+                describe_type(table, act_ty)
+            ),
+            span,
+        );
+    }
+}
+
+/// Validates a single value expression against an expected type (handling fn-ptrs, tuples, and scalars).
+pub(in crate::sema) fn check_value_against_expected(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expected: TypeId,
+    actual_expr: ExprId,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    if expected == TypeId::UNKNOWN || actual_expr == ExprId::NONE {
+        return;
+    }
+    if expected.is_fn_ptr() || expected.is_tuple() {
+        check_fn_ptr_or_tuple_assign(table, env, expected, actual_expr, span, context, report);
+        return;
+    }
+    if let Some((ExprView::TupleLit { .. }, _)) = table.pod.expr_node(actual_expr) {
+        if !matches!(expected, TypeId::GENERIC_T | TypeId::NEVER) && !expected.is_self_type() {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched types in {}: expected `{}`, found tuple",
+                    context,
+                    describe_type(table, expected)
+                ),
+                span,
+            );
+            return;
+        }
+    }
+    let Some(act_ty) = infer_concrete_ty(table, env, actual_expr) else {
+        return;
+    };
+    let effective_act = match table.pod.expr_node(actual_expr).map(|(v, _)| v) {
+        Some(ExprView::Borrow { kind, .. }) | Some(ExprView::BorrowField { kind, .. })
+            if !act_ty.is_explicit_ref() =>
+        {
+            TypeId::ref_of_elem(act_ty, kind)
+        }
+        Some(ExprView::Var(sym)) if env.is_ref_var(sym) && !act_ty.is_explicit_ref() => {
+            env.ref_kind(sym)
+                .map(|rk| TypeId::ref_of_elem(act_ty, rk))
+                .unwrap_or(act_ty)
+        }
+        _ => act_ty,
+    };
+    if !expr_matches_expected_type(table, expected, effective_act, actual_expr) {
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in {}: expected `{}`, found `{}`",
+                context,
+                describe_type(table, expected),
+                describe_type(table, effective_act)
+            ),
+            span,
+        );
+    }
+}
+
+/// Validates arity, unsafe boundary, and parameter types for a `FnPtr` signature call (`E0133` / `E0401` / `E0308`).
+pub(in crate::sema) fn check_fn_ptr_call_sig(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    sig_idx: u32,
+    args: &[ExprId],
+    span: Span,
+    report: &mut SemaReport,
+) {
+    let Some(sig) = table.cold.fn_ptr_sig(sig_idx) else {
+        return;
+    };
+    if sig.is_unsafe && !env.is_in_unsafe() {
+        report.push_simple(
+            "E0133",
+            "Call to `unsafe fn` function pointer is unsafe and requires an `unsafe` function or block"
+                .to_string(),
+            span,
+        );
+    }
+    if args.len() != sig.param_types.len() {
+        report.push_simple(
+            "E0401",
+            format!(
+                "Function pointer expects {} argument(s), but {} were supplied",
+                sig.param_types.len(),
+                args.len()
+            ),
+            span,
+        );
+    }
+    for (&exp_ty, &arg_eid) in sig.param_types.iter().zip(args.iter()) {
+        check_value_against_expected(
+            table,
+            env,
+            exp_ty,
+            arg_eid,
+            span,
+            "function pointer call",
+            report,
+        );
+    }
+}
+
+/// Validates arity and parameter types for a direct closure invocation (`E0401` / `E0308`).
+pub(in crate::sema) fn check_closure_call_sig(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    closure_idx: u32,
+    args: &[ExprId],
+    span: Span,
+    report: &mut SemaReport,
+) {
+    let Some(cmeta) = table.cold.closure_meta(closure_idx) else {
+        return;
+    };
+    if args.len() != cmeta.param_types.len() {
+        report.push_simple(
+            "E0401",
+            format!(
+                "Closure expects {} argument(s), but {} were supplied",
+                cmeta.param_types.len(),
+                args.len()
+            ),
+            span,
+        );
+    }
+    for (&exp_ty, &arg_eid) in cmeta.param_types.iter().zip(args.iter()) {
+        check_value_against_expected(table, env, exp_ty, arg_eid, span, "closure call", report);
+    }
+}
+
+fn callable_elem_types_compat(table: &AstTable, expected: TypeId, actual: TypeId) -> bool {
+    if expected == actual
+        || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
+        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
+    {
+        return true;
+    }
+    if let (Some(ebk), Some(abk)) = (expected.borrow_kind(), actual.borrow_kind()) {
+        if ebk == BorrowKind::Mutable && abk == BorrowKind::Shared {
+            return false;
+        }
+        return callable_elem_types_compat(table, expected.strip_one_ref(), actual.strip_one_ref());
+    }
+    if let (Some(et), Some(at)) = (
+        expected.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
+        actual.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
+    ) {
+        return et.elem_types.len() == at.elem_types.len()
+            && et
+                .elem_types
+                .iter()
+                .zip(at.elem_types.iter())
+                .all(|(&e, &a)| callable_elem_types_compat(table, e, a));
+    }
+    if let (Some(ef), Some(af)) = (
+        expected.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
+        actual.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
+    ) {
+        return fn_sigs_compatible(table, ef, af);
+    }
+    false
+}
+
+fn expr_matches_expected_type(
+    table: &AstTable,
+    expected: TypeId,
+    actual: TypeId,
+    actual_expr: ExprId,
+) -> bool {
+    if callable_elem_types_compat(table, expected, actual) {
+        return true;
+    }
+    let view = table.pod.expr_node(actual_expr).map(|(v, _)| v);
+    if expected.is_integer()
+        && actual.is_integer()
+        && (matches!(view, Some(ExprView::IntLit(_)))
+            || (expected.is_64bit_int() && matches!(view, Some(ExprView::Int64Lit { .. }))))
+    {
+        return true;
+    }
+    if let (
+        TypeKind::RawPtr {
+            inner: ei,
+            mutable: em,
+        },
+        TypeKind::RawPtr {
+            inner: ai,
+            mutable: am,
+        },
+    ) = (expected.classify(), actual.classify())
+    {
+        return (!em || am)
+            && (ei == ai || ei == TypeId::UNKNOWN || ai == TypeId::UNKNOWN);
+    }
+    false
+}

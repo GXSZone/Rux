@@ -151,31 +151,46 @@ impl TypeUnifier {
         term
     }
 
-    fn occurs_in(&self, target_var: (UnifySide, u32), ty: TypeId, side: UnifySide, depth: usize) -> bool {
+    fn occurs_in(
+        &self,
+        table: &AstTable,
+        target_var: (UnifySide, u32),
+        ty: TypeId,
+        side: UnifySide,
+        depth: usize,
+    ) -> bool {
         if depth >= 128 {
             return true;
         }
         if ty == TypeId::GENERIC_T {
             return match self.walk(Term::Var(side, 0)) {
                 Term::Var(s, id) => (s, id) == target_var,
-                Term::Concrete(bound) => self.occurs_in(target_var, bound, side, depth + 1),
+                Term::Concrete(bound) => self.occurs_in(table, target_var, bound, side, depth + 1),
                 Term::Named(_) => false,
             };
         }
         if let Some(_) = ty.borrow_kind() {
             let inner = ty.strip_one_ref();
             if inner != ty {
-                return self.occurs_in(target_var, inner, side, depth + 1);
+                return self.occurs_in(table, target_var, inner, side, depth + 1);
             }
             return false;
+        }
+        if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+            return tmeta
+                .elem_types
+                .iter()
+                .any(|&e| self.occurs_in(table, target_var, e, side, depth + 1));
         }
         match ty.classify() {
             TypeKind::RawPtr { inner, .. }
             | TypeKind::Vec(inner)
-            | TypeKind::Array(inner, _) => self.occurs_in(target_var, inner, side, depth + 1),
+            | TypeKind::Array(inner, _) => {
+                self.occurs_in(table, target_var, inner, side, depth + 1)
+            }
             TypeKind::Map(k, v) => {
-                self.occurs_in(target_var, k, side, depth + 1)
-                    || self.occurs_in(target_var, v, side, depth + 1)
+                self.occurs_in(table, target_var, k, side, depth + 1)
+                    || self.occurs_in(table, target_var, v, side, depth + 1)
             }
             _ => false,
         }
@@ -243,7 +258,7 @@ impl TypeUnifier {
                     return true;
                 }
                 if let Term::Concrete(ty) = other {
-                    if self.occurs_in((s, id), ty, side2, 0) {
+                    if self.occurs_in(table, (s, id), ty, side2, 0) {
                         return false;
                     }
                 }
@@ -252,7 +267,7 @@ impl TypeUnifier {
             }
             (other, Term::Var(s, id)) => {
                 if let Term::Concrete(ty) = other {
-                    if self.occurs_in((s, id), ty, side1, 0) {
+                    if self.occurs_in(table, (s, id), ty, side1, 0) {
                         return false;
                     }
                 }
@@ -280,6 +295,33 @@ impl TypeUnifier {
                         return bk1 == bk2
                             && self.unify_concrete_pair(table, i1, side1, i2, side2, depth + 1);
                     }
+                }
+                if let (Some(ta), Some(tb)) = (
+                    a.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
+                    b.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
+                ) {
+                    return ta.elem_types.len() == tb.elem_types.len()
+                        && ta.elem_types.iter().zip(tb.elem_types.iter()).all(|(&e1, &e2)| {
+                            self.unify_concrete_pair(table, e1, side1, e2, side2, depth + 1)
+                        });
+                }
+                if let (Some(fa), Some(fb)) = (
+                    a.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
+                    b.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
+                ) {
+                    return fa.is_unsafe == fb.is_unsafe
+                        && fa.param_types.len() == fb.param_types.len()
+                        && fa.param_types.iter().zip(fb.param_types.iter()).all(|(&p1, &p2)| {
+                            self.unify_concrete_pair(table, p1, side1, p2, side2, depth + 1)
+                        })
+                        && self.unify_concrete_pair(
+                            table,
+                            fa.return_ty,
+                            side1,
+                            fb.return_ty,
+                            side2,
+                            depth + 1,
+                        );
                 }
                 match (a.classify(), b.classify()) {
                     (TypeKind::Vec(e1), TypeKind::Vec(e2)) => {
@@ -478,6 +520,20 @@ fn scan_orphan_type(
 
     if is_local_nominal_type(table, ty, fallback_name) {
         state.found_local = true;
+        return;
+    }
+
+    if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        for &elem in &tmeta.elem_types {
+            scan_orphan_type(
+                table,
+                elem,
+                SymbolId::NONE,
+                generic_param_names,
+                state,
+                depth + 1,
+            );
+        }
         return;
     }
 

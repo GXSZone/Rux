@@ -288,6 +288,17 @@ impl SemaAnalyzer {
                             },
                             report,
                         );
+                        check_type_op(
+                            table,
+                            checker,
+                            TypeCheckOp::FnPtrOrTupleAssign {
+                                expected: ty,
+                                value: init,
+                                span: sp,
+                                context: "let binding",
+                            },
+                            report,
+                        );
                     }
                     let effective_ty = if ty == TypeId::UNKNOWN {
                         match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }.unwrap_or(ty)
@@ -348,6 +359,17 @@ impl SemaAnalyzer {
                             table,
                             checker,
                             TypeCheckOp::RawPtrExprAssign {
+                                expected: tty,
+                                value,
+                                span: sp,
+                                context: "assignment",
+                            },
+                            report,
+                        );
+                        check_type_op(
+                            table,
+                            checker,
+                            TypeCheckOp::FnPtrOrTupleAssign {
                                 expected: tty,
                                 value,
                                 span: sp,
@@ -746,6 +768,17 @@ impl SemaAnalyzer {
                         table,
                         checker,
                         TypeCheckOp::RawPtrExprAssign {
+                            expected: ret_ty,
+                            value,
+                            span: sp,
+                            context: "return statement",
+                        },
+                        report,
+                    );
+                    check_type_op(
+                        table,
+                        checker,
+                        TypeCheckOp::FnPtrOrTupleAssign {
                             expected: ret_ty,
                             value,
                             span: sp,

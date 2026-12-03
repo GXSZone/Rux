@@ -221,6 +221,11 @@ pub(in crate::sema) enum BorrowCheckOp<'a> {
         fields: &'a [SymbolId],
         span: Span,
     },
+    CheckClosureCallAccess {
+        sym: SymbolId,
+        requires_mut: bool,
+        span: Span,
+    },
     VerifyTypeHasField {
         ty: TypeId,
         base_sym: Option<SymbolId>,
@@ -603,6 +608,14 @@ impl BorrowChecker {
                 span,
             } => {
                 self.check_vec_mutate_field(table, method, base, fields, span, report);
+                BorrowCheckResult::None
+            }
+            BorrowCheckOp::CheckClosureCallAccess {
+                sym,
+                requires_mut,
+                span,
+            } => {
+                self.check_closure_call_access(table, sym, requires_mut, span, report);
                 BorrowCheckResult::None
             }
             BorrowCheckOp::VerifyTypeHasField {

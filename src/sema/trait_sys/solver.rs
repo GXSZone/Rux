@@ -304,7 +304,19 @@ impl<'a> TraitSolver<'a> {
             }
         }
 
-        // 4. Built-in standard library traits for primitive and built-in container types.
+        // 4. Built-in callable traits (`Fn`, `FnMut`, `FnOnce`) for closures and function pointers.
+        if !self.has_custom_required_methods(trait_name) {
+            if let Some(callable_res) = self.check_builtin_callable_trait(
+                target_ty,
+                trait_name,
+                trait_args,
+                assoc_bindings,
+            ) {
+                return callable_res;
+            }
+        }
+
+        // 5. Built-in standard library traits for primitive and built-in container types.
         if !self.has_custom_required_methods(trait_name) {
             if let Some(builtin_res) = self.check_builtin_std_trait(
                 env,
@@ -695,6 +707,19 @@ impl<'a> TraitSolver<'a> {
             return Some(SolveResult::Proven);
         }
 
+        if let Some(tmeta) = target_ty.tuple_idx().and_then(|i| self.table.cold.tuple_meta(i)) {
+            if canon == "Display" {
+                return Some(SolveResult::Failed("tuples do not implement `Display`".to_string()));
+            }
+            for &elem in &tmeta.elem_types {
+                let res = self.solve_trait(env, elem, trait_name, &[], &[], depth + 1);
+                if res != SolveResult::Proven {
+                    return Some(res);
+                }
+            }
+            return Some(SolveResult::Proven);
+        }
+
         if let Some(bk) = target_ty.borrow_kind() {
             let inner = target_ty.strip_one_ref();
             if inner != target_ty {
@@ -741,6 +766,110 @@ impl<'a> TraitSolver<'a> {
             }
             _ => None,
         }
+    }
+
+    fn check_builtin_callable_trait(
+        &self,
+        target_ty: TypeId,
+        trait_name: SymbolId,
+        trait_args: &[TypeId],
+        assoc_bindings: &[AssocBindingSpec],
+    ) -> Option<SolveResult> {
+        let canon = strip_trait_path(self.table.symbols.resolve(trait_name));
+        if !matches!(canon, "Fn" | "FnMut" | "FnOnce") {
+            return None;
+        }
+        if let Some(cidx) = target_ty.closure_idx() {
+            let cmeta = self.table.cold.closure_meta(cidx)?;
+            let kind_ok = match canon {
+                "Fn" => cmeta.fn_kind == crate::core::cold_meta::ClosureFnKind::Fn,
+                "FnMut" => matches!(
+                    cmeta.fn_kind,
+                    crate::core::cold_meta::ClosureFnKind::Fn
+                        | crate::core::cold_meta::ClosureFnKind::FnMut
+                ),
+                "FnOnce" => true,
+                _ => false,
+            };
+            if !kind_ok {
+                return Some(SolveResult::Failed(format!(
+                    "closure only implements `{}` and cannot satisfy `{}`",
+                    match cmeta.fn_kind {
+                        crate::core::cold_meta::ClosureFnKind::Fn => "Fn",
+                        crate::core::cold_meta::ClosureFnKind::FnMut => "FnMut",
+                        crate::core::cold_meta::ClosureFnKind::FnOnce => "FnOnce",
+                    },
+                    canon
+                )));
+            }
+            return Some(self.check_callable_sig_args(
+                &cmeta.param_types,
+                cmeta.return_ty,
+                trait_args,
+                assoc_bindings,
+            ));
+        }
+        if let Some(fp_idx) = target_ty.fn_ptr_idx() {
+            let sig = self.table.cold.fn_ptr_sig(fp_idx)?;
+            return Some(self.check_callable_sig_args(
+                &sig.param_types,
+                sig.return_ty,
+                trait_args,
+                assoc_bindings,
+            ));
+        }
+        None
+    }
+
+    fn check_callable_sig_args(
+        &self,
+        param_types: &[TypeId],
+        return_ty: TypeId,
+        trait_args: &[TypeId],
+        assoc_bindings: &[AssocBindingSpec],
+    ) -> SolveResult {
+        if let Some(&arg_ty) = trait_args.first() {
+            let expected_params: Vec<TypeId> = if let Some(tmeta) =
+                arg_ty.tuple_idx().and_then(|i| self.table.cold.tuple_meta(i))
+            {
+                tmeta.elem_types.clone()
+            } else {
+                trait_args.to_vec()
+            };
+            if expected_params.len() != param_types.len() {
+                return SolveResult::Failed(format!(
+                    "callable signature expects {} parameter(s), found {}",
+                    param_types.len(),
+                    expected_params.len()
+                ));
+            }
+            for (&actual, &exp) in param_types.iter().zip(expected_params.iter()) {
+                if actual != exp
+                    && !matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T)
+                    && !matches!(exp, TypeId::UNKNOWN | TypeId::GENERIC_T)
+                {
+                    return SolveResult::Failed(format!(
+                        "callable parameter type mismatch: expected `{}`, found `{}`",
+                        format_ty(self.table, exp),
+                        format_ty(self.table, actual)
+                    ));
+                }
+            }
+        }
+        for ab in assoc_bindings {
+            if self.table.symbols.resolve(ab.name) == "Output"
+                && ab.ty != return_ty
+                && !matches!(ab.ty, TypeId::UNKNOWN | TypeId::GENERIC_T)
+                && !matches!(return_ty, TypeId::UNKNOWN | TypeId::GENERIC_T)
+            {
+                return SolveResult::Failed(format!(
+                    "callable return type mismatch: expected `{}`, found `{}`",
+                    format_ty(self.table, ab.ty),
+                    format_ty(self.table, return_ty)
+                ));
+            }
+        }
+        SolveResult::Proven
     }
 }
 

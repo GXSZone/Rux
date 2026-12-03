@@ -4,9 +4,14 @@
 //! Boundary invariant: strictly downward-only on `super::{borrow, diagnostic, types}`,
 //! and `crate::core` (never imports `super` analyzer entrypoints).
 
+mod closure;
 mod mut_origins;
 mod scan;
 
+pub(in crate::sema) use closure::{
+    check_callable_local_var_call, check_closure_captures, check_closure_trait_method_call,
+    check_fn_ptr_call,
+};
 pub(in crate::sema) use mut_origins::{check_mut_origins, extract_store_root_sym, MutOriginOp};
 pub(in crate::sema) use scan::{
     detect_iter_borrowed_collection, scan_last_uses, stmts_diverge,

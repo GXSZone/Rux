@@ -196,6 +196,10 @@ fn scan_expr(
             list_start,
             list_len,
         }
+        | ExprView::TupleLit {
+            list_start,
+            list_len,
+        }
         | ExprView::Call {
             list_start,
             arg_count: list_len,
@@ -203,6 +207,31 @@ fn scan_expr(
         } => {
             for &item in table.pod.expr_list(list_start, list_len) {
                 scan_expr(table, item, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => {
+            scan_expr(table, fn_expr, stmt_idx, depth_anchors, sym_depths, checker);
+            for &item in table.pod.expr_list(list_start, arg_count) {
+                scan_expr(table, item, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::Closure {
+            closure_idx,
+            env_init,
+            ..
+        } => {
+            if let Some(cmeta) = table.cold.closure_meta(closure_idx) {
+                for cap in &cmeta.captures {
+                    let anchor = effective_anchor_for(cap.name, depth_anchors, sym_depths);
+                    checker.flow(FlowOp::RecordUse(cap.name, stmt_idx, anchor));
+                }
+            }
+            if env_init != ExprId::NONE {
+                scan_expr(table, env_init, stmt_idx, depth_anchors, sym_depths, checker);
             }
         }
         ExprView::EnumInit {

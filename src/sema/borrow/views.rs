@@ -53,6 +53,9 @@ impl BorrowChecker {
     ) {
         let name = table.symbols.resolve(sym);
         if !self.declared_vars.contains(&sym) {
+            if table.functions.iter().any(|f| f.name == sym) {
+                return;
+            }
             let candidates: Vec<&str> = self
                 .declared_vars
                 .iter()
@@ -794,6 +797,75 @@ impl BorrowChecker {
                 span,
                 msg,
                 "collection mutation conflicts with active element borrow",
+            );
+        }
+    }
+
+    pub(super) fn check_closure_call_access(
+        &mut self,
+        table: &AstTable,
+        sym: SymbolId,
+        requires_mut: bool,
+        span: Span,
+        report: &mut SemaReport,
+    ) {
+        let bit = self.ensure_var_bit(sym);
+        let name = table.symbols.resolve(sym);
+        if !self.check_not_moved(table, sym, span, "closure invoked here after move", report) {
+            return;
+        }
+        if requires_mut {
+            if !self.is_binding_mutably_accessible(sym, bit) {
+                let msg = format!(
+                    "Cannot borrow `{}` as mutable, as it is not declared as mutable",
+                    name
+                );
+                self.report_immutable_error(
+                    report,
+                    "E0596",
+                    sym,
+                    name,
+                    span,
+                    msg,
+                    "cannot invoke `FnMut` closure through immutable binding",
+                );
+            }
+            if self.mutable_loans.contains(bit) {
+                let msg = format!("Cannot borrow closure `{}` as mutable more than once at a time", name);
+                self.report_loan_conflict(
+                    table,
+                    report,
+                    "E0499",
+                    bit,
+                    span,
+                    msg,
+                    "closure is already mutably borrowed",
+                );
+            } else if self.shared_loans.contains(bit) {
+                let msg = format!(
+                    "Cannot borrow closure `{}` as mutable because it is also borrowed as immutable",
+                    name
+                );
+                self.report_loan_conflict(
+                    table,
+                    report,
+                    "E0502",
+                    bit,
+                    span,
+                    msg,
+                    "closure is currently immutably borrowed",
+                );
+            }
+        } else if self.mutable_loans.contains(bit) {
+            let msg = format!("Cannot invoke closure `{}` while mutably borrowed", name);
+            self.report_loan_conflict(
+                table,
+                report,
+                "E0503",
+                bit,
+                span,
+                msg,
+                "closure is mutably borrowed here",
             );
         }
     }

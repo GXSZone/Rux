@@ -7,9 +7,20 @@
 use super::super::diagnostic::SemaReport;
 use super::super::trait_sys::projection::normalize_type;
 use super::super::trait_sys::{strip_trait_path, struct_has_cold_drop_impl, ParamEnv};
+use crate::core::cold_meta::{CaptureMode, ClosureFnKind};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
+
+/// Parses a tuple field identifier (`"_0"`, `"_1"`, or `"0"`, `"1"`) into a zero-based element index.
+#[inline]
+pub(in crate::sema) fn parse_tuple_field_index(field_name: &str) -> Option<usize> {
+    let digits = field_name.strip_prefix('_').unwrap_or(field_name);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
 
 /// Read/check bridge implemented by `BorrowChecker` so `sema::types` stays
 /// strictly downward-only and acyclic relative to `sema::borrow`.
@@ -139,6 +150,30 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             return describe_type(table, resolved);
         }
     }
+    if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        let elems: Vec<String> = tmeta
+            .elem_types
+            .iter()
+            .map(|&e| describe_type(table, e))
+            .collect();
+        return format!("({})", elems.join(", "));
+    }
+    if let Some(sig) = ty.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)) {
+        let params: Vec<String> = sig
+            .param_types
+            .iter()
+            .map(|&p| describe_type(table, p))
+            .collect();
+        let pfx = if sig.is_unsafe { "unsafe fn" } else { "fn" };
+        return if sig.return_ty == TypeId::UNIT {
+            format!("{}({})", pfx, params.join(", "))
+        } else {
+            format!("{}({}) -> {}", pfx, params.join(", "), describe_type(table, sig.return_ty))
+        };
+    }
+    if let Some(cidx) = ty.closure_idx() {
+        return format!("[closure@{}]", cidx);
+    }
     let stripped = ty.strip_ref();
     if stripped != ty {
         let pfx = match ty.borrow_kind() {
@@ -239,6 +274,24 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     if ty.is_self_type() {
         return false;
     }
+    if ty.is_fn_ptr() {
+        return true;
+    }
+    if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        return tmeta
+            .elem_types
+            .iter()
+            .all(|&e| is_type_copy_depth(table, e, depth + 1));
+    }
+    if let Some(cmeta) = ty.closure_idx().and_then(|i| table.cold.closure_meta(i)) {
+        if !cmeta.is_copy || cmeta.fn_kind != ClosureFnKind::Fn {
+            return false;
+        }
+        return cmeta.captures.iter().all(|c| {
+            c.mode == CaptureMode::ByRef
+                || (c.mode == CaptureMode::ByMove && is_type_copy_depth(table, c.ty, depth + 1))
+        });
+    }
     if let Some(bk) = ty.borrow_kind() {
         return bk == BorrowKind::Shared;
     }
@@ -307,7 +360,28 @@ pub(super) fn lookup_composite_field_ty(
     bty: TypeId,
     field: SymbolId,
 ) -> Option<TypeId> {
-    match bty.classify() {
+    let base = bty.strip_ref();
+    if let Some(tmeta) = base.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        let idx = parse_tuple_field_index(table.symbols.resolve(field))?;
+        return tmeta.elem_types.get(idx).copied();
+    }
+    if let Some(cmeta) = base.closure_idx().and_then(|i| table.cold.closure_meta(i)) {
+        if let Some(sidx) = cmeta.env_struct_idx {
+            return table
+                .structs
+                .get(sidx)?
+                .fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| f.ty);
+        }
+        return cmeta
+            .captures
+            .iter()
+            .find(|c| c.name == field)
+            .map(|c| c.ty);
+    }
+    match base.classify() {
         TypeKind::Struct(sidx) => table
             .structs
             .get(sidx)?
@@ -385,6 +459,18 @@ pub(in crate::sema) fn struct_field_borrow_from_type(
 ) -> Option<BorrowKind> {
     let mut acc: Option<BorrowKind> = None;
     for &fld in fields {
+        if let Some(tmeta) = cur_ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+            let idx = parse_tuple_field_index(table.symbols.resolve(fld))?;
+            let &elem_ty = tmeta.elem_types.get(idx)?;
+            if let Some(bk) = elem_ty.borrow_kind() {
+                if bk == BorrowKind::Shared {
+                    return Some(BorrowKind::Shared);
+                }
+                acc = Some(bk);
+            }
+            cur_ty = elem_ty;
+            continue;
+        }
         let TypeKind::Struct(sidx) = cur_ty.classify() else {
             break;
         };
@@ -418,6 +504,19 @@ pub(in crate::sema) fn struct_field_borrow_is_leaf_ref(
         return false;
     };
     for (i, &fld) in fields.iter().enumerate() {
+        if let Some(tmeta) = cur_ty.tuple_idx().and_then(|idx| table.cold.tuple_meta(idx)) {
+            let Some(eidx) = parse_tuple_field_index(table.symbols.resolve(fld)) else {
+                return false;
+            };
+            let Some(&elem_ty) = tmeta.elem_types.get(eidx) else {
+                return false;
+            };
+            if i + 1 == fields.len() {
+                return elem_ty.borrow_kind().is_some();
+            }
+            cur_ty = elem_ty;
+            continue;
+        }
         let TypeKind::Struct(sidx) = cur_ty.classify() else {
             return false;
         };

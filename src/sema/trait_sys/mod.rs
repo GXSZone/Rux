@@ -5,6 +5,8 @@
 
 pub mod auto_traits;
 pub mod coherence;
+pub mod gat;
+pub mod hrtb;
 pub mod projection;
 pub mod solver;
 
@@ -533,10 +535,31 @@ pub(super) fn format_ty(table: &AstTable, ty: TypeId) -> String {
     if let Some(ap) = table.cold.find_assoc_proj_by_type(ty) {
         let base = format_ty(table, ap.self_ty);
         let assoc = table.symbols.resolve(ap.assoc_name);
+        let gat_suffix = if ap.gat_args.is_empty() {
+            String::new()
+        } else {
+            let args: Vec<String> = ap.gat_args.iter().map(|&a| format_ty(table, a)).collect();
+            format!("<{}>", args.join(", "))
+        };
         if let Some(tr) = ap.trait_name {
-            return format!("<{} as {}>::{}", base, table.symbols.resolve(tr), assoc);
+            return format!("<{} as {}>::{}{}", base, table.symbols.resolve(tr), assoc, gat_suffix);
         }
-        return format!("{}::{}", base, assoc);
+        return format!("{}::{}{}", base, assoc, gat_suffix);
+    }
+    if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        let parts: Vec<String> = tmeta.elem_types.iter().map(|&e| format_ty(table, e)).collect();
+        return format!("({})", parts.join(", "));
+    }
+    if let Some(sig) = ty.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)) {
+        let params: Vec<String> = sig.param_types.iter().map(|&p| format_ty(table, p)).collect();
+        let pfx = if sig.is_unsafe { "unsafe fn" } else { "fn" };
+        if sig.return_ty == TypeId::UNIT {
+            return format!("{}({})", pfx, params.join(", "));
+        }
+        return format!("{}({}) -> {}", pfx, params.join(", "), format_ty(table, sig.return_ty));
+    }
+    if let Some(cidx) = ty.closure_idx() {
+        return format!("[closure@{}]", cidx);
     }
     table.format_type(ty)
 }
@@ -643,6 +666,15 @@ fn verify_module_bounds_and_projections(
 ) {
     let mut solver = solver::TraitSolver::new(table, impls);
 
+    // 0. Validate GAT arity/where obligations and HRTB Skolemized bounds across the module.
+    gat::verify_module_gat_impls(
+        &mut solver,
+        impls,
+        diags,
+        &mut projection::normalize_type_with_solver,
+    );
+    hrtb::verify_module_hrtb_bounds(table, impls, &mut solver, diags);
+
     // 1. Validate concrete `where` obligations on functions and generic impl blocks.
     let fn_bound_limit = table.functions.len().max(64);
     for fn_idx in 0..fn_bound_limit {
@@ -711,7 +743,7 @@ fn verify_module_bounds_and_projections(
 
     // 3. Validate any interned `AssocProjMeta` entries that refer to concrete receiver types.
     let mut ap_idx = 0u32;
-    while let Some(ap) = table.cold.assoc_proj(ap_idx) {
+    while let Some(ap) = table.cold.find_assoc_proj_by_type(TypeId::assoc_proj(ap_idx)) {
         ap_idx += 1;
         if ap.self_ty == TypeId::UNKNOWN
             || ap.self_ty == TypeId::GENERIC_T
@@ -727,7 +759,7 @@ fn verify_module_bounds_and_projections(
 
     // 4. Validate resolved concrete types of return-position `impl Trait` signatures.
     let mut it_idx = 0u32;
-    while let Some(it) = table.cold.impl_trait_bounds(it_idx) {
+    while let Some(it) = table.cold.find_impl_trait_by_type(TypeId::impl_trait(it_idx)) {
         it_idx += 1;
         if !it.is_return_position {
             continue;
@@ -806,6 +838,16 @@ pub fn verify_call_trait_bounds_with_mono_suffix(
     let mut solver = solver::TraitSolver::new(table, &impls);
     let env = ParamEnv::empty();
 
+    hrtb::verify_call_hrtb_bounds(
+        table,
+        &impls,
+        &mut solver,
+        meta,
+        &type_map,
+        call_span,
+        &mut report.diagnostics,
+    );
+
     for (gp_idx, gp) in meta.generic_params.iter().enumerate() {
         if gp.kind != GenericParamKind::Type {
             continue;
@@ -872,7 +914,7 @@ fn match_generic_pattern(
 /// via `AstColdMeta::set_assoc_proj_resolved`.
 pub fn normalize_and_record_projections(table: &mut AstTable) -> Vec<SemaDiagnostic> {
     let mut diags = Vec::new();
-    if table.cold.assoc_proj(0).is_none() {
+    if table.cold.find_assoc_proj_by_type(TypeId::assoc_proj(0)).is_none() {
         return diags;
     }
     let resolved_pairs: Vec<(u32, Result<TypeId, SemaDiagnostic>)> = {
@@ -881,7 +923,7 @@ pub fn normalize_and_record_projections(table: &mut AstTable) -> Vec<SemaDiagnos
         let env = ParamEnv::empty();
         let mut pairs = Vec::new();
         let mut idx = 0u32;
-        while let Some(ap) = table.cold.assoc_proj(idx) {
+        while let Some(ap) = table.cold.find_assoc_proj_by_type(TypeId::assoc_proj(idx)) {
             let cur_idx = idx;
             idx += 1;
             if ap.resolved_ty.is_some()

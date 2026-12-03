@@ -6,15 +6,21 @@
 //! and never depend upward on `sema::borrow`.
 
 mod atomic;
+mod callable;
 mod compat;
 mod float;
 mod unsafe_op;
 
 pub(in crate::sema) use atomic::is_atomic_builtin_callee;
+pub(in crate::sema) use callable::{
+    check_closure_call_sig, check_fn_ptr_call_sig, check_fn_ptr_or_tuple_assign,
+    check_value_against_expected,
+};
 pub(in crate::sema) use compat::{
     describe_type, extract_field_access_chain, extract_field_path_shared, is_struct_non_copy,
-    is_type_copy, lookup_var_type_maps, step_struct_init_chain, struct_field_borrow_from_type,
-    struct_field_borrow_is_leaf_ref, struct_has_drop_impl, DynBitSet, SemaBorrowEnv,
+    is_type_copy, lookup_var_type_maps, parse_tuple_field_index, step_struct_init_chain,
+    struct_field_borrow_from_type, struct_field_borrow_is_leaf_ref, struct_has_drop_impl,
+    DynBitSet, SemaBorrowEnv,
 };
 #[cfg(test)]
 pub(in crate::sema) use unsafe_op::fnv1a_64_str;
@@ -67,6 +73,7 @@ pub(in crate::sema) enum TypeCheckOp<'a> {
     UnionInit { union_name: SymbolId, field: SymbolId, value: ExprId, span: Span },
     InlineAsm { asm_idx: u32, span: Span },
     Transmute { expr: ExprId, target_ty: TypeId, span: Span },
+    FnPtrOrTupleAssign { expected: TypeId, value: ExprId, span: Span, context: &'a str },
     Call { callee: SymbolId, cname: &'a str, args: &'a [ExprId], span: Span, kind: CallTypeCheckKind },
 }
 
@@ -113,6 +120,9 @@ pub(in crate::sema) fn check_type_op(
             check_float_cast(table, env, inner, target_ty, span, report);
             check_raw_ptr_cast(table, env, inner, target_ty, span, report);
             check_int64_cast(table, env, inner, target_ty, span, report);
+            if target_ty.is_fn_ptr() {
+                check_fn_ptr_or_tuple_assign(table, env, target_ty, inner, span, "cast", report);
+            }
         }
         TypeCheckOp::UnaryNeg { inner, span } => {
             check_float_unary_neg(table, env, inner, span, report);
@@ -131,10 +141,26 @@ pub(in crate::sema) fn check_type_op(
         }
         TypeCheckOp::InlineAsm { asm_idx, span } => check_inline_asm(table, env, asm_idx, span, report),
         TypeCheckOp::Transmute { expr, target_ty, span } => check_transmute(table, env, expr, target_ty, span, report),
+        TypeCheckOp::FnPtrOrTupleAssign { expected, value, span, context } => {
+            check_fn_ptr_or_tuple_assign(table, env, expected, value, span, context, report);
+        }
         TypeCheckOp::Call { callee, cname, args, span, kind } => match kind {
             CallTypeCheckKind::FloatAndUnsafe => {
                 check_float_call(table, env, callee, cname, args, span, report);
                 check_unsafe_and_ptr_call(table, env, callee, cname, args, span, report);
+                if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
+                    for (&(_, pty), &arg_eid) in func.params.iter().zip(args.iter()) {
+                        check_fn_ptr_or_tuple_assign(
+                            table,
+                            env,
+                            pty,
+                            arg_eid,
+                            span,
+                            "function call",
+                            report,
+                        );
+                    }
+                }
             }
             CallTypeCheckKind::FloatOnly => check_float_call(table, env, callee, cname, args, span, report),
             CallTypeCheckKind::Atomic => {
@@ -436,12 +462,24 @@ fn infer_expr_type_depth(
             }) {
                 return Some(aty);
             }
-            table
+            if let Some(fty) = table
                 .functions
                 .iter()
                 .find(|f| f.name == callee)
                 .map(|f| f.return_ty)
                 .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
+            {
+                return Some(fty);
+            }
+            if let Some(vty) = lookup_var_type_maps(var_types, var_structs, var_enums, callee) {
+                if let Some(sig_idx) = vty.fn_ptr_idx() {
+                    return table.cold.fn_ptr_sig(sig_idx).map(|s| s.return_ty);
+                }
+                if let Some(cidx) = vty.closure_idx() {
+                    return table.cold.closure_meta(cidx).map(|m| m.return_ty);
+                }
+            }
+            None
         }
         ExprView::If {
             then_expr,
@@ -579,6 +617,45 @@ fn infer_expr_type_depth(
                 tail,
                 depth + 1,
             )
+        }
+        ExprView::Closure { closure_idx, .. } => Some(TypeId::closure_ty(closure_idx)),
+        ExprView::TupleLit {
+            list_start,
+            list_len,
+        } => {
+            let elems = table.pod.expr_list(list_start, list_len);
+            let elem_tys: Vec<TypeId> = elems
+                .iter()
+                .map(|&e| {
+                    infer_expr_type_depth(table, var_types, var_structs, var_enums, e, depth + 1)
+                        .unwrap_or(TypeId::UNKNOWN)
+                })
+                .collect();
+            let exact = (0u32..)
+                .map_while(|i| table.cold.tuple_meta(i).map(|tm| (i, tm)))
+                .find(|(_, tm)| tm.elem_types == elem_tys)
+                .map(|(i, _)| TypeId::tuple(i));
+            exact.or_else(|| {
+                (0u32..)
+                    .map_while(|i| table.cold.tuple_meta(i).map(|tm| (i, tm)))
+                    .find(|(_, tm)| {
+                        tm.elem_types.len() == elem_tys.len()
+                            && tm.elem_types.iter().zip(elem_tys.iter()).all(|(&a, &b)| {
+                                a == b || a == TypeId::UNKNOWN || b == TypeId::UNKNOWN
+                            })
+                    })
+                    .map(|(i, _)| TypeId::tuple(i))
+            })
+        }
+        ExprView::FnPtrCall { fn_expr, .. } => {
+            let fty = infer_expr_type_depth(table, var_types, var_structs, var_enums, fn_expr, depth + 1)?;
+            if let Some(sig_idx) = fty.fn_ptr_idx() {
+                table.cold.fn_ptr_sig(sig_idx).map(|s| s.return_ty)
+            } else if let Some(cidx) = fty.closure_idx() {
+                table.cold.closure_meta(cidx).map(|m| m.return_ty)
+            } else {
+                None
+            }
         }
         ExprView::Match {
             scrutinee,

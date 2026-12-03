@@ -366,6 +366,57 @@ fn eval_marker_step(
         return AutoTraitOutcome::Satisfied;
     }
 
+    if ty.is_fn_ptr() {
+        return AutoTraitOutcome::Satisfied;
+    }
+
+    if let Some(tmeta) = ty.tuple_idx().and_then(|idx| table.cold.tuple_meta(idx)) {
+        if kind == AutoTraitKind::Copy && !tmeta.is_copy {
+            return AutoTraitOutcome::Unsatisfied("tuple contains non-Copy element".to_string());
+        }
+        for &elem in &tmeta.elem_types {
+            let sub = eval_marker_inner(table, impls, env, kind, elem, depth + 1, visited);
+            if sub != AutoTraitOutcome::Satisfied {
+                return sub;
+            }
+        }
+        return AutoTraitOutcome::Satisfied;
+    }
+
+    if let Some(cmeta) = ty.closure_idx().and_then(|idx| table.cold.closure_meta(idx)) {
+        if kind == AutoTraitKind::Sized {
+            return AutoTraitOutcome::Satisfied;
+        }
+        if matches!(kind, AutoTraitKind::Copy | AutoTraitKind::Clone) {
+            let has_mut_ref = cmeta
+                .captures
+                .iter()
+                .any(|c| c.mode == crate::core::cold_meta::CaptureMode::ByMutRef);
+            if has_mut_ref || (kind == AutoTraitKind::Copy && !cmeta.is_copy) {
+                return AutoTraitOutcome::Unsatisfied(format!(
+                    "closure cannot implement `{}` due to captured environment",
+                    kind.as_str()
+                ));
+            }
+        }
+        for cap in &cmeta.captures {
+            let inner_ty = cap.ty.strip_one_ref();
+            let req_kind = match (kind, cap.mode) {
+                (AutoTraitKind::Send, crate::core::cold_meta::CaptureMode::ByRef) => {
+                    AutoTraitKind::Sync
+                }
+                (AutoTraitKind::Copy, crate::core::cold_meta::CaptureMode::ByRef) => continue,
+                (AutoTraitKind::Clone, crate::core::cold_meta::CaptureMode::ByRef) => continue,
+                _ => kind,
+            };
+            let sub = eval_marker_inner(table, impls, env, req_kind, inner_ty, depth + 1, visited);
+            if sub != AutoTraitOutcome::Satisfied {
+                return sub;
+            }
+        }
+        return AutoTraitOutcome::Satisfied;
+    }
+
     if matches!(ty, TypeId::STRING | TypeId::WAKER) {
         return match kind {
             AutoTraitKind::Copy => AutoTraitOutcome::Unsatisfied(format!(

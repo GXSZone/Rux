@@ -6,6 +6,10 @@
 
 use super::super::diagnostic::SemaDiagnostic;
 use super::coherence::TypeUnifier;
+use super::gat::{
+    build_gat_type_subst, validate_gat_arity, validate_gat_projection_bounds,
+};
+pub(super) use super::gat::{ProjSolveOutcome, ProjectionSolverEnv};
 use super::{
     collect_normalized_impls, format_ty, substitute_bound, substitute_ty, NormalizedImpl, ParamEnv,
     MAX_RECURSION_DEPTH,
@@ -14,36 +18,6 @@ use crate::core::cold_meta::{AssocBindingSpec, AssocProjMeta, GenericParamKind, 
 use crate::core::pod_ast::AstTable;
 use crate::core::{Span, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
-
-/// Result of proving a trait obligation during projection normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ProjSolveOutcome {
-    Proven,
-    Failed(String),
-    RecursionLimit,
-}
-
-/// Narrow solver interface consumed by `projection` without creating a module cycle with `solver`.
-pub(super) trait ProjectionSolverEnv<'a> {
-    fn ast_table(&self) -> &'a AstTable;
-    fn normalized_impls(&self) -> &[NormalizedImpl<'a>];
-    fn solve_proj_bound(
-        &mut self,
-        env: &ParamEnv,
-        target_ty: TypeId,
-        bound: &TraitBoundSpec,
-        depth: usize,
-    ) -> ProjSolveOutcome;
-    fn solve_proj_trait(
-        &mut self,
-        env: &ParamEnv,
-        target_ty: TypeId,
-        trait_name: SymbolId,
-        trait_args: &[TypeId],
-        assoc_bindings: &[AssocBindingSpec],
-        depth: usize,
-    ) -> ProjSolveOutcome;
-}
 
 /// Normalizes `ty` under `env` against all trait impls in `table`.
 pub fn normalize_type(table: &AstTable, env: &ParamEnv, ty: TypeId) -> TypeId {
@@ -259,8 +233,13 @@ fn normalize_assoc_proj_parts<'a>(
         || norm_self.is_self_type()
     {
         return Ok(keep_original_proj_or_unknown(
-            solver, norm_self, trait_name, assoc_name,
+            solver, norm_self, trait_name, assoc_name, gat_args,
         ));
+    }
+
+    let mut norm_gat_args = Vec::with_capacity(gat_args.len());
+    for &ga in gat_args {
+        norm_gat_args.push(normalize_ty_depth(solver, env, ga, depth + 1)?);
     }
 
     // 2. Search matching concrete or generic trait impls in `AstColdMeta`.
@@ -302,38 +281,46 @@ fn normalize_assoc_proj_parts<'a>(
             ProjSolveOutcome::Failed(_) => continue,
         }
 
-        let assigned_opt = imp
-            .assoc_types
-            .iter()
-            .find(|a| a.name == assoc_name)
+        let trait_def_opt = solver.ast_table().cold.find_trait_ext(imp.trait_name);
+        let trait_assoc_opt = trait_def_opt
+            .and_then(|tdef| tdef.assoc_types.iter().find(|a| a.name == assoc_name));
+        let impl_assoc_opt = imp.assoc_types.iter().find(|a| a.name == assoc_name);
+
+        if let Some(arity_spec) = trait_assoc_opt.or(impl_assoc_opt) {
+            let owner_desc = solver.ast_table().symbols.resolve(imp.trait_name);
+            if let Some(diag) = validate_gat_arity(
+                solver.ast_table(),
+                arity_spec,
+                &norm_gat_args,
+                span,
+                owner_desc,
+            ) {
+                return Err(diag);
+            }
+        }
+
+        let assigned_opt = impl_assoc_opt
             .and_then(|a| a.assigned_ty)
-            .or_else(|| {
-                solver
-                    .ast_table()
-                    .cold
-                    .find_trait_ext(imp.trait_name)
-                    .and_then(|tdef| {
-                        tdef.assoc_types
-                            .iter()
-                            .find(|a| a.name == assoc_name)
-                            .and_then(|a| a.default_ty)
-                    })
-            });
+            .or_else(|| trait_assoc_opt.and_then(|a| a.default_ty));
+
+        let full_subst = build_gat_type_subst(
+            trait_assoc_opt.or(impl_assoc_opt),
+            &norm_gat_args,
+            &subst,
+        );
+
+        validate_gat_projection_bounds(
+            solver,
+            env,
+            trait_def_opt,
+            trait_assoc_opt,
+            impl_assoc_opt,
+            norm_self,
+            &full_subst,
+            span,
+        )?;
 
         if let Some(raw_rhs) = assigned_opt {
-            let mut full_subst = subst;
-            // Bind GAT positional parameters when `gat_args` is provided.
-            if !gat_args.is_empty() {
-                if let Some(assoc_decl) = imp.assoc_types.iter().find(|a| a.name == assoc_name) {
-                    if let (Some(gp), Some(&actual_gat)) =
-                        (assoc_decl.generic_params.first(), gat_args.first())
-                    {
-                        if gp.kind == GenericParamKind::Type {
-                            full_subst.entry(TypeId::GENERIC_T).or_insert(actual_gat);
-                        }
-                    }
-                }
-            }
             let instantiated =
                 substitute_ty(solver.ast_table(), raw_rhs, &full_subst, Some(norm_self));
             return normalize_ty_depth(solver, env, instantiated, depth + 1);
@@ -342,39 +329,62 @@ fn normalize_assoc_proj_parts<'a>(
 
     // 3. Fallback: trait default associated type on `TraitDefExt` if a matching impl exists without overriding it.
     if let Some(tn) = trait_name {
-        if let Some(default_ty) = solver
-            .ast_table()
-            .cold
-            .find_trait_ext(tn)
-            .and_then(|tdef| {
-                tdef.assoc_types
-                    .iter()
-                    .find(|a| a.name == assoc_name)
-                    .and_then(|a| a.default_ty)
-            })
-        {
-            // Verify the receiver actually implements `tn`.
-            match solver.solve_proj_trait(env, norm_self, tn, &norm_args, &[], depth + 1) {
-                ProjSolveOutcome::Proven => {
-                    let instantiated =
-                        substitute_ty(solver.ast_table(), default_ty, &HashMap::new(), Some(norm_self));
-                    return normalize_ty_depth(solver, env, instantiated, depth + 1);
+        if let Some(tdef) = solver.ast_table().cold.find_trait_ext(tn) {
+            if let Some(trait_assoc) = tdef.assoc_types.iter().find(|a| a.name == assoc_name) {
+                let owner_desc = solver.ast_table().symbols.resolve(tn);
+                if let Some(diag) = validate_gat_arity(
+                    solver.ast_table(),
+                    trait_assoc,
+                    &norm_gat_args,
+                    span,
+                    owner_desc,
+                ) {
+                    return Err(diag);
                 }
-                ProjSolveOutcome::RecursionLimit => {
-                    let label = format_proj(solver.ast_table(), norm_self, trait_name, assoc_name);
-                    return Err(SemaDiagnostic {
-                        code: "E0275",
-                        message: format!(
-                            "Overflow evaluating associated type `{}`",
-                            label
-                        ),
-                        span,
-                        labels: Vec::new(),
-                        help: None,
-                        fix: None,
-                    });
+                if let Some(default_ty) = trait_assoc.default_ty {
+                    // Verify the receiver actually implements `tn`.
+                    match solver.solve_proj_trait(env, norm_self, tn, &norm_args, &[], depth + 1) {
+                        ProjSolveOutcome::Proven => {
+                            let full_subst = build_gat_type_subst(
+                                Some(trait_assoc),
+                                &norm_gat_args,
+                                &HashMap::new(),
+                            );
+                            validate_gat_projection_bounds(
+                                solver,
+                                env,
+                                Some(tdef),
+                                Some(trait_assoc),
+                                None,
+                                norm_self,
+                                &full_subst,
+                                span,
+                            )?;
+                            let instantiated = substitute_ty(
+                                solver.ast_table(),
+                                default_ty,
+                                &full_subst,
+                                Some(norm_self),
+                            );
+                            return normalize_ty_depth(solver, env, instantiated, depth + 1);
+                        }
+                        ProjSolveOutcome::RecursionLimit => {
+                            let label = format_proj(solver.ast_table(), norm_self, trait_name, assoc_name);
+                            return Err(SemaDiagnostic {
+                                code: "E0275",
+                                message: format!(
+                                    "Overflow evaluating associated type `{}`",
+                                    label
+                                ),
+                                span,
+                                labels: Vec::new(),
+                                help: None,
+                                fix: None,
+                            });
+                        }
+                        ProjSolveOutcome::Failed(_) => {}
+                    }
                 }
-                ProjSolveOutcome::Failed(_) => {}
             }
         }
     }
@@ -408,12 +418,18 @@ fn keep_original_proj_or_unknown<'a>(
     norm_self: TypeId,
     trait_name: Option<SymbolId>,
     assoc_name: SymbolId,
+    gat_args: &[TypeId],
 ) -> TypeId {
     let mut idx = 0u32;
-    while let Some(ap) = solver.ast_table().cold.assoc_proj(idx) {
+    while let Some(ap) = solver
+        .ast_table()
+        .cold
+        .find_assoc_proj_by_type(TypeId::assoc_proj(idx))
+    {
         if ap.self_ty == norm_self
             && ap.trait_name == trait_name
             && ap.assoc_name == assoc_name
+            && ap.gat_args == gat_args
         {
             return TypeId::assoc_proj(idx);
         }

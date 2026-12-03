@@ -14,7 +14,8 @@ pub(super) use super::call_check::{
 use super::call_check::check_call_expr;
 use super::diagnostic::SemaReport;
 use super::ownership::{
-    check_mut_origins, check_rvalue_index_move, extract_field_path, MutOriginOp,
+    check_closure_captures, check_fn_ptr_call, check_mut_origins, check_rvalue_index_move,
+    extract_field_path, MutOriginOp,
 };
 use super::types::{check_type_op, describe_type, is_type_copy, TypeCheckOp};
 use super::view_mask::ViewMaskIndex;
@@ -466,8 +467,90 @@ pub(super) fn check_expr_ctx(
                         TypeCheckOp::RawPtrExprPair { expected: fdef.ty, actual_expr: item, span: sp, context: sname },
                         report,
                     );
+                    check_type_op(
+                        table,
+                        checker,
+                        TypeCheckOp::FnPtrOrTupleAssign { expected: fdef.ty, value: item, span: sp, context: sname },
+                        report,
+                    );
                 }
             }
+        }
+        ExprView::Closure {
+            closure_idx,
+            env_init,
+            ..
+        } => {
+            if !check_closure_captures(table, closure_idx, assigned_to, sp, checker, report)
+                && env_init != ExprId::NONE
+            {
+                check_expr(table, view_masks, env_init, assigned_to, check_stmts, checker, report);
+            }
+        }
+        ExprView::TupleLit {
+            list_start,
+            list_len,
+        } => {
+            for &item in table.pod.expr_list(list_start, list_len) {
+                check_expr(table, view_masks, item, assigned_to, check_stmts, checker, report);
+                let item_view = table.pod.expr_node(item).map(|(v, _)| v);
+                if let Some(item_ty) =
+                    match checker.query(table, BorrowQuery::InferExprType(item)) {
+                        BorrowQueryResult::Type(t) => t,
+                        _ => None,
+                    }
+                {
+                    if !matches!(
+                        item_ty,
+                        TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+                    ) && !item_ty.is_explicit_ref()
+                        && !is_type_copy(table, item_ty)
+                    {
+                        check_rvalue_index_move(table, item, sp, checker, report);
+                        if let Some(ExprView::Var(sym)) = item_view {
+                            if !matches!(
+                                checker.query(table, BorrowQuery::IsRefVar(sym)),
+                                BorrowQueryResult::Bool(true)
+                            ) {
+                                checker.check(
+                                    table,
+                                    BorrowCheckOp::CheckMoveSource {
+                                        source: sym,
+                                        span: sp,
+                                    },
+                                    report,
+                                );
+                            }
+                        } else if let Some(ExprView::FieldAccess { .. }) = item_view {
+                            if let Some((base_sym, fields)) = extract_field_path(table, item) {
+                                checker.check(
+                                    table,
+                                    BorrowCheckOp::MarkFieldPathMoved {
+                                        base: base_sym,
+                                        fields: &fields,
+                                        span: sp,
+                                    },
+                                    report,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    check_rvalue_index_move(table, item, sp, checker, report);
+                }
+            }
+        }
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => {
+            check_expr(table, view_masks, fn_expr, None, check_stmts, checker, report);
+            let args = table.pod.expr_list(list_start, arg_count);
+            for &arg in args {
+                check_expr(table, view_masks, arg, None, check_stmts, checker, report);
+            }
+            check_fn_ptr_call(table, fn_expr, args, sp, checker, report);
         }
         ExprView::ArrayLit {
             list_start,

@@ -11,8 +11,9 @@ use super::borrow::{
 };
 use super::diagnostic::SemaReport;
 use super::ownership::{
-    apply_call_arg_ownership, check_mut_origins, consume_collection_value_arg,
-    extract_store_root_sym, is_builtin_callee, verify_call_target, MutOriginOp,
+    apply_call_arg_ownership, check_callable_local_var_call, check_closure_trait_method_call,
+    check_mut_origins, consume_collection_value_arg, extract_store_root_sym, is_builtin_callee,
+    verify_call_target, MutOriginOp,
 };
 use super::trait_sys::verify_call_trait_bounds_with_mono_suffix;
 use super::types::{
@@ -158,12 +159,29 @@ pub(super) fn check_call_expr(
     checker: &mut BorrowChecker,
     report: &mut SemaReport,
 ) {
-    if !view_masks.has_external_sig(table, callee) {
-        verify_call_target(table, callee, sp, report);
-    }
     let call_args = table.pod.expr_list(list_start, arg_count);
     let cname = table.symbols.resolve(callee);
     let builtin = is_builtin_callee(cname);
+    if !builtin && !table.functions.iter().any(|f| f.name == callee) {
+        let is_local_callable = matches!(
+            checker.query(table, BorrowQuery::IsDeclaredVar(callee)),
+            BorrowQueryResult::Bool(true)
+        ) && matches!(
+            checker.query(table, BorrowQuery::LookupVarType(callee)),
+            BorrowQueryResult::Type(Some(ty)) if ty.is_closure_ty() || ty.is_fn_ptr()
+        );
+        if is_local_callable {
+            for &item in call_args {
+                (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
+            }
+            if check_callable_local_var_call(table, callee, call_args, sp, checker, report) {
+                return;
+            }
+        }
+    }
+    if !view_masks.has_external_sig(table, callee) {
+        verify_call_target(table, callee, sp, report);
+    }
     if !builtin {
         if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
             if !f.is_generic && call_args.len() != f.params.len() {
@@ -413,6 +431,9 @@ pub(super) fn check_call_expr(
         if !builtin {
             apply_call_arg_ownership(table, callee, arg_idx, item, sp, checker, report);
         }
+    }
+    if !builtin {
+        check_closure_trait_method_call(table, callee, call_args, sp, checker, report);
     }
     let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
     check_type_op(table, checker, op, report);

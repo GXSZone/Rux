@@ -9,6 +9,7 @@ use crate::sema::{SemaAnalyzer, SemaReport};
 
 mod a1_float;
 mod b1_traits;
+mod b2_gat_hrtb_closure;
 mod legacy;
 mod m2b;
 mod tests;

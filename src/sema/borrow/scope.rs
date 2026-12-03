@@ -23,7 +23,7 @@ pub(in crate::sema) struct BranchStateSnapshot {
     pub(super) shared_loans: DynBitSet,
     pub(super) mutable_loans: DynBitSet,
     pub(super) loan_origins: HashMap<u32, ActiveLoanOrigin>,
-    pub(super) holder_loans: HashMap<SymbolId, (u32, BorrowKind)>,
+    pub(super) holder_loans: HashMap<SymbolId, Vec<(u32, BorrowKind)>>,
     pub(super) container_held_loans: HashMap<SymbolId, Vec<u32>>,
     pub(super) mut_borrow_origins: HashMap<SymbolId, Vec<MutBorrowOrigin>>,
     pub(super) stmt_temp_loans: Vec<(u32, BorrowKind)>,
@@ -69,7 +69,7 @@ pub(super) struct ShadowedVarState {
     pub(super) decl_span: Option<Span>,
     pub(super) var_bit: Option<u32>,
     pub(super) ref_kind: Option<BorrowKind>,
-    pub(super) holder_loan: Option<(u32, BorrowKind)>,
+    pub(super) holder_loan: Option<Vec<(u32, BorrowKind)>>,
     pub(super) container_held_loans: Option<Vec<u32>>,
     pub(super) mut_borrow_origins: Option<Vec<MutBorrowOrigin>>,
     pub(super) var_enum: Option<usize>,
@@ -104,7 +104,7 @@ pub(in crate::sema) struct BorrowChecker {
     pub(super) field_ref_kinds: HashMap<(SymbolId, Vec<SymbolId>), BorrowKind>,
     pub(super) array_elem_ref_kinds: HashMap<SymbolId, BorrowKind>,
     pub(super) array_elem_field_ref_kinds: HashMap<(SymbolId, Vec<SymbolId>), BorrowKind>,
-    pub(super) holder_loans: HashMap<SymbolId, (u32, BorrowKind)>,
+    pub(super) holder_loans: HashMap<SymbolId, Vec<(u32, BorrowKind)>>,
     pub(super) container_held_loans: HashMap<SymbolId, Vec<u32>>,
     pub(super) mut_borrow_origins: HashMap<SymbolId, Vec<MutBorrowOrigin>>,
     pub(super) expr_mut_origins: HashMap<ExprId, Vec<MutBorrowOrigin>>,
@@ -273,8 +273,10 @@ impl BorrowChecker {
         self.field_ref_kinds.retain(|(b, _), _| *b != sym);
         self.array_elem_ref_kinds.remove(&sym);
         self.array_elem_field_ref_kinds.retain(|(b, _), _| *b != sym);
-        if let Some((bit, kind)) = self.holder_loans.remove(&sym) {
-            self.release_loan_bit_if_unused(bit, kind);
+        if let Some(loans) = self.holder_loans.remove(&sym) {
+            for (bit, kind) in loans {
+                self.release_loan_bit_if_unused(bit, kind);
+            }
         }
         if let Some(bits) = self.container_held_loans.remove(&sym) {
             for bit in bits {
@@ -450,8 +452,13 @@ impl BorrowChecker {
             for (&bit, &orig) in &s.loan_origins {
                 self.loan_origins.entry(bit).or_insert(orig);
             }
-            for (&sym, &val) in &s.holder_loans {
-                self.holder_loans.entry(sym).or_insert(val);
+            for (&sym, loans) in &s.holder_loans {
+                let entry = self.holder_loans.entry(sym).or_default();
+                for &val in loans {
+                    if !entry.contains(&val) {
+                        entry.push(val);
+                    }
+                }
             }
             for (&sym, bits) in &s.container_held_loans {
                 let entry = self.container_held_loans.entry(sym).or_default();
@@ -515,7 +522,7 @@ impl BorrowChecker {
         for (path, rk) in copied_arr_field_refs {
             self.array_elem_field_ref_kinds.insert((dest, path), rk);
         }
-        if let Some(&hl) = self.holder_loans.get(&src) {
+        if let Some(hl) = self.holder_loans.get(&src).cloned() {
             self.holder_loans.insert(dest, hl);
         }
         if let Some(&ty) = self.var_types.get(&src) {
@@ -793,11 +800,18 @@ impl BorrowChecker {
         self.release_loan_bit_if_unused(bit, BorrowKind::Shared);
     }
 
+    pub(super) fn push_holder_loan(&mut self, sym: SymbolId, bit: u32, kind: BorrowKind) {
+        let entry = self.holder_loans.entry(sym).or_default();
+        if !entry.contains(&(bit, kind)) {
+            entry.push((bit, kind));
+        }
+    }
+
     pub(super) fn release_loan_bit_if_unused(&mut self, bit: u32, kind: BorrowKind) {
         let held_by_var = self
             .holder_loans
             .values()
-            .any(|&(b, k)| b == bit && k == kind)
+            .any(|loans| loans.iter().any(|&(b, k)| b == bit && k == kind))
             || (kind == BorrowKind::Mutable
                 && self
                     .container_held_loans
@@ -816,7 +830,10 @@ impl BorrowChecker {
                 BorrowKind::Mutable => self.mutable_loans.remove(bit),
             }
         }
-        let any_held = self.holder_loans.values().any(|&(b, _)| b == bit)
+        let any_held = self
+            .holder_loans
+            .values()
+            .any(|loans| loans.iter().any(|&(b, _)| b == bit))
             || self
                 .container_held_loans
                 .values()
@@ -852,7 +869,7 @@ impl BorrowChecker {
                 self.staged_let_loans.push((bit, kind, span));
             } else {
                 self.ref_kinds.insert(h, kind);
-                self.holder_loans.insert(h, (bit, kind));
+                self.push_holder_loan(h, bit, kind);
             }
         } else {
             self.stmt_temp_loans.push((bit, kind));
@@ -875,8 +892,10 @@ impl BorrowChecker {
             })
             .collect();
         for sym in expired {
-            if let Some((bit, kind)) = self.holder_loans.remove(&sym) {
-                self.release_loan_bit_if_unused(bit, kind);
+            if let Some(loans) = self.holder_loans.remove(&sym) {
+                for (bit, kind) in loans {
+                    self.release_loan_bit_if_unused(bit, kind);
+                }
             }
         }
     }

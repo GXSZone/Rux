@@ -44,7 +44,7 @@ impl BorrowChecker {
                             kind,
                         },
                     );
-                    self.holder_loans.insert(name, (bit, kind));
+                    self.push_holder_loan(name, bit, kind);
                     if non_copy_val {
                         self.ref_kinds.insert(name, kind);
                     }
@@ -64,7 +64,7 @@ impl BorrowChecker {
                             kind,
                         },
                     );
-                    self.holder_loans.insert(name, (bit, kind));
+                    self.push_holder_loan(name, bit, kind);
                     self.ref_kinds.insert(name, kind);
                 }
                 let args = table.pod.expr_list(list_start, arg_count);
@@ -75,6 +75,10 @@ impl BorrowChecker {
                 return;
             }
         }
+        let is_closure_or_tuple_init = matches!(
+            table.pod.expr_node(init).map(|(v, _)| v),
+            Some(ExprView::Closure { .. } | ExprView::TupleLit { .. })
+        );
         for (bit, kind, lspan) in staged {
             self.loan_origins.insert(
                 bit,
@@ -84,8 +88,16 @@ impl BorrowChecker {
                     kind,
                 },
             );
-            self.ref_kinds.insert(name, kind);
-            self.holder_loans.insert(name, (bit, kind));
+            if !is_closure_or_tuple_init {
+                self.ref_kinds.insert(name, kind);
+            }
+            self.push_holder_loan(name, bit, kind);
+        }
+        if matches!(
+            table.pod.expr_node(init).map(|(v, _)| v),
+            Some(ExprView::Closure { .. })
+        ) {
+            return;
         }
         if let Some(mp) = self.infer_match_payload_info(table, init) {
             self.var_match_payloads.insert(name, mp);
