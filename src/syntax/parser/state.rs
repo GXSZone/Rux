@@ -4,8 +4,42 @@ use crate::core::cold_meta::{InlineHint, LangItem, UnionDef};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-use crate::syntax::lexer::{Token, TokenKind};
+use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub(in crate::syntax) struct ImplTargetContext {
+    pub(in crate::syntax) struct_idx: Option<usize>,
+    pub(in crate::syntax) target_ty: TypeId,
+    pub(in crate::syntax) target_name: String,
+    pub(in crate::syntax) trait_name: Option<String>,
+    pub(in crate::syntax) assoc_type_srcs: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::syntax) struct TraitDefaultMethodTemplate {
+    pub(in crate::syntax) trait_type_params: Vec<String>,
+    pub(in crate::syntax) method_type_params: Vec<String>,
+    pub(in crate::syntax) is_unsafe: bool,
+    pub(in crate::syntax) fn_tokens: Vec<(bool, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::syntax) struct TraitTemplateEntry {
+    pub(in crate::syntax) assoc_default_srcs: HashMap<String, String>,
+    pub(in crate::syntax) default_methods: HashMap<String, TraitDefaultMethodTemplate>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::syntax) struct TraitImplDefaultCandidate {
+    pub(in crate::syntax) trait_name: String,
+    pub(in crate::syntax) target_src: String,
+    pub(in crate::syntax) target_prefix: String,
+    pub(in crate::syntax) target_ty: TypeId,
+    pub(in crate::syntax) trait_type_args: Vec<String>,
+    pub(in crate::syntax) assoc_type_srcs: HashMap<String, String>,
+    pub(in crate::syntax) overridden_methods: HashSet<String>,
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::syntax) struct GenericFnTemplate {
@@ -119,7 +153,9 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) mod_local_structs: HashMap<String, usize>,
     pub(in crate::syntax) mod_local_enums: HashMap<String, usize>,
     pub(in crate::syntax) mod_local_unions: HashMap<String, usize>,
-    pub(in crate::syntax) current_impl: Option<(usize, SymbolId, String)>,
+    pub(in crate::syntax) current_impl: Option<ImplTargetContext>,
+    pub(in crate::syntax) current_trait_ctx: Option<(SymbolId, String)>,
+    pub(in crate::syntax) in_return_type_pos: bool,
     pub(in crate::syntax) current_return_ty: TypeId,
     pub(in crate::syntax) slice_vars: HashSet<SymbolId>,
     pub(in crate::syntax) str_vars: HashSet<SymbolId>,
@@ -143,6 +179,9 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) monomorphized_types: HashSet<String>,
     pub(in crate::syntax) monomorphized_fns: HashSet<String>,
     pub(in crate::syntax) monomorphized_origins: HashMap<String, (String, Vec<String>)>,
+    pub(in crate::syntax) trait_templates: HashMap<String, TraitTemplateEntry>,
+    pub(in crate::syntax) trait_impl_candidates: Vec<TraitImplDefaultCandidate>,
+    pub(in crate::syntax) monomorphized_trait_methods: HashSet<String>,
     pub(in crate::syntax) active_generic_params: HashSet<String>,
     pub(in crate::syntax) current_fn_name: Option<SymbolId>,
     pub(in crate::syntax) current_fn_params: Vec<(SymbolId, TypeId)>,
@@ -169,6 +208,7 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) parse_mono_items: fn(&mut PodParser<'_>),
     pub(in crate::syntax) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
+    pub(in crate::syntax) parse_type_hook: fn(&mut PodParser<'_>) -> TypeId,
 }
 
 impl<'a> PodParser<'a> {
@@ -186,6 +226,7 @@ impl<'a> PodParser<'a> {
         parse_mono_items: fn(&mut PodParser<'_>),
         parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
         parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
+        parse_type_hook: fn(&mut PodParser<'_>) -> TypeId,
     ) -> Self {
         Self {
             source,
@@ -206,6 +247,8 @@ impl<'a> PodParser<'a> {
             mod_local_enums: HashMap::new(),
             mod_local_unions: HashMap::new(),
             current_impl: None,
+            current_trait_ctx: None,
+            in_return_type_pos: false,
             current_return_ty: TypeId::UNIT,
             slice_vars: HashSet::new(),
             str_vars: HashSet::new(),
@@ -229,6 +272,9 @@ impl<'a> PodParser<'a> {
             monomorphized_types: HashSet::new(),
             monomorphized_fns: HashSet::new(),
             monomorphized_origins: HashMap::new(),
+            trait_templates: HashMap::new(),
+            trait_impl_candidates: Vec::new(),
+            monomorphized_trait_methods: HashSet::new(),
             active_generic_params: HashSet::new(),
             current_fn_name: None,
             current_fn_params: Vec::new(),
@@ -255,7 +301,52 @@ impl<'a> PodParser<'a> {
             parse_mono_items,
             parse_stmt_block,
             parse_expr_hook,
+            parse_type_hook,
         }
+    }
+
+    pub(in crate::syntax) fn spawn_sub_parser<'s>(&mut self, sub_src: &'s str) -> PodParser<'s> {
+        let tokens = SwarLexer::tokenize(sub_src);
+        let hook = self.parse_mono_items;
+        let stmt_hook = self.parse_stmt_block;
+        let expr_hook = self.parse_expr_hook;
+        let type_hook = self.parse_type_hook;
+        let mut sub = PodParser::new(sub_src, tokens, hook, stmt_hook, expr_hook, type_hook);
+        sub.table = std::mem::take(&mut self.table);
+        sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
+        sub.std_fn_aliases = self.std_fn_aliases.clone();
+        sub.use_aliases = self.use_aliases.clone();
+        sub.inline_mods = self.inline_mods.clone();
+        sub.mod_stack = self.mod_stack.clone();
+        sub.mod_local_fns = self.mod_local_fns.clone();
+        sub.mod_local_structs = self.mod_local_structs.clone();
+        sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
+        sub.generic_templates = self.generic_templates.clone();
+        sub.generic_fn_templates = self.generic_fn_templates.clone();
+        sub.monomorphized_types = self.monomorphized_types.clone();
+        sub.monomorphized_fns = self.monomorphized_fns.clone();
+        sub.monomorphized_origins = self.monomorphized_origins.clone();
+        sub.trait_templates = self.trait_templates.clone();
+        sub.trait_impl_candidates = self.trait_impl_candidates.clone();
+        sub.monomorphized_trait_methods = self.monomorphized_trait_methods.clone();
+        sub.synth_counter = self.synth_counter;
+        sub
+    }
+
+    pub(in crate::syntax) fn absorb_sub_parser(&mut self, sub: PodParser<'_>) {
+        self.table = sub.table;
+        self.generic_templates = sub.generic_templates;
+        self.generic_fn_templates = sub.generic_fn_templates;
+        self.monomorphized_types = sub.monomorphized_types;
+        self.monomorphized_fns = sub.monomorphized_fns;
+        self.monomorphized_origins = sub.monomorphized_origins;
+        self.trait_templates = sub.trait_templates;
+        self.trait_impl_candidates = sub.trait_impl_candidates;
+        self.monomorphized_trait_methods = sub.monomorphized_trait_methods;
+        self.synth_counter = sub.synth_counter;
+        self.errors.extend(sub.errors);
     }
 
     pub(in crate::syntax) fn with_token_lexemes(mut self, lexemes: Vec<String>) -> Self {
@@ -321,6 +412,12 @@ impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn parse_sub_expr(&mut self, min_prec: u8) -> ExprId {
         let hook = self.parse_expr_hook;
         hook(self, min_prec)
+    }
+
+    #[inline(always)]
+    pub(in crate::syntax) fn parse_sub_type(&mut self) -> TypeId {
+        let hook = self.parse_type_hook;
+        hook(self)
     }
 
     pub(in crate::syntax) fn is_eof(&self) -> bool {

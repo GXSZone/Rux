@@ -2,8 +2,9 @@
 //!
 //! Boundary invariant: depends strictly one-way on `state`, `ty::mono_resolve`, `sugar`, and `lexer`.
 
-use crate::core::{BorrowKind, SymbolId, TypeId, TypeKind};
-use crate::syntax::lexer::{SwarLexer, TokenKind};
+use crate::core::cold_meta::{AssocProjMeta, ImplTraitBoundsMeta};
+use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
+use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{ParseError, PodParser};
 use crate::syntax::sugar::{ensure_builtin_enum, resolve_prelude_variant};
 
@@ -255,41 +256,126 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn parse_type_from_str(&mut self, type_src: &str) -> TypeId {
-        let tokens = SwarLexer::tokenize(type_src);
-        let hook = self.parse_mono_items;
-        let stmt_hook = self.parse_stmt_block;
-        let expr_hook = self.parse_expr_hook;
-        let mut sub = PodParser::new(type_src, tokens, hook, stmt_hook, expr_hook);
-        sub.table = std::mem::take(&mut self.table);
-        sub.const_values = self.const_values.clone();
-        sub.const_int64_values = self.const_int64_values.clone();
-        sub.std_fn_aliases = self.std_fn_aliases.clone();
-        sub.use_aliases = self.use_aliases.clone();
-        sub.inline_mods = self.inline_mods.clone();
-        sub.mod_stack = self.mod_stack.clone();
-        sub.mod_local_fns = self.mod_local_fns.clone();
-        sub.mod_local_structs = self.mod_local_structs.clone();
-        sub.mod_local_enums = self.mod_local_enums.clone();
-        sub.mod_local_unions = self.mod_local_unions.clone();
+        let mut sub = self.spawn_sub_parser(type_src);
         sub.current_impl = self.current_impl.clone();
-        sub.generic_templates = self.generic_templates.clone();
-        sub.generic_fn_templates = self.generic_fn_templates.clone();
-        sub.monomorphized_types = self.monomorphized_types.clone();
-        sub.monomorphized_fns = self.monomorphized_fns.clone();
-        sub.monomorphized_origins = self.monomorphized_origins.clone();
+        sub.current_trait_ctx = self.current_trait_ctx.clone();
+        sub.in_return_type_pos = self.in_return_type_pos;
         sub.active_generic_params = self.active_generic_params.clone();
         let ty = sub.parse_elem_type_preserving_borrow();
-        self.table = sub.table;
-        self.generic_templates = sub.generic_templates;
-        self.generic_fn_templates = sub.generic_fn_templates;
-        self.monomorphized_types = sub.monomorphized_types;
-        self.monomorphized_fns = sub.monomorphized_fns;
-        self.monomorphized_origins = sub.monomorphized_origins;
-        self.errors.extend(sub.errors);
+        self.absorb_sub_parser(sub);
         ty
     }
 
+    fn parse_gat_type_args(&mut self) -> Vec<TypeId> {
+        let mut args = Vec::new();
+        if self.peek().kind != TokenKind::Lt {
+            return args;
+        }
+        self.advance();
+        while !self.is_eof()
+            && !self.pending_close_gt
+            && !matches!(self.peek().kind, TokenKind::Gt | TokenKind::Shr)
+        {
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                continue;
+            }
+            if self.try_parse_lifetime_sym().is_some() {
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                }
+                continue;
+            }
+            args.push(self.parse_elem_type_preserving_borrow());
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        self.consume_gt_token();
+        args
+    }
+
+    fn parse_qualified_assoc_proj_type(&mut self) -> TypeId {
+        let lt_tok = self.advance(); // `<`
+        let self_ty = self.parse_elem_type_preserving_borrow();
+        let mut trait_name = None;
+        let mut trait_args = Vec::new();
+        if self.peek().kind == TokenKind::KwAs {
+            self.advance();
+            if Self::is_ident_like(self.peek().kind) {
+                let (_, first_idx) = self.advance_idx();
+                let mut segs = vec![self.lex_at(first_idx).to_string()];
+                while self.peek().kind == TokenKind::ColonColon
+                    && Self::is_ident_like(self.peek_n(1).kind)
+                {
+                    self.advance();
+                    let (_, seg_idx) = self.advance_idx();
+                    segs.push(self.lex_at(seg_idx).to_string());
+                }
+                let resolved = self.resolve_module_path(&segs);
+                let joined = if resolved.is_empty() {
+                    segs.join("::")
+                } else {
+                    resolved.join("::")
+                };
+                let short = joined.rsplit_once("::").map(|(_, s)| s).unwrap_or(&joined);
+                trait_name = Some(self.table.symbols.intern(short));
+            }
+            if self.peek().kind == TokenKind::Lt {
+                trait_args = self.parse_gat_type_args();
+            }
+        }
+        self.consume_gt_token();
+        let mut end_pos = self.previous_tok_end(lt_tok.span.end);
+        let assoc_name = if self.peek().kind == TokenKind::ColonColon {
+            self.advance();
+            let (at_tok, at_idx) = self.expect_idx(TokenKind::Ident, "associated type name");
+            end_pos = at_tok.span.end;
+            self.intern_at(at_idx)
+        } else {
+            self.table.symbols.intern("Item")
+        };
+        let gat_args = if self.peek().kind == TokenKind::Lt {
+            let args = self.parse_gat_type_args();
+            end_pos = self.previous_tok_end(end_pos);
+            args
+        } else {
+            Vec::new()
+        };
+        self.table.cold.intern_assoc_proj(AssocProjMeta {
+            self_ty,
+            trait_name,
+            trait_args,
+            assoc_name,
+            gat_args,
+            resolved_ty: None,
+            span: Span::new(lt_tok.span.start, end_pos),
+        })
+    }
+
+    fn parse_impl_trait_type(&mut self) -> TypeId {
+        let impl_tok = self.advance(); // `impl`
+        let (bounds, lifetime_bounds) = self.parse_trait_bound_list();
+        let end_pos = bounds
+            .last()
+            .map(|b| b.span.end)
+            .unwrap_or(impl_tok.span.end);
+        self.table.cold.intern_impl_trait_bounds(ImplTraitBoundsMeta {
+            bounds,
+            lifetime_bounds,
+            resolved_ty: None,
+            is_return_position: self.in_return_type_pos,
+            span: Span::new(impl_tok.span.start, end_pos),
+        })
+    }
+
     pub(in crate::syntax) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
+        if self.peek().kind == TokenKind::Lt {
+            return (self.parse_qualified_assoc_proj_type(), None);
+        }
+        if self.peek().kind == TokenKind::KwImpl {
+            return (self.parse_impl_trait_type(), None);
+        }
         if self.peek().kind == TokenKind::Bang {
             self.advance();
             return (TypeId::NEVER, None);
@@ -372,6 +458,10 @@ impl<'a> PodParser<'a> {
                     || inner.atomic_info().is_some()
                     || inner == TypeId::ORDERING
                     || inner.is_raw_ptr()
+                    || inner == TypeId::GENERIC_T
+                    || inner.is_self_type()
+                    || inner.is_assoc_proj()
+                    || inner.is_impl_trait()
                     || matches!(
                         inner,
                         TypeId::BOOL
@@ -415,6 +505,10 @@ impl<'a> PodParser<'a> {
                 || inner.atomic_info().is_some()
                 || inner == TypeId::ORDERING
                 || inner.is_raw_ptr()
+                || inner == TypeId::GENERIC_T
+                || inner.is_self_type()
+                || inner.is_assoc_proj()
+                || inner.is_impl_trait()
                 || matches!(
                     inner,
                     TypeId::BOOL
@@ -448,8 +542,68 @@ impl<'a> PodParser<'a> {
             self.expect(TokenKind::RBracket, "`]`");
             return (TypeId::array_of(elem_ty, len), None);
         }
-        let (_, tok_idx) = self.advance_idx();
+        let (first_tok, tok_idx) = self.advance_idx();
         let mut raw_ty = self.lex_at(tok_idx).to_string();
+        if (raw_ty == "Self" || raw_ty == "T" || self.active_generic_params.contains(&raw_ty))
+            && self.peek().kind == TokenKind::ColonColon
+            && self.peek_n(1).kind != TokenKind::Lt
+        {
+            self.advance(); // `::`
+            let (assoc_tok, assoc_idx) = self.expect_idx(TokenKind::Ident, "associated type");
+            let assoc_str = self.lex_at(assoc_idx).to_string();
+            let assoc_sym = self.table.symbols.intern(&assoc_str);
+            let gat_args = if self.peek().kind == TokenKind::Lt {
+                self.parse_gat_type_args()
+            } else {
+                Vec::new()
+            };
+            let end_pos = self.previous_tok_end(assoc_tok.span.end);
+            let proj_sp = Span::new(first_tok.span.start, end_pos);
+            if raw_ty == "Self" {
+                if let Some(ctx) = self.current_impl.clone() {
+                    let bound_src = ctx.assoc_type_srcs.get(&assoc_str).cloned();
+                    let resolved_ty = bound_src.as_deref().map(|s| self.parse_type_from_str(s));
+                    let trait_sym = ctx
+                        .trait_name
+                        .as_deref()
+                        .map(|tn| self.table.symbols.intern(tn));
+                    let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
+                        self_ty: ctx.target_ty,
+                        trait_name: trait_sym,
+                        trait_args: Vec::new(),
+                        assoc_name: assoc_sym,
+                        gat_args,
+                        resolved_ty,
+                        span: proj_sp,
+                    });
+                    if let Some(rty) = resolved_ty {
+                        return (rty, rty.borrow_kind());
+                    }
+                    return (proj_ty, None);
+                }
+                let trait_sym = self.current_trait_ctx.as_ref().map(|(s, _)| *s);
+                let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
+                    self_ty: TypeId::SELF_TYPE,
+                    trait_name: trait_sym,
+                    trait_args: Vec::new(),
+                    assoc_name: assoc_sym,
+                    gat_args,
+                    resolved_ty: None,
+                    span: proj_sp,
+                });
+                return (proj_ty, None);
+            }
+            let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
+                self_ty: TypeId::GENERIC_T,
+                trait_name: None,
+                trait_args: Vec::new(),
+                assoc_name: assoc_sym,
+                gat_args,
+                resolved_ty: None,
+                span: proj_sp,
+            });
+            return (proj_ty, None);
+        }
         if self.peek().kind == TokenKind::ColonColon && self.peek_n(1).kind != TokenKind::Lt {
             let mut segs = vec![raw_ty.clone()];
             while self.peek().kind == TokenKind::ColonColon
@@ -578,8 +732,10 @@ impl<'a> PodParser<'a> {
             "T" => TypeId::GENERIC_T,
             "()" => TypeId::UNIT,
             "Self" => {
-                if let Some((sidx, _, _)) = &self.current_impl {
-                    TypeId::struct_type(*sidx as u32)
+                if let Some(ref ctx) = self.current_impl {
+                    return (ctx.target_ty, ctx.target_ty.borrow_kind());
+                } else if self.current_trait_ctx.is_some() {
+                    TypeId::SELF_TYPE
                 } else {
                     TypeId::UNIT
                 }

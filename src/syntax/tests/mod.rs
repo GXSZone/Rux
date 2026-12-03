@@ -1,5 +1,6 @@
 //! Unit and integration-style parser test suite for `rux::syntax`.
 
+mod b1_traits;
 mod r10_generics;
 mod r10_inference;
 mod r3_borrow;

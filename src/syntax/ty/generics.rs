@@ -5,7 +5,10 @@ use crate::core::cold_meta::InlineHint;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
-use crate::syntax::state::{ClosureBinding, GenericFnTemplate, GenericTemplate};
+use crate::syntax::state::{
+    ClosureBinding, GenericFnTemplate, GenericTemplate, TraitDefaultMethodTemplate,
+    TraitImplDefaultCandidate,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Captures raw token lexemes and whether each token is a substitutable type identifier.
@@ -877,5 +880,98 @@ pub(in crate::syntax) fn build_closure_items(
         },
         env_init,
     )
+}
+
+/// Builds monomorphized Rust source for an omitted trait default method specialized to `cand`.
+pub(in crate::syntax) fn build_trait_default_method_source(
+    tmpl: &TraitDefaultMethodTemplate,
+    cand: &TraitImplDefaultCandidate,
+    assoc_defaults: &HashMap<String, String>,
+) -> String {
+    let mut subs: HashMap<String, String> = HashMap::new();
+    for (idx, param) in tmpl.trait_type_params.iter().enumerate() {
+        let arg = cand
+            .trait_type_args
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| "i32".to_string());
+        subs.insert(param.clone(), arg);
+    }
+
+    let mut assoc_map = assoc_defaults.clone();
+    for (k, v) in &cand.assoc_type_srcs {
+        assoc_map.insert(k.clone(), v.clone());
+    }
+
+    let mut out = String::with_capacity(512);
+    out.push_str("impl ");
+    out.push_str(&cand.target_src);
+    out.push_str(" {\n");
+    if tmpl.is_unsafe {
+        out.push_str("unsafe ");
+    }
+
+    let toks = &tmpl.fn_tokens;
+    let mut i = 0usize;
+    while i < toks.len() {
+        let (is_ident, ref lx) = toks[i];
+
+        if lx == "<"
+            && i + 6 < toks.len()
+            && toks[i + 1].1 == "Self"
+            && toks[i + 2].1 == "as"
+            && toks[i + 4].1 == ">"
+            && toks[i + 5].1 == "::"
+            && toks[i + 6].0
+        {
+            if let Some(rep) = assoc_map.get(&toks[i + 6].1) {
+                out.push_str(rep);
+                out.push(' ');
+                i += 7;
+                continue;
+            }
+        }
+
+        if is_ident && lx == "Self" && i + 2 < toks.len() && toks[i + 1].1 == "::" && toks[i + 2].0
+        {
+            let member = &toks[i + 2].1;
+            if let Some(rep) = assoc_map.get(member) {
+                out.push_str(rep);
+                out.push(' ');
+                i += 3;
+                continue;
+            }
+            out.push_str(&cand.target_prefix);
+            out.push_str("::");
+            out.push_str(member);
+            out.push(' ');
+            i += 3;
+            continue;
+        }
+
+        if is_ident && lx == "Self" {
+            out.push_str(&cand.target_src);
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        let prev_lx = if i > 0 { toks[i - 1].1.as_str() } else { "" };
+        if is_ident && prev_lx != "." && prev_lx != "let" && !tmpl.method_type_params.contains(lx) {
+            if let Some(rep) = subs.get(lx) {
+                out.push_str(rep);
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push_str(lx);
+        out.push(' ');
+        i += 1;
+    }
+
+    out.push_str("\n}\n");
+    out
 }
 

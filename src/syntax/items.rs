@@ -24,6 +24,7 @@ impl<'a> PodParser<'a> {
                 Self::parse_mono_slice_items,
                 Self::parse_stmt_block_hook,
                 Self::parse_expr_dispatch_hook,
+                Self::parse_type_dispatch_hook,
             )
             .with_token_lexemes(lexemes),
             Ok(None) => {
@@ -34,6 +35,7 @@ impl<'a> PodParser<'a> {
                     Self::parse_mono_slice_items,
                     Self::parse_stmt_block_hook,
                     Self::parse_expr_dispatch_hook,
+                    Self::parse_type_dispatch_hook,
                 )
             }
             Err(err) => {
@@ -83,10 +85,21 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwUse => self.parse_use_decl(),
                 TokenKind::KwConst => self.parse_const_decl(),
                 TokenKind::KwTrait => self.parse_trait_decl(attrs.lang_item),
+                TokenKind::Ident
+                    if self.peek_lex() == "auto" && self.peek_n(1).kind == TokenKind::KwTrait =>
+                {
+                    self.parse_trait_decl(attrs.lang_item);
+                }
                 TokenKind::KwStruct => self.parse_top_struct(attrs),
                 TokenKind::KwUnion => self.parse_concrete_union(attrs.repr, attrs.lang_item),
                 TokenKind::KwEnum => self.parse_top_enum(attrs),
                 TokenKind::KwImpl => self.parse_top_impl(),
+                TokenKind::KwUnsafe if self.peek_n(1).kind == TokenKind::KwTrait => {
+                    self.parse_trait_decl(attrs.lang_item);
+                }
+                TokenKind::KwUnsafe if self.peek_n(1).kind == TokenKind::KwImpl => {
+                    self.parse_top_impl();
+                }
                 TokenKind::KwFn | TokenKind::KwUnsafe => self.parse_function(attrs),
                 TokenKind::Ident if self.peek_lex() == "extern" => self.parse_function(attrs),
                 _ => {
@@ -422,6 +435,10 @@ impl<'a> PodParser<'a> {
         sub.parse_expr(min_prec)
     }
 
+    fn parse_type_dispatch_hook(sub: &mut PodParser<'_>) -> crate::core::TypeId {
+        sub.parse_elem_type_preserving_borrow()
+    }
+
     fn parse_mono_slice_items(sub: &mut PodParser<'_>) {
         let mut pending_attrs = ParsedAttrFlags::default();
         while !sub.is_eof() {
@@ -447,6 +464,9 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwUnion => sub.parse_concrete_union(attrs.repr, attrs.lang_item),
                 TokenKind::KwEnum => sub.parse_concrete_enum(attrs.repr, attrs.lang_item),
                 TokenKind::KwImpl => sub.parse_concrete_impl_block(),
+                TokenKind::KwUnsafe if sub.peek_n(1).kind == TokenKind::KwImpl => {
+                    sub.parse_concrete_impl_block()
+                }
                 TokenKind::KwFn | TokenKind::KwUnsafe => sub.parse_function(attrs),
                 _ => {
                     sub.advance();

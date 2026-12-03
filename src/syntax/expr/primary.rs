@@ -444,7 +444,7 @@ impl<'a> PodParser<'a> {
         let mut resolved_ident: String = if raw_ident == "Self" {
             self.current_impl
                 .as_ref()
-                .map(|(_, _, n)| n.clone())
+                .map(|c| c.target_name.clone())
                 .unwrap_or_else(|| "Self".to_string())
         } else {
             raw_ident
@@ -572,6 +572,9 @@ impl<'a> PodParser<'a> {
                     self.try_lower_intrinsic_call(&joined, &explicit_targs, &args, call_sp)
                 {
                     return intrinsic;
+                }
+                if let Some((prefix, method)) = joined.rsplit_once("::") {
+                    let _ = self.ensure_trait_default_method_monomorphized(prefix, method);
                 }
                 let final_name = self
                     .try_monomorphize_fn_call(&joined, &explicit_targs, &args)

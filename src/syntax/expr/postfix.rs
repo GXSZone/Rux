@@ -249,15 +249,22 @@ impl<'a> PodParser<'a> {
                                         sp,
                                     ),
                                     InfixOpKind::Bin(bop) => {
-                                        let op = self.resolve_unsigned_binop(bop, lhs_eff, rhs_eff);
-                                        self.table.pod.push_expr(
-                                            ExprView::Binary {
-                                                op,
-                                                lhs: lhs_eff,
-                                                rhs: rhs_eff,
-                                            },
-                                            sp,
-                                        )
+                                        if let Some(lang_call) =
+                                            self.try_lower_lang_binop(bop, lhs_eff, rhs_eff, sp)
+                                        {
+                                            lang_call
+                                        } else {
+                                            let op =
+                                                self.resolve_unsigned_binop(bop, lhs_eff, rhs_eff);
+                                            self.table.pod.push_expr(
+                                                ExprView::Binary {
+                                                    op,
+                                                    lhs: lhs_eff,
+                                                    rhs: rhs_eff,
+                                                },
+                                                sp,
+                                            )
+                                        }
                                     }
                                 };
                                 min_prec = outer_min_prec;
@@ -607,15 +614,18 @@ impl<'a> PodParser<'a> {
                                 _ => Vec::new(),
                             }
                         } else if let Some(sidx) = self.infer_expr_struct_idx(expr) {
-                            self.table
+                            let sname_opt = self
+                                .table
                                 .structs
                                 .get(sidx)
-                                .map(|sd| {
-                                    let key =
-                                        format!("{}::{}", self.table.symbols.resolve(sd.name), mname);
-                                    self.lookup_fn_param_types(&key, true)
-                                })
-                                .unwrap_or_default()
+                                .map(|sd| self.table.symbols.resolve(sd.name).to_string());
+                            if let Some(sname) = sname_opt {
+                                let _ = self.ensure_trait_default_method_monomorphized(&sname, &mname);
+                                let key = format!("{}::{}", sname, mname);
+                                self.lookup_fn_param_types(&key, true)
+                            } else {
+                                Vec::new()
+                            }
                         } else {
                             Vec::new()
                         };
@@ -652,6 +662,12 @@ impl<'a> PodParser<'a> {
                             expr = lowered;
                             continue;
                         }
+                        if let Some(eq_lowered) =
+                            self.try_lower_scalar_eq_method(expr, &mname, &args, sp)
+                        {
+                            expr = eq_lowered;
+                            continue;
+                        }
 
                         let struct_prefix = self
                             .infer_expr_struct_idx(expr)
@@ -683,13 +699,19 @@ impl<'a> PodParser<'a> {
                                         {
                                             Some(lbl.to_string())
                                         }
+                                        TypeKind::RawPtr { .. } => self
+                                            .trait_impl_candidates
+                                            .iter()
+                                            .find(|c| c.target_ty == ty)
+                                            .map(|c| c.target_prefix.clone()),
                                         _ => None,
                                     })
                                 }
                             })
                             .or_else(|| {
                                 let suffix = format!("::{}", mname);
-                                if let Some((_, _, ref cur_name)) = self.current_impl {
+                                if let Some(ref ctx) = self.current_impl {
+                                    let cur_name = &ctx.target_name;
                                     let candidate = format!("{}::{}", cur_name, mname);
                                     if self.table.functions.iter().any(|f| {
                                         self.table.symbols.resolve(f.name) == candidate
@@ -713,6 +735,16 @@ impl<'a> PodParser<'a> {
                             })
                             .unwrap_or_else(|| "Self".to_string());
 
+                        let _ = self.ensure_trait_default_method_monomorphized(&struct_prefix, &mname);
+                        if mname == "clone"
+                            && args.is_empty()
+                            && !self.has_method_or_template(&struct_prefix, "clone")
+                            && self
+                                .resolve_expr_type(expr)
+                                .is_some_and(|t| self.is_copy_type_syntax(t))
+                        {
+                            continue;
+                        }
                         let method_key = format!("{}::{}", struct_prefix, mname);
                         let call_name = self
                             .try_monomorphize_fn_call(&method_key, &method_targs, &args)

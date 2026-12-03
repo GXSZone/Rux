@@ -382,6 +382,14 @@ impl<'a> PodParser<'a> {
                     "Ref_i32".to_string()
                 } else if ty == TypeId::MUT_REF_I32 {
                     "MutRef_i32".to_string()
+                } else if let Some(pidx) = ty.assoc_proj_idx() {
+                    format!("AssocProj_{}", pidx)
+                } else if let Some(bidx) = ty.impl_trait_idx() {
+                    format!("ImplTrait_{}", bidx)
+                } else if ty.is_self_type() {
+                    "Self".to_string()
+                } else if ty == TypeId::GENERIC_T {
+                    "T".to_string()
                 } else {
                     "i32".to_string()
                 }
