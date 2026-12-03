@@ -337,6 +337,7 @@ pub(super) fn build_spill_only_plan(
             inst,
             MirInst::Call { .. }
                 | MirInst::CallIndirect { .. }
+                | MirInst::CallExtern { .. }
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(
                     MirVecOp::Push { .. }
@@ -552,7 +553,11 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry
                     wide.insert(dst);
                 }
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_ptr() && !entry.is_fp() && entry.is_wide64() {
+                    if entry.kind != CallArgEntry::KIND_C_ABI_SIG
+                        && !entry.is_ptr()
+                        && !entry.is_fp()
+                        && entry.is_wide64()
+                    {
                         wide.insert(entry.reg_or_slot);
                     }
                 }

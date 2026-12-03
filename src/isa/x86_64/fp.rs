@@ -186,7 +186,10 @@ pub(super) fn collect_fp_vregs(
                         .or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
                 }
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_ptr() && entry.is_fp() {
+                    if entry.kind != CallArgEntry::KIND_C_ABI_SIG
+                        && !entry.is_ptr()
+                        && entry.is_fp()
+                    {
                         fp.entry(entry.reg_or_slot).or_insert(entry.is_wide64());
                     }
                 }
