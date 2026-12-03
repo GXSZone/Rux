@@ -147,6 +147,9 @@ impl MirVm {
         let entries = mf.call_args(arg_start, arg_count);
         let mut sub = Vec::with_capacity(entries.len());
         for entry in entries {
+            if entry.kind == crate::mir::CallArgEntry::KIND_C_ABI_SIG {
+                continue;
+            }
             if entry.is_ptr() {
                 let slot = (entry.reg_or_slot as usize).min(stack_cap - 1);
                 if entry.is_deref() {
@@ -242,7 +245,7 @@ impl MirVm {
                 } => {
                     let mut x = m.max(dst as usize);
                     for entry in mf.call_args(arg_start, arg_count) {
-                        if !entry.is_stack_slot() {
+                        if entry.is_vreg() {
                             x = x.max(entry.reg_or_slot as usize);
                         }
                     }

@@ -250,7 +250,7 @@ pub(super) fn pass_promote_loop_scalar_slots(
             } => {
                 mark_range(&mut forbidden, fn_ptr_slot, 2);
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if entry.is_ptr() {
+                    if entry.is_stack_slot() {
                         mark_range(&mut forbidden, entry.reg_or_slot, 2);
                         if !entry.is_deref() {
                             mark_addr(&mut min_addr_slot, entry.reg_or_slot);

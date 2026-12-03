@@ -1012,8 +1012,7 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
                 }
                 if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
-                    if self.inline_ret_stack.len() < 8 && !self.is_async_poll_fn_def(ctable, func)
-                    {
+                    if self.inline_ret_stack.len() < 8 && !self.is_async_poll_fn_def(ctable, func) {
                         return self.lower_inline_fn_call(
                             ctable,
                             cprefix,
@@ -1022,21 +1021,17 @@ impl<'a> FnLowerer<'a> {
                             Some((dest_base, dest_ty)),
                         );
                     }
+                    if let Some(res) = self.try_lower_extern_or_c_call(callee, cname, &exprs, Some(dest_base)) {
+                        return res;
+                    }
                     if fn_uses_agg_sret(ctable, self.all_modules, func).is_some() {
-                        return self.lower_noninline_call(
-                            cname,
-                            callee,
-                            &exprs,
-                            Some(dest_base),
-                        );
+                        return self.lower_noninline_call(cname, callee, &exprs, Some(dest_base));
                     }
                     if is_str_like_ty(dest_ty) {
                         let sreg = self.lower_noninline_call(cname, callee, &exprs, None);
                         let lreg = self.alloc_reg();
-                        self.insts
-                            .push(MirInst::SliceLen { dst: lreg, src: sreg });
-                        self.insts
-                            .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
+                        self.insts.push(MirInst::SliceLen { dst: lreg, src: sreg });
+                        self.insts.push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
                         self.emit_rt(RtEmitOp::StringAppend {
                             dest_slot: dest_base,
                             is_lit: true,
@@ -1045,12 +1040,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         return sreg;
                     }
-                } else if Self::is_pin_passthrough_callee(cname) && !exprs.is_empty() {
-                    return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
-                }
-                if let Some(res) =
-                    self.try_lower_extern_or_c_call(callee, cname, &exprs, Some(dest_base))
-                {
+                } else if let Some(res) = self.try_lower_extern_or_c_call(callee, cname, &exprs, Some(dest_base)) {
                     return res;
                 }
                 0

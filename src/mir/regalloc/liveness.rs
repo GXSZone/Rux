@@ -205,7 +205,7 @@ impl LinearScanRegAlloc {
                     ..
                 } => {
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_stack_slot() {
+                        if entry.is_vreg() {
                             touch(entry.reg_or_slot, i);
                         }
                     }

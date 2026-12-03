@@ -302,7 +302,7 @@ impl LinearScanRegAlloc {
                 } => {
                     max_r = max_r.max(dst);
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_stack_slot() {
+                        if entry.is_vreg() {
                             max_r = max_r.max(entry.reg_or_slot);
                         }
                     }
@@ -495,7 +495,7 @@ impl LinearScanRegAlloc {
                             .get_or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
                     }
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_stack_slot() && entry.is_fp() {
+                        if entry.is_vreg() && entry.is_fp() {
                             fp_vregs[entry.reg_or_slot as usize].get_or_insert(entry.is_wide64());
                         }
                     }
@@ -589,7 +589,7 @@ impl LinearScanRegAlloc {
                         any = true;
                     }
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_stack_slot() && !entry.is_fp() && entry.is_wide64() {
+                        if entry.is_vreg() && !entry.is_fp() && entry.is_wide64() {
                             wide[entry.reg_or_slot as usize] = true;
                             any = true;
                         }

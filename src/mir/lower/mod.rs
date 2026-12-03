@@ -262,16 +262,17 @@ impl<'a> FnLowerer<'a> {
             ),
         };
 
-        let fn_idx = c_abi::find_ast_fn_index(table, func);
+        let (fn_idx, c_abi_sig_idx, export_symbol) = c_abi::CAbiLowerCtx::fn_export_metadata(
+            low.c_abi_target,
+            low.c_abi_sigs,
+            table,
+            all_modules,
+            func,
+        );
         let inline_hint = fn_idx
             .map(|i| table.cold.fn_attrs(i).inline_hint)
             .unwrap_or_default();
         let is_cold = fn_idx.is_some_and(|i| table.cold.fn_attrs(i).is_cold);
-        let (c_abi_sig_idx, export_symbol) = if let Some(sigs) = low.c_abi_sigs {
-            c_abi::export_metadata_in(low.c_abi_target, sigs, table, all_modules, func, fn_idx)
-        } else {
-            (None, None)
-        };
 
         MirFunction {
             name_sym: func.name,

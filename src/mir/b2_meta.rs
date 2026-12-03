@@ -637,6 +637,30 @@ pub(in crate::mir) fn unwrap_pin_syntax_expr(table: &AstTable, mut eid: ExprId) 
     eid
 }
 
+#[inline]
+pub(in crate::mir) fn ext_extern_fns(
+    table: &AstTable,
+) -> &[crate::core::ext_meta::ExternFnDecl] {
+    table.cold.pools().ext.view().extern_fns
+}
+
+#[inline]
+pub(in crate::mir) fn ext_fn_exports(
+    table: &AstTable,
+) -> &[crate::core::ext_meta::FnExportMeta] {
+    table.cold.pools().ext.view().fn_exports
+}
+
+#[inline]
+pub(in crate::mir) fn ext_cfg_target(table: &AstTable) -> Option<crate::core::TargetTriple> {
+    table.cold.pools().ext.view().cfg_env.map(|c| c.target)
+}
+
+#[inline]
+fn ext_extern_statics(table: &AstTable) -> &[crate::core::ext_meta::ExternStaticDecl] {
+    table.cold.pools().ext.view().extern_statics
+}
+
 /// Resolves an external FFI function declaration across the local module, import aliases, and dependency modules.
 pub(in crate::mir) fn find_extern_fn_decl<'a>(
     table: &'a AstTable,
@@ -645,11 +669,9 @@ pub(in crate::mir) fn find_extern_fn_decl<'a>(
     callee: crate::core::SymbolId,
     callee_name: &str,
 ) -> Option<(&'a AstTable, &'a crate::core::ext_meta::ExternFnDecl)> {
-    if !table.cold.ext.extern_fns.is_empty() {
-        if let Some(d) = table
-            .cold
-            .ext
-            .extern_fns
+    let local_fns = ext_extern_fns(table);
+    if !local_fns.is_empty() {
+        if let Some(d) = local_fns
             .iter()
             .find(|d| d.local_name == callee || table.symbols.resolve(d.local_name) == callee_name)
         {
@@ -662,11 +684,8 @@ pub(in crate::mir) fn find_extern_fn_decl<'a>(
         .unwrap_or(callee_name);
     if let Some((mod_name, fn_name)) = resolved.rsplit_once("::") {
         for (mname, mtable) in all_modules {
-            if mname == mod_name && !mtable.cold.ext.extern_fns.is_empty() {
-                if let Some(d) = mtable
-                    .cold
-                    .ext
-                    .extern_fns
+            if mname == mod_name {
+                if let Some(d) = ext_extern_fns(mtable)
                     .iter()
                     .find(|d| mtable.symbols.resolve(d.local_name) == fn_name)
                 {
@@ -677,13 +696,11 @@ pub(in crate::mir) fn find_extern_fn_decl<'a>(
     }
     let mut found = None;
     for (_, mtable) in all_modules {
-        if mtable.cold.ext.extern_fns.is_empty() {
+        let mod_fns = ext_extern_fns(mtable);
+        if mod_fns.is_empty() {
             continue;
         }
-        if let Some(d) = mtable
-            .cold
-            .ext
-            .extern_fns
+        if let Some(d) = mod_fns
             .iter()
             .find(|d| mtable.symbols.resolve(d.local_name) == callee_name)
         {
@@ -703,11 +720,9 @@ pub(in crate::mir) fn find_extern_static_decl<'a>(
     sym: crate::core::SymbolId,
     sym_name: &str,
 ) -> Option<(&'a AstTable, &'a crate::core::ext_meta::ExternStaticDecl)> {
-    if !table.cold.ext.extern_statics.is_empty() {
-        if let Some(d) = table
-            .cold
-            .ext
-            .extern_statics
+    let local_statics = ext_extern_statics(table);
+    if !local_statics.is_empty() {
+        if let Some(d) = local_statics
             .iter()
             .find(|d| d.local_name == sym || table.symbols.resolve(d.local_name) == sym_name)
         {
@@ -716,11 +731,8 @@ pub(in crate::mir) fn find_extern_static_decl<'a>(
     }
     if let Some((mod_name, item_name)) = sym_name.rsplit_once("::") {
         for (mname, mtable) in all_modules {
-            if mname == mod_name && !mtable.cold.ext.extern_statics.is_empty() {
-                if let Some(d) = mtable
-                    .cold
-                    .ext
-                    .extern_statics
+            if mname == mod_name {
+                if let Some(d) = ext_extern_statics(mtable)
                     .iter()
                     .find(|d| mtable.symbols.resolve(d.local_name) == item_name)
                 {

@@ -1,18 +1,17 @@
 //! C-ABI argument/return marshaling and `CallExtern` / `CallIndirect` emission.
 
-use crate::core::c_abi::{classify_c_abi, CAbiArgClass, CAbiSignature, CTypeLayout};
+use crate::core::c_abi::{CAbiArgClass, CAbiSignature};
 use crate::core::ext_meta::ExternFnDecl;
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{ExprId, FloatCvtKind, SymbolId, TargetTriple, TypeId};
+use crate::core::{ExprId, SymbolId, TargetTriple, TypeId};
 use crate::mir::agg_help::resolve_mir_type;
-use crate::mir::fn_ctx::FnLowerer;
-use crate::mir::ir::{CallArgEntry, MirFloatOp, MirInst, MirPtrOp};
-
 use crate::mir::b2_meta::find_extern_fn_decl;
+use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::{CallArgEntry, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp};
 
 use super::{
-    c_ret_flags_for_ty, classify_fn_ptr_call_in, ensure_extern_import_in, find_fn_export_meta,
-    mir_fn_symbol_name, type_to_c_layout,
+    classify_fn_ptr_call_in, classify_fn_signature, ensure_extern_import_in, find_fn_export_meta,
+    CAbiLowerCtx,
 };
 
 enum CCallKind {
@@ -156,13 +155,18 @@ impl<'a> FnLowerer<'a> {
                     return (CallArgEntry::new(reg, 0, CallArgEntry::KIND_GP32), class);
                 }
                 let reg = (self.eval_expr_cb)(self, arg_eid);
+                let eff_class = if promote_f32_to_f64 && bytes < 4 {
+                    CAbiArgClass::DirectGp { bytes: 4 }
+                } else {
+                    class
+                };
                 if bytes > 4 || bare.is_64bit_int() {
                     (
                         CallArgEntry::new(reg, CallArgEntry::IS_WIDE64, CallArgEntry::KIND_GP64),
-                        class,
+                        eff_class,
                     )
                 } else {
-                    (CallArgEntry::new(reg, 0, CallArgEntry::KIND_GP32), class)
+                    (CallArgEntry::new(reg, 0, CallArgEntry::KIND_GP32), eff_class)
                 }
             }
             CAbiArgClass::DirectFp { is_f64 } => {
@@ -200,6 +204,9 @@ impl<'a> FnLowerer<'a> {
                 let (byte_sz, align) = match class {
                     CAbiArgClass::IndirectByVal { size, align }
                     | CAbiArgClass::IndirectSret { size, align } => (size, align.max(8)),
+                    CAbiArgClass::Hfa { is_f64, count } => {
+                        ((count as u32) * if is_f64 { 8 } else { 4 }, 8)
+                    }
                     _ => (16, 8),
                 };
                 let slots = self
@@ -267,13 +274,13 @@ impl<'a> FnLowerer<'a> {
                 classes.push(recorded);
             } else {
                 let var_ty = self.infer_any_expr_ty(arg_eid, 0);
-                let layout = type_to_c_layout(self.table, self.all_modules, var_ty, 0);
-                let v_sig = classify_c_abi(sig.abi, abi_target, &[layout], CTypeLayout::void(), false);
-                let v_class = v_sig
-                    .params
-                    .first()
-                    .copied()
-                    .unwrap_or(CAbiArgClass::DirectGp { bytes: 8 });
+                let v_class = CAbiLowerCtx::classify_variadic_arg(
+                    abi_target,
+                    self.table,
+                    self.all_modules,
+                    sig.abi,
+                    var_ty,
+                );
                 let (entry, recorded) =
                     self.marshal_single_c_arg(arg_eid, var_ty, v_class, sig.is_variadic);
                 entries.push(entry);
@@ -292,6 +299,9 @@ impl<'a> FnLowerer<'a> {
         let sret_call = if ret_is_agg {
             let (sret_bytes, sret_align) = match sig.ret {
                 CAbiArgClass::IndirectSret { size, align } => (size, align.max(8)),
+                CAbiArgClass::Hfa { is_f64, count } => {
+                    ((count as u32) * if is_f64 { 8 } else { 4 }, 8)
+                }
                 _ => (16, 8),
             };
             let ret_slots = self
@@ -322,7 +332,7 @@ impl<'a> FnLowerer<'a> {
         let ret_flags = if ret_is_agg {
             0
         } else {
-            c_ret_flags_for_ty(self.table, self.all_modules, resolved_ret, sig.ret)
+            CAbiLowerCtx::ret_flags(self.table, resolved_ret, sig.ret)
         };
 
         let dst = self.alloc_reg();
@@ -387,10 +397,18 @@ impl<'a> FnLowerer<'a> {
             return Some(self.lower_extern_decl_call(decl_table, decl, exprs, sret_dest));
         }
         if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
-            if let Some(fn_idx) = super::find_ast_fn_index(ctable, f) {
+            if let Some(fn_idx) = ctable
+                .functions
+                .iter()
+                .position(|cand| std::ptr::eq(cand, f))
+            {
                 if let Some(meta) = find_fn_export_meta(ctable, fn_idx) {
                     if meta.abi.is_c_abi() {
-                        let sym_name = mir_fn_symbol_name(ctable, cprefix, f);
+                        let raw = ctable.symbols.resolve(f.name);
+                        let sym_name = match cprefix {
+                            Some(pfx) if !raw.contains("::") => format!("{pfx}::{raw}"),
+                            _ => raw.to_string(),
+                        };
                         let param_tys: Vec<TypeId> = f.params.iter().map(|&(_, ty)| ty).collect();
                         let ret_ty = crate::mir::sret_scan::fn_effective_return_ty(ctable, f);
                         let abi = meta.abi;
@@ -404,7 +422,7 @@ impl<'a> FnLowerer<'a> {
                                 .as_deref()
                                 .and_then(|sigs| sigs.get(c_sig_idx as usize).cloned())
                                 .unwrap_or_else(|| {
-                                    super::classify_fn_signature(
+                                    classify_fn_signature(
                                         self.c_abi_target(),
                                         ctable,
                                         self.all_modules,
@@ -462,7 +480,7 @@ impl<'a> FnLowerer<'a> {
                 (eidx, sigs[sidx as usize].clone())
             }
             _ => {
-                let sig = super::classify_fn_signature(
+                let sig = classify_fn_signature(
                     target,
                     decl_table,
                     self.all_modules,
