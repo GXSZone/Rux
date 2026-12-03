@@ -871,9 +871,8 @@ impl<'a> PodParser<'a> {
             if let Some(ef) = self
                 .table
                 .cold
-                .pools()
-                .ext
-                .extern_fns
+                .ext_meta()
+                .extern_fns()
                 .iter()
                 .find(|ef| self.table.symbols.resolve(ef.local_name) == fn_name)
             {

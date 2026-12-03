@@ -44,17 +44,17 @@ unsafe fn call_site(buf: *mut u8, msg: *const u8) -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("extern blocks must parse cleanly");
-    let ext = &table.cold.ext;
-    assert_eq!(ext.link_libs.len(), 3);
-    assert_eq!(ext.link_libs[0].name, "user32");
-    assert_eq!(ext.link_libs[0].kind, LinkLibKind::Dylib);
-    assert_eq!(ext.link_libs[1].name, "c_helper");
-    assert_eq!(ext.link_libs[1].kind, LinkLibKind::Static);
-    assert_eq!(ext.link_libs[2].name, "CoreFoundation");
-    assert_eq!(ext.link_libs[2].kind, LinkLibKind::Framework);
+    let ext = table.cold.ext_meta();
+    assert_eq!(ext.link_libs().len(), 3);
+    assert_eq!(ext.link_libs()[0].name, "user32");
+    assert_eq!(ext.link_libs()[0].kind, LinkLibKind::Dylib);
+    assert_eq!(ext.link_libs()[1].name, "c_helper");
+    assert_eq!(ext.link_libs()[1].kind, LinkLibKind::Static);
+    assert_eq!(ext.link_libs()[2].name, "CoreFoundation");
+    assert_eq!(ext.link_libs()[2].kind, LinkLibKind::Framework);
 
-    assert_eq!(ext.extern_fns.len(), 4);
-    let msgbox = &ext.extern_fns[0];
+    assert_eq!(ext.extern_fns().len(), 4);
+    let msgbox = &ext.extern_fns()[0];
     assert_eq!(table.symbols.resolve(msgbox.local_name), "MessageBoxA");
     assert_eq!(msgbox.abi, ExternAbi::System);
     assert_eq!(msgbox.lib_name.as_deref(), Some("user32"));
@@ -63,7 +63,7 @@ unsafe fn call_site(buf: *mut u8, msg: *const u8) -> i32 {
     assert_eq!(msgbox.params.len(), 4);
     assert_eq!(msgbox.return_ty, TypeId::I32);
 
-    let snp = &ext.extern_fns[1];
+    let snp = &ext.extern_fns()[1];
     assert_eq!(table.symbols.resolve(snp.local_name), "c_snprintf");
     assert_eq!(snp.link_name, "snprintf");
     assert_eq!(snp.abi, ExternAbi::C);
@@ -71,18 +71,18 @@ unsafe fn call_site(buf: *mut u8, msg: *const u8) -> i32 {
     assert!(snp.is_variadic);
     assert_eq!(snp.params.len(), 3);
 
-    let puts = &ext.extern_fns[3];
+    let puts = &ext.extern_fns()[3];
     assert_eq!(table.symbols.resolve(puts.local_name), "ffi::puts");
     assert_eq!(puts.link_name, "puts");
     assert_eq!(puts.lib_name, None);
 
-    assert_eq!(ext.extern_statics.len(), 2);
-    assert_eq!(table.symbols.resolve(ext.extern_statics[0].local_name), "ERRNO_CODE");
-    assert!(!ext.extern_statics[0].is_mut);
-    assert_eq!(ext.extern_statics[0].ty, TypeId::I32);
-    assert_eq!(table.symbols.resolve(ext.extern_statics[1].local_name), "GLOBAL_FLAGS");
-    assert!(ext.extern_statics[1].is_mut);
-    assert_eq!(ext.extern_statics[1].ty, TypeId::U64);
+    assert_eq!(ext.extern_statics().len(), 2);
+    assert_eq!(table.symbols.resolve(ext.extern_statics()[0].local_name), "ERRNO_CODE");
+    assert!(!ext.extern_statics()[0].is_mut);
+    assert_eq!(ext.extern_statics()[0].ty, TypeId::I32);
+    assert_eq!(table.symbols.resolve(ext.extern_statics()[1].local_name), "GLOBAL_FLAGS");
+    assert!(ext.extern_statics()[1].is_mut);
+    assert_eq!(ext.extern_statics()[1].ty, TypeId::U64);
 }
 
 #[test]
@@ -118,12 +118,12 @@ fn take_ptrs(
         ReprKind::Transparent
     );
 
-    let ext = &table.cold.ext;
-    assert_eq!(ext.fn_exports.len(), 2);
-    assert!(ext.fn_exports[0].no_mangle);
-    assert_eq!(ext.fn_exports[0].abi, ExternAbi::C);
-    assert_eq!(ext.fn_exports[1].export_name.as_deref(), Some("custom_win_cb"));
-    assert_eq!(ext.fn_exports[1].abi, ExternAbi::System);
+    let ext = table.cold.ext_meta();
+    assert_eq!(ext.fn_exports().len(), 2);
+    assert!(ext.fn_exports()[0].no_mangle);
+    assert_eq!(ext.fn_exports()[0].abi, ExternAbi::C);
+    assert_eq!(ext.fn_exports()[1].export_name.as_deref(), Some("custom_win_cb"));
+    assert_eq!(ext.fn_exports()[1].abi, ExternAbi::System);
 
     let take_fn = table
         .functions
@@ -262,8 +262,8 @@ fn add(a: i32, b: i32) -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("plain function must parse");
-    assert!(table.cold.ext.is_empty());
-    assert_eq!(table.cold.ext.heap_bytes(), 0);
+    assert!(table.cold.ext_meta().is_empty());
+    assert_eq!(table.cold.ext_meta().heap_bytes(), 0);
 }
 
 #[test]
