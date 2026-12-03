@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     add_fn_ret as add_fn, push_result_enum, push_tuple2_struct, AstTable, BorrowKind, EnumDef,
     EnumVariantDef, ExprId, ExprView, MatchArm, SemaAnalyzer, Span, StmtView, StructDef,
     StructFieldDef, SymbolId, TypeId,

@@ -1,0 +1,602 @@
+//! Type compatibility, Copy/Drop queries, dynamic bitsets, builtin call type
+//! inference, and borrow-query trait abstraction for `rux::sema::types`.
+//!
+//! Boundary invariant: depends solely on `super::super::diagnostic` and `crate::core`
+//! (never imports `super::super::borrow`).
+
+use super::super::diagnostic::SemaReport;
+use crate::core::pod_ast::{AstTable, ExprView};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
+use std::collections::HashMap;
+
+/// Read/check bridge implemented by `BorrowChecker` so `sema::types` stays
+/// strictly downward-only and acyclic relative to `sema::borrow`.
+pub(in crate::sema) trait SemaBorrowEnv {
+    fn infer_expr_ty(&self, table: &AstTable, expr_id: ExprId) -> Option<TypeId>;
+    fn lookup_var_ty(&self, sym: SymbolId) -> Option<TypeId>;
+    fn is_in_unsafe(&self) -> bool;
+    fn is_ref_var(&self, sym: SymbolId) -> bool;
+    fn ref_kind(&self, sym: SymbolId) -> Option<BorrowKind>;
+    fn is_declared_var(&self, sym: SymbolId) -> bool;
+    fn env_check_var_read(&mut self, table: &AstTable, sym: SymbolId, span: Span, report: &mut SemaReport);
+    fn env_verify_type_has_field(
+        &mut self,
+        table: &AstTable,
+        ty: TypeId,
+        field: SymbolId,
+        span: Span,
+        report: &mut SemaReport,
+    );
+    fn env_check_var_assign_writable(
+        &mut self,
+        table: &AstTable,
+        target: SymbolId,
+        span: Span,
+        report: &mut SemaReport,
+    );
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(in crate::sema) struct DynBitSet {
+    pub(in crate::sema) words: Vec<u64>,
+}
+
+impl DynBitSet {
+    #[inline]
+    pub(in crate::sema) fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+
+    #[inline]
+    pub(in crate::sema) fn insert(&mut self, bit: u32) {
+        let i = (bit as usize) >> 6;
+        if i >= self.words.len() {
+            self.words.resize(i + 1, 0);
+        }
+        self.words[i] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    pub(in crate::sema) fn remove(&mut self, bit: u32) {
+        let i = (bit as usize) >> 6;
+        if i < self.words.len() {
+            self.words[i] &= !(1u64 << (bit & 63));
+        }
+    }
+
+    #[inline]
+    pub(in crate::sema) fn contains(&self, bit: u32) -> bool {
+        let i = (bit as usize) >> 6;
+        i < self.words.len() && (self.words[i] & (1u64 << (bit & 63))) != 0
+    }
+
+    #[inline]
+    pub(in crate::sema) fn first_intersecting_bit(&self, other: &Self) -> Option<u32> {
+        let n = self.words.len().min(other.words.len());
+        for w in 0..n {
+            let common = self.words[w] & other.words[w];
+            if common != 0 {
+                return Some((w as u32) * 64 + common.trailing_zeros());
+            }
+        }
+        None
+    }
+
+    pub(in crate::sema) fn union_with(&mut self, other: &Self) {
+        if other.words.len() > self.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+    }
+
+    pub(in crate::sema) fn has_any_outside(&self, baseline: &Self) -> bool {
+        for (idx, &w) in self.words.iter().enumerate() {
+            let base_w = baseline.words.get(idx).copied().unwrap_or(0);
+            if (w & !base_w) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+pub(super) fn infer_concrete_ty(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expr_id: ExprId,
+) -> Option<TypeId> {
+    if expr_id == ExprId::NONE {
+        return None;
+    }
+    let ty = env.infer_expr_ty(table, expr_id)?;
+    if matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+        None
+    } else {
+        Some(ty)
+    }
+}
+
+pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
+    let stripped = ty.strip_ref();
+    if stripped != ty {
+        let pfx = match ty.borrow_kind() {
+            Some(BorrowKind::Mutable) => "&mut ",
+            _ => "&",
+        };
+        return format!("{}{}", pfx, describe_type(table, stripped));
+    }
+    match ty.classify() {
+        TypeKind::Primitive(lbl) => lbl.to_string(),
+        TypeKind::Struct(sidx) => table
+            .structs
+            .get(sidx)
+            .map(|s| table.symbols.resolve(s.name).to_string())
+            .unwrap_or_else(|| format!("struct#{}", sidx)),
+        TypeKind::Enum(eidx) => table
+            .enums
+            .get(eidx)
+            .map(|e| table.symbols.resolve(e.name).to_string())
+            .unwrap_or_else(|| format!("enum#{}", eidx)),
+        TypeKind::Union(uidx) => table
+            .cold
+            .union_def(uidx)
+            .map(|u| table.symbols.resolve(u.name).to_string())
+            .unwrap_or_else(|| format!("union#{}", uidx)),
+        TypeKind::ArrayI32(n) => format!("[i32; {}]", n),
+        TypeKind::Array(elem, n) => format!("[{}; {}]", describe_type(table, elem), n),
+        TypeKind::Vec(elem) => format!("Vec<{}>", describe_type(table, elem)),
+        TypeKind::Map(k, v) => format!(
+            "HashMap<{}, {}>",
+            describe_type(table, k),
+            describe_type(table, v)
+        ),
+        TypeKind::RawPtr { inner, mutable } => format!(
+            "{}{}",
+            if mutable { "*mut " } else { "*const " },
+            describe_type(table, inner)
+        ),
+    }
+}
+
+/// Returns `true` when struct `struct_idx` explicitly implements `Drop`.
+pub(in crate::sema) fn struct_has_drop_impl(table: &AstTable, struct_idx: usize) -> bool {
+    if table.struct_has_drop.get(struct_idx).copied().unwrap_or(false) {
+        return true;
+    }
+    if let Some(sdef) = table.structs.get(struct_idx) {
+        return table.trait_impls.iter().any(|imp| {
+            imp.struct_name == sdef.name && table.symbols.resolve(imp.trait_name) == "Drop"
+        });
+    }
+    false
+}
+
+/// Returns `true` when struct `struct_idx` must be treated as non-Copy (explicitly non-Copy or `has_drop`).
+pub(in crate::sema) fn is_struct_non_copy(table: &AstTable, struct_idx: usize) -> bool {
+    if struct_has_drop_impl(table, struct_idx) {
+        return true;
+    }
+    if let Some(sdef) = table.structs.get(struct_idx) {
+        return !sdef.is_copy;
+    }
+    false
+}
+
+/// Returns `true` when `ty` exhibits Copy semantics (scalars, Copy structs, and enums with Copy payloads).
+pub(in crate::sema) fn is_type_copy(table: &AstTable, ty: TypeId) -> bool {
+    is_type_copy_depth(table, ty, 0)
+}
+
+fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(bk) = ty.borrow_kind() {
+        return bk == BorrowKind::Shared;
+    }
+    if ty.is_atomic() {
+        return false;
+    }
+    if ty.is_integer()
+        || ty.is_float()
+        || matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::CHAR
+                | TypeId::UNIT
+                | TypeId::STR
+                | TypeId::BYTES
+                | TypeId::REF_I32
+                | TypeId::UNKNOWN
+                | TypeId::GENERIC_T
+        )
+    {
+        return true;
+    }
+    match ty.classify() {
+        TypeKind::ArrayI32(_) => true,
+        TypeKind::Array(elem, _) => is_type_copy_depth(table, elem, depth + 1),
+        TypeKind::Enum(eidx) => table
+            .enums
+            .get(eidx)
+            .map(|edef| {
+                edef.variants.iter().all(|v| {
+                    v.payload_types
+                        .iter()
+                        .all(|&pty| is_type_copy_depth(table, pty, depth + 1))
+                })
+            })
+            .unwrap_or(true),
+        TypeKind::Struct(sidx) => !is_struct_non_copy(table, sidx),
+        TypeKind::Primitive(_) => ty != TypeId::STRING && ty != TypeId::MUT_REF_I32,
+        TypeKind::RawPtr { .. } => true,
+        TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
+    }
+}
+
+pub(in crate::sema) fn lookup_var_type_maps(
+    var_types: &HashMap<SymbolId, TypeId>,
+    var_structs: &HashMap<SymbolId, usize>,
+    var_enums: &HashMap<SymbolId, usize>,
+    sym: SymbolId,
+) -> Option<TypeId> {
+    if let Some(&ty) = var_types.get(&sym) {
+        if ty != TypeId::UNKNOWN {
+            return Some(ty);
+        }
+    }
+    if let Some(&sidx) = var_structs.get(&sym) {
+        return Some(TypeId::struct_type(sidx as u32));
+    }
+    if let Some(&eidx) = var_enums.get(&sym) {
+        return Some(TypeId::enum_type(eidx as u32));
+    }
+    var_types.get(&sym).copied()
+}
+
+pub(super) fn lookup_composite_field_ty(
+    table: &AstTable,
+    bty: TypeId,
+    field: SymbolId,
+) -> Option<TypeId> {
+    match bty.classify() {
+        TypeKind::Struct(sidx) => table
+            .structs
+            .get(sidx)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty),
+        TypeKind::Union(uidx) => table
+            .cold
+            .union_def(uidx)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty),
+        _ => None,
+    }
+}
+
+pub(in crate::sema) fn extract_field_path_shared(
+    table: &AstTable,
+    expr_id: ExprId,
+) -> Option<(SymbolId, Vec<SymbolId>)> {
+    let mut chain = Vec::new();
+    let mut cur = expr_id;
+    for _ in 0..16 {
+        let (view, _) = table.pod.expr_node(cur)?;
+        match view {
+            ExprView::FieldAccess { base, field } => {
+                chain.push(field);
+                cur = base;
+            }
+            ExprView::Var(sym) => {
+                if chain.is_empty() {
+                    return None;
+                }
+                chain.reverse();
+                return Some((sym, chain));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(in crate::sema) fn extract_field_access_chain(
+    table: &AstTable,
+    expr_id: ExprId,
+) -> Option<(ExprId, Vec<SymbolId>)> {
+    let mut fields = Vec::new();
+    let mut cur = expr_id;
+    for _ in 0..32 {
+        let (view, _) = table.pod.expr_node(cur)?;
+        match view {
+            ExprView::FieldAccess { base, field } => {
+                fields.push(field);
+                cur = base;
+            }
+            ExprView::Deref(inner) => {
+                cur = inner;
+            }
+            _ => break,
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    fields.reverse();
+    Some((cur, fields))
+}
+
+pub(in crate::sema) fn struct_field_borrow_from_type(
+    table: &AstTable,
+    mut cur_ty: TypeId,
+    fields: &[SymbolId],
+) -> Option<BorrowKind> {
+    let mut acc: Option<BorrowKind> = None;
+    for &fld in fields {
+        let TypeKind::Struct(sidx) = cur_ty.classify() else {
+            break;
+        };
+        let sdef = table.structs.get(sidx)?;
+        let fi = sdef.fields.iter().position(|f| f.name == fld)?;
+        let fdef = &sdef.fields[fi];
+        let fbk = table
+            .struct_field_borrows
+            .get(sidx)
+            .and_then(|v| v.get(fi))
+            .copied()
+            .flatten()
+            .or_else(|| fdef.ty.borrow_kind());
+        if fbk == Some(BorrowKind::Shared) {
+            return Some(BorrowKind::Shared);
+        }
+        if let Some(k) = fbk {
+            acc = Some(k);
+        }
+        cur_ty = fdef.ty;
+    }
+    acc
+}
+
+pub(in crate::sema) fn struct_field_borrow_is_leaf_ref(
+    table: &AstTable,
+    root_ty: Option<TypeId>,
+    fields: &[SymbolId],
+) -> bool {
+    let Some(mut cur_ty) = root_ty else {
+        return false;
+    };
+    for (i, &fld) in fields.iter().enumerate() {
+        let TypeKind::Struct(sidx) = cur_ty.classify() else {
+            return false;
+        };
+        let Some(sdef) = table.structs.get(sidx) else {
+            return false;
+        };
+        let Some(fi) = sdef.fields.iter().position(|f| f.name == fld) else {
+            return false;
+        };
+        let fdef = &sdef.fields[fi];
+        if i + 1 == fields.len() {
+            return table
+                .struct_field_borrows
+                .get(sidx)
+                .and_then(|v| v.get(fi))
+                .copied()
+                .flatten()
+                .is_some()
+                || fdef.ty.borrow_kind().is_some();
+        }
+        cur_ty = fdef.ty;
+    }
+    false
+}
+
+pub(in crate::sema) fn step_struct_init_chain(
+    table: &AstTable,
+    mut cur: ExprId,
+    fields: &[SymbolId],
+) -> Option<ExprId> {
+    for &fld in fields {
+        let (
+            ExprView::StructInit {
+                struct_name,
+                list_start,
+                list_len,
+            },
+            _,
+        ) = table.pod.expr_node(cur)?
+        else {
+            return None;
+        };
+        let sdef = table.structs.iter().find(|s| s.name == struct_name)?;
+        let fi = sdef.fields.iter().position(|f| f.name == fld)?;
+        cur = *table.pod.expr_list(list_start, list_len).get(fi)?;
+    }
+    Some(cur)
+}
+
+fn find_option_enum_for(table: &AstTable, payload_ty: TypeId) -> Option<TypeId> {
+    if payload_ty != TypeId::I32 && payload_ty != TypeId::UNKNOWN {
+        if let Some(idx) = table.enums.iter().position(|e| {
+            table.symbols.resolve(e.name).starts_with("__Option_")
+                && e.variants.iter().any(|v| {
+                    v.discriminant == 1 && v.payload_types.first() == Some(&payload_ty)
+                })
+        }) {
+            return Some(TypeId::enum_type(idx as u32));
+        }
+    }
+    table
+        .enums
+        .iter()
+        .position(|e| table.symbols.resolve(e.name) == "Option")
+        .map(|i| TypeId::enum_type(i as u32))
+}
+
+pub(super) fn infer_builtin_call_ty(
+    table: &AstTable,
+    cname: &str,
+    args: &[ExprId],
+    infer_arg: &mut dyn FnMut(ExprId) -> Option<TypeId>,
+) -> Option<Option<TypeId>> {
+    let res = match cname {
+        "Vec::new" | "Vec::with_capacity" => Some(TypeId::VEC_I32),
+        "HashMap::new" | "HashMap::with_capacity" => Some(TypeId::map_of(TypeId::I32, TypeId::I32)),
+        "String::new" | "String::from" | "to_string" | "__rux_cli_arg" => Some(TypeId::STRING),
+        "String::as_str" => Some(TypeId::STR),
+        "String::as_bytes" => Some(TypeId::BYTES),
+        "f32::abs" | "f32::sqrt" | "f32::from_bits" => Some(TypeId::F32),
+        "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
+        "f32::to_bits" => Some(TypeId::U32),
+        "f64::to_bits" => Some(TypeId::U64),
+        "ptr::null" | "core::ptr::null" | "std::ptr::null" => {
+            Some(TypeId::raw_ptr_of(TypeId::UNKNOWN, false))
+        }
+        "ptr::null_mut" | "core::ptr::null_mut" | "std::ptr::null_mut" => {
+            Some(TypeId::raw_ptr_of(TypeId::UNKNOWN, true))
+        }
+        "ptr::is_null" | "core::ptr::is_null" | "std::ptr::is_null" => Some(TypeId::BOOL),
+        "ptr::write" | "core::ptr::write" | "std::ptr::write" => Some(TypeId::UNIT),
+        "ptr::read" | "core::ptr::read" | "std::ptr::read" => {
+            let pty = args.first().and_then(|&a| infer_arg(a));
+            pty.and_then(|t| t.strip_one_raw_ptr().map(|(inner, _)| inner))
+        }
+        "ptr::add"
+        | "ptr::sub"
+        | "ptr::offset"
+        | "ptr::byte_add"
+        | "ptr::byte_sub"
+        | "core::ptr::add"
+        | "core::ptr::sub"
+        | "core::ptr::offset"
+        | "core::ptr::byte_add"
+        | "core::ptr::byte_sub"
+        | "std::ptr::add"
+        | "std::ptr::sub"
+        | "std::ptr::offset"
+        | "std::ptr::byte_add"
+        | "std::ptr::byte_sub" => args.first().and_then(|&a| infer_arg(a)),
+        "intrinsic::copy_nonoverlapping" | "intrinsic::copy" | "intrinsic::write_bytes" => {
+            Some(TypeId::UNIT)
+        }
+        "intrinsic::abort" => Some(TypeId::NEVER),
+        "intrinsic::needs_drop" | "intrinsic::likely" | "intrinsic::unlikely" => Some(TypeId::BOOL),
+        "intrinsic::ctlz" | "intrinsic::cttz" | "intrinsic::ctpop" => Some(TypeId::U32),
+        "intrinsic::bswap" | "intrinsic::rol" | "intrinsic::ror" | "intrinsic::black_box" => {
+            args.first().and_then(|&a| infer_arg(a))
+        }
+        "size_of"
+        | "mem::size_of"
+        | "core::mem::size_of"
+        | "std::mem::size_of"
+        | "align_of"
+        | "mem::align_of"
+        | "core::mem::align_of"
+        | "std::mem::align_of" => Some(TypeId::USIZE),
+        "__rux_str_trim" => {
+            if args
+                .first()
+                .and_then(|&a| infer_arg(a))
+                .map(|t| t.strip_ref())
+                == Some(TypeId::STRING)
+            {
+                Some(TypeId::STRING)
+            } else {
+                Some(TypeId::BYTES)
+            }
+        }
+        "__rux_str_starts_with" => Some(TypeId::BOOL),
+        "__rux_str_parse_i32" => table
+            .enums
+            .iter()
+            .position(|e| table.symbols.resolve(e.name) == "Result")
+            .map(|i| TypeId::enum_type(i as u32)),
+        "__rux_fs_read_to_string" => table
+            .enums
+            .iter()
+            .position(|e| table.symbols.resolve(e.name) == "__Result_String_i32")
+            .or_else(|| {
+                table
+                    .enums
+                    .iter()
+                    .position(|e| table.symbols.resolve(e.name) == "Result")
+            })
+            .map(|i| TypeId::enum_type(i as u32)),
+        "__rux_fs_read" => table
+            .enums
+            .iter()
+            .position(|e| table.symbols.resolve(e.name) == "__Result_Vec_u8_i32")
+            .or_else(|| {
+                table
+                    .enums
+                    .iter()
+                    .position(|e| table.symbols.resolve(e.name) == "Result")
+            })
+            .map(|i| TypeId::enum_type(i as u32)),
+        "__rux_assert_fail" => Some(TypeId::UNIT),
+        "Vec::len"
+        | "String::len"
+        | "HashMap::len"
+        | "String::byte_at"
+        | "__rux_cli_argc"
+        | "__rux_hashmap_cap"
+        | "__rux_hashmap_slot_occupied" => Some(TypeId::I32),
+        "__elem_borrow" => args.last().and_then(|&e| infer_arg(e)),
+        "Vec::pop" => {
+            let elem = args
+                .first()
+                .and_then(|&recv| infer_arg(recv))
+                .and_then(|rty| match rty.classify() {
+                    TypeKind::Vec(e) => Some(e),
+                    _ => None,
+                })
+                .unwrap_or(TypeId::UNKNOWN);
+            find_option_enum_for(table, elem)
+        }
+        "HashMap::remove" | "HashMap::insert" => {
+            let val_ty = args
+                .first()
+                .and_then(|&recv| infer_arg(recv))
+                .and_then(|rty| match rty.classify() {
+                    TypeKind::Map(_, v) => Some(v),
+                    _ => None,
+                })
+                .unwrap_or(TypeId::UNKNOWN);
+            find_option_enum_for(table, val_ty)
+        }
+        "HashMap::get" => {
+            let val_ty = args
+                .first()
+                .and_then(|&recv| infer_arg(recv))
+                .and_then(|rty| match rty.classify() {
+                    TypeKind::Map(_, v) if is_type_copy(table, v) => Some(v),
+                    _ => None,
+                })
+                .unwrap_or(TypeId::UNKNOWN);
+            find_option_enum_for(table, val_ty)
+        }
+        "HashMap::index" | "__rux_hashmap_slot_val" => {
+            let rty = args.first().and_then(|&recv| infer_arg(recv));
+            rty.and_then(|t| match t.classify() {
+                TypeKind::Map(_, vty) => Some(vty),
+                _ => None,
+            })
+        }
+        "__rux_hashmap_slot_key" => {
+            let rty = args.first().and_then(|&recv| infer_arg(recv));
+            rty.and_then(|t| match t.classify() {
+                TypeKind::Map(kty, _) => Some(kty),
+                _ => None,
+            })
+        }
+        _ => return None,
+    };
+    Some(res)
+}

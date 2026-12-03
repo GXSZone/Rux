@@ -1,0 +1,456 @@
+//! Last-use scanning, divergence detection, and iterator loop borrow detection
+//! for `rux::sema::ownership`.
+//!
+//! Boundary invariant: strictly downward-only on `super::super::borrow` and `crate::core`.
+
+use super::super::borrow::{BorrowChecker, FlowOp};
+use crate::core::pod_ast::{AstTable, ExprView, StmtView};
+use crate::core::{BorrowKind, ExprId, StmtId, SymbolId};
+use std::collections::HashMap;
+
+pub(in crate::sema) fn scan_last_uses(
+    table: &AstTable,
+    start: usize,
+    len: usize,
+    depth_anchors: &mut Vec<usize>,
+    sym_depths: &mut HashMap<SymbolId, usize>,
+    checker: &mut BorrowChecker,
+) {
+    let mut saved_depths: Vec<(SymbolId, Option<usize>)> = Vec::new();
+    let cur_depth = depth_anchors.len();
+    for idx in start..(start + len) {
+        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
+            break;
+        };
+        match stmt {
+            StmtView::Let { name, init, .. } => {
+                scan_expr(table, init, idx, depth_anchors, sym_depths, checker);
+                let prev = sym_depths.insert(name, cur_depth);
+                saved_depths.push((name, prev));
+            }
+            StmtView::Move { source, dest } => {
+                let anchor = effective_anchor_for(source, depth_anchors, sym_depths);
+                checker.flow(FlowOp::RecordUse(source, idx, anchor));
+                let prev = sym_depths.insert(dest, cur_depth);
+                saved_depths.push((dest, prev));
+            }
+            StmtView::Assign { value, .. } => {
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::FieldAssign { base, value, .. } => {
+                let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
+                checker.flow(FlowOp::RecordUse(base, idx, anchor));
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::PathFieldAssign { target_expr, value }
+            | StmtView::RawDerefAssign {
+                ptr_expr: target_expr,
+                value,
+            } => {
+                scan_expr(table, target_expr, idx, depth_anchors, sym_depths, checker);
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::IndexAssign { base, index, value } => {
+                let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
+                checker.flow(FlowOp::RecordUse(base, idx, anchor));
+                scan_expr(table, index, idx, depth_anchors, sym_depths, checker);
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::DerefAssign { target, value } => {
+                let anchor = effective_anchor_for(target, depth_anchors, sym_depths);
+                checker.flow(FlowOp::RecordUse(target, idx, anchor));
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::While {
+                cond,
+                body_start,
+                body_len,
+            } => {
+                let w_anchor = idx.max(body_start as usize + body_len as usize);
+                depth_anchors.push(w_anchor);
+                scan_expr(table, cond, idx, depth_anchors, sym_depths, checker);
+                scan_last_uses(
+                    table,
+                    body_start as usize,
+                    body_len as usize,
+                    depth_anchors,
+                    sym_depths,
+                    checker,
+                );
+                depth_anchors.pop();
+            }
+            StmtView::IfStmt {
+                cond,
+                then_start,
+                then_len,
+                else_len,
+            } => {
+                scan_expr(table, cond, idx, depth_anchors, sym_depths, checker);
+                depth_anchors.push(idx);
+                scan_last_uses(
+                    table,
+                    then_start as usize,
+                    then_len as usize,
+                    depth_anchors,
+                    sym_depths,
+                    checker,
+                );
+                if else_len > 0 {
+                    scan_last_uses(
+                        table,
+                        then_start as usize + then_len as usize,
+                        else_len as usize,
+                        depth_anchors,
+                        sym_depths,
+                        checker,
+                    );
+                }
+                depth_anchors.pop();
+            }
+            StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
+                scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
+            }
+            StmtView::Break | StmtView::Continue => {}
+        }
+    }
+    for (sym, prev) in saved_depths.into_iter().rev() {
+        if let Some(d) = prev {
+            sym_depths.insert(sym, d);
+        } else {
+            sym_depths.remove(&sym);
+        }
+    }
+}
+
+#[inline]
+fn effective_anchor_for(
+    sym: SymbolId,
+    depth_anchors: &[usize],
+    sym_depths: &HashMap<SymbolId, usize>,
+) -> Option<usize> {
+    let decl_d = sym_depths.get(&sym).copied().unwrap_or(0);
+    depth_anchors
+        .get(decl_d..)
+        .and_then(|s| s.iter().copied().max())
+}
+
+fn scan_expr(
+    table: &AstTable,
+    expr_id: ExprId,
+    stmt_idx: usize,
+    depth_anchors: &mut Vec<usize>,
+    sym_depths: &mut HashMap<SymbolId, usize>,
+    checker: &mut BorrowChecker,
+) {
+    if expr_id == ExprId::NONE {
+        return;
+    }
+    let Some((expr, _)) = table.pod.expr_node(expr_id) else {
+        return;
+    };
+    match expr {
+        ExprView::Var(s) | ExprView::Borrow { target: s, .. } => {
+            let anchor = effective_anchor_for(s, depth_anchors, sym_depths);
+            checker.flow(FlowOp::RecordUse(s, stmt_idx, anchor));
+        }
+        ExprView::BorrowField { base, .. } => {
+            let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
+            checker.flow(FlowOp::RecordUse(base, stmt_idx, anchor));
+        }
+        ExprView::Deref(t)
+        | ExprView::UnaryNeg(t)
+        | ExprView::UnsafeBlock(t)
+        | ExprView::RawAddrOf { target: t, .. }
+        | ExprView::UnionInit { value: t, .. }
+        | ExprView::FieldAccess { base: t, .. }
+        | ExprView::SliceLen(t)
+        | ExprView::Try(t)
+        | ExprView::Transmute { expr: t, .. }
+        | ExprView::Cast { expr: t, .. } => {
+            scan_expr(table, t, stmt_idx, depth_anchors, sym_depths, checker);
+        }
+        ExprView::SubSlice { base, start, end } => {
+            scan_expr(table, base, stmt_idx, depth_anchors, sym_depths, checker);
+            scan_expr(table, start, stmt_idx, depth_anchors, sym_depths, checker);
+            scan_expr(table, end, stmt_idx, depth_anchors, sym_depths, checker);
+        }
+        ExprView::ArrayIndex { base, index } => {
+            let anchor = effective_anchor_for(base, depth_anchors, sym_depths);
+            checker.flow(FlowOp::RecordUse(base, stmt_idx, anchor));
+            scan_expr(table, index, stmt_idx, depth_anchors, sym_depths, checker);
+        }
+        ExprView::SliceIndex { base, index } => {
+            scan_expr(table, base, stmt_idx, depth_anchors, sym_depths, checker);
+            scan_expr(table, index, stmt_idx, depth_anchors, sym_depths, checker);
+        }
+        ExprView::Binary { lhs, rhs, .. } => {
+            scan_expr(table, lhs, stmt_idx, depth_anchors, sym_depths, checker);
+            scan_expr(table, rhs, stmt_idx, depth_anchors, sym_depths, checker);
+        }
+        ExprView::StructInit {
+            list_start,
+            list_len,
+            ..
+        }
+        | ExprView::ArrayLit {
+            list_start,
+            list_len,
+        }
+        | ExprView::Call {
+            list_start,
+            arg_count: list_len,
+            ..
+        } => {
+            for &item in table.pod.expr_list(list_start, list_len) {
+                scan_expr(table, item, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::EnumInit {
+            list_start,
+            payload_len,
+            ..
+        } => {
+            for &item in table.pod.expr_list(list_start, payload_len as u16) {
+                scan_expr(table, item, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            depth_anchors.push(stmt_idx);
+            scan_last_uses(
+                table,
+                stmt_start as usize,
+                stmt_len as usize,
+                depth_anchors,
+                sym_depths,
+                checker,
+            );
+            scan_expr(table, tail, stmt_idx, depth_anchors, sym_depths, checker);
+            depth_anchors.pop();
+        }
+        ExprView::Match {
+            scrutinee,
+            arm_start,
+            arm_count,
+        } => {
+            scan_expr(
+                table,
+                scrutinee,
+                stmt_idx,
+                depth_anchors,
+                sym_depths,
+                checker,
+            );
+            for arm in table.pod.match_arms(arm_start, arm_count) {
+                scan_expr(table, arm.body, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::If {
+            cond,
+            then_expr,
+            else_expr,
+            has_else,
+        } => {
+            scan_expr(table, cond, stmt_idx, depth_anchors, sym_depths, checker);
+            scan_expr(
+                table,
+                then_expr,
+                stmt_idx,
+                depth_anchors,
+                sym_depths,
+                checker,
+            );
+            if has_else {
+                scan_expr(
+                    table,
+                    else_expr,
+                    stmt_idx,
+                    depth_anchors,
+                    sym_depths,
+                    checker,
+                );
+            }
+        }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx) {
+                for op in &spec.operands {
+                    if op.expr != ExprId::NONE {
+                        scan_expr(table, op.expr, stmt_idx, depth_anchors, sym_depths, checker);
+                    }
+                    if let Some(sym) = op.out_target {
+                        let anchor = effective_anchor_for(sym, depth_anchors, sym_depths);
+                        checker.flow(FlowOp::RecordUse(sym, stmt_idx, anchor));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_diverges(table: &AstTable, expr_id: ExprId, depth: usize) -> bool {
+    if expr_id == ExprId::NONE || depth >= 16 {
+        return false;
+    }
+    let Some((view, _)) = table.pod.expr_node(expr_id) else {
+        return false;
+    };
+    match view {
+        ExprView::Call { callee, .. } => table.symbols.resolve(callee) == "intrinsic::abort",
+        ExprView::UnsafeBlock(inner) => expr_diverges(table, inner, depth + 1),
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            stmts_diverge(table, stmt_start as usize, stmt_len as usize)
+                || expr_diverges(table, tail, depth + 1)
+        }
+        ExprView::If {
+            then_expr,
+            else_expr,
+            has_else,
+            ..
+        } => {
+            has_else
+                && expr_diverges(table, then_expr, depth + 1)
+                && expr_diverges(table, else_expr, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+pub(in crate::sema) fn stmts_diverge(table: &AstTable, start: usize, len: usize) -> bool {
+    for idx in start..(start + len) {
+        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
+            break;
+        };
+        match stmt {
+            StmtView::Return(_) | StmtView::Break | StmtView::Continue => return true,
+            StmtView::Expr(eid) if expr_diverges(table, eid, 0) => return true,
+            StmtView::IfStmt {
+                cond,
+                then_start,
+                then_len,
+                else_len,
+            } => {
+                let then_div = stmts_diverge(table, then_start as usize, then_len as usize);
+                if else_len > 0 {
+                    let else_div = stmts_diverge(
+                        table,
+                        then_start as usize + then_len as usize,
+                        else_len as usize,
+                    );
+                    if then_div && else_div {
+                        return true;
+                    }
+                } else if matches!(
+                    table.pod.expr_node(cond).map(|(v, _)| v),
+                    Some(ExprView::BoolLit(true))
+                ) && then_div
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(in crate::sema) fn detect_iter_borrowed_collection(
+    table: &AstTable,
+    body_start: usize,
+    body_len: usize,
+) -> Option<SymbolId> {
+    for idx in body_start..(body_start + body_len.min(6)) {
+        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
+            break;
+        };
+        match stmt {
+            StmtView::Let { init, .. } => {
+                let Some((view, _)) = table.pod.expr_node(init) else {
+                    continue;
+                };
+                match view {
+                    ExprView::Call {
+                        callee,
+                        list_start,
+                        arg_count,
+                    } if table.symbols.resolve(callee) == "__elem_borrow" && arg_count >= 2 => {
+                        let args = table.pod.expr_list(list_start, arg_count);
+                        if let (
+                            Some((
+                                ExprView::Borrow {
+                                    kind: BorrowKind::Shared,
+                                    target,
+                                },
+                                _,
+                            )),
+                            Some((
+                                ExprView::ArrayIndex { index, .. }
+                                | ExprView::SliceIndex { index, .. },
+                                _,
+                            )),
+                        ) = (table.pod.expr_node(args[0]), table.pod.expr_node(args[1]))
+                        {
+                            if let Some((ExprView::Var(isym), _)) = table.pod.expr_node(index) {
+                                if table.symbols.resolve(isym).starts_with("__for_idx_") {
+                                    return Some(target);
+                                }
+                            }
+                        }
+                    }
+                    ExprView::ArrayIndex { base, index } => {
+                        if let Some((ExprView::Var(isym), _)) = table.pod.expr_node(index) {
+                            if table.symbols.resolve(isym).starts_with("__for_idx_") {
+                                return Some(base);
+                            }
+                        }
+                    }
+                    ExprView::SliceIndex { base, index } => {
+                        if let (Some((ExprView::Var(coll), _)), Some((ExprView::Var(isym), _))) =
+                            (table.pod.expr_node(base), table.pod.expr_node(index))
+                        {
+                            if table.symbols.resolve(isym).starts_with("__for_idx_") {
+                                return Some(coll);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StmtView::IfStmt { cond, .. } => {
+                if let Some((ExprView::Binary { lhs, .. }, _)) = table.pod.expr_node(cond) {
+                    if let Some((
+                        ExprView::Call {
+                            callee,
+                            list_start,
+                            arg_count,
+                        },
+                        _,
+                    )) = table.pod.expr_node(lhs)
+                    {
+                        if table.symbols.resolve(callee) == "__rux_hashmap_slot_occupied"
+                            && arg_count >= 1
+                        {
+                            let arg0 = table.pod.expr_list(list_start, arg_count)[0];
+                            if let Some((
+                                ExprView::Borrow { target, .. } | ExprView::Var(target),
+                                _,
+                            )) = table.pod.expr_node(arg0)
+                            {
+                                return Some(target);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

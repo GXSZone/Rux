@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     add_test_fn, AstTable, BorrowKind, ExprId, ExprView, SemaAnalyzer, Span, StmtView, SymbolId,
     TypeId,
 };

@@ -1,13 +1,13 @@
 //! Unsafe boundary tracking (`E0133`), raw-pointer type/cast verification,
-//! `union` field checks, and `#[repr(...)]` layout validation for `rux::sema`.
+//! `union` field checks, `#[repr(...)]` layout validation, inline assembly,
+//! `transmute`, and builtin intrinsic validation for `rux::sema::types`.
 //!
-//! Boundary invariant: depends solely on `super::{borrow, diagnostic, type_info}`
-//! and `crate::core` (never imports `super::SemaAnalyzer`).
+//! Boundary invariant: depends solely on `super::{compat, float}`,
+//! `super::super::diagnostic`, and `crate::core` (never imports `super::super::borrow`).
 
-use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult};
-use super::diagnostic::SemaReport;
-use super::type_info::{describe_type, is_type_copy, parse_atomic_callee};
-pub(super) use super::type_info::is_atomic_builtin_callee;
+use super::super::diagnostic::SemaReport;
+use super::compat::{describe_type, infer_concrete_ty as infer_ty, is_type_copy, SemaBorrowEnv};
+use super::float::check_float_pair_strict;
 use crate::core::cold_meta::AsmDir;
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprTarget,
@@ -21,49 +21,24 @@ thread_local! {
     static EXT_UNSAFE_HASHES: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
-pub(super) fn set_ext_unsafe_hashes(hashes: HashSet<u64>) -> HashSet<u64> {
+pub(in crate::sema) fn set_ext_unsafe_hashes(hashes: HashSet<u64>) -> HashSet<u64> {
     EXT_UNSAFE_HASHES.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), hashes))
 }
 
-pub(super) fn is_ext_unsafe_callee(cname: &str) -> bool {
+fn is_ext_unsafe_callee(cname: &str) -> bool {
     let h = fnv1a_64_str(cname);
     EXT_UNSAFE_HASHES.with(|cell| cell.borrow().contains(&h))
-}
-
-#[inline]
-pub(super) fn is_in_unsafe(checker: &BorrowChecker, table: &AstTable) -> bool {
-    matches!(
-        checker.query(table, BorrowQuery::IsInUnsafe),
-        BorrowQueryResult::Bool(true)
-    )
-}
-
-#[inline]
-pub(super) fn infer_ty(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    expr_id: ExprId,
-) -> Option<TypeId> {
-    if expr_id == ExprId::NONE {
-        return None;
-    }
-    match checker.query(table, BorrowQuery::InferExprType(expr_id)) {
-        BorrowQueryResult::Type(Some(t)) if !matches!(t, TypeId::UNKNOWN | TypeId::GENERIC_T) => {
-            Some(t)
-        }
-        _ => None,
-    }
 }
 
 /// Resolves an expression's type while preserving safe `&T` / `&mut T` wrappers on
 /// `Borrow`, `BorrowField`, and borrowed reference variables (whereas `InferExprType`
 /// strips implicit reference wrappers).
-pub(super) fn effective_expr_ty_with_ref(
+fn effective_expr_ty_with_ref(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     expr_id: ExprId,
 ) -> Option<TypeId> {
-    let base_ty = infer_ty(table, checker, expr_id)?;
+    let base_ty = infer_ty(table, env, expr_id)?;
     if base_ty.is_raw_ptr() || base_ty.is_explicit_ref() {
         return Some(base_ty);
     }
@@ -72,13 +47,8 @@ pub(super) fn effective_expr_ty_with_ref(
             Some(TypeId::ref_of_elem(base_ty, kind))
         }
         Some(ExprView::Var(sym)) => {
-            if matches!(
-                checker.query(table, BorrowQuery::IsRefVar(sym)),
-                BorrowQueryResult::Bool(true)
-            ) {
-                if let BorrowQueryResult::Borrow(Some(rk)) =
-                    checker.query(table, BorrowQuery::RefKind(sym))
-                {
+            if env.is_ref_var(sym) {
+                if let Some(rk) = env.ref_kind(sym) {
                     return Some(TypeId::ref_of_elem(base_ty, rk));
                 }
             }
@@ -89,7 +59,7 @@ pub(super) fn effective_expr_ty_with_ref(
 }
 
 #[inline]
-pub(super) fn fnv1a_64_str(s: &str) -> u64 {
+pub(in crate::sema) fn fnv1a_64_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in s.as_bytes() {
         h ^= b as u64;
@@ -100,7 +70,7 @@ pub(super) fn fnv1a_64_str(s: &str) -> u64 {
 
 /// Validates `#[repr(...)]` attributes on structs/enums/unions and ensures
 /// every `union` field implements `Copy`.
-pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport) {
+pub(in crate::sema) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport) {
     for (sidx, sdef) in table.structs.iter().enumerate() {
         let repr = table.cold.struct_repr(sidx);
         if let Err(msg) = repr.validate_for(ReprTarget::Struct) {
@@ -147,8 +117,8 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
                     })
                     .collect();
                 if let Err(msg) =
-                LayoutEngine::compute_struct_layout(repr, &inputs, LayoutOptions::default())
-            {
+                    LayoutEngine::compute_struct_layout(repr, &inputs, LayoutOptions::default())
+                {
                     report.push_simple("E0690", msg, edef.span);
                 }
             }
@@ -191,11 +161,7 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
     }
 }
 
-pub(super) fn resolve_layout_for_sema(
-    table: &AstTable,
-    ty: TypeId,
-    depth: usize,
-) -> Option<(u32, u32)> {
+fn resolve_layout_for_sema(table: &AstTable, ty: TypeId, depth: usize) -> Option<(u32, u32)> {
     if depth >= 32 || matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
         return None;
     }
@@ -277,13 +243,13 @@ fn emit_e0133(report: &mut SemaReport, action: &str, sp: Span) {
 
 pub(super) fn check_unsafe_deref(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     inner: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    if let Some(ty) = infer_ty(table, checker, inner) {
-        if ty.is_raw_ptr() && !is_in_unsafe(checker, table) {
+    if let Some(ty) = infer_ty(table, env, inner) {
+        if ty.is_raw_ptr() && !env.is_in_unsafe() {
             emit_e0133(report, "dereference of raw pointer", sp);
         }
     }
@@ -291,7 +257,7 @@ pub(super) fn check_unsafe_deref(
 
 pub(super) fn check_raw_deref_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     ptr_expr: ExprId,
     value: ExprId,
     sp: Span,
@@ -304,7 +270,7 @@ pub(super) fn check_raw_deref_assign(
         match table.pod.expr_node(cur).map(|(v, _)| v) {
             Some(ExprView::Deref(inner)) => {
                 saw_deref = true;
-                if let Some(ity) = infer_ty(table, checker, inner) {
+                if let Some(ity) = infer_ty(table, env, inner) {
                     if ity.is_raw_ptr() {
                         root_ptr_ty = Some(ity);
                         break;
@@ -319,10 +285,10 @@ pub(super) fn check_raw_deref_assign(
         }
     }
     if !saw_deref {
-        if let Some(pty) = infer_ty(table, checker, ptr_expr) {
+        if let Some(pty) = infer_ty(table, env, ptr_expr) {
             if pty.is_raw_ptr() {
                 root_ptr_ty = Some(pty);
-                if !is_in_unsafe(checker, table) {
+                if !env.is_in_unsafe() {
                     emit_e0133(report, "dereference of raw pointer", sp);
                 }
             }
@@ -341,14 +307,14 @@ pub(super) fn check_raw_deref_assign(
         }
     }
     if let (Some(lhs_ty), Some(rhs_ty)) = (
-        infer_ty(table, checker, ptr_expr).map(|t| {
+        infer_ty(table, env, ptr_expr).map(|t| {
             if saw_deref {
                 t
             } else {
                 t.strip_one_raw_ptr().map(|(inner, _)| inner).unwrap_or(t)
             }
         }),
-        infer_ty(table, checker, value),
+        infer_ty(table, env, value),
     ) {
         check_raw_ptr_pair_compat(table, lhs_ty, rhs_ty, sp, "raw pointer assignment", report);
     }
@@ -356,17 +322,17 @@ pub(super) fn check_raw_deref_assign(
 
 pub(super) fn check_union_field_read(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     base: ExprId,
     field: SymbolId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(base_ty) = infer_ty(table, checker, base) else {
+    let Some(base_ty) = infer_ty(table, env, base) else {
         return;
     };
     if let TypeKind::Union(uidx) = base_ty.strip_ref().classify() {
-        if !is_in_unsafe(checker, table) {
+        if !env.is_in_unsafe() {
             emit_e0133(
                 report,
                 &format!("access to union field `{}`", table.symbols.resolve(field)),
@@ -379,19 +345,16 @@ pub(super) fn check_union_field_read(
 
 pub(super) fn check_union_borrow_field(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     base: SymbolId,
     field: SymbolId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let base_ty = match checker.query(table, BorrowQuery::LookupVarType(base)) {
-        BorrowQueryResult::Type(Some(t)) => t,
-        _ => return,
+    let Some(base_ty) = env.lookup_var_ty(base) else {
+        return;
     };
-    if matches!(base_ty.strip_ref().classify(), TypeKind::Union(_))
-        && !is_in_unsafe(checker, table)
-    {
+    if matches!(base_ty.strip_ref().classify(), TypeKind::Union(_)) && !env.is_in_unsafe() {
         emit_e0133(
             report,
             &format!("access to union field `{}`", table.symbols.resolve(field)),
@@ -402,7 +365,7 @@ pub(super) fn check_union_borrow_field(
 
 pub(super) fn check_union_init(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     union_name: SymbolId,
     field: SymbolId,
     value: ExprId,
@@ -435,22 +398,15 @@ pub(super) fn check_union_init(
         );
         return;
     };
-    if let Some(val_ty) = infer_ty(table, checker, value) {
-        super::float_check::check_float_pair_strict(
-            table,
-            fdef.ty,
-            val_ty,
-            sp,
-            "union initializer",
-            report,
-        );
+    if let Some(val_ty) = infer_ty(table, env, value) {
+        check_float_pair_strict(table, fdef.ty, val_ty, sp, "union initializer", report);
         check_raw_ptr_pair_compat(table, fdef.ty, val_ty, sp, "union initializer", report);
     }
 }
 
 pub(super) fn check_raw_addr_of(
     table: &AstTable,
-    checker: &mut BorrowChecker,
+    env: &mut dyn SemaBorrowEnv,
     _is_mut: bool,
     target: ExprId,
     sp: Span,
@@ -462,32 +418,23 @@ pub(super) fn check_raw_addr_of(
     match table.pod.expr_node(target).map(|(v, _)| v) {
         Some(ExprView::Var(sym)) => {
             // Only validate declaration and unmoved status without creating any NLL borrow lock.
-            checker.check(table, BorrowCheckOp::CheckVarRead { sym, span: sp }, report);
+            env.env_check_var_read(table, sym, sp, report);
         }
         Some(ExprView::FieldAccess { base, field }) => {
-            check_raw_addr_of(table, checker, _is_mut, base, sp, report);
-            if let Some(bty) = infer_ty(table, checker, base) {
-                checker.check(
-                    table,
-                    BorrowCheckOp::VerifyTypeHasField {
-                        ty: bty,
-                        base_sym: None,
-                        field,
-                        span: sp,
-                    },
-                    report,
-                );
+            check_raw_addr_of(table, env, _is_mut, base, sp, report);
+            if let Some(bty) = infer_ty(table, env, base) {
+                env.env_verify_type_has_field(table, bty, field, sp, report);
             }
         }
         Some(ExprView::Deref(inner)) => {
-            check_raw_addr_of(table, checker, _is_mut, inner, sp, report);
+            check_raw_addr_of(table, env, _is_mut, inner, sp, report);
         }
         _ => {}
     }
 }
 
 #[inline]
-pub(super) fn strip_ptr_prefix(cname: &str) -> Option<&str> {
+fn strip_ptr_prefix(cname: &str) -> Option<&str> {
     cname
         .strip_prefix("core::ptr::")
         .or_else(|| cname.strip_prefix("std::ptr::"))
@@ -495,7 +442,7 @@ pub(super) fn strip_ptr_prefix(cname: &str) -> Option<&str> {
 }
 
 #[inline]
-pub(super) fn is_raw_ptr_unsafe_method(cname: &str) -> bool {
+fn is_raw_ptr_unsafe_method(cname: &str) -> bool {
     matches!(
         strip_ptr_prefix(cname),
         Some("read" | "write" | "add" | "sub" | "offset" | "byte_add" | "byte_sub")
@@ -504,7 +451,7 @@ pub(super) fn is_raw_ptr_unsafe_method(cname: &str) -> bool {
 
 pub(super) fn check_unsafe_and_ptr_call(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     callee: SymbolId,
     cname: &str,
     args: &[ExprId],
@@ -517,16 +464,12 @@ pub(super) fn check_unsafe_and_ptr_call(
         .position(|f| f.name == callee)
         .is_some_and(|idx| table.cold.fn_is_unsafe(idx))
         || is_ext_unsafe_callee(cname);
-    if fn_is_unsafe && !is_in_unsafe(checker, table) {
-        emit_e0133(
-            report,
-            &format!("call to unsafe function `{}`", cname),
-            sp,
-        );
+    if fn_is_unsafe && !env.is_in_unsafe() {
+        emit_e0133(report, &format!("call to unsafe function `{}`", cname), sp);
     }
 
     if let Some(ptr_op) = strip_ptr_prefix(cname) {
-        if is_raw_ptr_unsafe_method(cname) && !is_in_unsafe(checker, table) {
+        if is_raw_ptr_unsafe_method(cname) && !env.is_in_unsafe() {
             emit_e0133(
                 report,
                 &format!("call to unsafe pointer method `{}`", cname),
@@ -535,7 +478,7 @@ pub(super) fn check_unsafe_and_ptr_call(
         }
         if ptr_op == "write" {
             if let Some(&ptr_arg) = args.first() {
-                if let Some(pty) = infer_ty(table, checker, ptr_arg) {
+                if let Some(pty) = infer_ty(table, env, ptr_arg) {
                     if matches!(pty.strip_one_raw_ptr(), Some((_, false))) {
                         report.push_simple(
                             "E0594",
@@ -549,13 +492,9 @@ pub(super) fn check_unsafe_and_ptr_call(
                     if let (Some((pointee, _)), Some(&val_arg)) =
                         (pty.strip_one_raw_ptr(), args.get(1))
                     {
-                        if let Some(vty) = infer_ty(table, checker, val_arg) {
-                            super::float_check::check_float_pair_strict(
-                                table, pointee, vty, sp, cname, report,
-                            );
-                            check_raw_ptr_pair_compat(
-                                table, pointee, vty, sp, cname, report,
-                            );
+                        if let Some(vty) = infer_ty(table, env, val_arg) {
+                            check_float_pair_strict(table, pointee, vty, sp, cname, report);
+                            check_raw_ptr_pair_compat(table, pointee, vty, sp, cname, report);
                         }
                     }
                 }
@@ -566,7 +505,7 @@ pub(super) fn check_unsafe_and_ptr_call(
 
     if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
         for (&(_, pty), &arg_expr) in func.params.iter().zip(args.iter()) {
-            if let Some(arg_ty) = effective_expr_ty_with_ref(table, checker, arg_expr) {
+            if let Some(arg_ty) = effective_expr_ty_with_ref(table, env, arg_expr) {
                 check_raw_ptr_pair_compat(table, pty, arg_ty, sp, cname, report);
             }
         }
@@ -575,14 +514,14 @@ pub(super) fn check_unsafe_and_ptr_call(
 
 pub(super) fn check_raw_ptr_expr_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     expected: TypeId,
     value: ExprId,
     sp: Span,
     context: &str,
     report: &mut SemaReport,
 ) {
-    if let Some(act_ty) = effective_expr_ty_with_ref(table, checker, value) {
+    if let Some(act_ty) = effective_expr_ty_with_ref(table, env, value) {
         check_raw_ptr_pair_compat(table, expected, act_ty, sp, context, report);
     }
 }
@@ -643,13 +582,13 @@ pub(super) fn check_raw_ptr_pair_compat(
 
 pub(super) fn check_raw_ptr_cast(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     inner: ExprId,
     target_ty: TypeId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(src_ty) = effective_expr_ty_with_ref(table, checker, inner) else {
+    let Some(src_ty) = effective_expr_ty_with_ref(table, env, inner) else {
         return;
     };
     if src_ty == TypeId::NEVER {
@@ -681,7 +620,6 @@ pub(super) fn check_raw_ptr_cast(
         }
         return;
     }
-    // `dst_is_ptr` is true and `src_ty` is not a raw pointer.
     let dst_mut = matches!(target_ty.strip_one_raw_ptr(), Some((_, true)));
     if let Some(bk) = src_ty.borrow_kind() {
         let src_stripped = src_ty.strip_one_ref();
@@ -741,15 +679,15 @@ pub(super) fn check_raw_ptr_cast(
 
 pub(super) fn check_raw_ptr_binary(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     op: BinaryOp,
     lhs: ExprId,
     rhs: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let lty = infer_ty(table, checker, lhs);
-    let rty = infer_ty(table, checker, rhs);
+    let lty = infer_ty(table, env, lhs);
+    let rty = infer_ty(table, env, rhs);
     let l_ptr = lty.is_some_and(|t| t.is_raw_ptr());
     let r_ptr = rty.is_some_and(|t| t.is_raw_ptr());
     if !l_ptr && !r_ptr {
@@ -794,365 +732,14 @@ pub(super) fn check_raw_ptr_binary(
     }
 }
 
-pub(super) fn extract_ordering_code(table: &AstTable, eid: ExprId) -> Option<u8> {
-    let (view, _) = table.pod.expr_node(eid)?;
-    match view {
-        ExprView::Cast { expr, ty } if ty == TypeId::ORDERING => {
-            extract_ordering_code(table, expr)
-        }
-        ExprView::IntLit(v) if (0..=4).contains(&v) => Some(v as u8),
-        ExprView::IntLit(v) => Some((v as u64).min(255) as u8),
-        ExprView::Int64Lit { pool_idx, .. } => {
-            table.cold.int64_bits(pool_idx).map(|v| v.min(255) as u8)
-        }
-        ExprView::Var(sym) => match table.symbols.resolve(sym) {
-            "Ordering::Relaxed"
-            | "core::sync::atomic::Ordering::Relaxed"
-            | "std::sync::atomic::Ordering::Relaxed" => Some(0),
-            "Ordering::Acquire"
-            | "core::sync::atomic::Ordering::Acquire"
-            | "std::sync::atomic::Ordering::Acquire" => Some(1),
-            "Ordering::Release"
-            | "core::sync::atomic::Ordering::Release"
-            | "std::sync::atomic::Ordering::Release" => Some(2),
-            "Ordering::AcqRel"
-            | "core::sync::atomic::Ordering::AcqRel"
-            | "std::sync::atomic::Ordering::AcqRel" => Some(3),
-            "Ordering::SeqCst"
-            | "core::sync::atomic::Ordering::SeqCst"
-            | "std::sync::atomic::Ordering::SeqCst" => Some(4),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn check_ordering_arg(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    arg: ExprId,
-    role: &str,
-    method: &str,
-    sp: Span,
-    report: &mut SemaReport,
-) {
-    if let Some(ty) = infer_ty(table, checker, arg) {
-        if !matches!(ty.strip_ref(), TypeId::ORDERING | TypeId::UNKNOWN | TypeId::GENERIC_T) {
-            report.push_simple(
-                "E0308",
-                format!(
-                    "Mismatched types in `{}`: expected `Ordering` for {}, found `{}`",
-                    method,
-                    role,
-                    describe_type(table, ty)
-                ),
-                sp,
-            );
-            return;
-        }
-    }
-    if let Some(code) = extract_ordering_code(table, arg) {
-        if code > 4 {
-            report.push_simple(
-                "E0308",
-                format!("Invalid atomic `Ordering` discriminant `{}` in `{}`", code, method),
-                sp,
-            );
-            return;
-        }
-        if matches!(method, "load") && matches!(code, 2 | 3) {
-            report.push_simple(
-                "E0308",
-                "Atomic `load` cannot use `Ordering::Release` or `Ordering::AcqRel`".to_string(),
-                sp,
-            );
-        } else if matches!(method, "store") && matches!(code, 1 | 3) {
-            report.push_simple(
-                "E0308",
-                "Atomic `store` cannot use `Ordering::Acquire` or `Ordering::AcqRel`".to_string(),
-                sp,
-            );
-        } else if matches!(method, "compare_exchange" | "compare_exchange_weak")
-            && role == "failure ordering"
-            && matches!(code, 2 | 3)
-        {
-            report.push_simple(
-                "E0308",
-                "Atomic CAS failure ordering cannot be `Ordering::Release` or `Ordering::AcqRel`"
-                    .to_string(),
-                sp,
-            );
-        }
-    }
-}
-
-fn check_atomic_value_compat(
-    table: &AstTable,
-    expected_inner: TypeId,
-    arg_expr: ExprId,
-    actual_ty: TypeId,
-    context: &str,
-    sp: Span,
-    report: &mut SemaReport,
-) {
-    let exp = expected_inner.strip_ref();
-    let act = actual_ty.strip_ref();
-    if matches!(exp, TypeId::UNKNOWN | TypeId::GENERIC_T)
-        || matches!(act, TypeId::UNKNOWN | TypeId::GENERIC_T)
-    {
-        return;
-    }
-    if exp.is_raw_ptr() {
-        if !act.is_raw_ptr() {
-            report.push_simple(
-                "E0308",
-                format!(
-                    "Mismatched types in {}: expected `{}`, found `{}`",
-                    context,
-                    describe_type(table, exp),
-                    describe_type(table, act)
-                ),
-                sp,
-            );
-        }
-        return;
-    }
-    if exp != act {
-        let is_unsuffixed_int_lit = matches!(
-            table.pod.expr_node(arg_expr).map(|(v, _)| v),
-            Some(ExprView::IntLit(_))
-        );
-        if exp.is_integer() && act.is_integer() && is_unsuffixed_int_lit {
-            return;
-        }
-        report.push_simple(
-            "E0308",
-            format!(
-                "Mismatched types in {}: expected `{}`, found `{}`",
-                context,
-                describe_type(table, exp),
-                describe_type(table, act)
-            ),
-            sp,
-        );
-    }
-}
-
-pub(super) fn check_atomic_call(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    callee: SymbolId,
-    cname: &str,
-    args: &[ExprId],
-    sp: Span,
-    report: &mut SemaReport,
-) -> bool {
-    if table.functions.iter().any(|f| f.name == callee) {
-        return false;
-    }
-    let Some((explicit_ty, method)) = parse_atomic_callee(cname) else {
-        return false;
-    };
-
-    if matches!(method, "fence" | "compiler_fence") {
-        if args.len() != 1 {
-            report.push_simple(
-                "E0061",
-                format!("`{}` takes 1 `Ordering` argument, supplied {}", cname, args.len()),
-                sp,
-            );
-        } else {
-            check_ordering_arg(table, checker, args[0], "ordering", method, sp, report);
-        }
-        return true;
-    }
-
-    if method == "new" || method.starts_with("new_") {
-        if args.len() != 1 {
-            report.push_simple(
-                "E0061",
-                format!("`{}` takes 1 initial value argument, supplied {}", cname, args.len()),
-                sp,
-            );
-        } else if let Some(ety) = explicit_ty {
-            if let Some((inner, _)) = ety.atomic_info() {
-                if let Some(vty) = infer_ty(table, checker, args[0]) {
-                    check_atomic_value_compat(table, inner, args[0], vty, cname, sp, report);
-                }
-            }
-        }
-        return true;
-    }
-
-    let Some(&recv_expr) = args.first() else {
-        report.push_simple(
-            "E0061",
-            format!("Atomic method `{}` requires a receiver argument", cname),
-            sp,
-        );
-        return true;
-    };
-    let recv_ty = infer_ty(table, checker, recv_expr)
-        .map(|t| t.strip_ref())
-        .filter(|t| t.is_atomic())
-        .or(explicit_ty);
-    let Some(atomic_ty) = recv_ty else {
-        report.push_simple(
-            "E0308",
-            format!("Method `{}` can only be called on an `Atomic*` type", cname),
-            sp,
-        );
-        return true;
-    };
-    let is_atomic_ptr_ty = |t: TypeId| {
-        t.atomic_info()
-            .is_some_and(|(inner, _)| inner.is_raw_ptr())
-    };
-    if let (Some(exp_t), Some(act_t)) = (explicit_ty, infer_ty(table, checker, recv_expr).map(|t| t.strip_ref())) {
-        if act_t.is_atomic() && exp_t != act_t && !(is_atomic_ptr_ty(exp_t) && is_atomic_ptr_ty(act_t)) {
-            report.push_simple(
-                "E0308",
-                format!(
-                    "Mismatched atomic receiver in `{}`: expected `{}`, found `{}`",
-                    cname,
-                    describe_type(table, exp_t),
-                    describe_type(table, act_t)
-                ),
-                sp,
-            );
-        }
-    }
-    let Some((inner_ty, _)) = atomic_ty.atomic_info() else {
-        return true;
-    };
-
-    match method {
-        "load" => {
-            if args.len() != 2 {
-                report.push_simple(
-                    "E0061",
-                    format!("`{}` takes 2 arguments (self, order), supplied {}", cname, args.len()),
-                    sp,
-                );
-            } else {
-                check_ordering_arg(table, checker, args[1], "ordering", "load", sp, report);
-            }
-        }
-        "store" => {
-            if args.len() != 3 {
-                report.push_simple(
-                    "E0061",
-                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
-                    sp,
-                );
-            } else {
-                if let Some(vty) = infer_ty(table, checker, args[1]) {
-                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
-                }
-                check_ordering_arg(table, checker, args[2], "ordering", "store", sp, report);
-            }
-        }
-        "swap" => {
-            if args.len() != 3 {
-                report.push_simple(
-                    "E0061",
-                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
-                    sp,
-                );
-            } else {
-                if let Some(vty) = infer_ty(table, checker, args[1]) {
-                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
-                }
-                check_ordering_arg(table, checker, args[2], "ordering", "swap", sp, report);
-            }
-        }
-        "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" => {
-            if inner_ty.is_raw_ptr() {
-                report.push_simple(
-                    "E0599",
-                    format!("No method named `{}` found for `AtomicPtr`", method),
-                    sp,
-                );
-                return true;
-            }
-            if inner_ty == TypeId::BOOL && matches!(method, "fetch_add" | "fetch_sub") {
-                report.push_simple(
-                    "E0599",
-                    format!("No method named `{}` found for `AtomicBool`", method),
-                    sp,
-                );
-                return true;
-            }
-            if args.len() != 3 {
-                report.push_simple(
-                    "E0061",
-                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
-                    sp,
-                );
-            } else {
-                if let Some(vty) = infer_ty(table, checker, args[1]) {
-                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
-                }
-                check_ordering_arg(table, checker, args[2], "ordering", method, sp, report);
-            }
-        }
-        "compare_exchange" | "compare_exchange_weak" => {
-            if args.len() != 5 {
-                report.push_simple(
-                    "E0061",
-                    format!(
-                        "`{}` takes 5 arguments (self, current, new, success, failure), supplied {}",
-                        cname,
-                        args.len()
-                    ),
-                    sp,
-                );
-            } else {
-                if let Some(cty) = infer_ty(table, checker, args[1]) {
-                    check_atomic_value_compat(table, inner_ty, args[1], cty, cname, sp, report);
-                }
-                if let Some(nty) = infer_ty(table, checker, args[2]) {
-                    check_atomic_value_compat(table, inner_ty, args[2], nty, cname, sp, report);
-                }
-                check_ordering_arg(
-                    table,
-                    checker,
-                    args[3],
-                    "success ordering",
-                    method,
-                    sp,
-                    report,
-                );
-                check_ordering_arg(
-                    table,
-                    checker,
-                    args[4],
-                    "failure ordering",
-                    method,
-                    sp,
-                    report,
-                );
-            }
-        }
-        _ => {
-            report.push_simple(
-                "E0599",
-                format!("Unknown atomic method `{}`", cname),
-                sp,
-            );
-        }
-    }
-    true
-}
-
 pub(super) fn check_inline_asm(
     table: &AstTable,
-    checker: &mut BorrowChecker,
+    env: &mut dyn SemaBorrowEnv,
     asm_idx: u32,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    if !is_in_unsafe(checker, table) {
+    if !env.is_in_unsafe() {
         emit_e0133(report, "use of inline assembly", sp);
     }
     let Some(spec) = table.cold.inline_asm(asm_idx).cloned() else {
@@ -1164,11 +751,15 @@ pub(super) fn check_inline_asm(
         return;
     };
     if spec.template.trim().is_empty() {
-        report.push_simple("E0669", "Inline assembly template cannot be empty".to_string(), sp);
+        report.push_simple(
+            "E0669",
+            "Inline assembly template cannot be empty".to_string(),
+            sp,
+        );
     }
     for op in &spec.operands {
         if matches!(op.dir, AsmDir::In | AsmDir::InOut) && op.expr != ExprId::NONE {
-            if let Some(ty) = infer_ty(table, checker, op.expr) {
+            if let Some(ty) = infer_ty(table, env, op.expr) {
                 let base = ty.strip_ref();
                 let scalar_or_ptr = base.is_integer()
                     || base.is_float()
@@ -1205,42 +796,35 @@ pub(super) fn check_inline_asm(
                 );
                 continue;
             };
-            if !matches!(
-                checker.query(table, BorrowQuery::IsDeclaredVar(sym)),
-                BorrowQueryResult::Bool(true)
-            ) {
+            if !env.is_declared_var(sym) {
                 let name = table.symbols.resolve(sym);
                 report.push_simple(
                     "E0425",
-                    format!("Cannot find value `{}` in this scope for `asm!` output", name),
+                    format!(
+                        "Cannot find value `{}` in this scope for `asm!` output",
+                        name
+                    ),
                     sp,
                 );
                 continue;
             }
-            checker.check(
-                table,
-                BorrowCheckOp::CheckVarAssignWritable {
-                    target: sym,
-                    span: sp,
-                },
-                report,
-            );
+            env.env_check_var_assign_writable(table, sym, sp, report);
         }
     }
 }
 
 pub(super) fn check_transmute(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     expr: ExprId,
     target_ty: TypeId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    if !is_in_unsafe(checker, table) {
+    if !env.is_in_unsafe() {
         emit_e0133(report, "call to `core::mem::transmute`", sp);
     }
-    let src_ty = effective_expr_ty_with_ref(table, checker, expr);
+    let src_ty = effective_expr_ty_with_ref(table, env, expr);
     let src_layout = src_ty.and_then(|t| resolve_layout_for_sema(table, t, 0));
     let dst_layout = resolve_layout_for_sema(table, target_ty, 0);
     match (src_layout, dst_layout) {
@@ -1277,8 +861,8 @@ pub(super) fn check_transmute(
 }
 
 pub(super) fn check_intrinsic_call(
-    table: &AstTable,
-    checker: &BorrowChecker,
+    _table: &AstTable,
+    env: &dyn SemaBorrowEnv,
     cname: &str,
     args: &[ExprId],
     sp: Span,
@@ -1291,7 +875,7 @@ pub(super) fn check_intrinsic_call(
             | "intrinsic::write_bytes"
             | "intrinsic::abort"
     );
-    if requires_unsafe && !is_in_unsafe(checker, table) {
+    if requires_unsafe && !env.is_in_unsafe() {
         emit_e0133(report, &format!("call to unsafe intrinsic `{}`", cname), sp);
     }
 

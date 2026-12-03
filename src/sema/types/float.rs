@@ -1,30 +1,9 @@
 //! Strict IEEE-754 floating-point type checking and unary negation checks.
 
-use super::borrow::{BorrowChecker, BorrowQuery, BorrowQueryResult};
-use super::diagnostic::SemaReport;
-use super::type_info::describe_type;
+use super::super::diagnostic::SemaReport;
+use super::compat::{describe_type, infer_concrete_ty, SemaBorrowEnv};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
-
-#[inline]
-pub(super) fn infer_concrete_ty(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    expr_id: ExprId,
-) -> Option<TypeId> {
-    if expr_id == ExprId::NONE {
-        return None;
-    }
-    let ty = match checker.query(table, BorrowQuery::InferExprType(expr_id)) {
-        BorrowQueryResult::Type(t) => t?,
-        _ => return None,
-    };
-    if matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
-        None
-    } else {
-        Some(ty)
-    }
-}
 
 pub(super) fn check_float_pair_strict(
     table: &AstTable,
@@ -57,12 +36,12 @@ pub(super) fn check_float_pair_strict(
 
 pub(super) fn check_float_unary_neg(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     inner: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(ty) = infer_concrete_ty(table, checker, inner) else {
+    let Some(ty) = infer_concrete_ty(table, env, inner) else {
         return;
     };
     let base = ty.strip_ref();
@@ -85,15 +64,15 @@ pub(super) fn check_float_unary_neg(
 
 pub(super) fn check_float_binary(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     op: BinaryOp,
     lhs: ExprId,
     rhs: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let lty = infer_concrete_ty(table, checker, lhs);
-    let rty = infer_concrete_ty(table, checker, rhs);
+    let lty = infer_concrete_ty(table, env, lhs);
+    let rty = infer_concrete_ty(table, env, rhs);
     let l_float = lty.is_some_and(|t| t.strip_ref().is_float());
     let r_float = rty.is_some_and(|t| t.strip_ref().is_float());
     if !l_float && !r_float {
@@ -132,13 +111,13 @@ pub(super) fn check_float_binary(
 
 pub(super) fn check_float_cast(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     inner: ExprId,
     target_ty: TypeId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(src_ty) = infer_concrete_ty(table, checker, inner) else {
+    let Some(src_ty) = infer_concrete_ty(table, env, inner) else {
         return;
     };
     if !target_ty.is_float() && !src_ty.strip_ref().is_float() {
@@ -161,7 +140,7 @@ pub(super) fn check_float_cast(
 
 pub(super) fn check_float_call(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     callee: SymbolId,
     cname: &str,
     args: &[ExprId],
@@ -192,7 +171,7 @@ pub(super) fn check_float_call(
             return;
         }
         let arg0 = args[0];
-        let act_ty = infer_concrete_ty(table, checker, arg0);
+        let act_ty = infer_concrete_ty(table, env, arg0);
         match cname {
             "f32::abs" | "f32::sqrt" | "f32::to_bits" => {
                 if let Some(at) = act_ty {
@@ -204,33 +183,25 @@ pub(super) fn check_float_call(
                     check_float_pair_strict(table, TypeId::F64, at, sp, cname, report);
                 }
             }
-            "f32::from_bits" => {
+            "f32::from_bits" | "f64::from_bits" => {
+                let (exp_ty, exp_name) = if cname == "f32::from_bits" {
+                    (TypeId::U32, "u32")
+                } else {
+                    (TypeId::U64, "u64")
+                };
                 if let Some(at) = act_ty {
-                    let is_lit = matches!(table.pod.expr_node(arg0).map(|(v, _)| v), Some(ExprView::IntLit(_)));
+                    let is_lit = matches!(
+                        table.pod.expr_node(arg0).map(|(v, _)| v),
+                        Some(ExprView::IntLit(_))
+                    );
                     let base = at.strip_ref();
-                    if base != TypeId::U32 && !(is_lit && base == TypeId::I32) {
+                    if base != exp_ty && !(is_lit && base == TypeId::I32) {
                         report.push_simple(
                             "E0308",
                             format!(
-                                "Mismatched types in `{}`: expected `u32`, found `{}`",
+                                "Mismatched types in `{}`: expected `{}`, found `{}`",
                                 cname,
-                                describe_type(table, base)
-                            ),
-                            sp,
-                        );
-                    }
-                }
-            }
-            "f64::from_bits" => {
-                if let Some(at) = act_ty {
-                    let is_lit = matches!(table.pod.expr_node(arg0).map(|(v, _)| v), Some(ExprView::IntLit(_)));
-                    let base = at.strip_ref();
-                    if base != TypeId::U64 && !(is_lit && base == TypeId::I32) {
-                        report.push_simple(
-                            "E0308",
-                            format!(
-                                "Mismatched types in `{}`: expected `u64`, found `{}`",
-                                cname,
+                                exp_name,
                                 describe_type(table, base)
                             ),
                             sp,
@@ -244,9 +215,9 @@ pub(super) fn check_float_call(
     }
 
     if cname == "Vec::push" && args.len() >= 2 {
-        if let Some(recv_ty) = infer_concrete_ty(table, checker, args[0]) {
+        if let Some(recv_ty) = infer_concrete_ty(table, env, args[0]) {
             if let TypeKind::Vec(elem_ty) = recv_ty.strip_ref().classify() {
-                if let Some(arg_ty) = infer_concrete_ty(table, checker, args[1]) {
+                if let Some(arg_ty) = infer_concrete_ty(table, env, args[1]) {
                     check_float_pair_strict(table, elem_ty, arg_ty, sp, "`Vec::push`", report);
                 }
             }
@@ -256,7 +227,7 @@ pub(super) fn check_float_call(
 
     if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
         for (&(_, pty), &arg_expr) in func.params.iter().zip(args.iter()) {
-            if let Some(arg_ty) = infer_concrete_ty(table, checker, arg_expr) {
+            if let Some(arg_ty) = infer_concrete_ty(table, env, arg_expr) {
                 check_float_pair_strict(table, pty, arg_ty, sp, cname, report);
             }
         }
@@ -265,7 +236,7 @@ pub(super) fn check_float_call(
 
 pub(super) fn check_float_struct_init(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     struct_name: SymbolId,
     list_start: u32,
     list_len: u16,
@@ -281,34 +252,23 @@ pub(super) fn check_float_struct_init(
         .iter()
         .zip(table.pod.expr_list(list_start, list_len).iter())
     {
-        if let Some(item_ty) = infer_concrete_ty(table, checker, item_expr) {
+        if let Some(item_ty) = infer_concrete_ty(table, env, item_expr) {
             check_float_pair_strict(table, field_def.ty, item_ty, sp, sname, report);
         }
     }
 }
 
-pub(super) fn lookup_var_ty(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    sym: SymbolId,
-) -> Option<TypeId> {
-    match checker.query(table, BorrowQuery::LookupVarType(sym)) {
-        BorrowQueryResult::Type(t) => t,
-        _ => None,
-    }
-}
-
 pub(super) fn check_float_var_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     target: SymbolId,
     value: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
     if let (Some(exp), Some(act)) = (
-        lookup_var_ty(table, checker, target),
-        infer_concrete_ty(table, checker, value),
+        env.lookup_var_ty(target),
+        infer_concrete_ty(table, env, value),
     ) {
         check_float_pair_strict(table, exp, act, sp, "assignment", report);
     }
@@ -316,14 +276,14 @@ pub(super) fn check_float_var_assign(
 
 pub(super) fn check_float_field_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     base: SymbolId,
     field: SymbolId,
     value: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(bty) = lookup_var_ty(table, checker, base) else {
+    let Some(bty) = env.lookup_var_ty(base) else {
         return;
     };
     let TypeKind::Struct(sidx) = bty.strip_ref().classify() else {
@@ -336,20 +296,20 @@ pub(super) fn check_float_field_assign(
     else {
         return;
     };
-    if let Some(act) = infer_concrete_ty(table, checker, value) {
+    if let Some(act) = infer_concrete_ty(table, env, value) {
         check_float_pair_strict(table, fdef.ty, act, sp, "field assignment", report);
     }
 }
 
 pub(super) fn check_float_index_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     base: SymbolId,
     value: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(bty) = lookup_var_ty(table, checker, base) else {
+    let Some(bty) = env.lookup_var_ty(base) else {
         return;
     };
     let elem_ty = match bty.strip_ref().classify() {
@@ -357,22 +317,22 @@ pub(super) fn check_float_index_assign(
         TypeKind::ArrayI32(_) => TypeId::I32,
         _ => return,
     };
-    if let Some(act) = infer_concrete_ty(table, checker, value) {
+    if let Some(act) = infer_concrete_ty(table, env, value) {
         check_float_pair_strict(table, elem_ty, act, sp, "index assignment", report);
     }
 }
 
 pub(super) fn check_float_expr_assign(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     target_expr: ExprId,
     value: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
     if let (Some(exp), Some(act)) = (
-        infer_concrete_ty(table, checker, target_expr),
-        infer_concrete_ty(table, checker, value),
+        infer_concrete_ty(table, env, target_expr),
+        infer_concrete_ty(table, env, value),
     ) {
         check_float_pair_strict(table, exp, act, sp, "assignment", report);
     }
@@ -380,7 +340,7 @@ pub(super) fn check_float_expr_assign(
 
 pub(super) fn check_int64_cast(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     inner: ExprId,
     target_ty: TypeId,
     sp: Span,
@@ -389,12 +349,13 @@ pub(super) fn check_int64_cast(
     if target_ty == TypeId::ORDERING {
         return;
     }
-    let Some(src_ty) = infer_concrete_ty(table, checker, inner) else {
+    let Some(src_ty) = infer_concrete_ty(table, env, inner) else {
         return;
     };
     let src_base = src_ty.strip_ref();
     let dst_base = target_ty;
-    if src_base.is_raw_ptr() || dst_base.is_raw_ptr() || src_base.is_float() || dst_base.is_float() {
+    if src_base.is_raw_ptr() || dst_base.is_raw_ptr() || src_base.is_float() || dst_base.is_float()
+    {
         return;
     }
     if !src_base.is_64bit_int() && !dst_base.is_64bit_int() {
@@ -417,17 +378,17 @@ pub(super) fn check_int64_cast(
 
 pub(super) fn check_int64_binary(
     table: &AstTable,
-    checker: &BorrowChecker,
+    env: &dyn SemaBorrowEnv,
     op: BinaryOp,
     lhs: ExprId,
     rhs: ExprId,
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(lt) = infer_concrete_ty(table, checker, lhs).map(|t| t.strip_ref()) else {
+    let Some(lt) = infer_concrete_ty(table, env, lhs).map(|t| t.strip_ref()) else {
         return;
     };
-    let Some(rt) = infer_concrete_ty(table, checker, rhs).map(|t| t.strip_ref()) else {
+    let Some(rt) = infer_concrete_ty(table, env, rhs).map(|t| t.strip_ref()) else {
         return;
     };
     if lt.is_float() || rt.is_float() || lt.is_raw_ptr() || rt.is_raw_ptr() {

@@ -1,4 +1,4 @@
-use super::{
+use super::super::{
     add_fn_borrows as add_fn, bind2, push_call, AstTable, BorrowKind, EnumDef, EnumVariantDef,
     ExprId, ExprView, FunctionDef, MatchArm, SemaAnalyzer, SemaReport, Span, StmtView, SymbolId,
     TypeId,

@@ -4,7 +4,7 @@
 //! Verifies enum variant validity (`E0599`) and match exhaustiveness (`E0004`) with Fix-It stubs.
 
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::type_info::describe_type;
+use super::types::describe_type;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm};
 use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};

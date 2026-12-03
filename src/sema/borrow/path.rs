@@ -2,10 +2,10 @@
 //! for `rux::sema::borrow`.
 //!
 //! Boundary invariant: strictly downward-only on `super::scope`,
-//! `super::super::type_info`, and `crate::core` (never imports `super::env` or `super::place`).
+//! `super::super::types`, and `crate::core` (never imports `super::env` or `super::place`).
 
 use super::scope::BorrowChecker;
-use super::super::type_info::{
+use super::super::types::{
     extract_field_access_chain, infer_expr_type_with, is_type_copy,
     struct_field_borrow_from_type, struct_field_borrow_is_leaf_ref,
 };

@@ -320,7 +320,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
     );
 
     let ext_sig = FunctionSignature {
-        name_hash: super::super::unsafe_check::fnv1a_64_str("ext_mod::secret_unsafe"),
+        name_hash: super::super::types::fnv1a_64_str("ext_mod::secret_unsafe"),
         semantic_hash: 0,
         return_ty: TypeId::UNIT.0,
         param_types: [0; 4],

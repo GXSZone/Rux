@@ -1,4 +1,4 @@
-use super::{add_test_fn, AstTable, ExprView, SemaAnalyzer, Span, StmtId, StmtView, SymbolId, TypeId};
+use super::super::{add_test_fn, AstTable, ExprView, SemaAnalyzer, Span, StmtId, StmtView, SymbolId, TypeId};
 
 #[test]
 fn test_r10_sema_skips_uninstantiated_generic_and_checks_mono_str() {
