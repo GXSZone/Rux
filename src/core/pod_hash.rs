@@ -500,6 +500,18 @@ impl AstTable {
                         out.extend_from_slice(&asm_idx.to_le_bytes());
                     }
                 }
+                ExprView::Int64Lit {
+                    is_unsigned,
+                    pool_idx,
+                } => {
+                    out.push(32);
+                    out.push(u8::from(is_unsigned));
+                    if let Some(bits) = self.cold.int64_bits(pool_idx) {
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&pool_idx.to_le_bytes());
+                    }
+                }
             }
         }
     }

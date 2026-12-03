@@ -78,6 +78,14 @@ impl TypeId {
     pub const I8: TypeId = TypeId(20);
     pub const I16: TypeId = TypeId(21);
     pub const NEVER: TypeId = TypeId(22);
+    pub const ATOMIC_BOOL: TypeId = TypeId(23);
+    pub const ATOMIC_I32: TypeId = TypeId(24);
+    pub const ATOMIC_U32: TypeId = TypeId(25);
+    pub const ATOMIC_I64: TypeId = TypeId(26);
+    pub const ATOMIC_U64: TypeId = TypeId(27);
+    pub const ATOMIC_ISIZE: TypeId = TypeId(28);
+    pub const ATOMIC_USIZE: TypeId = TypeId(29);
+    pub const ORDERING: TypeId = TypeId(30);
     pub const VEC_I32: TypeId = TypeId(Self::VEC_BASE + Self::I32.0);
 
     const STRUCT_BASE: u32 = 1000;
@@ -103,6 +111,42 @@ impl TypeId {
     #[inline(always)]
     pub const fn is_float(self) -> bool {
         matches!(self.0, 18 | 19)
+    }
+
+    #[inline(always)]
+    pub const fn is_64bit_int(self) -> bool {
+        matches!(self.0, 3 | 15 | 16 | 17)
+    }
+
+    #[inline]
+    pub fn atomic_ptr_of(inner: TypeId) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_atomic_ptr(inner.0))
+    }
+
+    #[inline]
+    pub fn atomic_info(self) -> Option<(TypeId, u8)> {
+        if (self.0 & Self::INTERNED_TAG) != 0 {
+            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
+            if let Some((7, inner, _)) = type_arena::lookup(idx) {
+                return Some((Self::raw_ptr_of(TypeId(inner), true), 8));
+            }
+            return None;
+        }
+        match self {
+            Self::ATOMIC_BOOL => Some((Self::BOOL, 1)),
+            Self::ATOMIC_I32 => Some((Self::I32, 4)),
+            Self::ATOMIC_U32 => Some((Self::U32, 4)),
+            Self::ATOMIC_I64 => Some((Self::I64, 8)),
+            Self::ATOMIC_U64 => Some((Self::U64, 8)),
+            Self::ATOMIC_ISIZE => Some((Self::ISIZE, 8)),
+            Self::ATOMIC_USIZE => Some((Self::USIZE, 8)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_atomic(self) -> bool {
+        self.atomic_info().is_some()
     }
 
     #[inline(always)]
@@ -288,6 +332,7 @@ impl TypeId {
                     inner: TypeId(inner),
                     mutable: true,
                 },
+                Some((7, _, _)) => TypeKind::Primitive("AtomicPtr"),
                 _ => TypeKind::Primitive("Custom"),
             };
         }
@@ -334,6 +379,14 @@ impl TypeId {
                 20 => "i8",
                 21 => "i16",
                 22 => "!",
+                23 => "AtomicBool",
+                24 => "AtomicI32",
+                25 => "AtomicU32",
+                26 => "AtomicI64",
+                27 => "AtomicU64",
+                28 => "AtomicIsize",
+                29 => "AtomicUsize",
+                30 => "Ordering",
                 _ => "Custom",
             };
             TypeKind::Primitive(label)
@@ -418,6 +471,14 @@ mod type_arena {
     pub(super) fn intern_raw_ptr(inner: u32, mutable: bool) -> u32 {
         intern(RawEntry {
             kind: if mutable { 6 } else { 5 },
+            first: inner,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_atomic_ptr(inner: u32) -> u32 {
+        intern(RawEntry {
+            kind: 7,
             first: inner,
             second: 0,
         })

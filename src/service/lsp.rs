@@ -335,6 +335,9 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
             .find_union_index(union_name)
             .map(|i| TypeId::union_type(i as u32))
             .unwrap_or(TypeId::UNIT),
+        ExprView::Int64Lit { is_unsigned, .. } => {
+            if is_unsigned { TypeId::U64 } else { TypeId::I64 }
+        }
         ExprView::Tombstone | ExprView::InlineAsm(_) => TypeId::UNKNOWN,
     }
 }

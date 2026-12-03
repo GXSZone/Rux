@@ -248,6 +248,23 @@ impl AstColdMeta {
         self.float_consts.get(pool_idx as usize).copied()
     }
 
+    /// Interns a 64-bit integer bit pattern into `attr_blobs`, deduplicating identical patterns.
+    pub fn intern_int64(&mut self, bits: u64) -> u32 {
+        if let Some(pos) = self.attr_blobs.iter().position(|&existing| existing == bits) {
+            return u32::try_from(pos).expect("Int64 constant pool exceeded u32 index space");
+        }
+        let idx = u32::try_from(self.attr_blobs.len())
+            .expect("Int64 constant pool exceeded u32 index space");
+        self.attr_blobs.push(bits);
+        idx
+    }
+
+    /// Resolves the interned 64-bit integer pattern for an `Int64Lit` pool index.
+    #[inline]
+    pub fn int64_bits(&self, pool_idx: u32) -> Option<u64> {
+        self.attr_blobs.get(pool_idx as usize).copied()
+    }
+
     /// Appends an out-of-line `InlineAsmSpec` and returns its pool index for `ExprView::InlineAsm`.
     pub fn push_inline_asm(&mut self, spec: InlineAsmSpec) -> u32 {
         let idx = u32::try_from(self.inline_asms.len())

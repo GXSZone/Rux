@@ -172,6 +172,10 @@ pub enum ExprView {
     AlignOf(TypeId),
     UnionInit { union_name: SymbolId, field: SymbolId, value: ExprId },
     InlineAsm(u32),
+    Int64Lit {
+        is_unsigned: bool,
+        pool_idx: u32,
+    },
 }
 
 impl PodExpr {
@@ -349,6 +353,14 @@ impl PodExpr {
             ExprView::InlineAsm(asm_idx) => Self {
                 tag: 27, sub: 0, aux: 0, a: asm_idx, b: 0, c: 0,
             },
+            ExprView::Int64Lit { is_unsigned, pool_idx } => Self {
+                tag: 32,
+                sub: is_unsigned as u8,
+                aux: 0,
+                a: pool_idx,
+                b: 0,
+                c: 0,
+            },
         }
     }
 
@@ -447,6 +459,10 @@ impl PodExpr {
             30 => ExprView::UnaryNeg(ExprId(self.a)),
             31 => ExprView::UnionInit {
                 union_name: SymbolId(self.a), field: SymbolId(self.b), value: ExprId(self.c),
+            },
+            32 => ExprView::Int64Lit {
+                is_unsigned: self.sub != 0,
+                pool_idx: self.a,
             },
             _ => ExprView::Tombstone,
         }

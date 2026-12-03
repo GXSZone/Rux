@@ -201,6 +201,7 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::Try(_)
         | ExprView::Block { .. }
         | ExprView::InlineAsm(_) => true,
+        ExprView::Int64Lit { .. } => false,
     }
 }
 

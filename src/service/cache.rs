@@ -794,6 +794,10 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             value,
         } => (31, 0, 0, union_name.0, field.0, value.0),
         ExprView::InlineAsm(asm_idx) => (27, 0, 0, asm_idx, 0, 0),
+        ExprView::Int64Lit {
+            is_unsigned,
+            pool_idx,
+        } => (32, is_unsigned as u8, 0, pool_idx, 0, 0),
     };
     buf.push(tag);
     buf.push(sub);
