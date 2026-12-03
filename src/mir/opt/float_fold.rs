@@ -360,6 +360,7 @@ pub(super) fn pass_float_const_fold(
             | MirInst::LoadByteSlice { dst, .. }
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }
+            | MirInst::Select { dst, .. }
             | MirInst::BinOp { dst, .. }
             | MirInst::StackLoad { dst, .. }
             | MirInst::Call { dst, .. }
@@ -370,6 +371,8 @@ pub(super) fn pass_float_const_fold(
             }
             MirInst::VecOp(vop) => {
                 if let crate::mir::MirVecOp::Get { dst, .. }
+                | crate::mir::MirVecOp::GetUnchecked { dst, .. }
+                | crate::mir::MirVecOp::GetSlotField { dst, .. }
                 | crate::mir::MirVecOp::GetByte { dst, .. } = vop
                 {
                     fconsts.remove(&dst);

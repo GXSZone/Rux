@@ -38,6 +38,22 @@ pub(super) fn visit_inst_vregs(
                 on_def(dst);
             }
         }
+        MirInst::Select {
+            dst,
+            cond_reg,
+            true_val,
+            false_val,
+        } => {
+            on_read(cond_reg);
+            if !fp_vregs.contains_key(&dst)
+                && !fp_vregs.contains_key(&true_val)
+                && !fp_vregs.contains_key(&false_val)
+            {
+                on_read(true_val);
+                on_read(false_val);
+                on_def(dst);
+            }
+        }
         MirInst::SliceLen { dst, src } => {
             on_read(src);
             on_def(dst);
@@ -141,12 +157,23 @@ pub(super) fn visit_inst_vregs(
             MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
                 on_read(val_reg)
             }
-            MirVecOp::Get { dst, index_reg, .. } | MirVecOp::GetByte { dst, index_reg, .. } => {
+            MirVecOp::Get { dst, index_reg, .. }
+            | MirVecOp::GetUnchecked { dst, index_reg, .. }
+            | MirVecOp::GetSlotField { dst, index_reg, .. }
+            | MirVecOp::GetByte { dst, index_reg, .. } => {
                 on_read(index_reg);
                 on_def(dst);
             }
             MirVecOp::Set {
                 index_reg, val_reg, ..
+            }
+            | MirVecOp::SetUnchecked {
+                index_reg, val_reg, ..
+            }
+            | MirVecOp::SetSlotField {
+                index_reg,
+                src: val_reg,
+                ..
             } => {
                 on_read(index_reg);
                 on_read(val_reg);

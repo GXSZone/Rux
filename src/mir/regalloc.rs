@@ -269,6 +269,12 @@ impl LinearScanRegAlloc {
                 MirInst::MoveReg { dst, src }
                 | MirInst::SliceLen { dst, src }
                 | MirInst::IntCvt { dst, src, .. } => max_r = max_r.max(dst).max(src),
+                MirInst::Select {
+                    dst,
+                    cond_reg,
+                    true_val,
+                    false_val,
+                } => max_r = max_r.max(dst).max(cond_reg).max(true_val).max(false_val),
                 MirInst::SliceLoadByte { dst, slice, index } => {
                     max_r = max_r.max(dst).max(slice).max(index);
                 }
@@ -314,10 +320,18 @@ impl LinearScanRegAlloc {
                         max_r = max_r.max(val_reg);
                     }
                     MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetUnchecked { dst, index_reg, .. }
+                    | MirVecOp::GetSlotField { dst, index_reg, .. }
                     | MirVecOp::GetByte { dst, index_reg, .. } => {
                         max_r = max_r.max(dst).max(index_reg);
                     }
-                    MirVecOp::Set { index_reg, val_reg, .. } => {
+                    MirVecOp::Set { index_reg, val_reg, .. }
+                    | MirVecOp::SetUnchecked { index_reg, val_reg, .. }
+                    | MirVecOp::SetSlotField {
+                        index_reg,
+                        src: val_reg,
+                        ..
+                    } => {
                         max_r = max_r.max(index_reg).max(val_reg);
                     }
                     MirVecOp::GetSlots { index_reg, .. }
@@ -596,11 +610,27 @@ impl LinearScanRegAlloc {
             loop {
                 let mut changed = false;
                 for &inst in mir {
-                    if let MirInst::MoveReg { dst, src } = inst {
-                        if wide[src as usize] && !wide[dst as usize] {
-                            wide[dst as usize] = true;
-                            changed = true;
+                    match inst {
+                        MirInst::MoveReg { dst, src } => {
+                            if wide[src as usize] && !wide[dst as usize] {
+                                wide[dst as usize] = true;
+                                changed = true;
+                            }
                         }
+                        MirInst::Select {
+                            dst,
+                            true_val,
+                            false_val,
+                            ..
+                        } => {
+                            if (wide[true_val as usize] || wide[false_val as usize])
+                                && !wide[dst as usize]
+                            {
+                                wide[dst as usize] = true;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if !changed {
@@ -810,6 +840,17 @@ impl LinearScanRegAlloc {
                     touch(src, i);
                     touch(dst, i);
                 }
+                MirInst::Select {
+                    dst,
+                    cond_reg,
+                    true_val,
+                    false_val,
+                } => {
+                    touch(cond_reg, i);
+                    touch(true_val, i);
+                    touch(false_val, i);
+                    touch(dst, i);
+                }
                 MirInst::SliceLoadByte { dst, slice, index } => {
                     touch(slice, i);
                     touch(index, i);
@@ -909,12 +950,22 @@ impl LinearScanRegAlloc {
                         touch(val_reg, i);
                     }
                     MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetUnchecked { dst, index_reg, .. }
+                    | MirVecOp::GetSlotField { dst, index_reg, .. }
                     | MirVecOp::GetByte { dst, index_reg, .. } => {
                         touch(index_reg, i);
                         touch(dst, i);
                     }
                     MirVecOp::Set {
                         index_reg, val_reg, ..
+                    }
+                    | MirVecOp::SetUnchecked {
+                        index_reg, val_reg, ..
+                    }
+                    | MirVecOp::SetSlotField {
+                        index_reg,
+                        src: val_reg,
+                        ..
                     } => {
                         touch(index_reg, i);
                         touch(val_reg, i);

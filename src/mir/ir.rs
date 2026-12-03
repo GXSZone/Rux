@@ -72,8 +72,20 @@ pub enum MirVecOp {
         base_slot: u16,
         index_reg: u16,
     },
+    /// Unchecked element read: `dst = ptr[index]` (BCE fast-path).
+    GetUnchecked {
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
+    },
     /// Bounds-checked element write: `if index < len { ptr[index] = val_reg }`.
     Set {
+        base_slot: u16,
+        index_reg: u16,
+        val_reg: u16,
+    },
+    /// Unchecked element write: `ptr[index] = val_reg` (BCE fast-path).
+    SetUnchecked {
         base_slot: u16,
         index_reg: u16,
         val_reg: u16,
@@ -97,6 +109,22 @@ pub enum MirVecOp {
         index_reg: u16,
         src_slot: u16,
         stride_slots: u16,
+    },
+    /// Single-slot field read from a multi-slot element: `dst = ptr[index * stride_slots + field_offset_slots]`.
+    GetSlotField {
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+        field_offset_slots: u16,
+    },
+    /// Single-slot field write into a multi-slot element: `ptr[index * stride_slots + field_offset_slots] = src`.
+    SetSlotField {
+        base_slot: u16,
+        index_reg: u16,
+        src: u16,
+        stride_slots: u16,
+        field_offset_slots: u16,
     },
     /// Appends a single byte (`byte_reg & 0xFF`) to a zero-CRT `String`, growing with `elem_bytes = 1`.
     PushByte { base_slot: u16, byte_reg: u16 },
@@ -536,6 +564,13 @@ pub enum MirInst {
         dst: u16,
         src: u16,
     },
+    /// Conditional register select: `dst = (cond_reg != 0) ? true_val : false_val`.
+    Select {
+        dst: u16,
+        cond_reg: u16,
+        true_val: u16,
+        false_val: u16,
+    },
     BinOp {
         op: BinaryOp,
         dst: u16,
@@ -847,6 +882,36 @@ mod tests {
                 compiler_only: false,
             }),
             MirInst::InlineAsm { spec_idx: 0 },
+            MirInst::Select {
+                dst: 11,
+                cond_reg: 1,
+                true_val: 2,
+                false_val: 3,
+            },
+            MirInst::VecOp(MirVecOp::GetUnchecked {
+                dst: 12,
+                base_slot: 0,
+                index_reg: 1,
+            }),
+            MirInst::VecOp(MirVecOp::SetUnchecked {
+                base_slot: 0,
+                index_reg: 1,
+                val_reg: 2,
+            }),
+            MirInst::VecOp(MirVecOp::GetSlotField {
+                dst: 13,
+                base_slot: 0,
+                index_reg: 1,
+                stride_slots: 4,
+                field_offset_slots: 2,
+            }),
+            MirInst::VecOp(MirVecOp::SetSlotField {
+                base_slot: 0,
+                index_reg: 1,
+                src: 13,
+                stride_slots: 4,
+                field_offset_slots: 3,
+            }),
         ];
         for inst in a3_insts {
             let copied = inst;

@@ -641,3 +641,102 @@ fn test_a3_vm_inline_asm_sim_and_opt_barrier() {
     let (ret, _, _) = MirVm::execute_audited(&mf, &[]).unwrap();
     assert_eq!(ret, 42);
 }
+
+#[test]
+fn test_wave_a6_part2_vm_fast_path_ops_and_select() {
+    use crate::mir::opt::MirOptimizer;
+
+    let raw = vec![
+        // Vec<i32> at slot 0: push 10, 20; SetUnchecked[1] = 25; GetUnchecked[0..1] -> 10, 25
+        MirInst::VecOp(MirVecOp::Init { base_slot: 0 }),
+        MirInst::LoadImm { dst: 1, imm: 10 },
+        MirInst::LoadImm { dst: 2, imm: 20 },
+        MirInst::VecOp(MirVecOp::Push {
+            base_slot: 0,
+            val_reg: 1,
+        }),
+        MirInst::VecOp(MirVecOp::Push {
+            base_slot: 0,
+            val_reg: 2,
+        }),
+        MirInst::LoadImm { dst: 3, imm: 1 },
+        MirInst::LoadImm { dst: 4, imm: 25 },
+        MirInst::VecOp(MirVecOp::SetUnchecked {
+            base_slot: 0,
+            index_reg: 3,
+            val_reg: 4,
+        }),
+        MirInst::LoadImm { dst: 5, imm: 0 },
+        MirInst::VecOp(MirVecOp::GetUnchecked {
+            dst: 6,
+            base_slot: 0,
+            index_reg: 5,
+        }),
+        MirInst::VecOp(MirVecOp::GetUnchecked {
+            dst: 7,
+            base_slot: 0,
+            index_reg: 3,
+        }),
+        MirInst::VecOp(MirVecOp::Free {
+            base_slot: 0,
+            elem_bytes: 4,
+        }),
+        // Vec<Struct(2 slots)> at slot 4: AllocZero(stride=2), SetSlotField(idx=1, field=1, 7), GetSlotField -> 7
+        MirInst::VecOp(MirVecOp::AllocZero {
+            base_slot: 4,
+            stride_slots: 2,
+        }),
+        MirInst::LoadImm { dst: 8, imm: 7 },
+        MirInst::VecOp(MirVecOp::SetSlotField {
+            base_slot: 4,
+            index_reg: 3,
+            src: 8,
+            stride_slots: 2,
+            field_offset_slots: 1,
+        }),
+        MirInst::VecOp(MirVecOp::GetSlotField {
+            dst: 9,
+            base_slot: 4,
+            index_reg: 3,
+            stride_slots: 2,
+            field_offset_slots: 1,
+        }),
+        MirInst::VecOp(MirVecOp::Free {
+            base_slot: 4,
+            elem_bytes: 8,
+        }),
+        // Select: cond = param0; if cond != 0 { 6 (10) } else { 7 (25) } -> + 9 (7)
+        MirInst::LoadParam {
+            dst: 10,
+            param_idx: 0,
+        },
+        MirInst::Select {
+            dst: 11,
+            cond_reg: 10,
+            true_val: 6,
+            false_val: 7,
+        },
+        MirInst::BinOp {
+            op: BinaryOp::Add,
+            dst: 12,
+            lhs: 11,
+            rhs: 9,
+        },
+        MirInst::Ret { src: 12 },
+    ];
+
+    for use_opt in [false, true] {
+        let insts = if use_opt {
+            MirOptimizer::optimize(&raw).0
+        } else {
+            raw.clone()
+        };
+        let mf = wrap_main(insts);
+        let (r_true, _, audit_t) = MirVm::execute_audited(&mf, &[1]).unwrap();
+        assert_eq!(r_true, 17, "use_opt={use_opt}");
+        assert_eq!(audit_t.live_allocs, 0);
+        let (r_false, _, audit_f) = MirVm::execute_audited(&mf, &[0]).unwrap();
+        assert_eq!(r_false, 32, "use_opt={use_opt}");
+        assert_eq!(audit_f.live_allocs, 0);
+    }
+}

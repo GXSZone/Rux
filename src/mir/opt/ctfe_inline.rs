@@ -206,6 +206,14 @@ fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEntry]) -> (u1
             MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
                 max_r = max_r.max(dst).max(src);
             }
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                max_r = max_r.max(dst).max(cond_reg).max(true_val).max(false_val);
+            }
             MirInst::SliceLoadByte { dst, slice, index } => {
                 max_r = max_r.max(dst).max(slice).max(index);
             }
@@ -278,11 +286,21 @@ fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEntry]) -> (u1
                     max_r = max_r.max(val_reg);
                 }
                 MirVecOp::Get { dst, index_reg, .. }
+                | MirVecOp::GetUnchecked { dst, index_reg, .. }
+                | MirVecOp::GetSlotField { dst, index_reg, .. }
                 | MirVecOp::GetByte { dst, index_reg, .. } => {
                     max_r = max_r.max(dst).max(index_reg);
                 }
                 MirVecOp::Set {
                     index_reg, val_reg, ..
+                }
+                | MirVecOp::SetUnchecked {
+                    index_reg, val_reg, ..
+                }
+                | MirVecOp::SetSlotField {
+                    index_reg,
+                    src: val_reg,
+                    ..
                 } => max_r = max_r.max(index_reg).max(val_reg),
                 MirVecOp::GetSlots { index_reg, .. }
                 | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
@@ -406,6 +424,17 @@ fn try_inline_leaf_calls(
                 MirInst::MoveReg { dst, src } => out.push(MirInst::MoveReg {
                     dst: dst + reg_bias,
                     src: src + reg_bias,
+                }),
+                MirInst::Select {
+                    dst,
+                    cond_reg,
+                    true_val,
+                    false_val,
+                } => out.push(MirInst::Select {
+                    dst: dst + reg_bias,
+                    cond_reg: cond_reg + reg_bias,
+                    true_val: true_val + reg_bias,
+                    false_val: false_val + reg_bias,
                 }),
                 MirInst::SliceLen { dst, src } => out.push(MirInst::SliceLen {
                     dst: dst + reg_bias,
@@ -548,7 +577,13 @@ fn fold_ctfe_calls(
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }
             | MirInst::StackLoad { dst, .. }
-            | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
+            | MirInst::Select { dst, .. }
+            | MirInst::VecOp(
+                MirVecOp::Get { dst, .. }
+                | MirVecOp::GetUnchecked { dst, .. }
+                | MirVecOp::GetSlotField { dst, .. }
+                | MirVecOp::GetByte { dst, .. },
+            )
             | MirInst::SysCall { dst, .. } => {
                 consts.remove(dst);
                 out.push(inst);
@@ -611,6 +646,18 @@ fn eval_pure_fn_ctfe(
                 regs[dst as usize] = args.get(param_idx as usize).copied().unwrap_or(0);
             }
             MirInst::MoveReg { dst, src } => regs[dst as usize] = regs[src as usize],
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                regs[dst as usize] = if regs[cond_reg as usize] != 0 {
+                    regs[true_val as usize]
+                } else {
+                    regs[false_val as usize]
+                };
+            }
             MirInst::BinOp { op, dst, lhs, rhs } => {
                 regs[dst as usize] =
                     MirVm::eval_binop(op, regs[lhs as usize], regs[rhs as usize]);

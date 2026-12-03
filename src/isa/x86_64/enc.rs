@@ -911,5 +911,11 @@ pub(super) fn emit_vec_op(
                 RelocTarget::RuntimeVecFree,
             );
         }
+        MirVecOp::GetUnchecked { .. }
+        | MirVecOp::SetUnchecked { .. }
+        | MirVecOp::GetSlotField { .. }
+        | MirVecOp::SetSlotField { .. } => {
+            unimplemented!("Wave A6-Part2 MirVecOp variant not yet lowered in x86_64 backend")
+        }
     }
 }

@@ -321,6 +321,23 @@ pub(super) fn pass_local_cse_into(
                 alias.insert(dst, s);
                 out.push(MirInst::MoveReg { dst, src: s });
             }
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                let c = canon(cond_reg, &alias);
+                let t = canon(true_val, &alias);
+                let f = canon(false_val, &alias);
+                kill_reg(dst, &mut expr_map, &mut alias);
+                out.push(MirInst::Select {
+                    dst,
+                    cond_reg: c,
+                    true_val: t,
+                    false_val: f,
+                });
+            }
             MirInst::LoadParam { dst, param_idx } => {
                 kill_reg(dst, &mut expr_map, &mut alias);
                 out.push(MirInst::LoadParam { dst, param_idx });
@@ -473,6 +490,36 @@ pub(super) fn pass_local_cse_into(
                         index_reg: ir,
                     }));
                 }
+                MirVecOp::GetUnchecked {
+                    dst,
+                    base_slot,
+                    index_reg,
+                } => {
+                    let ir = canon(index_reg, &alias);
+                    kill_reg(dst, &mut expr_map, &mut alias);
+                    out.push(MirInst::VecOp(MirVecOp::GetUnchecked {
+                        dst,
+                        base_slot,
+                        index_reg: ir,
+                    }));
+                }
+                MirVecOp::GetSlotField {
+                    dst,
+                    base_slot,
+                    index_reg,
+                    stride_slots,
+                    field_offset_slots,
+                } => {
+                    let ir = canon(index_reg, &alias);
+                    kill_reg(dst, &mut expr_map, &mut alias);
+                    out.push(MirInst::VecOp(MirVecOp::GetSlotField {
+                        dst,
+                        base_slot,
+                        index_reg: ir,
+                        stride_slots,
+                        field_offset_slots,
+                    }));
+                }
                 MirVecOp::GetByte {
                     dst,
                     base_slot,
@@ -495,6 +542,32 @@ pub(super) fn pass_local_cse_into(
                         base_slot,
                         index_reg: canon(index_reg, &alias),
                         val_reg: canon(val_reg, &alias),
+                    }));
+                }
+                MirVecOp::SetUnchecked {
+                    base_slot,
+                    index_reg,
+                    val_reg,
+                } => {
+                    out.push(MirInst::VecOp(MirVecOp::SetUnchecked {
+                        base_slot,
+                        index_reg: canon(index_reg, &alias),
+                        val_reg: canon(val_reg, &alias),
+                    }));
+                }
+                MirVecOp::SetSlotField {
+                    base_slot,
+                    index_reg,
+                    src,
+                    stride_slots,
+                    field_offset_slots,
+                } => {
+                    out.push(MirInst::VecOp(MirVecOp::SetSlotField {
+                        base_slot,
+                        index_reg: canon(index_reg, &alias),
+                        src: canon(src, &alias),
+                        stride_slots,
+                        field_offset_slots,
                     }));
                 }
                 MirVecOp::GetSlots {
@@ -672,6 +745,23 @@ pub(super) fn pass_canonical_renumber_with_pools(
                 let d = map_v(dst);
                 MirInst::MoveReg { dst: d, src: s }
             }
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                let c = map_v(cond_reg);
+                let t = map_v(true_val);
+                let f = map_v(false_val);
+                let d = map_v(dst);
+                MirInst::Select {
+                    dst: d,
+                    cond_reg: c,
+                    true_val: t,
+                    false_val: f,
+                }
+            }
             MirInst::BinOp { op, dst, lhs, rhs } => {
                 let l = map_v(lhs);
                 let r = map_v(rhs);
@@ -812,6 +902,36 @@ pub(super) fn pass_canonical_renumber_with_pools(
                         index_reg: ir,
                     }
                 }
+                MirVecOp::GetUnchecked {
+                    dst,
+                    base_slot,
+                    index_reg,
+                } => {
+                    let ir = map_v(index_reg);
+                    let d = map_v(dst);
+                    MirVecOp::GetUnchecked {
+                        dst: d,
+                        base_slot,
+                        index_reg: ir,
+                    }
+                }
+                MirVecOp::GetSlotField {
+                    dst,
+                    base_slot,
+                    index_reg,
+                    stride_slots,
+                    field_offset_slots,
+                } => {
+                    let ir = map_v(index_reg);
+                    let d = map_v(dst);
+                    MirVecOp::GetSlotField {
+                        dst: d,
+                        base_slot,
+                        index_reg: ir,
+                        stride_slots,
+                        field_offset_slots,
+                    }
+                }
                 MirVecOp::GetByte {
                     dst,
                     base_slot,
@@ -833,6 +953,28 @@ pub(super) fn pass_canonical_renumber_with_pools(
                     base_slot,
                     index_reg: map_v(index_reg),
                     val_reg: map_v(val_reg),
+                },
+                MirVecOp::SetUnchecked {
+                    base_slot,
+                    index_reg,
+                    val_reg,
+                } => MirVecOp::SetUnchecked {
+                    base_slot,
+                    index_reg: map_v(index_reg),
+                    val_reg: map_v(val_reg),
+                },
+                MirVecOp::SetSlotField {
+                    base_slot,
+                    index_reg,
+                    src,
+                    stride_slots,
+                    field_offset_slots,
+                } => MirVecOp::SetSlotField {
+                    base_slot,
+                    index_reg: map_v(index_reg),
+                    src: map_v(src),
+                    stride_slots,
+                    field_offset_slots,
                 },
                 MirVecOp::GetSlots {
                     dst_slot,

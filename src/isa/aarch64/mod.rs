@@ -151,7 +151,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 | MirVecOp::InitStaticStr { base_slot, .. }
                 | MirVecOp::Push { base_slot, .. }
                 | MirVecOp::Get { base_slot, .. }
+                | MirVecOp::GetUnchecked { base_slot, .. }
                 | MirVecOp::Set { base_slot, .. }
+                | MirVecOp::SetUnchecked { base_slot, .. }
+                | MirVecOp::GetSlotField { base_slot, .. }
+                | MirVecOp::SetSlotField { base_slot, .. }
                 | MirVecOp::PushByte { base_slot, .. }
                 | MirVecOp::GetByte { base_slot, .. }
                 | MirVecOp::PrintDynStr { base_slot }
@@ -1115,6 +1119,9 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             MirInst::InlineAsm { spec_idx } => {
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
+            }
+            MirInst::Select { .. } => {
+                unimplemented!("Wave A6-Part2 MirInst::Select not yet lowered in aarch64 backend")
             }
         }
         pc += 1;

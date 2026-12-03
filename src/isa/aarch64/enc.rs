@@ -1252,5 +1252,11 @@ pub(super) fn emit_vec_op(
                 aux_addr_load_offset: None,
             });
         }
+        MirVecOp::GetUnchecked { .. }
+        | MirVecOp::SetUnchecked { .. }
+        | MirVecOp::GetSlotField { .. }
+        | MirVecOp::SetSlotField { .. } => {
+            unimplemented!("Wave A6-Part2 MirVecOp variant not yet lowered in aarch64 backend")
+        }
     }
 }

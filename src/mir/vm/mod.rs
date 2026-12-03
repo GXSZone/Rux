@@ -288,6 +288,11 @@ impl VmHeapState {
                 dst,
                 base_slot,
                 index_reg,
+            }
+            | MirVecOp::GetUnchecked {
+                dst,
+                base_slot,
+                index_reg,
             } => {
                 let b = base_slot as usize;
                 let cur_len = stack[b + 2].max(0) as usize;
@@ -308,6 +313,11 @@ impl VmHeapState {
                 }
             }
             MirVecOp::Set {
+                base_slot,
+                index_reg,
+                val_reg,
+            }
+            | MirVecOp::SetUnchecked {
                 base_slot,
                 index_reg,
                 val_reg,
@@ -405,6 +415,62 @@ impl VmHeapState {
                             if let Some(dst_slice) = hv.get_mut(bo..bo + 4) {
                                 dst_slice.copy_from_slice(&stack[src_slot as usize + k].to_le_bytes());
                             }
+                        }
+                    }
+                }
+            }
+            MirVecOp::GetSlotField {
+                dst,
+                base_slot,
+                index_reg,
+                stride_slots,
+                field_offset_slots,
+            } => {
+                let b = base_slot as usize;
+                let cur_len = stack[b + 2].max(0) as usize;
+                let stride = stride_slots.max(1) as usize;
+                let field_off = field_offset_slots as usize;
+                let idx = regs[index_reg as usize];
+                let vid = stack[b];
+                if idx < 0
+                    || (idx as usize) >= cur_len
+                    || field_off >= stride
+                    || vid <= 0
+                    || !self.check_live(vid)
+                {
+                    regs[dst as usize] = 0;
+                } else {
+                    let bo = ((idx as usize) * stride + field_off) * 4;
+                    regs[dst as usize] = self
+                        .vecs
+                        .get((vid - 1) as usize)
+                        .and_then(|hv| hv.get(bo..bo + 4))
+                        .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                        .unwrap_or(0);
+                }
+            }
+            MirVecOp::SetSlotField {
+                base_slot,
+                index_reg,
+                src,
+                stride_slots,
+                field_offset_slots,
+            } => {
+                let b = base_slot as usize;
+                let cur_len = stack[b + 2].max(0) as usize;
+                let stride = stride_slots.max(1) as usize;
+                let field_off = field_offset_slots as usize;
+                let idx = regs[index_reg as usize];
+                let vid = stack[b];
+                if idx >= 0
+                    && (idx as usize) < cur_len
+                    && field_off < stride
+                    && self.check_live(vid)
+                {
+                    let bo = ((idx as usize) * stride + field_off) * 4;
+                    if let Some(hv) = self.vecs.get_mut((vid - 1) as usize) {
+                        if let Some(dst_slice) = hv.get_mut(bo..bo + 4) {
+                            dst_slice.copy_from_slice(&regs[src as usize].to_le_bytes());
                         }
                     }
                 }
@@ -839,6 +905,16 @@ impl MirVm {
                 MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
                     m.max(dst as usize).max(src as usize)
                 }
+                MirInst::Select {
+                    dst,
+                    cond_reg,
+                    true_val,
+                    false_val,
+                } => m
+                    .max(dst as usize)
+                    .max(cond_reg as usize)
+                    .max(true_val as usize)
+                    .max(false_val as usize),
                 MirInst::SliceLoadByte { dst, slice, index } => {
                     m.max(dst as usize).max(slice as usize).max(index as usize)
                 }
@@ -897,10 +973,18 @@ impl MirVm {
                         m.max(val_reg as usize)
                     }
                     MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetUnchecked { dst, index_reg, .. }
+                    | MirVecOp::GetSlotField { dst, index_reg, .. }
                     | MirVecOp::GetByte { dst, index_reg, .. } => {
                         m.max(dst as usize).max(index_reg as usize)
                     }
-                    MirVecOp::Set { index_reg, val_reg, .. } => {
+                    MirVecOp::Set { index_reg, val_reg, .. }
+                    | MirVecOp::SetUnchecked { index_reg, val_reg, .. }
+                    | MirVecOp::SetSlotField {
+                        index_reg,
+                        src: val_reg,
+                        ..
+                    } => {
                         m.max(index_reg as usize).max(val_reg as usize)
                     }
                     MirVecOp::GetSlots { index_reg, .. }
@@ -999,6 +1083,19 @@ impl MirVm {
                     }
                 }
                 MirInst::MoveReg { dst, src } => rf.copy_reg(dst, src),
+                MirInst::Select {
+                    dst,
+                    cond_reg,
+                    true_val,
+                    false_val,
+                } => {
+                    let chosen = if rf.read_i64(cond_reg) != 0 {
+                        true_val
+                    } else {
+                        false_val
+                    };
+                    rf.copy_reg(dst, chosen);
+                }
                 MirInst::BinOp { op, dst, lhs, rhs } => {
                     let v = Self::eval_binop(op, rf.regs[lhs as usize], rf.regs[rhs as usize]);
                     rf.set_gp32(dst, v);
