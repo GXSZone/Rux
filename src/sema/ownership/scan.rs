@@ -166,6 +166,7 @@ fn scan_expr(
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
         | ExprView::Transmute { expr: t, .. }
+        | ExprView::DynCoerce { expr: t, .. }
         | ExprView::Cast { expr: t, .. } => {
             scan_expr(table, t, stmt_idx, depth_anchors, sym_depths, checker);
         }
@@ -213,6 +214,12 @@ fn scan_expr(
             fn_expr,
             list_start,
             arg_count,
+        }
+        | ExprView::DynCall {
+            receiver: fn_expr,
+            list_start,
+            arg_count,
+            ..
         } => {
             scan_expr(table, fn_expr, stmt_idx, depth_anchors, sym_depths, checker);
             for &item in table.pod.expr_list(list_start, arg_count) {

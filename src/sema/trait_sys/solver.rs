@@ -267,6 +267,24 @@ impl<'a> TraitSolver<'a> {
             }
         }
 
+        // 2b. Check dynamic trait object (`TypeId::dyn_trait`) primary trait, supertraits, and auto bounds.
+        if let Some(dyn_idx) = target_ty.dyn_trait_idx() {
+            if let Some(spec) = self.table.cold.pools().dyn_traits.get(dyn_idx as usize) {
+                if self.bound_entails(spec.trait_name, &spec.trait_args, trait_name, trait_args)
+                    && self.assoc_bindings_match_spec(&spec.assoc_bindings, assoc_bindings)
+                {
+                    return SolveResult::Proven;
+                }
+                for &ab in &spec.auto_bounds {
+                    if self.bound_entails(ab, &[], trait_name, trait_args)
+                        && assoc_bindings.is_empty()
+                    {
+                        return SolveResult::Proven;
+                    }
+                }
+            }
+        }
+
         // 3. Delegate core markers (`Sized`, `Copy`, `Clone`, `Send`, `Sync`) to `auto_traits`.
         if let Some(marker) = classify_marker_trait(self.table, trait_name) {
             if !self.has_custom_required_methods(trait_name) {

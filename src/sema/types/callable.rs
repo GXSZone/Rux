@@ -431,15 +431,35 @@ fn callable_elem_types_compat(
         return true;
     }
     if let (Some(ebk), Some(abk)) = (expected.borrow_kind(), actual.borrow_kind()) {
-        if ebk == BorrowKind::Mutable && abk == BorrowKind::Shared && !allow_ref_downgrade {
+        let exp_inner = expected.strip_one_ref();
+        let act_inner = actual.strip_one_ref();
+        if ebk == BorrowKind::Mutable
+            && abk == BorrowKind::Shared
+            && (!allow_ref_downgrade || exp_inner.is_dyn_trait())
+        {
             return false;
         }
-        return callable_elem_types_compat(
-            table,
-            expected.strip_one_ref(),
-            actual.strip_one_ref(),
-            allow_ref_downgrade,
-        );
+        return callable_elem_types_compat(table, exp_inner, act_inner, allow_ref_downgrade);
+    }
+    if let (Some(ei), Some(ai)) = (expected.dyn_trait_idx(), actual.dyn_trait_idx()) {
+        let pools = table.cold.pools();
+        if let (Some(es), Some(as_)) = (pools.dyn_traits.get(ei as usize), pools.dyn_traits.get(ai as usize)) {
+            let e_tr = super::super::trait_sys::strip_trait_path(table.symbols.resolve(es.trait_name));
+            let a_tr = super::super::trait_sys::strip_trait_path(table.symbols.resolve(as_.trait_name));
+            let same_tr = es.trait_name == as_.trait_name || e_tr == a_tr;
+            let assoc_ok = es.assoc_bindings.iter().all(|eb| {
+                as_.assoc_bindings.iter().any(|ab| ab.name == eb.name && ab.ty == eb.ty)
+            });
+            let auto_ok = es.auto_bounds.iter().all(|&eab| {
+                let ec = super::super::trait_sys::strip_trait_path(table.symbols.resolve(eab));
+                as_.auto_bounds.iter().any(|&aab| {
+                    aab == eab
+                        || super::super::trait_sys::strip_trait_path(table.symbols.resolve(aab)) == ec
+                })
+            });
+            return same_tr && es.trait_args == as_.trait_args && assoc_ok && auto_ok;
+        }
+        return false;
     }
     if let (Some(et), Some(at)) = (
         expected.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),

@@ -312,6 +312,12 @@ fn eval_marker_step(
         return AutoTraitOutcome::Satisfied;
     }
 
+    // 3b. Dynamic trait objects (`dyn Trait + AutoBounds`): `!Sized`, `!Copy`, `!Clone`,
+    // and `Send`/`Sync` only when explicitly listed in `auto_bounds` (or implied by trait supertraits).
+    if let Some(dyn_idx) = ty.dyn_trait_idx() {
+        return eval_dyn_trait_marker(table, kind, ty, dyn_idx);
+    }
+
     // 4. Built-in lattice rules for references, raw pointers, atomics, primitives, and containers.
     if let Some(bk) = ty.borrow_kind() {
         let inner = ty.strip_one_ref();
@@ -600,7 +606,59 @@ fn eval_primitive_label_marker(kind: AutoTraitKind, lbl: &str) -> AutoTraitOutco
                 AutoTraitOutcome::Satisfied
             }
         }
-        AutoTraitKind::Send | AutoTraitKind::Sync => AutoTraitOutcome::Satisfied,
+        AutoTraitKind::Send | AutoTraitKind::Sync => {
+            if lbl == "DynTrait" {
+                AutoTraitOutcome::Unsatisfied(format!(
+                    "trait object does not declare `{}`",
+                    kind.as_str()
+                ))
+            } else {
+                AutoTraitOutcome::Satisfied
+            }
+        }
+    }
+}
+
+fn eval_dyn_trait_marker(
+    table: &AstTable,
+    kind: AutoTraitKind,
+    ty: TypeId,
+    dyn_idx: u32,
+) -> AutoTraitOutcome {
+    match kind {
+        AutoTraitKind::Sized => AutoTraitOutcome::Unsatisfied(format!(
+            "`{}` does not have a known size at compile time",
+            format_ty(table, ty)
+        )),
+        AutoTraitKind::Copy | AutoTraitKind::Clone => AutoTraitOutcome::Unsatisfied(format!(
+            "`{}` does not implement `{}`",
+            format_ty(table, ty),
+            kind.as_str()
+        )),
+        AutoTraitKind::Send | AutoTraitKind::Sync => {
+            let Some(spec) = table.cold.pools().dyn_traits.get(dyn_idx as usize) else {
+                return AutoTraitOutcome::Unsatisfied(format!(
+                    "`{}` does not declare `{}`",
+                    format_ty(table, ty),
+                    kind.as_str()
+                ));
+            };
+            let listed = spec
+                .auto_bounds
+                .iter()
+                .any(|&b| bound_implies_marker(table, b, kind));
+            let implied = bound_implies_marker(table, spec.trait_name, kind);
+            if listed || implied {
+                AutoTraitOutcome::Satisfied
+            } else {
+                AutoTraitOutcome::Unsatisfied(format!(
+                    "`{}` cannot be {} between threads safely (`!{}`)",
+                    format_ty(table, ty),
+                    if kind == AutoTraitKind::Send { "sent" } else { "shared" },
+                    kind.as_str()
+                ))
+            }
+        }
     }
 }
 

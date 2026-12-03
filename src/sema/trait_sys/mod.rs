@@ -7,6 +7,7 @@ pub mod auto_traits;
 pub mod coherence;
 pub mod gat;
 pub mod hrtb;
+pub mod object_safety;
 pub mod projection;
 pub mod solver;
 
@@ -562,7 +563,41 @@ pub(super) fn format_ty(table: &AstTable, ty: TypeId) -> String {
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);
     }
+    if let Some(didx) = ty.dyn_trait_idx() {
+        if let Some(spec) = table.cold.pools().dyn_traits.get(didx as usize) {
+            return format_dyn_trait_spec(table, spec);
+        }
+    }
     table.format_type(ty)
+}
+
+pub(in crate::sema) fn format_dyn_trait_spec(
+    table: &AstTable,
+    spec: &crate::core::cold_meta::DynTraitSpec,
+) -> String {
+    let mut out = format!("dyn {}", table.symbols.resolve(spec.trait_name));
+    if !spec.trait_args.is_empty() || !spec.assoc_bindings.is_empty() {
+        out.push('<');
+        let mut parts: Vec<String> = spec.trait_args.iter().map(|&t| format_ty(table, t)).collect();
+        for ab in &spec.assoc_bindings {
+            parts.push(format!(
+                "{} = {}",
+                table.symbols.resolve(ab.name),
+                format_ty(table, ab.ty)
+            ));
+        }
+        out.push_str(&parts.join(", "));
+        out.push('>');
+    }
+    for &ab in &spec.auto_bounds {
+        out.push_str(" + ");
+        out.push_str(table.symbols.resolve(ab));
+    }
+    if let Some(lt) = spec.lifetime_bound {
+        out.push_str(" + ");
+        out.push_str(table.symbols.resolve(lt));
+    }
+    out
 }
 
 /// Verifies trait impl completeness (`E0046`), coherence (`E0117`/`E0210`/`E0119`),
@@ -574,6 +609,7 @@ pub fn verify_trait_impls(table: &AstTable) -> Vec<SemaDiagnostic> {
     coherence::check_coherence(table, &impls, &mut diags);
     auto_traits::check_copy_drop_conflicts(table, &impls, &mut diags);
     verify_module_bounds_and_projections(table, &impls, &mut diags);
+    object_safety::verify_module_dyn_traits(table, &mut diags);
     diags
 }
 
@@ -951,4 +987,46 @@ pub fn normalize_and_record_projections(table: &mut AstTable) -> Vec<SemaDiagnos
         }
     }
     diags
+}
+
+/// Verifies that `concrete_ty` satisfies `primary_bound`, its supertraits, and all `auto_bounds` (`E0277`/`E0275`).
+pub(in crate::sema) fn verify_dyn_coerce_bounds(
+    table: &AstTable,
+    concrete_ty: TypeId,
+    primary_bound: &TraitBoundSpec,
+    auto_bounds: &[SymbolId],
+    span: Span,
+    report: &mut SemaReport,
+) {
+    let impls = collect_normalized_impls(table);
+    let mut solver = solver::TraitSolver::new(table, &impls);
+    let env = ParamEnv::empty();
+    let norm = projection::normalize_type_with_solver(&mut solver, &env, concrete_ty);
+    if let Some(diag) = solver.require_bound(&env, norm, primary_bound, span) {
+        report.diagnostics.push(diag);
+    }
+    if let Some(tdef) = table.cold.find_trait_ext(TraitExtKey::Name(primary_bound.trait_name)) {
+        for sup in &tdef.super_traits {
+            if sup.is_negative || sup.is_maybe {
+                continue;
+            }
+            if let Some(diag) = solver.require_bound(&env, norm, sup, span) {
+                report.diagnostics.push(diag);
+            }
+        }
+    }
+    for &ab_sym in auto_bounds {
+        let ab_bound = TraitBoundSpec {
+            trait_name: ab_sym,
+            type_args: Vec::new(),
+            assoc_bindings: Vec::new(),
+            higher_ranked_lifetimes: Vec::new(),
+            is_negative: false,
+            is_maybe: false,
+            span,
+        };
+        if let Some(diag) = solver.require_bound(&env, norm, &ab_bound, span) {
+            report.diagnostics.push(diag);
+        }
+    }
 }

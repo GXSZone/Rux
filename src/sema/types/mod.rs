@@ -8,6 +8,7 @@
 mod atomic;
 mod callable;
 mod compat;
+mod dyn_trait;
 mod float;
 mod unsafe_op;
 
@@ -29,6 +30,7 @@ pub(in crate::sema) use unsafe_op::{set_ext_unsafe_hashes, validate_repr_and_uni
 use super::diagnostic::SemaReport;
 use atomic::{check_atomic_call, infer_atomic_call_ty};
 use compat::{infer_builtin_call_ty, infer_concrete_ty, lookup_composite_field_ty};
+use dyn_trait::{check_dyn_call, check_dyn_coerce, check_dyn_fat_ptr_assign, unwrap_dyn_base};
 use float::{
     check_float_binary, check_float_call, check_float_cast, check_float_expr_assign,
     check_float_field_assign, check_float_index_assign, check_float_pair_strict,
@@ -74,6 +76,8 @@ pub(in crate::sema) enum TypeCheckOp<'a> {
     InlineAsm { asm_idx: u32, span: Span },
     Transmute { expr: ExprId, target_ty: TypeId, span: Span },
     FnPtrOrTupleAssign { expected: TypeId, value: ExprId, span: Span, context: &'a str },
+    DynCoerce { expr: ExprId, vtable_spec_idx: u32, is_mut: bool, span: Span },
+    DynCall { dyn_call_idx: u32, receiver: ExprId, args: &'a [ExprId], span: Span },
     Call { callee: SymbolId, cname: &'a str, args: &'a [ExprId], span: Span, kind: CallTypeCheckKind },
 }
 
@@ -143,6 +147,13 @@ pub(in crate::sema) fn check_type_op(
         TypeCheckOp::Transmute { expr, target_ty, span } => check_transmute(table, env, expr, target_ty, span, report),
         TypeCheckOp::FnPtrOrTupleAssign { expected, value, span, context } => {
             check_fn_ptr_or_tuple_assign(table, env, expected, value, span, context, report);
+            check_dyn_fat_ptr_assign(table, env, expected, value, span, context, report);
+        }
+        TypeCheckOp::DynCoerce { expr, vtable_spec_idx, is_mut, span } => {
+            check_dyn_coerce(table, env, expr, vtable_spec_idx, is_mut, span, report);
+        }
+        TypeCheckOp::DynCall { dyn_call_idx, receiver, args, span } => {
+            check_dyn_call(table, env, dyn_call_idx, receiver, args, span, report);
         }
         TypeCheckOp::Call { callee, cname, args, span, kind } => match kind {
             CallTypeCheckKind::FloatAndUnsafe => {
@@ -151,6 +162,15 @@ pub(in crate::sema) fn check_type_op(
                 if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
                     for (&(_, pty), &arg_eid) in func.params.iter().zip(args.iter()) {
                         check_fn_ptr_or_tuple_assign(
+                            table,
+                            env,
+                            pty,
+                            arg_eid,
+                            span,
+                            "function call",
+                            report,
+                        );
+                        check_dyn_fat_ptr_assign(
                             table,
                             env,
                             pty,
@@ -655,6 +675,60 @@ fn infer_expr_type_depth(
                 table.cold.closure_meta(cidx).map(|m| m.return_ty)
             } else {
                 None
+            }
+        }
+        ExprView::DynCoerce {
+            expr,
+            vtable_spec_idx,
+            is_mut,
+        } => {
+            let vt = table.cold.pools().vtable_specs.get(vtable_spec_idx as usize)?;
+            let dyn_base = unwrap_dyn_base(vt.dyn_ty);
+            if dyn_base == TypeId::UNKNOWN {
+                return None;
+            }
+            let src_is_raw = infer_expr_type_depth(
+                table,
+                var_types,
+                var_structs,
+                var_enums,
+                expr,
+                depth + 1,
+            )
+            .is_some_and(|t| t.is_raw_ptr());
+            if src_is_raw || vt.dyn_ty.is_raw_ptr() {
+                Some(TypeId::raw_ptr_of(dyn_base, is_mut))
+            } else {
+                Some(TypeId::ref_of_elem(
+                    dyn_base,
+                    if is_mut {
+                        crate::core::BorrowKind::Mutable
+                    } else {
+                        crate::core::BorrowKind::Shared
+                    },
+                ))
+            }
+        }
+        ExprView::DynCall { dyn_call_idx, .. } => {
+            let dc = table.cold.pools().dyn_calls.get(dyn_call_idx as usize)?;
+            if dc.return_ty != TypeId::UNKNOWN {
+                Some(dc.return_ty)
+            } else {
+                table
+                    .cold
+                    .find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(dc.trait_name))
+                    .and_then(|td| {
+                        let m_short = super::trait_sys::strip_trait_path(
+                            table.symbols.resolve(dc.method_name),
+                        );
+                        td.methods.iter().find(|m| {
+                            m.name == dc.method_name
+                                || super::trait_sys::strip_trait_path(
+                                    table.symbols.resolve(m.name),
+                                ) == m_short
+                        })
+                    })
+                    .map(|m| m.return_ty)
             }
         }
         ExprView::Match {

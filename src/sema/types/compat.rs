@@ -174,6 +174,11 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);
     }
+    if let Some(didx) = ty.dyn_trait_idx() {
+        if let Some(spec) = table.cold.pools().dyn_traits.get(didx as usize) {
+            return super::super::trait_sys::format_dyn_trait_spec(table, spec);
+        }
+    }
     if ty.is_explicit_ref() {
         let pfx = match ty.borrow_kind() {
             Some(BorrowKind::Mutable) => "&mut ",
@@ -270,7 +275,7 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         }
         return false;
     }
-    if ty.is_self_type() {
+    if ty.is_self_type() || ty.is_dyn_trait() {
         return false;
     }
     if ty.is_fn_ptr() {

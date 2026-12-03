@@ -795,8 +795,20 @@ fn scan_expr_for_self(
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
         | ExprView::Transmute { expr: t, .. }
+        | ExprView::DynCoerce { expr: t, .. }
         | ExprView::Cast { expr: t, .. } => {
             scan_expr_for_self(table, sidx, self_sym, t, footprint, edges);
+        }
+        ExprView::DynCall {
+            receiver,
+            list_start,
+            arg_count,
+            ..
+        } => {
+            scan_expr_for_self(table, sidx, self_sym, receiver, footprint, edges);
+            for &item in table.pod.expr_list(list_start, arg_count) {
+                scan_expr_for_self(table, sidx, self_sym, item, footprint, edges);
+            }
         }
         ExprView::SubSlice { base, start, end } => {
             scan_expr_for_self(table, sidx, self_sym, base, footprint, edges);

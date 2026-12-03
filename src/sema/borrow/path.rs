@@ -206,6 +206,11 @@ impl BorrowChecker {
         let (view, _) = table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. } => Some(kind),
+            ExprView::DynCoerce { is_mut, .. } => Some(if is_mut {
+                BorrowKind::Mutable
+            } else {
+                BorrowKind::Shared
+            }),
             ExprView::Var(sym) => {
                 if masked.contains(&sym) {
                     None

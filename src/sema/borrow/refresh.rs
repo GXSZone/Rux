@@ -93,6 +93,18 @@ impl BorrowChecker {
             }
             self.push_holder_loan(name, bit, kind);
         }
+        if let Some((ExprView::DynCoerce { is_mut, .. }, _)) = table.pod.expr_node(init) {
+            if !effective_ty.is_raw_ptr() {
+                self.ref_kinds.insert(
+                    name,
+                    if is_mut {
+                        BorrowKind::Mutable
+                    } else {
+                        BorrowKind::Shared
+                    },
+                );
+            }
+        }
         if matches!(
             table.pod.expr_node(init).map(|(v, _)| v),
             Some(ExprView::Closure { .. })

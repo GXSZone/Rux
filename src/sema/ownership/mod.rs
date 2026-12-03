@@ -9,8 +9,8 @@ mod mut_origins;
 mod scan;
 
 pub(in crate::sema) use closure::{
-    check_callable_local_var_call, check_closure_captures, check_closure_trait_method_call,
-    check_fn_ptr_call,
+    apply_callable_arg_move, check_callable_local_var_call, check_closure_captures,
+    check_closure_trait_method_call, check_fn_ptr_call,
 };
 pub(in crate::sema) use mut_origins::{check_mut_origins, extract_store_root_sym, MutOriginOp};
 pub(in crate::sema) use scan::{

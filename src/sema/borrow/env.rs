@@ -196,6 +196,11 @@ impl BorrowChecker {
         match view {
             ExprView::Var(sym) => self.env_lookup_ref_kind(env, sym),
             ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. } => Some(kind),
+            ExprView::DynCoerce { is_mut, .. } => Some(if is_mut {
+                BorrowKind::Mutable
+            } else {
+                BorrowKind::Shared
+            }),
             ExprView::Deref(inner) => self.expr_borrowed_kind_with_env(table, inner, env, depth + 1),
             ExprView::FieldAccess { base, .. } => {
                 if let Some((root, fields)) = extract_field_access_chain(table, expr_id) {

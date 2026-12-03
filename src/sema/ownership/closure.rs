@@ -428,7 +428,7 @@ fn enforce_closure_kind_on_sym(
     }
 }
 
-fn apply_callable_arg_move(
+pub(in crate::sema) fn apply_callable_arg_move(
     table: &AstTable,
     expected_ty: TypeId,
     arg_expr: ExprId,

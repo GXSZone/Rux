@@ -11,9 +11,9 @@ use super::borrow::{
 };
 use super::diagnostic::SemaReport;
 use super::ownership::{
-    apply_call_arg_ownership, check_callable_local_var_call, check_closure_trait_method_call,
-    check_mut_origins, consume_collection_value_arg, extract_store_root_sym, is_builtin_callee,
-    verify_call_target, MutOriginOp,
+    apply_call_arg_ownership, apply_callable_arg_move, check_callable_local_var_call,
+    check_closure_trait_method_call, check_mut_origins, consume_collection_value_arg,
+    extract_store_root_sym, is_builtin_callee, verify_call_target, MutOriginOp,
 };
 use super::trait_sys::verify_call_trait_bounds_with_mono_suffix;
 use super::types::{
@@ -442,6 +442,60 @@ pub(super) fn check_call_expr(
     }
 }
 
+pub(super) fn check_dyn_call_expr(
+    table: &AstTable,
+    view_masks: &ViewMaskIndex,
+    dyn_call_idx: u32,
+    receiver: ExprId,
+    list_start: u32,
+    arg_count: u16,
+    in_loop: bool,
+    sp: Span,
+    cb: ExprCheckCallbacks,
+    checker: &mut BorrowChecker,
+    report: &mut SemaReport,
+) {
+    (cb.check_expr_in)(table, view_masks, receiver, in_loop, cb.check_stmts, checker, report);
+    let call_args = table.pod.expr_list(list_start, arg_count);
+    for &arg in call_args {
+        (cb.check_expr_in)(table, view_masks, arg, in_loop, cb.check_stmts, checker, report);
+    }
+    check_type_op(
+        table,
+        checker,
+        TypeCheckOp::DynCall { dyn_call_idx, receiver, args: call_args, span: sp },
+        report,
+    );
+    if let Some(dc) = table.cold.pools().dyn_calls.get(dyn_call_idx as usize).cloned() {
+        for (&exp_ty, &arg_eid) in dc.param_types.iter().zip(call_args.iter()) {
+            apply_callable_arg_move(table, exp_ty, arg_eid, sp, checker, report);
+        }
+    }
+}
+
+fn report_immutable_e0596(
+    table: &AstTable,
+    sym: SymbolId,
+    msg: String,
+    sp: Span,
+    checker: &mut BorrowChecker,
+    report: &mut SemaReport,
+) {
+    let name = table.symbols.resolve(sym);
+    checker.check(
+        table,
+        BorrowCheckOp::ReportImmutableError {
+            code: "E0596",
+            sym,
+            name,
+            span: sp,
+            message: msg,
+            label_msg: "cannot mutate behind shared reference",
+        },
+        report,
+    );
+}
+
 fn verify_callee_trait_bounds(
     table: &AstTable,
     callee: SymbolId,
@@ -641,18 +695,7 @@ pub(super) fn check_mut_receiver_path(
                     "Cannot borrow indexed element of `{}` as mutable for `{}` behind `&` shared reference",
                     bname, cname
                 );
-                checker.check(
-                    table,
-                    BorrowCheckOp::ReportImmutableError {
-                        code: "E0596",
-                        sym: base,
-                        name: bname,
-                        span: sp,
-                        message: msg,
-                        label_msg: "cannot mutate behind shared reference",
-                    },
-                    report,
-                );
+                report_immutable_e0596(table, base, msg, sp, checker, report);
             } else {
                 checker.check(
                     table,
@@ -729,18 +772,7 @@ pub(super) fn check_mut_receiver_path(
                 "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
                 tname, cname
             );
-            checker.check(
-                table,
-                BorrowCheckOp::ReportImmutableError {
-                    code: "E0596",
-                    sym: target,
-                    name: tname,
-                    span: sp,
-                    message: msg,
-                    label_msg: "cannot mutate behind shared reference",
-                },
-                report,
-            );
+            report_immutable_e0596(table, target, msg, sp, checker, report);
         }
         ExprView::Borrow {
             kind: BorrowKind::Mutable,
@@ -766,18 +798,7 @@ pub(super) fn check_mut_receiver_path(
                 "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
                 bname, cname
             );
-            checker.check(
-                table,
-                BorrowCheckOp::ReportImmutableError {
-                    code: "E0596",
-                    sym: base,
-                    name: bname,
-                    span: sp,
-                    message: msg,
-                    label_msg: "cannot mutate behind shared reference",
-                },
-                report,
-            );
+            report_immutable_e0596(table, base, msg, sp, checker, report);
         }
         ExprView::BorrowField {
             kind: BorrowKind::Mutable,
@@ -819,18 +840,7 @@ pub(super) fn check_mut_receiver_path(
                                 "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
                                 tname, cname
                             );
-                            checker.check(
-                                table,
-                                BorrowCheckOp::ReportImmutableError {
-                                    code: "E0596",
-                                    sym: target,
-                                    name: tname,
-                                    span: sp,
-                                    message: msg,
-                                    label_msg: "cannot mutate behind shared reference",
-                                },
-                                report,
-                            );
+                            report_immutable_e0596(table, target, msg, sp, checker, report);
                         }
                         _ => {}
                     }

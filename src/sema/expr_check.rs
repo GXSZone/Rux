@@ -11,7 +11,7 @@ use super::borrow::{
 pub(super) use super::call_check::{
     check_mut_receiver_path as call_check_mut_receiver_path, ExprCheckCallbacks, StmtCheckerFn,
 };
-use super::call_check::check_call_expr;
+use super::call_check::{check_call_expr, check_dyn_call_expr};
 use super::diagnostic::SemaReport;
 use super::ownership::{
     check_closure_captures, check_fn_ptr_call, check_mut_origins, check_rvalue_index_move,
@@ -551,6 +551,49 @@ pub(super) fn check_expr_ctx(
                 check_expr(table, view_masks, arg, None, check_stmts, checker, report);
             }
             check_fn_ptr_call(table, fn_expr, args, sp, checker, report);
+        }
+        ExprView::DynCoerce {
+            expr,
+            vtable_spec_idx,
+            is_mut,
+        } => {
+            check_expr_ctx(table, view_masks, expr, ctx, checker, report);
+            check_type_op(
+                table,
+                checker,
+                TypeCheckOp::DynCoerce {
+                    expr,
+                    vtable_spec_idx,
+                    is_mut,
+                    span: sp,
+                },
+                report,
+            );
+        }
+        ExprView::DynCall {
+            dyn_call_idx,
+            receiver,
+            list_start,
+            arg_count,
+        } => {
+            let cb = ExprCheckCallbacks {
+                check_expr,
+                check_expr_in,
+                check_stmts,
+            };
+            check_dyn_call_expr(
+                table,
+                view_masks,
+                dyn_call_idx,
+                receiver,
+                list_start,
+                arg_count,
+                in_loop,
+                sp,
+                cb,
+                checker,
+                report,
+            );
         }
         ExprView::ArrayLit {
             list_start,
