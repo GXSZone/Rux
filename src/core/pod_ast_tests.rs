@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::StmtId;
 
 #[test]
 fn test_pod_strict_sizes_and_ruxast_validation() {

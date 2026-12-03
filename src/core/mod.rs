@@ -9,7 +9,18 @@ pub mod layout;
 pub mod mmap;
 pub mod pod_ast;
 mod pod_hash;
+pub mod pod_pool;
 pub mod slab_arena;
+
+/// Phase B frozen function signature flags (bits 8..=11 of `FunctionSignature::_reserved`).
+#[allow(dead_code)]
+pub const FN_FLAG_ASYNC: u16 = 1 << 8;
+#[allow(dead_code)]
+pub const FN_FLAG_HAS_TRAIT_BOUNDS: u16 = 1 << 9;
+#[allow(dead_code)]
+pub const FN_FLAG_VTABLE_THUNK: u16 = 1 << 10;
+#[allow(dead_code)]
+pub const FN_FLAG_PROC_MACRO: u16 = 1 << 11;
 
 use std::collections::HashMap;
 
@@ -86,6 +97,8 @@ impl TypeId {
     pub const ATOMIC_ISIZE: TypeId = TypeId(28);
     pub const ATOMIC_USIZE: TypeId = TypeId(29);
     pub const ORDERING: TypeId = TypeId(30);
+    pub const SELF_TYPE: TypeId = TypeId(31);
+    pub const WAKER: TypeId = TypeId(32);
     pub const VEC_I32: TypeId = TypeId(Self::VEC_BASE + Self::I32.0);
 
     const STRUCT_BASE: u32 = 1000;
@@ -355,6 +368,8 @@ impl TypeId {
             28 => "AtomicIsize",
             29 => "AtomicUsize",
             30 => "Ordering",
+            31 => "Self",
+            32 => "Waker",
             _ => "Custom",
         }
     }
@@ -870,5 +885,32 @@ mod tests {
 
         assert_eq!(crate::core::layout::primitive_size_align(p_const), Some((8, 8)));
         assert_eq!(crate::core::layout::primitive_size_align(p_mut), Some((8, 8)));
+    }
+
+    #[test]
+    fn test_phase_b_frozen_constants_and_pod_sizes() {
+        use crate::core::pod_ast::{FunctionSignature, PodExpr, PodStmt};
+
+        assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+        assert_eq!(std::mem::size_of::<PodStmt>(), 16);
+        assert_eq!(std::mem::size_of::<Span>(), 8);
+        assert_eq!(std::mem::size_of::<FunctionSignature>(), 64);
+
+        assert_eq!(TypeId::SELF_TYPE, TypeId(31));
+        assert_eq!(TypeId::WAKER, TypeId(32));
+        assert_eq!(TypeId::SELF_TYPE.classify(), TypeKind::Primitive("Self"));
+        assert_eq!(TypeId::WAKER.classify(), TypeKind::Primitive("Waker"));
+
+        assert_eq!(FN_FLAG_ASYNC, 1 << 8);
+        assert_eq!(FN_FLAG_HAS_TRAIT_BOUNDS, 1 << 9);
+        assert_eq!(FN_FLAG_VTABLE_THUNK, 1 << 10);
+        assert_eq!(FN_FLAG_PROC_MACRO, 1 << 11);
+        assert_eq!(FunctionSignature::FN_FLAG_ASYNC, FN_FLAG_ASYNC);
+        assert_eq!(
+            FunctionSignature::FN_FLAG_HAS_TRAIT_BOUNDS,
+            FN_FLAG_HAS_TRAIT_BOUNDS
+        );
+        assert_eq!(FunctionSignature::FN_FLAG_VTABLE_THUNK, FN_FLAG_VTABLE_THUNK);
+        assert_eq!(FunctionSignature::FN_FLAG_PROC_MACRO, FN_FLAG_PROC_MACRO);
     }
 }
