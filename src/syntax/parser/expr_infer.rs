@@ -148,8 +148,16 @@ impl<'a> PodParser<'a> {
                         .get(sidx)?
                         .fields
                         .iter()
-                        .find(|f| f.name == field)
-                        .map(|f| f.ty),
+                        .enumerate()
+                        .find(|(_, f)| f.name == field)
+                        .map(|(fi, f)| {
+                            if f.ty.is_dyn_trait() {
+                                if let Some(bk) = self.table.struct_field_borrow(sidx, fi) {
+                                    return TypeId::ref_of_elem(f.ty, bk);
+                                }
+                            }
+                            f.ty
+                        }),
                     TypeKind::Union(uidx) => self
                         .table
                         .cold
@@ -664,6 +672,40 @@ impl<'a> PodParser<'a> {
                     .and_then(|idx| self.table.cold.fn_ptr_sig(idx))
                     .map(|sig| sig.return_ty)
             }
+            ExprView::DynCoerce {
+                expr: inner,
+                vtable_spec_idx,
+                is_mut,
+            } => {
+                let dyn_ty = self
+                    .table
+                    .cold
+                    .pools()
+                    .vtable_specs
+                    .get(vtable_spec_idx as usize)
+                    .map(|v| v.dyn_ty)?;
+                let is_raw = self
+                    .resolve_expr_type_inner(inner, overrides, depth + 1)
+                    .is_some_and(|t| t.is_raw_ptr());
+                if is_raw {
+                    Some(TypeId::raw_ptr_of(dyn_ty, is_mut))
+                } else {
+                    let bk = if is_mut {
+                        BorrowKind::Mutable
+                    } else {
+                        BorrowKind::Shared
+                    };
+                    Some(TypeId::ref_of_elem(dyn_ty, bk))
+                }
+            }
+            ExprView::DynCall { dyn_call_idx, .. } => self
+                .table
+                .cold
+                .pools()
+                .dyn_calls
+                .get(dyn_call_idx as usize)
+                .map(|m| m.return_ty)
+                .filter(|&ty| ty != TypeId::UNKNOWN),
             _ => None,
         }
     }
@@ -863,6 +905,29 @@ impl<'a> PodParser<'a> {
             ExprView::Block { tail, .. } if tail != ExprId::NONE => {
                 self.infer_expr_borrow_hint_depth(tail, depth + 1)
             }
+            ExprView::DynCoerce {
+                expr: inner,
+                is_mut,
+                ..
+            } => {
+                let is_raw = self
+                    .resolve_expr_type(inner)
+                    .is_some_and(|t| t.is_raw_ptr());
+                if is_raw {
+                    None
+                } else if is_mut {
+                    Some(BorrowKind::Mutable)
+                } else {
+                    Some(BorrowKind::Shared)
+                }
+            }
+            ExprView::DynCall { dyn_call_idx, .. } => self
+                .table
+                .cold
+                .pools()
+                .dyn_calls
+                .get(dyn_call_idx as usize)
+                .and_then(|m| m.return_ty.borrow_kind()),
             _ => None,
         }
     }

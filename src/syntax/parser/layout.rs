@@ -87,7 +87,9 @@ impl<'a> PodParser<'a> {
         borrow: Option<BorrowKind>,
     ) -> (u32, u32) {
         if borrow.is_some() {
-            return if matches!(ty.strip_ref(), TypeId::STR | TypeId::BYTES) {
+            return if matches!(ty.strip_ref(), TypeId::STR | TypeId::BYTES)
+                || ty.strip_ref().is_dyn_trait()
+            {
                 (16, 8)
             } else {
                 (8, 8)
@@ -220,7 +222,10 @@ impl<'a> PodParser<'a> {
             let inputs: Vec<FieldLayoutInput> = parsed_fields
                 .iter()
                 .map(|f| {
-                    let slots = if f.borrow == Some(BorrowKind::Mutable) {
+                    let slots = if f.borrow == Some(BorrowKind::Mutable)
+                        && !f.ty.is_dyn_fat_ptr()
+                        && !f.ty.is_dyn_trait()
+                    {
                         2
                     } else {
                         self.type_slots(f.ty)
@@ -416,6 +421,8 @@ impl<'a> PodParser<'a> {
                     format!("AssocProj_{}", pidx)
                 } else if let Some(bidx) = ty.impl_trait_idx() {
                     format!("ImplTrait_{}", bidx)
+                } else if let Some(didx) = ty.dyn_trait_idx() {
+                    format!("Dyn_{}", didx)
                 } else if ty.is_self_type() {
                     "Self".to_string()
                 } else if ty == TypeId::GENERIC_T {
@@ -494,6 +501,9 @@ impl<'a> PodParser<'a> {
         if ty.is_fn_ptr() {
             return true;
         }
+        if ty.is_dyn_trait() {
+            return false;
+        }
         if let Some(tidx) = ty.tuple_idx() {
             return self
                 .table
@@ -551,6 +561,9 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn type_slots(&self, ty: TypeId) -> u32 {
+        if ty.is_dyn_fat_ptr() || ty.is_dyn_trait() {
+            return 4;
+        }
         if ty.is_fn_ptr() {
             return 2;
         }

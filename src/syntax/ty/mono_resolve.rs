@@ -42,6 +42,43 @@ impl<'a> PodParser<'a> {
         Some(mangled)
     }
 
+    fn format_dyn_trait_src_local(&self, dyn_spec_idx: u32) -> String {
+        let Some(spec) = self.table.cold.pools().dyn_traits.get(dyn_spec_idx as usize) else {
+            return "i32".to_string();
+        };
+        let mut out = format!("dyn {}", self.table.symbols.resolve(spec.trait_name));
+        if !spec.trait_args.is_empty() || !spec.assoc_bindings.is_empty() {
+            out.push('<');
+            let mut first = true;
+            for &arg in &spec.trait_args {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str(&self.type_id_to_rust_src(arg));
+            }
+            for ab in &spec.assoc_bindings {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str(self.table.symbols.resolve(ab.name));
+                out.push_str(" = ");
+                out.push_str(&self.type_id_to_rust_src(ab.ty));
+            }
+            out.push('>');
+        }
+        for &ab in &spec.auto_bounds {
+            out.push_str(" + ");
+            out.push_str(self.table.symbols.resolve(ab));
+        }
+        if let Some(lt) = spec.lifetime_bound {
+            out.push_str(" + ");
+            out.push_str(self.table.symbols.resolve(lt));
+        }
+        out
+    }
+
     pub(in crate::syntax) fn type_id_to_rust_src(&self, ty: TypeId) -> String {
         let stripped = ty.strip_ref();
         if stripped != ty {
@@ -108,6 +145,9 @@ impl<'a> PodParser<'a> {
             if let Some(meta) = self.table.cold.closure_meta(cidx) {
                 return self.table.symbols.resolve(meta.env_struct_name).to_string();
             }
+        }
+        if let Some(didx) = ty.dyn_trait_idx() {
+            return self.format_dyn_trait_src_local(didx);
         }
         match ty.classify() {
             TypeKind::Primitive(lbl) => {

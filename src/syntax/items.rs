@@ -26,7 +26,8 @@ impl<'a> PodParser<'a> {
                 Self::parse_expr_dispatch_hook,
                 Self::parse_type_dispatch_hook,
             )
-            .with_token_lexemes(lexemes),
+            .with_token_lexemes(lexemes)
+            .with_coerce_hook(Self::coerce_expr_dispatch_hook),
             Ok(None) => {
                 let tokens = SwarLexer::tokenize(source);
                 Self::new(
@@ -37,6 +38,7 @@ impl<'a> PodParser<'a> {
                     Self::parse_expr_dispatch_hook,
                     Self::parse_type_dispatch_hook,
                 )
+                .with_coerce_hook(Self::coerce_expr_dispatch_hook)
             }
             Err(err) => {
                 return Err(vec![ParseError {
@@ -437,6 +439,15 @@ impl<'a> PodParser<'a> {
 
     fn parse_type_dispatch_hook(sub: &mut PodParser<'_>) -> crate::core::TypeId {
         sub.parse_elem_type_preserving_borrow()
+    }
+
+    fn coerce_expr_dispatch_hook(
+        sub: &mut PodParser<'_>,
+        expr: crate::core::ExprId,
+        expected_ty: crate::core::TypeId,
+        sp: Span,
+    ) -> crate::core::ExprId {
+        sub.coerce_expr_for_expected_ty(expr, expected_ty, sp)
     }
 
     fn parse_mono_slice_items(sub: &mut PodParser<'_>) {

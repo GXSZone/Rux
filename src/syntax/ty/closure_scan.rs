@@ -423,6 +423,40 @@ impl<'a> PodParser<'a> {
             | ExprView::Closure { env_init: e, .. } => {
                 self.scan_expr_usage(e, ctx_usage, outer_locals, bound, usages, order);
             }
+            ExprView::DynCoerce {
+                expr: e, is_mut, ..
+            } => {
+                let sub_u = if is_mut {
+                    AccessUsage::Mutate
+                } else {
+                    AccessUsage::Read
+                };
+                self.scan_expr_usage(e, sub_u, outer_locals, bound, usages, order);
+            }
+            ExprView::DynCall {
+                dyn_call_idx,
+                receiver,
+                list_start,
+                arg_count,
+            } => {
+                let is_mut = self
+                    .table
+                    .cold
+                    .pools()
+                    .dyn_calls
+                    .get(dyn_call_idx as usize)
+                    .is_some_and(|m| m.receiver_borrow == crate::core::BorrowKind::Mutable);
+                let recv_u = if is_mut {
+                    AccessUsage::Mutate
+                } else {
+                    AccessUsage::Read
+                };
+                self.scan_expr_usage(receiver, recv_u, outer_locals, bound, usages, order);
+                let list = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                for a in list {
+                    self.scan_expr_usage(a, AccessUsage::Consume, outer_locals, bound, usages, order);
+                }
+            }
             ExprView::UnionInit { value: e, .. } => {
                 self.scan_expr_usage(e, AccessUsage::Consume, outer_locals, bound, usages, order);
             }

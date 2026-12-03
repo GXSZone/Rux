@@ -640,6 +640,35 @@ fn rewrite_expr(
             env_init: rewrite_expr(table, env_init, false, self_sym, caps, bound),
             is_move,
         },
+        ExprView::DynCoerce {
+            expr: inner,
+            vtable_spec_idx,
+            is_mut,
+        } => ExprView::DynCoerce {
+            expr: rewrite_expr(table, inner, true, self_sym, caps, bound),
+            vtable_spec_idx,
+            is_mut,
+        },
+        ExprView::DynCall {
+            dyn_call_idx,
+            receiver,
+            list_start,
+            arg_count,
+        } => {
+            let new_recv = rewrite_expr(table, receiver, true, self_sym, caps, bound);
+            let list = table.pod.expr_list(list_start, arg_count).to_vec();
+            let new_list: Vec<ExprId> = list
+                .into_iter()
+                .map(|a| rewrite_expr(table, a, false, self_sym, caps, bound))
+                .collect();
+            let (ns, nl) = table.pod.push_expr_list(&new_list);
+            ExprView::DynCall {
+                dyn_call_idx,
+                receiver: new_recv,
+                list_start: ns,
+                arg_count: nl,
+            }
+        }
         _ => return eid,
     };
     table.pod.push_expr(new_view, sp)

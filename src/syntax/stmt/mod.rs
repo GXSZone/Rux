@@ -145,7 +145,14 @@ impl<'a> PodParser<'a> {
                 self.expected_transmute_ty = (self.current_return_ty != TypeId::UNKNOWN
                     && self.current_return_ty != TypeId::UNIT)
                     .then_some(self.current_return_ty);
-                let val = self.parse_expr(0);
+                let mut val = self.parse_expr(0);
+                if self.current_return_ty != TypeId::UNKNOWN {
+                    val = self.coerce_expr_for_expected_ty(
+                        val,
+                        self.current_return_ty,
+                        self.span_of(val),
+                    );
+                }
                 self.expected_float_ty = prev_exp_float;
                 self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
@@ -459,7 +466,12 @@ impl<'a> PodParser<'a> {
                 );
             } else {
                 for el in elems {
-                    out.push(emit_vec_push_stmt(&mut self.table, build_sym, el, m_tok.span));
+                    let eff_el = if elem_ty.is_dyn_fat_ptr() {
+                        self.coerce_expr_to_dyn(el, elem_ty, self.span_of(el))
+                    } else {
+                        el
+                    };
+                    out.push(emit_vec_push_stmt(&mut self.table, build_sym, eff_el, m_tok.span));
                 }
             }
             if need_mut_tmp {
@@ -549,7 +561,7 @@ impl<'a> PodParser<'a> {
             .fn_ptr_idx()
             .and_then(|fidx| self.table.cold.fn_ptr_sig(fidx))
             .map(|s| (s.param_types.clone(), s.return_ty));
-        let init = self.parse_expr(0);
+        let mut init = self.parse_expr(0);
         self.expected_fn_sig = prev_exp_fn;
         self.expected_float_ty = prev_exp_float;
         self.expected_int_ty = prev_exp_int;
@@ -557,6 +569,9 @@ impl<'a> PodParser<'a> {
         self.expected_atomic_ty = prev_exp_atomic;
         self.expected_transmute_ty = prev_exp_transmute;
         self.expected_struct_name = prev_expected;
+        if ty != TypeId::UNKNOWN {
+            init = self.coerce_expr_for_expected_ty(init, ty, self.span_of(init));
+        }
         out.extend(self.pending_stmts.drain(..));
 
         if ty == TypeId::UNKNOWN {

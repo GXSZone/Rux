@@ -29,6 +29,9 @@ impl<'a> PodParser<'a> {
         self.expected_int_ty = prev_int;
         self.expected_ptr_ty = prev_ptr;
         self.expected_transmute_ty = prev_transmute;
+        if let Some(target_ty) = lhs_ty {
+            return self.coerce_expr_for_expected_ty(rhs, target_ty, self.span_of(rhs));
+        }
         rhs
     }
 
@@ -583,7 +586,12 @@ impl<'a> PodParser<'a> {
         {
             out.push((StmtView::Expr(expr), sp));
         } else {
-            out.push((StmtView::Return(expr), sp));
+            let ret_expr = if self.current_return_ty != TypeId::UNKNOWN {
+                self.coerce_expr_for_expected_ty(expr, self.current_return_ty, sp)
+            } else {
+                expr
+            };
+            out.push((StmtView::Return(ret_expr), sp));
         }
     }
 

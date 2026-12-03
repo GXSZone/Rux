@@ -165,6 +165,7 @@ impl<'a> PodParser<'a> {
                 _ => {
                     let (_, tok_idx) = self.advance_idx();
                     if !cur.is_empty()
+                        && !cur.ends_with('\'')
                         && (matches!(
                             tok.kind,
                             TokenKind::Ident | TokenKind::KwConst | TokenKind::KwMut | TokenKind::Star
@@ -492,6 +493,9 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::KwImpl {
             return (self.parse_impl_trait_type(), None);
         }
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "dyn" {
+            return (self.parse_dyn_trait_type(), None);
+        }
         if self.peek().kind == TokenKind::Bang {
             self.advance();
             return (TypeId::NEVER, None);
@@ -578,6 +582,7 @@ impl<'a> PodParser<'a> {
                     || inner.is_self_type()
                     || inner.is_assoc_proj()
                     || inner.is_impl_trait()
+                    || inner.is_dyn_trait()
                     || matches!(
                         inner,
                         TypeId::BOOL
@@ -628,6 +633,7 @@ impl<'a> PodParser<'a> {
                 || inner.is_self_type()
                 || inner.is_assoc_proj()
                 || inner.is_impl_trait()
+                || inner.is_dyn_trait()
                 || matches!(
                     inner,
                     TypeId::BOOL

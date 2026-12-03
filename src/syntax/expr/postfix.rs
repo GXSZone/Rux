@@ -506,6 +506,10 @@ impl<'a> PodParser<'a> {
                         .get(self.cursor.saturating_sub(1))
                         .map_or(as_tok.span.end, |t| t.span.end);
                     let sp = Span::new(self.span_of(expr).start, end);
+                    if target_ty.is_dyn_fat_ptr() {
+                        expr = self.coerce_expr_to_dyn(expr, target_ty, sp);
+                        continue;
+                    }
                     expr = self.table.pod.push_expr(
                         ExprView::Cast {
                             expr,
@@ -615,6 +619,28 @@ impl<'a> PodParser<'a> {
                                     return coll;
                                 }
                             }
+                        }
+
+                        let dyn_recv_ty = self
+                            .resolve_elem_expr_type_preserving_borrow(expr)
+                            .or_else(|| self.resolve_expr_type(expr))
+                            .and_then(|t| {
+                                if t.is_dyn_fat_ptr() {
+                                    Some(t)
+                                } else if t.is_explicit_ref() && t.strip_one_ref().is_dyn_fat_ptr() {
+                                    Some(t.strip_one_ref())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(d_ty) = dyn_recv_ty {
+                            let expected_params =
+                                self.dyn_call_expected_params(d_ty, &mname).unwrap_or_default();
+                            let (args, rp_end) =
+                                self.parse_paren_args_with_expected(&expected_params);
+                            let sp = Span::new(self.span_of(expr).start, rp_end);
+                            expr = self.lower_dyn_method_call(expr, d_ty, &mname, &args, sp);
+                            continue;
                         }
 
                         let recv_ty = self.resolve_expr_type(expr).map(|t| t.strip_ref());

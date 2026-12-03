@@ -3,6 +3,7 @@
 pub(in crate::syntax) mod closure;
 mod closure_rewrite;
 mod closure_scan;
+mod dyn_trait;
 pub(in crate::syntax) mod generics;
 mod mono_resolve;
 mod parse_type;

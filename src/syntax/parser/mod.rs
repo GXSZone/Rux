@@ -51,7 +51,13 @@ impl<'a> PodParser<'a> {
                 .and_then(|t| t.fn_ptr_idx())
                 .and_then(|fidx| self.table.cold.fn_ptr_sig(fidx))
                 .map(|s| (s.param_types.clone(), s.return_ty));
-            args.push(expr_hook(self, 0));
+            let mut arg_expr = expr_hook(self, 0);
+            if let Some(exp_ty) = exp {
+                let arg_sp = self.span_of(arg_expr);
+                let coerce_hook = self.coerce_expected_hook;
+                arg_expr = coerce_hook(self, arg_expr, exp_ty, arg_sp);
+            }
+            args.push(arg_expr);
             idx += 1;
             if self.peek().kind == TokenKind::Comma {
                 self.advance();

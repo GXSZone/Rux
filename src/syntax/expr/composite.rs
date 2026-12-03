@@ -355,7 +355,24 @@ impl<'a> PodParser<'a> {
     ) -> ExprId {
         let field_types: Vec<(SymbolId, TypeId)> = self
             .lookup_struct(struct_sym)
-            .map(|(_, sd)| sd.fields.iter().map(|f| (f.name, f.ty)).collect())
+            .map(|(sidx, sd)| {
+                sd.fields
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        let fty = if f.ty.is_dyn_trait() {
+                            if let Some(bk) = self.table.struct_field_borrow(sidx, fi) {
+                                TypeId::ref_of_elem(f.ty, bk)
+                            } else {
+                                f.ty
+                            }
+                        } else {
+                            f.ty
+                        };
+                        (f.name, fty)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let (provided, rb) = self.parse_struct_field_inits(Some(&field_types));
         build_ordered_struct_init(

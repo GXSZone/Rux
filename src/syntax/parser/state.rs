@@ -220,6 +220,16 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
     pub(in crate::syntax) parse_type_hook: fn(&mut PodParser<'_>) -> TypeId,
+    pub(in crate::syntax) coerce_expected_hook: fn(&mut PodParser<'_>, ExprId, TypeId, Span) -> ExprId,
+}
+
+fn default_coerce_expected_hook(
+    _: &mut PodParser<'_>,
+    expr: ExprId,
+    _: TypeId,
+    _: Span,
+) -> ExprId {
+    expr
 }
 
 impl<'a> PodParser<'a> {
@@ -321,7 +331,16 @@ impl<'a> PodParser<'a> {
             parse_stmt_block,
             parse_expr_hook,
             parse_type_hook,
+            coerce_expected_hook: default_coerce_expected_hook,
         }
+    }
+
+    pub(in crate::syntax) fn with_coerce_hook(
+        mut self,
+        hook: fn(&mut PodParser<'_>, ExprId, TypeId, Span) -> ExprId,
+    ) -> Self {
+        self.coerce_expected_hook = hook;
+        self
     }
 
     pub(in crate::syntax) fn spawn_sub_parser<'s>(&mut self, sub_src: &'s str) -> PodParser<'s> {
@@ -356,6 +375,7 @@ impl<'a> PodParser<'a> {
         sub.closure_env_by_struct = self.closure_env_by_struct.clone();
         sub.known_impl_assoc_srcs = self.known_impl_assoc_srcs.clone();
         sub.synth_counter = self.synth_counter;
+        sub.coerce_expected_hook = self.coerce_expected_hook;
         sub
     }
 

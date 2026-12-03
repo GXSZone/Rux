@@ -85,6 +85,9 @@ impl<'a> PodParser<'a> {
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field initializer");
             let f_sym = self.intern_at(f_idx);
+            let field_ty = expected_fields.and_then(|fs| {
+                fs.iter().find(|&&(k, _)| k == f_sym).map(|&(_, ty)| ty)
+            });
             let val = if self.peek().kind == TokenKind::Colon {
                 self.advance();
                 let prev_exp_float = self.expected_float_ty;
@@ -92,9 +95,6 @@ impl<'a> PodParser<'a> {
                 let prev_exp_ptr = self.expected_ptr_ty;
                 let prev_exp_atomic = self.expected_atomic_ty;
                 let prev_exp_transmute = self.expected_transmute_ty;
-                let field_ty = expected_fields.and_then(|fs| {
-                    fs.iter().find(|&&(k, _)| k == f_sym).map(|&(_, ty)| ty)
-                });
                 self.expected_float_ty = if field_ty == Some(TypeId::F32) {
                     Some(TypeId::F32)
                 } else {
@@ -113,6 +113,11 @@ impl<'a> PodParser<'a> {
                 v
             } else {
                 self.table.pod.push_expr(ExprView::Var(f_sym), f_tok.span)
+            };
+            let val = if let Some(fty) = field_ty {
+                self.coerce_expr_for_expected_ty(val, fty, self.span_of(val))
+            } else {
+                val
             };
             provided.push((f_sym, val));
             if self.peek().kind == TokenKind::Comma {
