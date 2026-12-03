@@ -10,8 +10,37 @@ pub mod hrtb;
 pub mod object_safety;
 pub mod projection;
 pub mod solver;
+pub(in crate::sema) mod std_traits;
 
 pub(in crate::sema) use solver::{resolve_future_output_ty, verify_future_trait_and_output};
+pub(in crate::sema) use std_traits::{
+    infer_std_call_ty, is_std_builtin_callee, is_std_rt_enabled,
+};
+
+pub(in crate::sema) fn verify_std_closure_call_bounds(
+    table: &AstTable,
+    cname: &str,
+    arg_tys: &[Option<TypeId>],
+    call_span: Span,
+    diags: &mut Vec<SemaDiagnostic>,
+) {
+    std_traits::verify_std_closure_call_bounds_with(
+        table,
+        cname,
+        arg_tys,
+        call_span,
+        &mut |ty| match auto_traits::satisfies_marker(
+            table,
+            &ParamEnv::empty(),
+            auto_traits::AutoTraitKind::Send,
+            ty,
+        ) {
+            auto_traits::AutoTraitOutcome::Unsatisfied(reason) => Err(reason),
+            _ => Ok(()),
+        },
+        diags,
+    );
+}
 
 use crate::core::cold_meta::{TraitExtKey, ColdEntryUpdate};
 use super::diagnostic::{DiagnosticLabel, SemaDiagnostic, SemaReport};

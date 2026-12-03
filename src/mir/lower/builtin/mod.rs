@@ -155,6 +155,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(dst) = self.try_lower_sys_bridge(callee_name, args, dest_base) {
             return Some(dst);
         }
+        if let Some(dst) = self.try_lower_std_rt_call(callee_name, args, dest_base) {
+            return Some(dst);
+        }
         match callee_name {
             "__rux_push_int" if args.len() >= 2 => {
                 let (dest_slot, writeback) =

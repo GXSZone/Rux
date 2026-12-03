@@ -4,9 +4,9 @@ use super::float_vm::VmRegFile;
 use super::{VmHeapState, VM_STACK_PTR_TAG};
 use crate::mir::{MirPtrOffsetSpec, MirPtrOp};
 
-const VM_PTR_STACK_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
-const VM_PTR_STACK_TAG_BITS: u64 = 0x4000_0000_0000_0000;
-const VM_PTR_HEAP_TAG_BIT: u64 = 0x8000_0000_0000_0000;
+pub(super) const VM_PTR_STACK_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+pub(super) const VM_PTR_STACK_TAG_BITS: u64 = 0x4000_0000_0000_0000;
+pub(super) const VM_PTR_HEAP_TAG_BIT: u64 = 0x8000_0000_0000_0000;
 
 #[inline]
 pub(super) fn is_stack_ptr_tag(hi: i32) -> bool {

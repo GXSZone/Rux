@@ -8,16 +8,16 @@ use super::sret_scan::fn_effective_return_ty;
 pub(super) use super::sret_scan::collect_reassigned_vars;
 use super::ir::{MirInst, MirVecOp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::mir) enum StdSmartPtrKind {
+    Box,
+    Arc,
+    Rc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropResource {
-    PageBuffer {
-        base_slot: u16,
-        elem_bytes: u16,
-    },
-    VecWithDrop {
-        base_slot: u16,
-        elem_ty: TypeId,
-        elem_stride: u16,
-    },
+    PageBuffer { base_slot: u16, elem_bytes: u16 },
+    VecWithDrop { base_slot: u16, elem_ty: TypeId, elem_stride: u16 },
     HashMap {
         base_slot: u16,
         key_is_string: bool,
@@ -26,37 +26,14 @@ pub(super) enum DropResource {
         val_stride: u16,
         bucket_stride: u16,
     },
-    UserDrop {
-        base_slot: u16,
-        drop_fn_sym: SymbolId,
-        struct_idx: usize,
-    },
-    StructFields {
-        base_slot: u16,
-        struct_idx: usize,
-    },
-    OptionPayload {
-        tag_slot: u16,
-        payload_ty: TypeId,
-    },
-    EnumVariants {
-        tag_slot: u16,
-        enum_idx: usize,
-    },
-    ArrayElems {
-        base_slot: u16,
-        len: u16,
-        elem_ty: TypeId,
-        elem_stride: u16,
-    },
-    TupleElems {
-        base_slot: u16,
-        tuple_idx: u32,
-    },
-    AsyncState {
-        base_slot: u16,
-        machine_idx: u32,
-    },
+    UserDrop { base_slot: u16, drop_fn_sym: SymbolId, struct_idx: usize },
+    StructFields { base_slot: u16, struct_idx: usize },
+    OptionPayload { tag_slot: u16, payload_ty: TypeId },
+    EnumVariants { tag_slot: u16, enum_idx: usize },
+    ArrayElems { base_slot: u16, len: u16, elem_ty: TypeId, elem_stride: u16 },
+    TupleElems { base_slot: u16, tuple_idx: u32 },
+    AsyncState { base_slot: u16, machine_idx: u32 },
+    StdSmartPtr { base_slot: u16, kind: StdSmartPtrKind, struct_idx: usize, inner_ty: TypeId },
 }
 
 impl DropResource {
@@ -72,7 +49,8 @@ impl DropResource {
             | DropResource::EnumVariants { tag_slot: base_slot, .. }
             | DropResource::ArrayElems { base_slot, .. }
             | DropResource::TupleElems { base_slot, .. }
-            | DropResource::AsyncState { base_slot, .. } => base_slot,
+            | DropResource::AsyncState { base_slot, .. }
+            | DropResource::StdSmartPtr { base_slot, .. } => base_slot,
         }
     }
 }
@@ -83,6 +61,7 @@ pub(super) struct DropEntry {
     pub(super) resource: DropResource,
     pub(super) slot_span: u16,
     pub(super) flag_slot: Option<u16>,
+    pub(super) unwind_token_slot: Option<u16>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -113,13 +92,14 @@ impl DropScopeTracker {
         self.register_at_depth(depth, sym, resource, slot_span, flag_slot);
     }
 
-    pub(super) fn register_at_depth(
+    pub(super) fn register_at_depth_with_unwind(
         &mut self,
         frame_depth: usize,
         sym: SymbolId,
         resource: DropResource,
         slot_span: u16,
         flag_slot: Option<u16>,
+        unwind_token_slot: Option<u16>,
     ) {
         if self.frames.is_empty() {
             self.frames.push(Vec::new());
@@ -133,8 +113,20 @@ impl DropScopeTracker {
                 resource,
                 slot_span: slot_span.max(1),
                 flag_slot,
+                unwind_token_slot,
             });
         }
+    }
+
+    pub(super) fn register_at_depth(
+        &mut self,
+        frame_depth: usize,
+        sym: SymbolId,
+        resource: DropResource,
+        slot_span: u16,
+        flag_slot: Option<u16>,
+    ) {
+        self.register_at_depth_with_unwind(frame_depth, sym, resource, slot_span, flag_slot, None);
     }
 
     pub(super) fn find_enclosing_entry(&self, sym: SymbolId, slot: u16) -> Option<DropEntry> {

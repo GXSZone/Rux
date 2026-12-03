@@ -153,6 +153,8 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
     pub(in crate::mir) inline_ret_stack: Vec<InlineRetTarget>,
     pub(in crate::mir) async_ctx: Option<infer_b2::AsyncLowerState>,
+    pub(in crate::mir) catch_unwind_reachable: bool,
+    pub(in crate::mir) extra_fns: Vec<crate::mir::MirFunction>,
     pub(in crate::mir) vtable_base_offset: u32,
     pub(in crate::mir) c_abi_target: crate::core::TargetTriple,
     pub(in crate::mir) c_abi_imports: Option<&'a mut Vec<crate::mir::ir::MirExternImport>>,

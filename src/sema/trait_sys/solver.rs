@@ -359,6 +359,24 @@ impl<'a> TraitSolver<'a> {
         }
 
         // 5. Built-in standard library traits for primitive and built-in container types.
+        if trait_args.is_empty() {
+            let canon = strip_trait_path(self.table.symbols.resolve(trait_name));
+            if let Some(out) = super::std_traits::check_std_trait_goal(
+                self.table,
+                self.impls,
+                target_ty,
+                canon,
+                assoc_bindings,
+            ) {
+                return match out {
+                    super::std_traits::StdTraitOutcome::Proven => SolveResult::Proven,
+                    super::std_traits::StdTraitOutcome::Failed(msg) => SolveResult::Failed(msg),
+                    super::std_traits::StdTraitOutcome::CheckInner(inner_ty) => {
+                        self.solve_trait(env, inner_ty, trait_name, &[], &[], depth + 1)
+                    }
+                };
+            }
+        }
         if !self.has_custom_required_methods(trait_name) {
             if let Some(builtin_res) = self.check_builtin_std_trait(
                 env,
@@ -921,6 +939,7 @@ fn builtin_supertraits(canon: &str) -> &'static [&'static str] {
         "PartialOrd" => &["PartialEq"],
         "Eq" => &["PartialEq"],
         "Copy" => &["Clone"],
+        "Error" => &["Debug", "Display"],
         "Fn" => &["FnMut", "FnOnce"],
         "FnMut" => &["FnOnce"],
         _ => &[],
@@ -948,17 +967,8 @@ fn is_known_std_trait_name(name: &str) -> bool {
             | "FnMut"
             | "FnOnce"
             | "Add"
-            | "Sub"
-            | "Mul"
-            | "Div"
-            | "Rem"
-            | "Index"
-            | "IndexMut"
-            | "Deref"
-            | "DerefMut"
-            | "Iterator"
-            | "Future"
-            | "From"
+            | "Sub" | "Mul" | "Div" | "Rem" | "Index" | "IndexMut" | "Deref" | "DerefMut"
+            | "Iterator" | "Future" | "Error" | "UnwindSafe" | "RefUnwindSafe" | "From"
             | "Into"
     )
 }

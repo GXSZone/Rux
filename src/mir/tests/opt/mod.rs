@@ -1,4 +1,5 @@
 mod passes;
+mod std_rt;
 
 use super::MirOptimizer;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
@@ -1077,18 +1078,12 @@ fn test_a6_hashmap_uses_single_slot_field_ops_zero_get_set_slots_and_zero_leak()
     let m2 = MirLowerer::lower_module(&t, OptLevel::O2);
     let insts = &m2.functions[0].insts;
     assert!(
-        !insts
-            .iter()
-            .any(|i| matches!(i, MirInst::VecOp(MirVecOp::GetSlots { .. } | MirVecOp::SetSlots { .. }))),
+        !insts.iter().any(|i| matches!(i, MirInst::VecOp(MirVecOp::GetSlots { .. } | MirVecOp::SetSlots { .. }))),
         "HashMap must use GetSlotField/SetSlotField instead of GetSlots/SetSlots"
     );
     assert!(
-        insts
-            .iter()
-            .any(|i| matches!(i, MirInst::VecOp(MirVecOp::GetSlotField { .. })))
-            && insts
-                .iter()
-                .any(|i| matches!(i, MirInst::VecOp(MirVecOp::SetSlotField { .. }))),
+        insts.iter().any(|i| matches!(i, MirInst::VecOp(MirVecOp::GetSlotField { .. })))
+            && insts.iter().any(|i| matches!(i, MirInst::VecOp(MirVecOp::SetSlotField { .. }))),
         "Expected GetSlotField and SetSlotField in HashMap MIR"
     );
 

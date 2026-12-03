@@ -172,15 +172,23 @@ impl MirLowerer {
         c_abi_ctx.prepopulate_module(table, &[]);
         c_abi_ctx.preregister_module_c_fns(table, &[], module_prefix);
 
+        let unwind_fns = lower::std_rt::compute_catch_unwind_reachable(table, &[]);
+        let mut extra_fns: Vec<MirFunction> = Vec::new();
         for func in &table.functions {
             if func.is_generic {
                 continue;
             }
             let idx = functions.len();
-            if table.symbols.resolve(func.name) == "main" {
+            let raw_name = table.symbols.resolve(func.name);
+            if raw_name == "main" {
                 entry_index = idx;
             }
-            let mf = lower::compile_fn(
+            let qname = match module_prefix {
+                Some(p) if !p.is_empty() && !raw_name.contains("::") => format!("{p}::{raw_name}"),
+                _ => raw_name.to_string(),
+            };
+            let is_unwind = unwind_fns.contains(&qname) || unwind_fns.contains(raw_name);
+            let mf = lower::compile_fn_with_unwind(
                 table,
                 &[],
                 module_prefix,
@@ -190,6 +198,8 @@ impl MirLowerer {
                 true,
                 0,
                 Some(&mut c_abi_ctx),
+                is_unwind,
+                Some(&mut extra_fns),
             );
             sym_to_fn.insert(func.name, idx);
             name_to_fn.insert(mf.symbol_name.clone(), idx);
@@ -204,7 +214,15 @@ impl MirLowerer {
                     .iter()
                     .any(|i| matches!(i, MirInst::LoadByteSlice { .. }))
                 {
-                    functions[idx] = lower::compile_fn(
+                    let raw_name = table.symbols.resolve(func.name);
+                    let qname = match module_prefix {
+                        Some(p) if !p.is_empty() && !raw_name.contains("::") => {
+                            format!("{p}::{raw_name}")
+                        }
+                        _ => raw_name.to_string(),
+                    };
+                    let is_unwind = unwind_fns.contains(&qname) || unwind_fns.contains(raw_name);
+                    functions[idx] = lower::compile_fn_with_unwind(
                         table,
                         &[],
                         module_prefix,
@@ -214,8 +232,18 @@ impl MirLowerer {
                         false,
                         0,
                         Some(&mut c_abi_ctx),
+                        is_unwind,
+                        None,
                     );
                 }
+            }
+        }
+
+        for ef in extra_fns {
+            if !name_to_fn.contains_key(&ef.symbol_name) {
+                let idx = functions.len();
+                name_to_fn.insert(ef.symbol_name.clone(), idx);
+                functions.push(ef);
             }
         }
 
@@ -267,6 +295,15 @@ impl MirLowerer {
             c_abi_ctx.preregister_module_c_fns(table, modules, prefix);
         }
 
+        let entry_table_opt = modules
+            .iter()
+            .find(|(m, _)| m == entry_module)
+            .or_else(|| modules.first())
+            .map(|(_, t)| t);
+        let unwind_fns = entry_table_opt
+            .map(|t| lower::std_rt::compute_catch_unwind_reachable(t, modules))
+            .unwrap_or_default();
+        let mut extra_fns: Vec<MirFunction> = Vec::new();
         for (mod_name, table) in modules {
             let is_entry = mod_name == entry_module;
             let prefix = if is_entry { None } else { Some(mod_name.as_str()) };
@@ -277,10 +314,16 @@ impl MirLowerer {
                     continue;
                 }
                 let idx = functions.len();
-                if is_entry && table.symbols.resolve(func.name) == "main" {
+                let raw_name = table.symbols.resolve(func.name);
+                if is_entry && raw_name == "main" {
                     entry_index = idx;
                 }
-                let mf = lower::compile_fn(
+                let qname = match prefix {
+                    Some(p) if !p.is_empty() && !raw_name.contains("::") => format!("{p}::{raw_name}"),
+                    _ => raw_name.to_string(),
+                };
+                let is_unwind = unwind_fns.contains(&qname) || unwind_fns.contains(raw_name);
+                let mf = lower::compile_fn_with_unwind(
                     table,
                     modules,
                     prefix,
@@ -290,6 +333,8 @@ impl MirLowerer {
                     true,
                     vt_base,
                     Some(&mut c_abi_ctx),
+                    is_unwind,
+                    Some(&mut extra_fns),
                 );
                 if is_entry {
                     sym_to_fn.insert(func.name, idx);
@@ -307,7 +352,15 @@ impl MirLowerer {
                     .iter()
                     .any(|i| matches!(i, MirInst::LoadByteSlice { .. }))
                 {
-                    functions[idx] = lower::compile_fn(
+                    let raw_name = table.symbols.resolve(func.name);
+                    let qname = match prefix {
+                        Some(p) if !p.is_empty() && !raw_name.contains("::") => {
+                            format!("{p}::{raw_name}")
+                        }
+                        _ => raw_name.to_string(),
+                    };
+                    let is_unwind = unwind_fns.contains(&qname) || unwind_fns.contains(raw_name);
+                    functions[idx] = lower::compile_fn_with_unwind(
                         table,
                         modules,
                         prefix,
@@ -317,8 +370,18 @@ impl MirLowerer {
                         false,
                         vt_base,
                         Some(&mut c_abi_ctx),
+                        is_unwind,
+                        None,
                     );
                 }
+            }
+        }
+
+        for ef in extra_fns {
+            if !name_to_fn.contains_key(&ef.symbol_name) {
+                let idx = functions.len();
+                name_to_fn.insert(ef.symbol_name.clone(), idx);
+                functions.push(ef);
             }
         }
 

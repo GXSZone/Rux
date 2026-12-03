@@ -9,14 +9,14 @@ use crate::mir::{
     MirIntrinsicOp, MirPtrOp, MirVecOp, StdRtOp, SysIntrinsic,
 };
 
-/// Returns `([def0, def1], [use0, use1])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
-pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16>; 2]) {
+/// Returns `([def0, def1], [use0, use1, use2])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
+pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16>; 3]) {
     match inst {
         MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
-            ([Some(dst), None], [None, None])
+            ([Some(dst), None], [None, None, None])
         }
-        MirInst::BinOp64 { dst, lhs, rhs, .. } => ([Some(dst), None], [Some(lhs), Some(rhs)]),
-        MirInst::IntCvt { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
+        MirInst::BinOp64 { dst, lhs, rhs, .. } => ([Some(dst), None], [Some(lhs), Some(rhs), None]),
+        MirInst::IntCvt { dst, src, .. } => ([Some(dst), None], [Some(src), None, None]),
         MirInst::StackLoad64 {
             dst,
             index_reg,
@@ -24,7 +24,7 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
             ..
         } => (
             [Some(dst), None],
-            [if has_index { Some(index_reg) } else { None }, None],
+            [if has_index { Some(index_reg) } else { None }, None, None],
         ),
         MirInst::StackStore64 {
             index_reg,
@@ -33,18 +33,18 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
             ..
         } => (
             [None, None],
-            [Some(src), if has_index { Some(index_reg) } else { None }],
+            [Some(src), if has_index { Some(index_reg) } else { None }, None],
         ),
-        MirInst::PrintInt64 { src, .. } => ([None, None], [Some(src), None]),
+        MirInst::PrintInt64 { src, .. } => ([None, None], [Some(src), None, None]),
         MirInst::AtomicOp(aop) => match aop {
-            MirAtomicOp::Load { dst, .. } => ([Some(dst), None], [None, None]),
-            MirAtomicOp::Store { val_reg, .. } => ([None, None], [Some(val_reg), None]),
+            MirAtomicOp::Load { dst, .. } => ([Some(dst), None], [None, None, None]),
+            MirAtomicOp::Store { val_reg, .. } => ([None, None], [Some(val_reg), None, None]),
             MirAtomicOp::Swap { dst, val_reg, .. }
             | MirAtomicOp::Rmw {
                 dst_old: dst,
                 val_reg,
                 ..
-            } => ([Some(dst), None], [Some(val_reg), None]),
+            } => ([Some(dst), None], [Some(val_reg), None, None]),
             MirAtomicOp::Cas {
                 dst_old,
                 dst_ok,
@@ -53,17 +53,17 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
                 ..
             } => (
                 [Some(dst_old), Some(dst_ok)],
-                [Some(expected_reg), Some(new_reg)],
+                [Some(expected_reg), Some(new_reg), None],
             ),
-            MirAtomicOp::Fence { .. } => ([None, None], [None, None]),
+            MirAtomicOp::Fence { .. } => ([None, None], [None, None, None]),
         },
         MirInst::Intrinsic(iop) => match iop {
-            MirIntrinsicOp::MemCopy { count_reg, .. } => ([None, None], [Some(count_reg), None]),
+            MirIntrinsicOp::MemCopy { count_reg, .. } => ([None, None], [Some(count_reg), None, None]),
             MirIntrinsicOp::MemWriteBytes {
                 byte_reg,
                 count_reg,
                 ..
-            } => ([None, None], [Some(byte_reg), Some(count_reg)]),
+            } => ([None, None], [Some(byte_reg), Some(count_reg), None]),
             MirIntrinsicOp::BitOp {
                 op,
                 dst,
@@ -79,20 +79,25 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
                     } else {
                         None
                     },
+                    None,
                 ],
             ),
-            MirIntrinsicOp::BlackBox { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
-            MirIntrinsicOp::Abort => ([None, None], [None, None]),
+            MirIntrinsicOp::BlackBox { dst, src, .. } => ([Some(dst), None], [Some(src), None, None]),
+            MirIntrinsicOp::Abort => ([None, None], [None, None, None]),
         },
-        MirInst::StdRt { op, dst, a, b, .. } => (
-            [op.dst_vreg(dst), None],
-            [
-                (a != u16::MAX).then_some(a),
-                (b != u16::MAX).then_some(b),
-            ],
-        ),
-        MirInst::InlineAsm { .. } => ([None, None], [None, None]),
-        _ => ([None, None], [None, None]),
+        MirInst::StdRt { op, dst, a, b, c } => {
+            let mut u = [None; 3];
+            let mut idx = 0usize;
+            op.visit_vregs(dst, a, b, c, |r, is_def| {
+                if !is_def && idx < 3 {
+                    u[idx] = Some(r);
+                    idx += 1;
+                }
+            });
+            ([op.dst_vreg(dst), None], u)
+        }
+        MirInst::InlineAsm { .. } => ([None, None], [None, None, None]),
+        _ => ([None, None], [None, None, None]),
     }
 }
 

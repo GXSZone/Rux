@@ -6,9 +6,11 @@
 mod a3_vm;
 mod float_vm;
 mod ptr_vm;
+mod std_rt_vm;
 mod sys_heap;
 
 pub use sys_heap::HeapAudit;
+use std_rt_vm::VmStdRtState;
 use sys_heap::{VmHeapState, VM_STACK_PTR_TAG};
 use crate::core::BinaryOp;
 use crate::mir::{MirAtomicOp, MirInst, MirModule, MirPtrOp, MirVecOp};
@@ -81,6 +83,7 @@ impl MirVm {
 
         let mut stdout = String::new();
         let mut heap = VmHeapState::default();
+        let mut rt = VmStdRtState::default();
         let mut vm_stack: Vec<i32> = Vec::new();
         let args64: Vec<i64> = args.iter().map(|&a| a as i64).collect();
         let (ret, _, _, _) = Self::eval_fn(
@@ -92,6 +95,7 @@ impl MirVm {
             &fn_slice_handles,
             &fn_str_spans,
             &mut heap,
+            &mut rt,
             &mut vm_stack,
             &mut stdout,
             0,
@@ -184,6 +188,7 @@ impl MirVm {
         fn_slice_handles: &[Vec<i32>],
         fn_str_spans: &[Vec<(usize, usize)>],
         heap: &mut VmHeapState,
+        rt: &mut VmStdRtState,
         vm_stack: &mut Vec<i32>,
         stdout: &mut String,
         depth: usize,
@@ -476,6 +481,7 @@ impl MirVm {
                             fn_slice_handles,
                             fn_str_spans,
                             heap,
+                            rt,
                             vm_stack,
                             stdout,
                             depth + 1,
@@ -483,6 +489,10 @@ impl MirVm {
                         if heap.has_assertion_failed() {
                             vm_stack.truncate(frame_base);
                             return (101, 101, false, false);
+                        }
+                        if rt.is_unwinding() {
+                            vm_stack.truncate(frame_base);
+                            return (0, 0, false, false);
                         }
                         if r_fp {
                             rf.set_fp(dst, ru);
@@ -582,6 +592,7 @@ impl MirVm {
                             fn_slice_handles,
                             fn_str_spans,
                             heap,
+                            rt,
                             vm_stack,
                             stdout,
                             depth + 1,
@@ -589,6 +600,10 @@ impl MirVm {
                         if heap.has_assertion_failed() {
                             vm_stack.truncate(frame_base);
                             return (101, 101, false, false);
+                        }
+                        if rt.is_unwinding() {
+                            vm_stack.truncate(frame_base);
+                            return (0, 0, false, false);
                         }
                         if r_fp || (ret_flags & crate::mir::CallArgEntry::IS_FP) != 0 {
                             rf.set_fp(dst, ru);
@@ -814,7 +829,7 @@ impl MirVm {
                     cond_reg,
                     target_label,
                 } => {
-                    if rf.regs[cond_reg as usize] == 0 {
+                    if rf.read_i64(cond_reg) == 0 {
                         if let Some(&t) = labels.get(&target_label) {
                             pc = t;
                             continue;
@@ -837,6 +852,47 @@ impl MirVm {
                     let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];
                     rf.exec_float_op(fop, &mf.float_consts, args, frame_slice, stdout);
                 }
+                MirInst::StdRt { op, dst, a, b, c } => {
+                    std_rt_vm::exec_std_rt_op(
+                        module,
+                        op,
+                        dst,
+                        a,
+                        b,
+                        c,
+                        &mut rf,
+                        vm_stack,
+                        rodata,
+                        heap,
+                        rt,
+                        stdout,
+                        &mut |tidx, sub_args, h, stk, rt_state, out| {
+                            let (_, ru, _, _) = Self::eval_fn(
+                                module,
+                                tidx,
+                                sub_args,
+                                cli_args,
+                                rodata,
+                                fn_slice_handles,
+                                fn_str_spans,
+                                h,
+                                rt_state,
+                                stk,
+                                out,
+                                depth + 1,
+                            );
+                            ru
+                        },
+                    );
+                    if heap.has_assertion_failed() {
+                        vm_stack.truncate(frame_base);
+                        return (101, 101, false, false);
+                    }
+                    if rt.is_unwinding() {
+                        vm_stack.truncate(frame_base);
+                        return (0, 0, false, false);
+                    }
+                }
                 MirInst::LoadImm64 { .. }
                 | MirInst::BinOp64 { .. }
                 | MirInst::IntCvt { .. }
@@ -846,7 +902,6 @@ impl MirVm {
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::Intrinsic(_)
-                | MirInst::StdRt { .. }
                 | MirInst::InlineAsm { .. } => {
                     a3_vm::exec_wave_a3_inst(
                         mf.insts[pc],
