@@ -48,7 +48,7 @@ fn strip_comments(source: &str) -> String {
 fn extract_crate_deps(code_without_comments: &str) -> HashSet<String> {
     let mut deps = HashSet::new();
     let known = [
-        "core", "syntax", "sema", "mir", "isa", "link", "emit", "service", "verify",
+        "core", "syntax", "sema", "mir", "isa", "link", "emit", "service", "verify", "cli",
     ];
     for token in
         code_without_comments.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
@@ -81,6 +81,12 @@ fn test_axiom_1_independence_lower_triangular_and_diagonal_matrix() {
             "verify",
             HashSet::from([
                 "core", "syntax", "sema", "mir", "isa", "link", "emit", "verify",
+            ]),
+        ),
+        (
+            "cli",
+            HashSet::from([
+                "core", "syntax", "sema", "mir", "isa", "link", "emit", "service", "verify", "cli",
             ]),
         ),
     ]);
@@ -138,16 +144,19 @@ fn test_axiom_1_independence_lower_triangular_and_diagonal_matrix() {
         }
 
         // Diagonal submatrix D_emit: pe / elf / macho / jit must remain mutually orthogonal.
-        if domain == "emit" && fname != "mod.rs" {
+        if domain == "emit" && !(comps.len() == 2 && fname == "mod.rs") {
+            let my_stem = comps[1].trim_end_matches(".rs");
             for sibling in ["pe", "elf", "macho", "jit"] {
-                let my_stem = fname.trim_end_matches(".rs");
                 if sibling != my_stem {
                     let forbidden_pat = format!("emit::{}", sibling);
                     let super_pat = format!("super::{}", sibling);
+                    let crate_pat = format!("crate::emit::{}", sibling);
                     assert!(
-                        !content.contains(&forbidden_pat) && !content.contains(&super_pat),
-                        "[Diagonal Emit Violation] `emit/{}` must not reference sibling `{}`",
-                        fname,
+                        !content.contains(&forbidden_pat)
+                            && !content.contains(&super_pat)
+                            && !content.contains(&crate_pat),
+                        "[Diagonal Emit Violation] `{}` must not reference sibling `{}`",
+                        rel.display(),
                         sibling
                     );
                 }

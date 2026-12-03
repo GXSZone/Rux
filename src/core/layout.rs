@@ -302,9 +302,10 @@ pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
     if let Some(inner) = ty.pin_inner_ty() {
         return primitive_size_align(inner);
     }
-    // Check dynamic trait fat pointers before thin references/raw pointers so
-    // `&dyn`/`&mut dyn`/`*const dyn`/`*mut dyn` resolve to 16 bytes `[data_ptr, vtable_ptr]`.
-    if ty.is_dyn_fat_ptr() {
+    // Check dynamic trait and slice fat pointers before thin references/raw pointers so
+    // `&dyn`/`&mut dyn`/`*const dyn`/`*mut dyn` and `&[T]`/`&mut [T]`/`*const [T]`/`*mut [T]`
+    // resolve to 16 bytes.
+    if ty.is_dyn_fat_ptr() || ty.is_slice_fat_ptr() {
         return Some((16, 8));
     }
     // Check explicit thin references, raw pointers, and function pointers before `classify()`,
@@ -745,5 +746,5 @@ fn enum_tag_size_align(repr: ReprSpec, variant_count: usize) -> (u32, u32) {
 }
 
 #[cfg(test)]
-#[path = "layout_tests.rs"]
+#[path = "tests/layout_tests.rs"]
 mod tests;

@@ -864,6 +864,14 @@ impl FunctionSignature {
     pub const FN_FLAG_VTABLE_THUNK: u16 = crate::core::FN_FLAG_VTABLE_THUNK;
     #[allow(dead_code)]
     pub const FN_FLAG_PROC_MACRO: u16 = crate::core::FN_FLAG_PROC_MACRO;
+    #[allow(dead_code)]
+    pub const FN_FLAG_EXTERN: u16 = crate::core::FN_FLAG_EXTERN;
+    #[allow(dead_code)]
+    pub const FN_FLAG_VARIADIC: u16 = crate::core::FN_FLAG_VARIADIC;
+    #[allow(dead_code)]
+    pub const FN_FLAG_NO_MANGLE: u16 = crate::core::FN_FLAG_NO_MANGLE;
+    #[allow(dead_code)]
+    pub const FN_FLAG_EXPORTED: u16 = crate::core::FN_FLAG_EXPORTED;
 
     #[inline(always)]
     pub const fn fn_flags(self) -> u16 {
@@ -984,11 +992,46 @@ impl FunctionSignature {
 
     #[inline(always)]
     pub fn set_proc_macro(&mut self, enabled: bool) {
+        self.set_fn_flag(Self::FN_FLAG_PROC_MACRO, enabled);
+    }
+
+    #[inline(always)]
+    pub const fn is_extern_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_EXTERN) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_variadic_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_VARIADIC) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_no_mangle_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_NO_MANGLE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_exported_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_EXPORTED) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_fn_flag(&mut self, flag: u16, enabled: bool) {
         if enabled {
-            self._reserved |= Self::FN_FLAG_PROC_MACRO;
+            self._reserved |= flag;
         } else {
-            self._reserved &= !Self::FN_FLAG_PROC_MACRO;
+            self._reserved &= !flag;
         }
+    }
+
+    #[inline(always)]
+    pub const fn with_fn_flag(mut self, flag: u16, enabled: bool) -> Self {
+        if enabled {
+            self._reserved |= flag;
+        } else {
+            self._reserved &= !flag;
+        }
+        self
     }
 }
 
@@ -998,5 +1041,5 @@ const _: () = assert!(std::mem::size_of::<Span>() == 8);
 const _: () = assert!(std::mem::size_of::<FunctionSignature>() == 64);
 
 #[cfg(test)]
-#[path = "pod_ast_tests.rs"]
+#[path = "tests/pod_ast_tests.rs"]
 mod tests;

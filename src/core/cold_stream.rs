@@ -4,11 +4,11 @@
 //! its fields encapsulated while avoiding oversized source files.
 
 use crate::core::cold_meta::{
-    AssocProjMeta, AssocTypeSpec, AstColdMeta, AsyncMachineMeta, ClosureMeta, ColdStreamKind,
-    CrateAttrQuery, DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind,
-    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, ProcMacroKind, ProcMacroMeta,
-    TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta,
-    WherePredicateSpec,
+    AssocProjMeta, AssocTypeSpec, AstColdMeta, AsyncMachineMeta, ClosureMeta, ColdEntryUpdate,
+    ColdStreamKind, Const64Kind, CrateAttrQuery, DynCallMeta, DynTraitSpec, FnPtrSig,
+    FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
+    ProcMacroKind, ProcMacroMeta, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig,
+    TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
 };
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
@@ -609,7 +609,8 @@ impl AstColdMeta {
             && !self.has_b2_cold_meta()
             && !self.has_b3_cold_meta()
             && !self.has_b4_cold_meta()
-            && !self.has_b5_cold_meta())
+            && !self.has_b5_cold_meta()
+            && self.ext.is_empty())
     }
 
     fn append_lang_items_bytes(&self, out: &mut Vec<u8>) {
@@ -760,6 +761,7 @@ impl AstColdMeta {
         self.append_b3_stream(out);
         self.append_b4_stream(out);
         self.append_b5_stream(out);
+        self.ext.append_semantic_bytes(out);
     }
 
     fn append_b5_stream(&self, out: &mut Vec<u8>) {
@@ -779,5 +781,184 @@ impl AstColdMeta {
                 pm.helper_attrs.iter().map(|s| s.0),
             );
         }
+    }
+
+    /// Updates an existing cold pool entry (resolved projection/opaque type, tuple layout, or closure env).
+    pub fn update_entry(&mut self, update: ColdEntryUpdate) -> bool {
+        match update {
+            ColdEntryUpdate::AssocProjResolved {
+                proj_idx,
+                resolved_ty,
+            } => {
+                let Some(entry) = self.assoc_projs.get_mut(proj_idx as usize) else {
+                    return false;
+                };
+                entry.resolved_ty = Some(resolved_ty);
+                true
+            }
+            ColdEntryUpdate::ImplTraitResolved {
+                bound_idx,
+                resolved_ty,
+            } => {
+                let Some(entry) = self.impl_trait_bounds.get_mut(bound_idx as usize) else {
+                    return false;
+                };
+                entry.resolved_ty = Some(resolved_ty);
+                true
+            }
+            ColdEntryUpdate::TupleLayout {
+                tuple_idx,
+                elem_offsets,
+                size_bytes,
+                align_bytes,
+                is_copy,
+            } => {
+                let Some(entry) = self.tuples.get_mut(tuple_idx as usize) else {
+                    return false;
+                };
+                entry.elem_offsets = elem_offsets;
+                entry.size_bytes = size_bytes;
+                entry.align_bytes = align_bytes;
+                entry.is_copy = is_copy;
+                true
+            }
+            ColdEntryUpdate::ClosureEnv {
+                closure_idx,
+                env_struct_idx,
+                is_copy,
+            } => {
+                let Some(entry) = self.closures.get_mut(closure_idx as usize) else {
+                    return false;
+                };
+                entry.env_struct_idx = Some(env_struct_idx);
+                entry.is_copy = is_copy;
+                true
+            }
+            ColdEntryUpdate::VTableResolved {
+                vtable_spec_idx,
+                drop_fn_name,
+                method_fn_names,
+                concrete_size,
+                concrete_align,
+            } => {
+                let Some(entry) = self.vtable_specs.get_mut(vtable_spec_idx as usize) else {
+                    return false;
+                };
+                entry.drop_fn_name = drop_fn_name;
+                entry.method_fn_names = method_fn_names;
+                entry.concrete_size = concrete_size;
+                entry.concrete_align = concrete_align;
+                true
+            }
+            ColdEntryUpdate::DynCallResolved {
+                dyn_call_idx,
+                method_slot,
+                return_ty,
+            } => {
+                let Some(entry) = self.dyn_calls.get_mut(dyn_call_idx as usize) else {
+                    return false;
+                };
+                entry.method_slot = method_slot;
+                entry.return_ty = return_ty;
+                true
+            }
+            ColdEntryUpdate::AsyncMachineResolved {
+                machine_idx,
+                state_struct_idx,
+                poll_fn_idx,
+                is_send,
+                suspend_vars,
+            } => {
+                let Some(entry) = self.async_machines.get_mut(machine_idx as usize) else {
+                    return false;
+                };
+                entry.state_struct_idx = state_struct_idx;
+                entry.poll_fn_idx = poll_fn_idx;
+                entry.is_send = is_send;
+                entry.suspend_vars = suspend_vars;
+                true
+            }
+            ColdEntryUpdate::ProcMacroResolved { proc_idx, fn_idx } => {
+                let Some(entry) = self.proc_macro_defs.get_mut(proc_idx as usize) else {
+                    return false;
+                };
+                entry.fn_idx = fn_idx;
+                true
+            }
+        }
+    }
+
+    /// Interns a 64-bit float or integer bit pattern with exact bit identity deduplication.
+    pub fn intern_const64(&mut self, kind: Const64Kind, bits: u64) -> u32 {
+        let pool = match kind {
+            Const64Kind::Float => &mut self.float_consts,
+            Const64Kind::Int => &mut self.attr_blobs,
+        };
+        if let Some(pos) = pool.iter().position(|&existing| existing == bits) {
+            return u32::try_from(pos).expect("Const64 cold pool exceeded u32 index space");
+        }
+        let idx = u32::try_from(pool.len()).expect("Const64 cold pool exceeded u32 index space");
+        pool.push(bits);
+        idx
+    }
+
+    /// Resolves an interned 64-bit float or integer bit pattern by pool index.
+    #[inline]
+    pub fn const64_bits(&self, kind: Const64Kind, pool_idx: u32) -> Option<u64> {
+        let pool = match kind {
+            Const64Kind::Float => &self.float_consts,
+            Const64Kind::Int => &self.attr_blobs,
+        };
+        pool.get(pool_idx as usize).copied()
+    }
+
+    /// Appends an out-of-line `InlineAsmSpec` and returns its pool index for `ExprView::InlineAsm`.
+    pub fn push_inline_asm(&mut self, spec: InlineAsmSpec) -> u32 {
+        let idx = u32::try_from(self.inline_asms.len())
+            .expect("InlineAsm pool exceeded u32 index space");
+        self.inline_asms.push(spec);
+        idx
+    }
+
+    /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
+    #[inline]
+    #[cfg(test)]
+    pub(in crate::core) fn heap_bytes(&self) -> usize {
+        use crate::core::cold_meta::{InlineHint, LangItem};
+        self.float_consts.capacity() * std::mem::size_of::<u64>()
+            + self.attr_blobs.capacity() * std::mem::size_of::<u64>()
+            + self.cold_spans.capacity() * std::mem::size_of::<u32>()
+            + self.struct_reprs.capacity() * std::mem::size_of::<ReprSpec>()
+            + self.enum_reprs.capacity() * std::mem::size_of::<ReprSpec>()
+            + self.unions.capacity() * std::mem::size_of::<UnionDef>()
+            + self.fn_is_unsafe.capacity() * std::mem::size_of::<bool>()
+            + self.inline_asms.capacity() * std::mem::size_of::<InlineAsmSpec>()
+            + self.features.capacity() * std::mem::size_of::<String>()
+            + self.lang_items.capacity() * std::mem::size_of::<(LangItem, SymbolId)>()
+            + self.fn_inline_hints.capacity() * std::mem::size_of::<InlineHint>()
+            + self.fn_is_cold.capacity() * std::mem::size_of::<bool>()
+            + self.fn_is_intrinsic.capacity() * std::mem::size_of::<bool>()
+            + self.trait_exts.capacity() * std::mem::size_of::<TraitDefExt>()
+            + self.trait_impl_exts.capacity() * std::mem::size_of::<TraitImplExt>()
+            + self.assoc_projs.capacity() * std::mem::size_of::<AssocProjMeta>()
+            + self.fn_trait_bounds.capacity() * std::mem::size_of::<FnTraitBoundsMeta>()
+            + self.impl_trait_bounds.capacity() * std::mem::size_of::<ImplTraitBoundsMeta>()
+            + self.tuples.capacity() * std::mem::size_of::<TupleMeta>()
+            + self.fn_ptrs.capacity() * std::mem::size_of::<FnPtrSig>()
+            + self.closures.capacity() * std::mem::size_of::<ClosureMeta>()
+            + self.dyn_traits.capacity() * std::mem::size_of::<DynTraitSpec>()
+            + self.vtable_specs.capacity() * std::mem::size_of::<VTableMeta>()
+            + self.dyn_calls.capacity() * std::mem::size_of::<DynCallMeta>()
+            + self.async_machines.capacity() * std::mem::size_of::<AsyncMachineMeta>()
+            + self.proc_macro_defs.capacity() * std::mem::size_of::<ProcMacroMeta>()
+            + self.ext.heap_bytes()
+    }
+
+    /// Releases all cold backing allocations and returns the reclaimed byte count.
+    #[cfg(test)]
+    pub(in crate::core) fn reclaim(&mut self) -> usize {
+        let before = self.heap_bytes();
+        *self = Self::new();
+        before.saturating_sub(self.heap_bytes())
     }
 }

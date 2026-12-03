@@ -1,4 +1,4 @@
-use super::*;
+use crate::core::*;
 
 #[test]
 fn test_type_id_unsigned_and_integer_classification() {

@@ -3,7 +3,9 @@
 //! Boundary invariant: sole zero-dependency leaf module ($DP_1$) in the compiler matrix.
 //! Strictly downward-only: scalar primitives here never reference child submodules or upper layers.
 
+pub mod c_abi;
 pub mod cold_meta;
+pub mod ext_meta;
 pub mod hash;
 pub mod layout;
 pub mod mmap;
@@ -23,6 +25,16 @@ pub const FN_FLAG_HAS_TRAIT_BOUNDS: u16 = 1 << 9;
 pub const FN_FLAG_VTABLE_THUNK: u16 = 1 << 10;
 #[allow(dead_code)]
 pub const FN_FLAG_PROC_MACRO: u16 = 1 << 11;
+
+/// Phase C frozen function signature flags (bits 12..=15 of `FunctionSignature::_reserved`).
+#[allow(dead_code)]
+pub const FN_FLAG_EXTERN: u16 = 1 << 12;
+#[allow(dead_code)]
+pub const FN_FLAG_VARIADIC: u16 = 1 << 13;
+#[allow(dead_code)]
+pub const FN_FLAG_NO_MANGLE: u16 = 1 << 14;
+#[allow(dead_code)]
+pub const FN_FLAG_EXPORTED: u16 = 1 << 15;
 
 use std::collections::HashMap;
 
@@ -135,7 +147,7 @@ impl TypeId {
 
     #[inline]
     pub fn atomic_ptr_of(inner: TypeId) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_atomic_ptr(inner.0))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(7, inner.0, 0))
     }
 
     #[inline]
@@ -194,7 +206,7 @@ impl TypeId {
         if elem == TypeId::I32 {
             Self::array_i32(len)
         } else {
-            TypeId(Self::INTERNED_TAG | type_arena::intern_array(elem.0, len))
+            TypeId(Self::INTERNED_TAG | type_arena::intern_kind(2, elem.0, len))
         }
     }
 
@@ -213,7 +225,7 @@ impl TypeId {
         if elem.0 < Self::MAP_BASE - Self::VEC_BASE {
             TypeId(Self::VEC_BASE + elem.0)
         } else {
-            TypeId(Self::INTERNED_TAG | type_arena::intern_vec(elem.0))
+            TypeId(Self::INTERNED_TAG | type_arena::intern_kind(0, elem.0, 0))
         }
     }
 
@@ -222,7 +234,7 @@ impl TypeId {
         if key.0 < Self::MAP_STRIDE && val.0 < Self::MAP_STRIDE {
             TypeId(Self::MAP_BASE + key.0 * Self::MAP_STRIDE + val.0)
         } else {
-            TypeId(Self::INTERNED_TAG | type_arena::intern_map(key.0, val.0))
+            TypeId(Self::INTERNED_TAG | type_arena::intern_kind(1, key.0, val.0))
         }
     }
 
@@ -237,62 +249,82 @@ impl TypeId {
                 BorrowKind::Mutable => Self::MUT_REF_I32,
             };
         }
-        TypeId(Self::INTERNED_TAG | type_arena::intern_ref(inner.0, kind as u8))
+        let kind_tag = if kind == BorrowKind::Mutable { 4 } else { 3 };
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(kind_tag, inner.0, 0))
     }
 
     #[inline]
     pub fn raw_ptr_of(inner: TypeId, mutable: bool) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_raw_ptr(inner.0, mutable))
+        let kind_tag = if mutable { 6 } else { 5 };
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(kind_tag, inner.0, 0))
     }
 
     /// Interns a bare function pointer `fn(Args...) -> Ret` referencing cold signature `fn_sig_idx`.
     #[inline]
     pub fn fn_ptr(fn_sig_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_fn_ptr(fn_sig_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(8, fn_sig_idx, 0))
     }
 
     /// Interns a tuple type `(T0, T1, ...)` referencing cold metadata `tuple_idx`.
     #[inline]
     pub fn tuple(tuple_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_tuple(tuple_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(9, tuple_idx, 0))
     }
 
     /// Interns an associated type projection (`<T as Trait<Args>>::Item<GatArgs>`)
     /// referencing cold metadata at `proj_idx`.
     #[inline]
     pub fn assoc_proj(proj_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_assoc_proj(proj_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(10, proj_idx, 0))
     }
 
     /// Interns an anonymous closure type referencing cold metadata `closure_idx`.
     #[inline]
     pub fn closure_ty(closure_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_closure_ty(closure_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(11, closure_idx, 0))
     }
 
     /// Interns an opaque `impl Trait` type referencing cold metadata at `bound_idx`.
     #[inline]
     pub fn impl_trait(bound_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_impl_trait(bound_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(13, bound_idx, 0))
     }
 
     /// Interns a dynamic trait object DST type (`dyn Trait + Bounds`) referencing cold
     /// metadata at `dyn_spec_idx`.
     #[inline]
     pub fn dyn_trait(dyn_spec_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_dyn_trait(dyn_spec_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(12, dyn_spec_idx, 0))
     }
 
     /// Interns a `core::pin::Pin<P>` transparent wrapper around pointer type `inner_ptr_ty` (`kind = 14`).
     #[inline]
     pub fn pin_ty(inner_ptr_ty: TypeId) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_pin(inner_ptr_ty.0))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(14, inner_ptr_ty.0, 0))
     }
 
     /// Interns an anonymous `async fn` / `async {}` stackless state machine (`kind = 15`).
     #[inline]
     pub fn future_sm(machine_idx: u32) -> TypeId {
-        TypeId(Self::INTERNED_TAG | type_arena::intern_future_sm(machine_idx))
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(15, machine_idx, 0))
+    }
+
+    /// Interns the C variadic parameter marker `...` (`kind = 16`).
+    #[inline]
+    pub fn c_variadic() -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(16, 0, 0))
+    }
+
+    /// Interns an unsized slice `[T]` (`kind = 17`).
+    #[inline]
+    pub fn slice_of(elem_ty: TypeId) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(17, elem_ty.0, 0))
+    }
+
+    /// Interns an external opaque type `extern type Foo;` (`kind = 18`).
+    #[inline]
+    pub fn extern_opaque(sym_id: SymbolId) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(18, sym_id.0, 0))
     }
 
     /// Returns the cold metadata signature index when `self` is `FnPtr` (`kind = 8`).
@@ -428,6 +460,54 @@ impl TypeId {
         self.future_sm_idx().is_some()
     }
 
+    /// Returns `true` if `self` is the C variadic marker `...` (`kind = 16`).
+    #[inline]
+    pub fn is_c_variadic(self) -> bool {
+        matches!(self.lookup_interned(), Some((16, _, _)))
+    }
+
+    /// Returns the element `TypeId` when `self` is an unsized slice `[T]` (`kind = 17`).
+    #[inline]
+    pub fn slice_elem_ty(self) -> Option<TypeId> {
+        match self.lookup_interned() {
+            Some((17, elem_ty, _)) => Some(TypeId(elem_ty)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an unsized slice `[T]` (`kind = 17`).
+    #[inline]
+    pub fn is_slice(self) -> bool {
+        self.slice_elem_ty().is_some()
+    }
+
+    /// Returns `true` if `self` is a 16-byte slice fat pointer (`&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`).
+    #[inline]
+    pub fn is_slice_fat_ptr(self) -> bool {
+        if self.is_explicit_ref() {
+            return self.strip_one_ref().is_slice();
+        }
+        if let Some((inner, _)) = self.strip_one_raw_ptr() {
+            return inner.is_slice();
+        }
+        false
+    }
+
+    /// Returns the opaque symbol ID when `self` is `ExternOpaque` (`kind = 18`).
+    #[inline]
+    pub fn extern_opaque_sym(self) -> Option<SymbolId> {
+        match self.lookup_interned() {
+            Some((18, sym_id, _)) => Some(SymbolId(sym_id)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an external opaque type (`kind = 18`).
+    #[inline]
+    pub fn is_extern_opaque(self) -> bool {
+        self.extern_opaque_sym().is_some()
+    }
+
     /// Returns `true` if `self` is the placeholder `Self` type (`TypeId::SELF_TYPE`).
     #[inline(always)]
     pub const fn is_self_type(self) -> bool {
@@ -464,6 +544,9 @@ impl TypeId {
             || self.is_closure_ty()
             || self.is_dyn_trait()
             || self.is_future_sm()
+            || self.is_c_variadic()
+            || self.is_slice()
+            || self.is_extern_opaque()
         {
             return false;
         }
@@ -494,6 +577,9 @@ impl TypeId {
             || self.is_impl_trait()
             || self.is_self_type()
             || self.is_dyn_trait()
+            || self.is_c_variadic()
+            || self.is_slice()
+            || self.is_extern_opaque()
         {
             return false;
         }
@@ -596,6 +682,9 @@ impl TypeId {
             13 => TypeKind::Primitive("ImplTrait"),
             14 => TypeKind::Primitive("Pin"),
             15 => TypeKind::Primitive("FutureStateMachine"),
+            16 => TypeKind::Primitive("CVariadic"),
+            17 => TypeKind::Primitive("Slice"),
+            18 => TypeKind::Primitive("ExternOpaque"),
             _ => TypeKind::Primitive("Custom"),
         }
     }
@@ -715,115 +804,11 @@ mod type_arena {
         idx
     }
 
-    pub(super) fn intern_vec(elem: u32) -> u32 {
+    pub(super) fn intern_kind(kind: u8, first: u32, second: u32) -> u32 {
         intern(RawEntry {
-            kind: 0,
-            first: elem,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_map(key: u32, val: u32) -> u32 {
-        intern(RawEntry {
-            kind: 1,
-            first: key,
-            second: val,
-        })
-    }
-
-    pub(super) fn intern_array(elem: u32, len: u32) -> u32 {
-        intern(RawEntry {
-            kind: 2,
-            first: elem,
-            second: len,
-        })
-    }
-
-    pub(super) fn intern_ref(inner: u32, bor: u8) -> u32 {
-        intern(RawEntry {
-            kind: if bor == 1 { 4 } else { 3 },
-            first: inner,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_raw_ptr(inner: u32, mutable: bool) -> u32 {
-        intern(RawEntry {
-            kind: if mutable { 6 } else { 5 },
-            first: inner,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_atomic_ptr(inner: u32) -> u32 {
-        intern(RawEntry {
-            kind: 7,
-            first: inner,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_fn_ptr(fn_sig_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 8,
-            first: fn_sig_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_tuple(tuple_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 9,
-            first: tuple_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_assoc_proj(proj_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 10,
-            first: proj_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_closure_ty(closure_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 11,
-            first: closure_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_dyn_trait(dyn_spec_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 12,
-            first: dyn_spec_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_impl_trait(bound_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 13,
-            first: bound_idx,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_pin(inner_ptr_ty: u32) -> u32 {
-        intern(RawEntry {
-            kind: 14,
-            first: inner_ptr_ty,
-            second: 0,
-        })
-    }
-
-    pub(super) fn intern_future_sm(machine_idx: u32) -> u32 {
-        intern(RawEntry {
-            kind: 15,
-            first: machine_idx,
-            second: 0,
+            kind,
+            first,
+            second,
         })
     }
 
@@ -936,15 +921,58 @@ impl TargetTriple {
     }
 
     pub fn parse(spec: &str) -> Result<Self, String> {
-        match spec.to_ascii_lowercase().as_str() {
-            "x86_64-windows" | "win64" | "windows" => Ok(Self::X86_64Windows),
-            "x86_64-linux" | "linux-x64" => Ok(Self::X86_64Linux),
-            "aarch64-linux" | "arm64-linux" | "aarch64" | "arm64" => Ok(Self::AArch64Linux),
-            "aarch64-macos" | "arm64-macos" | "macos" => Ok(Self::AArch64MacOS),
+        Self::from_rustc_triple(spec)
+    }
+
+    /// Parses either a canonical rustc triple or a Rux short target alias.
+    pub fn from_rustc_triple(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "x86_64-pc-windows-msvc"
+            | "x86_64-pc-windows-gnu"
+            | "x86_64-windows"
+            | "win64"
+            | "windows" => Ok(Self::X86_64Windows),
+            "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "x86_64-linux"
+            | "linux-x64" => Ok(Self::X86_64Linux),
+            "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
+            | "aarch64-linux"
+            | "arm64-linux"
+            | "aarch64"
+            | "arm64" => Ok(Self::AArch64Linux),
+            "aarch64-apple-darwin" | "aarch64-macos" | "arm64-macos" | "macos" => {
+                Ok(Self::AArch64MacOS)
+            }
             _ => Err(format!(
-                "Unsupported target `{}`. Valid: x86_64-windows, x86_64-linux, aarch64-linux, aarch64-macos",
-                spec
+                "Unsupported target `{}`. Valid: x86_64-windows, x86_64-linux, aarch64-linux, aarch64-macos, or canonical rustc triples",
+                s
             )),
+        }
+    }
+
+    pub const fn rustc_triple(self) -> &'static str {
+        match self {
+            Self::X86_64Windows => "x86_64-pc-windows-msvc",
+            Self::X86_64Linux => "x86_64-unknown-linux-gnu",
+            Self::AArch64Linux => "aarch64-unknown-linux-gnu",
+            Self::AArch64MacOS => "aarch64-apple-darwin",
+        }
+    }
+
+    pub const fn exe_suffix(self) -> &'static str {
+        match self {
+            Self::X86_64Windows => ".exe",
+            Self::X86_64Linux | Self::AArch64Linux | Self::AArch64MacOS => "",
+        }
+    }
+
+    pub const fn dylib_prefix_suffix(self) -> (&'static str, &'static str) {
+        match self {
+            Self::X86_64Windows => ("", ".dll"),
+            Self::X86_64Linux | Self::AArch64Linux => ("lib", ".so"),
+            Self::AArch64MacOS => ("lib", ".dylib"),
         }
     }
 
@@ -1023,5 +1051,4 @@ impl SymbolInterner {
 }
 
 #[cfg(test)]
-#[path = "mod_tests.rs"]
 mod tests;
