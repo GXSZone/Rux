@@ -41,6 +41,8 @@ pub enum TokenKind {
     Ident,
     IntLit(i32),
     TypedIntLit(i32, TypeId),
+    /// 64-bit integer literal (`i64`, `u64`, `isize`, `usize`, or unsuffixed value > `i32::MAX`).
+    Int64Lit(u64, Option<TypeId>),
     /// IEEE-754 bit pattern (`f64::to_bits`, or zero-extended `f32::to_bits` when `Some(false)`).
     /// Suffix tag: `None` = unsuffixed (defaults to `f64`), `Some(false)` = `f32`, `Some(true)` = `f64`.
     FloatLit(u64, Option<bool>),
@@ -347,7 +349,16 @@ impl<'a> SwarLexer<'a> {
         }
 
         match self.scan_integer_suffix() {
+            Some(ty)
+                if matches!(
+                    ty,
+                    TypeId::I64 | TypeId::U64 | TypeId::ISIZE | TypeId::USIZE
+                ) =>
+            {
+                TokenKind::Int64Lit(val, Some(ty))
+            }
             Some(ty) => TokenKind::TypedIntLit(val as u32 as i32, ty),
+            None if val > i32::MAX as u64 => TokenKind::Int64Lit(val, None),
             None => TokenKind::IntLit(val as u32 as i32),
         }
     }
@@ -644,14 +655,15 @@ mod tests {
 
     #[test]
     fn test_lexer_radix_and_typed_int_suffixes() {
-        let src = "0xFFFF_FFFFu32 0b1010_0101u8 0o755usize 0x8000_0000 42i64 7isize";
+        let src = "0xFFFF_FFFFu32 0b1010_0101u8 0o755usize 0x8000_0000 42i64 7isize 5_000_000_000";
         let tokens = SwarLexer::tokenize(src);
         assert_eq!(tokens[0].kind, TokenKind::TypedIntLit(-1, TypeId::U32));
         assert_eq!(tokens[1].kind, TokenKind::TypedIntLit(0xA5, TypeId::U8));
-        assert_eq!(tokens[2].kind, TokenKind::TypedIntLit(0o755, TypeId::USIZE));
-        assert_eq!(tokens[3].kind, TokenKind::IntLit(i32::MIN));
-        assert_eq!(tokens[4].kind, TokenKind::TypedIntLit(42, TypeId::I64));
-        assert_eq!(tokens[5].kind, TokenKind::TypedIntLit(7, TypeId::ISIZE));
+        assert_eq!(tokens[2].kind, TokenKind::Int64Lit(0o755, Some(TypeId::USIZE)));
+        assert_eq!(tokens[3].kind, TokenKind::Int64Lit(0x8000_0000, None));
+        assert_eq!(tokens[4].kind, TokenKind::Int64Lit(42, Some(TypeId::I64)));
+        assert_eq!(tokens[5].kind, TokenKind::Int64Lit(7, Some(TypeId::ISIZE)));
+        assert_eq!(tokens[6].kind, TokenKind::Int64Lit(5_000_000_000, None));
     }
 
     #[test]

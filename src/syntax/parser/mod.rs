@@ -14,6 +14,46 @@ use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{ensure_builtin_enum, lower_adt_method_sugar};
 
 impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn parse_paren_args(&mut self) -> (Vec<ExprId>, u32) {
+        self.parse_paren_args_with_expected(&[])
+    }
+
+    pub(in crate::syntax) fn parse_paren_args_with_expected(
+        &mut self,
+        expected_params: &[TypeId],
+    ) -> (Vec<ExprId>, u32) {
+        self.advance();
+        let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
+        let prev_exp_ptr = self.expected_ptr_ty;
+        let prev_exp_atomic = self.expected_atomic_ty;
+        let expr_hook = self.parse_expr_hook;
+        let mut args = Vec::new();
+        let mut idx = 0usize;
+        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+            let exp = expected_params.get(idx).copied();
+            self.expected_float_ty = if exp == Some(TypeId::F32) {
+                Some(TypeId::F32)
+            } else {
+                None
+            };
+            self.expected_int_ty = exp.filter(|&t| Self::is_64bit_int_ty(t));
+            self.expected_ptr_ty = exp.filter(|t| t.is_raw_ptr());
+            self.expected_atomic_ty = exp.filter(|t| t.atomic_info().is_some());
+            args.push(expr_hook(self, 0));
+            idx += 1;
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
+        self.expected_ptr_ty = prev_exp_ptr;
+        self.expected_atomic_ty = prev_exp_atomic;
+        let rp = self.expect(TokenKind::RParen, "`)`");
+        (args, rp.span.end)
+    }
+
     pub(in crate::syntax) fn infer_arm_binding_types(
         &self,
         scrutinee: ExprId,
@@ -213,8 +253,11 @@ impl<'a> PodParser<'a> {
             return rhs;
         };
         let lhs_id = self.table.pod.push_expr(lhs_view, lhs_span);
-        let eff_rhs = if self.resolve_expr_type(lhs_id) == Some(TypeId::F32) {
+        let lhs_ty = self.resolve_expr_type(lhs_id);
+        let eff_rhs = if lhs_ty == Some(TypeId::F32) {
             self.retype_unsuffixed_float_to_f32(rhs)
+        } else if let Some(t) = lhs_ty.filter(|&t| Self::is_64bit_int_ty(t)) {
+            self.retype_unsuffixed_int_to_64(rhs, t)
         } else {
             rhs
         };
@@ -326,6 +369,141 @@ impl<'a> PodParser<'a> {
                 tail,
             } if tail != ExprId::NONE => {
                 let new_tail = self.retype_unsuffixed_float_to_f32(tail);
+                if new_tail == tail {
+                    expr
+                } else {
+                    self.table.pod.push_expr(
+                        ExprView::Block {
+                            stmt_start,
+                            stmt_len,
+                            tail: new_tail,
+                        },
+                        sp,
+                    )
+                }
+            }
+            _ => expr,
+        }
+    }
+
+    pub(in crate::syntax) fn push_int64_expr(
+        &mut self,
+        bits: u64,
+        ty: TypeId,
+        span: Span,
+    ) -> ExprId {
+        let pool_idx = self.table.cold.intern_int64(bits);
+        let lit = self.table.pod.push_expr(
+            ExprView::Int64Lit {
+                is_unsigned: ty.is_unsigned(),
+                pool_idx,
+            },
+            span,
+        );
+        if matches!(ty, TypeId::ISIZE | TypeId::USIZE) {
+            self.table
+                .pod
+                .push_expr(ExprView::Cast { expr: lit, ty }, span)
+        } else {
+            lit
+        }
+    }
+
+    pub(in crate::syntax) fn retype_unsuffixed_int_to_64(
+        &mut self,
+        expr: ExprId,
+        target_ty: TypeId,
+    ) -> ExprId {
+        if expr == ExprId::NONE || !Self::is_64bit_int_ty(target_ty) {
+            return expr;
+        }
+        if self.unsuffixed_ints.remove(&expr) {
+            match self.table.pod.expr_node(expr) {
+                Some((ExprView::IntLit(v), lit_sp)) => {
+                    return self.push_int64_expr((v as i64) as u64, target_ty, lit_sp);
+                }
+                Some((ExprView::Int64Lit { pool_idx, .. }, lit_sp)) => {
+                    let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+                    return self.push_int64_expr(bits, target_ty, lit_sp);
+                }
+                _ => {}
+            }
+        }
+        let Some((view, sp)) = self.table.pod.expr_node(expr) else {
+            return expr;
+        };
+        match view {
+            ExprView::UnaryNeg(inner) => {
+                let new_inner = self.retype_unsuffixed_int_to_64(inner, target_ty);
+                if new_inner == inner {
+                    expr
+                } else {
+                    self.table.pod.push_expr(ExprView::UnaryNeg(new_inner), sp)
+                }
+            }
+            ExprView::Binary { op, lhs, rhs }
+                if !matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::ULt
+                        | BinaryOp::ULe
+                        | BinaryOp::UGt
+                        | BinaryOp::UGe
+                ) =>
+            {
+                let new_lhs = self.retype_unsuffixed_int_to_64(lhs, target_ty);
+                let new_rhs = self.retype_unsuffixed_int_to_64(rhs, target_ty);
+                if new_lhs == lhs && new_rhs == rhs {
+                    expr
+                } else {
+                    let eff_op = self.resolve_unsigned_binop(op, new_lhs, new_rhs);
+                    self.table.pod.push_expr(
+                        ExprView::Binary {
+                            op: eff_op,
+                            lhs: new_lhs,
+                            rhs: new_rhs,
+                        },
+                        sp,
+                    )
+                }
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                let new_then = self.retype_unsuffixed_int_to_64(then_expr, target_ty);
+                let new_else = if has_else && else_expr != ExprId::NONE {
+                    self.retype_unsuffixed_int_to_64(else_expr, target_ty)
+                } else {
+                    else_expr
+                };
+                if new_then == then_expr && new_else == else_expr {
+                    expr
+                } else {
+                    self.table.pod.push_expr(
+                        ExprView::If {
+                            cond,
+                            then_expr: new_then,
+                            else_expr: new_else,
+                            has_else,
+                        },
+                        sp,
+                    )
+                }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } if tail != ExprId::NONE => {
+                let new_tail = self.retype_unsuffixed_int_to_64(tail, target_ty);
                 if new_tail == tail {
                     expr
                 } else {
@@ -505,6 +683,30 @@ impl<'a> PodParser<'a> {
             )
         {
             return Some(self.push_recv_call(&format!("ptr::{}", mname), expr, args, sp));
+        }
+        if let Some((inner_ty, _)) = self
+            .resolve_expr_type(expr)
+            .and_then(|t| t.strip_ref().atomic_info())
+        {
+            if matches!(
+                mname,
+                "load"
+                    | "store"
+                    | "swap"
+                    | "fetch_add"
+                    | "fetch_sub"
+                    | "fetch_and"
+                    | "fetch_or"
+                    | "fetch_xor"
+                    | "compare_exchange"
+                    | "compare_exchange_weak"
+                    | "into_inner"
+            ) {
+                if matches!(mname, "compare_exchange" | "compare_exchange_weak") {
+                    let _ = self.ensure_result_enum(inner_ty, inner_ty);
+                }
+                return Some(self.push_recv_call(&format!("atomic::{}", mname), expr, args, sp));
+            }
         }
         if matches!(mname, "copied" | "cloned") && args.is_empty() {
             return Some(expr);

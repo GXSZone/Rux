@@ -44,6 +44,7 @@ enum ExprFrame {
         op_span: Span,
         outer_min_prec: u8,
         outer_expected_float_ty: Option<TypeId>,
+        outer_expected_int_ty: Option<TypeId>,
     },
 }
 
@@ -133,13 +134,16 @@ impl<'a> PodParser<'a> {
                         if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
                             self.advance();
                             let outer_exp = self.expected_float_ty;
+                            let outer_exp_int = self.expected_int_ty;
                             self.expected_float_ty = None;
+                            self.expected_int_ty = None;
                             stack.push(ExprFrame::Infix {
                                 lhs: expr,
                                 op: InfixOpKind::ShortOr,
                                 op_span: cur.span,
                                 outer_min_prec: min_prec,
                                 outer_expected_float_ty: outer_exp,
+                                outer_expected_int_ty: outer_exp_int,
                             });
                             next_step = ParseStep::ParseOperand { min_prec: 2 };
                             break;
@@ -147,13 +151,16 @@ impl<'a> PodParser<'a> {
                         if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
                             self.advance();
                             let outer_exp = self.expected_float_ty;
+                            let outer_exp_int = self.expected_int_ty;
                             self.expected_float_ty = None;
+                            self.expected_int_ty = None;
                             stack.push(ExprFrame::Infix {
                                 lhs: expr,
                                 op: InfixOpKind::ShortAnd,
                                 op_span: cur.span,
                                 outer_min_prec: min_prec,
                                 outer_expected_float_ty: outer_exp,
+                                outer_expected_int_ty: outer_exp_int,
                             });
                             next_step = ParseStep::ParseOperand { min_prec: 3 };
                             break;
@@ -162,11 +169,19 @@ impl<'a> PodParser<'a> {
                             if prec >= min_prec {
                                 self.advance();
                                 let outer_exp = self.expected_float_ty;
+                                let outer_exp_int = self.expected_int_ty;
                                 let lhs_ty = self.resolve_expr_type(expr);
                                 self.expected_float_ty = if lhs_ty == Some(TypeId::F32) {
                                     Some(TypeId::F32)
                                 } else if self.expr_contains_unsuffixed_float(expr) {
                                     outer_exp
+                                } else {
+                                    None
+                                };
+                                self.expected_int_ty = if lhs_ty.is_some_and(Self::is_64bit_int_ty) {
+                                    lhs_ty
+                                } else if self.expr_contains_unsuffixed_int(expr) {
+                                    outer_exp_int
                                 } else {
                                     None
                                 };
@@ -176,6 +191,7 @@ impl<'a> PodParser<'a> {
                                     op_span: cur.span,
                                     outer_min_prec: min_prec,
                                     outer_expected_float_ty: outer_exp,
+                                    outer_expected_int_ty: outer_exp_int,
                                 });
                                 next_step = ParseStep::ParseOperand { min_prec: prec + 1 };
                                 break;
@@ -190,8 +206,10 @@ impl<'a> PodParser<'a> {
                                 op_span,
                                 outer_min_prec,
                                 outer_expected_float_ty,
+                                outer_expected_int_ty,
                             }) => {
                                 self.expected_float_ty = outer_expected_float_ty;
+                                self.expected_int_ty = outer_expected_int_ty;
                                 let mut lhs_eff = lhs;
                                 let mut rhs_eff = expr;
                                 if matches!(op, InfixOpKind::Bin(_)) {
@@ -201,6 +219,14 @@ impl<'a> PodParser<'a> {
                                         rhs_eff = self.retype_unsuffixed_float_to_f32(rhs_eff);
                                     } else if rty == Some(TypeId::F32) && lty == Some(TypeId::F64) {
                                         lhs_eff = self.retype_unsuffixed_float_to_f32(lhs_eff);
+                                    } else if let Some(lt) = lty.filter(|&t| Self::is_64bit_int_ty(t)) {
+                                        if rty.is_none_or(|t| !Self::is_64bit_int_ty(t)) {
+                                            rhs_eff = self.retype_unsuffixed_int_to_64(rhs_eff, lt);
+                                        }
+                                    } else if let Some(rt) = rty.filter(|&t| Self::is_64bit_int_ty(t)) {
+                                        if lty.is_none_or(|t| !Self::is_64bit_int_ty(t)) {
+                                            lhs_eff = self.retype_unsuffixed_int_to_64(lhs_eff, rt);
+                                        }
                                     }
                                 }
                                 let sp =
@@ -251,6 +277,7 @@ impl<'a> PodParser<'a> {
                                         break;
                                     }
                                     self.expected_float_ty = None;
+                                    self.expected_int_ty = None;
                                     stack.push(ExprFrame::TupleSecond {
                                         open_span,
                                         first: expr,
@@ -308,6 +335,16 @@ impl<'a> PodParser<'a> {
         }
     }
 
+    fn expr_contains_unsuffixed_int(&self, expr: ExprId) -> bool {
+        if self.unsuffixed_ints.contains(&expr) {
+            return true;
+        }
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::UnaryNeg(inner)) => self.expr_contains_unsuffixed_int(inner),
+            _ => false,
+        }
+    }
+
     fn wrap_prefix_op(&mut self, kind: PrefixOpKind, tok_span: Span, rhs: ExprId) -> ExprId {
         let sp = Span::new(tok_span.start, self.span_of(rhs).end);
         match kind {
@@ -322,13 +359,61 @@ impl<'a> PodParser<'a> {
                     sp,
                 )
             }
-            PrefixOpKind::Minus => {
-                if let Some((ExprView::IntLit(v), _)) = self.table.pod.expr_node(rhs) {
-                    self.table.pod.push_expr(ExprView::IntLit(v.wrapping_neg()), sp)
-                } else {
+            PrefixOpKind::Minus => match self.table.pod.expr_node(rhs) {
+                Some((ExprView::IntLit(v), _)) => {
+                    let is_unsuf = self.unsuffixed_ints.remove(&rhs);
+                    let eid = self.table.pod.push_expr(ExprView::IntLit(v.wrapping_neg()), sp);
+                    if is_unsuf {
+                        self.unsuffixed_ints.insert(eid);
+                    }
+                    eid
+                }
+                Some((ExprView::Int64Lit { is_unsigned, pool_idx }, _)) => {
+                    let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+                    let is_unsuf = self.unsuffixed_ints.remove(&rhs);
+                    if is_unsuf
+                        && bits == 0x8000_0000
+                        && !self.expected_int_ty.is_some_and(Self::is_64bit_int_ty)
+                    {
+                        let eid = self.table.pod.push_expr(ExprView::IntLit(i32::MIN), sp);
+                        self.unsuffixed_ints.insert(eid);
+                        return eid;
+                    }
+                    let neg_pool = self.table.cold.intern_int64(bits.wrapping_neg());
+                    let eid = self.table.pod.push_expr(
+                        ExprView::Int64Lit {
+                            is_unsigned,
+                            pool_idx: neg_pool,
+                        },
+                        sp,
+                    );
+                    if is_unsuf {
+                        self.unsuffixed_ints.insert(eid);
+                    }
+                    eid
+                }
+                Some((ExprView::Cast { expr: inner, ty }, _)) if Self::is_64bit_int_ty(ty) => {
+                    if let Some((ExprView::Int64Lit { is_unsigned, pool_idx }, _)) =
+                        self.table.pod.expr_node(inner)
+                    {
+                        let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+                        let neg_pool = self.table.cold.intern_int64(bits.wrapping_neg());
+                        let new_inner = self.table.pod.push_expr(
+                            ExprView::Int64Lit {
+                                is_unsigned,
+                                pool_idx: neg_pool,
+                            },
+                            sp,
+                        );
+                        return self
+                            .table
+                            .pod
+                            .push_expr(ExprView::Cast { expr: new_inner, ty }, sp);
+                    }
                     self.table.pod.push_expr(ExprView::UnaryNeg(rhs), sp)
                 }
-            }
+                _ => self.table.pod.push_expr(ExprView::UnaryNeg(rhs), sp),
+            },
             PrefixOpKind::Star => self.table.pod.push_expr(ExprView::Deref(rhs), sp),
         }
     }
@@ -512,6 +597,15 @@ impl<'a> PodParser<'a> {
                             && matches!(mname.as_str(), "min" | "max")
                         {
                             vec![TypeId::F32]
+                        } else if let Some((inner_ty, _)) = recv_ty.and_then(|t| t.atomic_info()) {
+                            match mname.as_str() {
+                                "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and"
+                                | "fetch_or" | "fetch_xor" => vec![inner_ty, TypeId::ORDERING],
+                                "compare_exchange" | "compare_exchange_weak" => {
+                                    vec![inner_ty, inner_ty, TypeId::ORDERING, TypeId::ORDERING]
+                                }
+                                _ => Vec::new(),
+                            }
                         } else if let Some(sidx) = self.infer_expr_struct_idx(expr) {
                             self.table
                                 .structs

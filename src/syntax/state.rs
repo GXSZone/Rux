@@ -58,6 +58,7 @@ pub struct PodParser<'a> {
     pub(super) table: AstTable,
     pub(super) errors: Vec<ParseError>,
     pub(super) const_values: HashMap<SymbolId, i32>,
+    pub(super) const_int64_values: HashMap<SymbolId, (u64, TypeId)>,
     pub(super) std_fn_aliases: HashMap<String, &'static str>,
     pub(super) use_aliases: HashMap<String, String>,
     pub(super) inline_mods: HashSet<String>,
@@ -96,8 +97,11 @@ pub struct PodParser<'a> {
     pub(super) current_fn_params: Vec<(SymbolId, TypeId)>,
     pub(super) expected_struct_name: Option<String>,
     pub(super) expected_float_ty: Option<TypeId>,
+    pub(super) expected_int_ty: Option<TypeId>,
+    pub(super) expected_atomic_ty: Option<TypeId>,
     pub(super) expected_ptr_ty: Option<TypeId>,
     pub(super) unsuffixed_floats: HashMap<ExprId, Span>,
+    pub(super) unsuffixed_ints: HashSet<ExprId>,
     pub(super) pending_close_gt: bool,
     pub(super) stop_postfix_at_as: bool,
     pub(super) closure_vars: HashMap<SymbolId, ClosureBinding>,
@@ -116,6 +120,14 @@ pub struct PodParser<'a> {
 }
 
 impl<'a> PodParser<'a> {
+    #[inline(always)]
+    pub(in crate::syntax) const fn is_64bit_int_ty(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I64 | TypeId::U64 | TypeId::ISIZE | TypeId::USIZE
+        )
+    }
+
     pub(super) fn new(
         source: &'a str,
         tokens: Vec<Token>,
@@ -131,6 +143,7 @@ impl<'a> PodParser<'a> {
             table: AstTable::default(),
             errors: Vec::new(),
             const_values: HashMap::new(),
+            const_int64_values: HashMap::new(),
             std_fn_aliases: HashMap::new(),
             use_aliases: HashMap::new(),
             inline_mods: HashSet::new(),
@@ -169,8 +182,11 @@ impl<'a> PodParser<'a> {
             current_fn_params: Vec::new(),
             expected_struct_name: None,
             expected_float_ty: None,
+            expected_int_ty: None,
+            expected_atomic_ty: None,
             expected_ptr_ty: None,
             unsuffixed_floats: HashMap::new(),
+            unsuffixed_ints: HashSet::new(),
             pending_close_gt: false,
             stop_postfix_at_as: false,
             closure_vars: HashMap::new(),
@@ -636,6 +652,10 @@ impl<'a> PodParser<'a> {
         let tok = self.peek();
         match tok.kind {
             TokenKind::IntLit(v) | TokenKind::TypedIntLit(v, _) if v >= 0 => {
+                self.advance();
+                v as u32
+            }
+            TokenKind::Int64Lit(v, _) if v <= u32::MAX as u64 => {
                 self.advance();
                 v as u32
             }

@@ -88,7 +88,9 @@ impl<'a> PodParser<'a> {
             let val = if self.peek().kind == TokenKind::Colon {
                 self.advance();
                 let prev_exp_float = self.expected_float_ty;
+                let prev_exp_int = self.expected_int_ty;
                 let prev_exp_ptr = self.expected_ptr_ty;
+                let prev_exp_atomic = self.expected_atomic_ty;
                 let field_ty = expected_fields.and_then(|fs| {
                     fs.iter().find(|&&(k, _)| k == f_sym).map(|&(_, ty)| ty)
                 });
@@ -97,10 +99,14 @@ impl<'a> PodParser<'a> {
                 } else {
                     None
                 };
+                self.expected_int_ty = field_ty.filter(|&t| Self::is_64bit_int_ty(t));
                 self.expected_ptr_ty = field_ty.filter(|t| t.is_raw_ptr());
+                self.expected_atomic_ty = field_ty.filter(|t| t.atomic_info().is_some());
                 let v = expr_hook(self, 0);
                 self.expected_float_ty = prev_exp_float;
+                self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
+                self.expected_atomic_ty = prev_exp_atomic;
                 v
             } else {
                 self.table.pod.push_expr(ExprView::Var(f_sym), f_tok.span)

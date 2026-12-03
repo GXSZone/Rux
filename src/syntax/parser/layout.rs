@@ -75,6 +75,12 @@ impl<'a> PodParser<'a> {
                 (8, 8)
             };
         }
+        if let Some((_, width)) = ty.atomic_info() {
+            return (width as u32, width as u32);
+        }
+        if ty == TypeId::ORDERING {
+            return (1, 1);
+        }
         resolve_type_size_align(ty, &|t| self.resolve_composite_layout(t))
             .unwrap_or_else(|| (self.type_slots(ty) * 4, 4))
     }
@@ -85,7 +91,7 @@ impl<'a> PodParser<'a> {
         }
         if matches!(
             ty,
-            TypeId::U8 | TypeId::I8 | TypeId::U16 | TypeId::I16 | TypeId::BOOL
+            TypeId::U8 | TypeId::I8 | TypeId::U16 | TypeId::I16 | TypeId::BOOL | TypeId::ATOMIC_BOOL
         ) {
             return true;
         }

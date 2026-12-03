@@ -13,7 +13,7 @@ use crate::syntax::expr::iter_fuse::{
     ForIterChainSpec, IterSourceKind, IterStage,
 };
 use crate::syntax::lexer::{Token, TokenKind};
-use crate::syntax::macro_exp::legacy_builtin::eval_const_expr;
+use crate::syntax::macro_exp::legacy_builtin::{eval_const_expr, eval_const_expr64};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{emit_for_range_loop, emit_vec_push_stmt, emit_while_let_loop};
 
@@ -24,13 +24,33 @@ impl<'a> PodParser<'a> {
         let short_sym = self.intern_at(name_idx);
         let qual_name = self.qualify_in_mod(self.lex_at(name_idx));
         let qual_sym = self.table.symbols.intern(&qual_name);
+        let mut const_ty = TypeId::UNKNOWN;
         if self.peek().kind == TokenKind::Colon {
             self.advance();
-            let _ = self.parse_type();
+            const_ty = self.parse_type();
         }
         self.expect(TokenKind::Eq, "`=`");
+        let prev_exp_int = self.expected_int_ty;
+        self.expected_int_ty = Self::is_64bit_int_ty(const_ty).then_some(const_ty);
         let expr = self.parse_expr(0);
+        self.expected_int_ty = prev_exp_int;
         let semi = self.expect(TokenKind::Semi, "`;`");
+        if Self::is_64bit_int_ty(const_ty) {
+            let bits = eval_const_expr64(
+                &self.table,
+                &self.const_values,
+                &self.const_int64_values,
+                expr,
+            );
+            self.const_int64_values.insert(short_sym, (bits, const_ty));
+            self.const_int64_values.insert(qual_sym, (bits, const_ty));
+            self.table.constants.push(ConstDef {
+                name: qual_sym,
+                value: bits as i32,
+                span: Span::new(kw.span.start, semi.span.end),
+            });
+            return;
+        }
         let val = eval_const_expr(&self.table, &self.const_values, expr);
         self.const_values.insert(short_sym, val);
         self.const_values.insert(qual_sym, val);
@@ -106,19 +126,30 @@ impl<'a> PodParser<'a> {
                     return;
                 }
                 let prev_exp_float = self.expected_float_ty;
+                let prev_exp_int = self.expected_int_ty;
                 let prev_exp_ptr = self.expected_ptr_ty;
+                let prev_exp_atomic = self.expected_atomic_ty;
                 self.expected_float_ty = if self.current_return_ty == TypeId::F32 {
                     Some(TypeId::F32)
                 } else {
                     None
                 };
+                self.expected_int_ty = Self::is_64bit_int_ty(self.current_return_ty)
+                    .then_some(self.current_return_ty);
                 self.expected_ptr_ty = self
                     .current_return_ty
                     .is_raw_ptr()
                     .then_some(self.current_return_ty);
+                self.expected_atomic_ty = self
+                    .current_return_ty
+                    .atomic_info()
+                    .is_some()
+                    .then_some(self.current_return_ty);
                 let val = self.parse_expr(0);
                 self.expected_float_ty = prev_exp_float;
+                self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
+                self.expected_atomic_ty = prev_exp_atomic;
                 let semi = self.expect(TokenKind::Semi, "`;`");
                 out.extend(self.pending_stmts.drain(..));
                 out.push((
@@ -799,8 +830,13 @@ impl<'a> PodParser<'a> {
                 m_tok.span,
             );
             let prev_exp_float = self.expected_float_ty;
+            let prev_exp_int = self.expected_int_ty;
             self.expected_float_ty = match ty.classify() {
                 TypeKind::Vec(TypeId::F32) => Some(TypeId::F32),
+                _ => None,
+            };
+            self.expected_int_ty = match ty.classify() {
+                TypeKind::Vec(e) if Self::is_64bit_int_ty(e) => Some(e),
                 _ => None,
             };
             let mut elems = Vec::new();
@@ -810,12 +846,18 @@ impl<'a> PodParser<'a> {
                 if self.peek().kind == TokenKind::Semi {
                     self.advance();
                     self.expected_float_ty = None;
+                    self.expected_int_ty = None;
                     repeat_spec = Some((first, self.parse_expr(0)));
                 } else {
                     if self.expected_float_ty.is_none()
                         && self.resolve_expr_type(first) == Some(TypeId::F32)
                     {
                         self.expected_float_ty = Some(TypeId::F32);
+                    }
+                    if self.expected_int_ty.is_none() {
+                        self.expected_int_ty = self
+                            .resolve_expr_type(first)
+                            .filter(|&t| Self::is_64bit_int_ty(t));
                     }
                     elems.push(first);
                     while self.peek().kind == TokenKind::Comma {
@@ -829,11 +871,17 @@ impl<'a> PodParser<'a> {
                         {
                             self.expected_float_ty = Some(TypeId::F32);
                         }
+                        if self.expected_int_ty.is_none() {
+                            self.expected_int_ty = self
+                                .resolve_expr_type(el)
+                                .filter(|&t| Self::is_64bit_int_ty(t));
+                        }
                         elems.push(el);
                     }
                 }
             }
             self.expected_float_ty = prev_exp_float;
+            self.expected_int_ty = prev_exp_int;
             self.expect(TokenKind::RBracket, "`]`");
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.extend(self.pending_stmts.drain(..));
@@ -850,6 +898,22 @@ impl<'a> PodParser<'a> {
                             *el = self.retype_unsuffixed_float_to_f32(*el);
                         }
                         TypeId::F32
+                    } else if let Some(t64) = repeat_spec
+                        .and_then(|(v, _)| {
+                            self.resolve_expr_type(v)
+                                .filter(|&t| Self::is_64bit_int_ty(t))
+                        })
+                        .or_else(|| {
+                            elems.iter().find_map(|&v| {
+                                self.resolve_expr_type(v)
+                                    .filter(|&t| Self::is_64bit_int_ty(t))
+                            })
+                        })
+                    {
+                        for el in &mut elems {
+                            *el = self.retype_unsuffixed_int_to_64(*el, t64);
+                        }
+                        t64
                     } else {
                         repeat_spec
                             .and_then(|(v, _)| self.resolve_elem_expr_type_preserving_borrow(v))
@@ -967,7 +1031,9 @@ impl<'a> PodParser<'a> {
             _ => {}
         }
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         let prev_exp_ptr = self.expected_ptr_ty;
+        let prev_exp_atomic = self.expected_atomic_ty;
         self.expected_float_ty = match ty.classify() {
             TypeKind::Primitive(_) if ty == TypeId::F32 => Some(TypeId::F32),
             TypeKind::Array(elem, _) | TypeKind::Vec(elem) if elem == TypeId::F32 => {
@@ -975,10 +1041,20 @@ impl<'a> PodParser<'a> {
             }
             _ => None,
         };
+        self.expected_int_ty = match ty.classify() {
+            TypeKind::Primitive(_) if Self::is_64bit_int_ty(ty) => Some(ty),
+            TypeKind::Array(elem, _) | TypeKind::Vec(elem) if Self::is_64bit_int_ty(elem) => {
+                Some(elem)
+            }
+            _ => None,
+        };
         self.expected_ptr_ty = ty.is_raw_ptr().then_some(ty);
+        self.expected_atomic_ty = ty.atomic_info().is_some().then_some(ty);
         let init = self.parse_expr(0);
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         self.expected_ptr_ty = prev_exp_ptr;
+        self.expected_atomic_ty = prev_exp_atomic;
         self.expected_struct_name = prev_expected;
         out.extend(self.pending_stmts.drain(..));
 

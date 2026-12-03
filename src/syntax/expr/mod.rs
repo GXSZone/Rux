@@ -4,6 +4,7 @@
 //! `generics`, `macro_exp`, `sugar`, `state`, `parser`, and `types`
 //! (never referencing `stmt` or `items`).
 
+mod asm_parse;
 mod iter_chain;
 pub(super) mod iter_fuse;
 mod postfix;

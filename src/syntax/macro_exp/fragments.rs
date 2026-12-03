@@ -219,6 +219,7 @@ impl<'a> Cursor<'a> {
                 Some(
                     TokenKind::IntLit(_)
                         | TokenKind::TypedIntLit(_, _)
+                        | TokenKind::Int64Lit(_, _)
                         | TokenKind::FloatLit(_, _)
                 )
             ) && !is_lifetime_lexeme(self.peek_lex())
@@ -233,6 +234,7 @@ impl<'a> Cursor<'a> {
             Some(
                 TokenKind::IntLit(_)
                 | TokenKind::TypedIntLit(_, _)
+                | TokenKind::Int64Lit(_, _)
                 | TokenKind::FloatLit(_, _)
                 | TokenKind::StrLit
                 | TokenKind::ByteStrLit

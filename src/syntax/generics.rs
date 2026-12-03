@@ -744,6 +744,21 @@ fn scan_expr_free(
                 scan_expr_free(table, a, scoped_scalars, bound, seen_out, out);
             }
         }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx).cloned() {
+                for op in &spec.operands {
+                    scan_expr_free(table, op.expr, scoped_scalars, bound, seen_out, out);
+                    if let Some(target_sym) = op.out_target {
+                        if !bound.contains(&target_sym)
+                            && scoped_scalars.contains(&target_sym)
+                            && seen_out.insert(target_sym)
+                        {
+                            out.push(target_sym);
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

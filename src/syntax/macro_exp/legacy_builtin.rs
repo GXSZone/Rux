@@ -46,6 +46,59 @@ pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
     out
 }
 
+/// Evaluates a compile-time `const` 64-bit integer POD expression against already-bound constants.
+pub(in crate::syntax) fn eval_const_expr64(
+    table: &AstTable,
+    const_values: &HashMap<SymbolId, i32>,
+    const_int64_values: &HashMap<SymbolId, (u64, TypeId)>,
+    id: ExprId,
+) -> u64 {
+    let Some((view, _)) = table.pod.expr_node(id) else {
+        return 0;
+    };
+    match view {
+        ExprView::IntLit(v) => (v as i64) as u64,
+        ExprView::Int64Lit { pool_idx, .. } => table.cold.int64_bits(pool_idx).unwrap_or(0),
+        ExprView::BoolLit(b) => u64::from(b),
+        ExprView::Var(s) => const_int64_values
+            .get(&s)
+            .map(|&(bits, _)| bits)
+            .unwrap_or_else(|| const_values.get(&s).map(|&v| (v as i64) as u64).unwrap_or(0)),
+        ExprView::UnaryNeg(inner) => {
+            eval_const_expr64(table, const_values, const_int64_values, inner).wrapping_neg()
+        }
+        ExprView::Binary { op, lhs, rhs } => {
+            let l = eval_const_expr64(table, const_values, const_int64_values, lhs);
+            let r = eval_const_expr64(table, const_values, const_int64_values, rhs);
+            let (ls, rs) = (l as i64, r as i64);
+            match op {
+                BinaryOp::Add => l.wrapping_add(r),
+                BinaryOp::Sub => l.wrapping_sub(r),
+                BinaryOp::Mul => l.wrapping_mul(r),
+                BinaryOp::Div => if rs != 0 { ls.wrapping_div(rs) as u64 } else { 0 },
+                BinaryOp::Rem => if rs != 0 { ls.wrapping_rem(rs) as u64 } else { 0 },
+                BinaryOp::BitAnd => l & r,
+                BinaryOp::BitOr => l | r,
+                BinaryOp::BitXor => l ^ r,
+                BinaryOp::Shl => l.wrapping_shl((r as u32) & 63),
+                BinaryOp::Shr => (ls.wrapping_shr((r as u32) & 63)) as u64,
+                BinaryOp::UDiv => if r != 0 { l / r } else { 0 },
+                BinaryOp::URem => if r != 0 { l % r } else { 0 },
+                BinaryOp::ULt => u64::from(l < r),
+                BinaryOp::ULe => u64::from(l <= r),
+                BinaryOp::UGt => u64::from(l > r),
+                BinaryOp::UGe => u64::from(l >= r),
+                BinaryOp::UShr => l.wrapping_shr((r as u32) & 63),
+                _ => 0,
+            }
+        }
+        ExprView::Cast { expr, .. } => {
+            eval_const_expr64(table, const_values, const_int64_values, expr)
+        }
+        _ => 0,
+    }
+}
+
 /// Evaluates a compile-time `const` integer POD expression against already-bound constants.
 pub(in crate::syntax) fn eval_const_expr(
     table: &AstTable,

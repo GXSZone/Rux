@@ -53,6 +53,28 @@ impl<'a> PodParser<'a> {
                     "f32".to_string()
                 } else if ty == TypeId::F64 {
                     "f64".to_string()
+                } else if ty == TypeId::ATOMIC_BOOL {
+                    "AtomicBool".to_string()
+                } else if ty == TypeId::ATOMIC_I32 {
+                    "AtomicI32".to_string()
+                } else if ty == TypeId::ATOMIC_U32 {
+                    "AtomicU32".to_string()
+                } else if ty == TypeId::ATOMIC_I64 {
+                    "AtomicI64".to_string()
+                } else if ty == TypeId::ATOMIC_U64 {
+                    "AtomicU64".to_string()
+                } else if ty == TypeId::ATOMIC_ISIZE {
+                    "AtomicIsize".to_string()
+                } else if ty == TypeId::ATOMIC_USIZE {
+                    "AtomicUsize".to_string()
+                } else if ty == TypeId::ORDERING {
+                    "Ordering".to_string()
+                } else if let Some((ptr_ty, _)) = ty.atomic_info() {
+                    let inner = ptr_ty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(TypeId::UNIT);
+                    format!("AtomicPtr_{}", self.format_type_mangle(inner))
                 } else if ty == TypeId::REF_I32 {
                     "Ref_i32".to_string()
                 } else if ty == TypeId::MUT_REF_I32 {
@@ -124,6 +146,9 @@ impl<'a> PodParser<'a> {
         }
         if let Some(bk) = ty.borrow_kind() {
             return bk == BorrowKind::Shared;
+        }
+        if ty.atomic_info().is_some() {
+            return false;
         }
         if ty.is_integer()
             || ty.is_float()
@@ -200,7 +225,14 @@ impl<'a> PodParser<'a> {
             {
                 4
             }
-            TypeKind::Primitive(_) if ty == TypeId::F64 => 2,
+            TypeKind::Primitive(_) if ty == TypeId::F64 || Self::is_64bit_int_ty(ty) => 2,
+            TypeKind::Primitive(_) if ty.atomic_info().is_some() => {
+                if ty.atomic_info().is_some_and(|(_, w)| w >= 8) {
+                    2
+                } else {
+                    1
+                }
+            }
             TypeKind::Primitive(_) => 1,
         }
     }
@@ -240,6 +272,62 @@ impl<'a> PodParser<'a> {
             ],
             max_payload_slots: p_slots,
             total_slots: 1 + p_slots,
+            span: zsp,
+        });
+        idx
+    }
+
+    pub(in crate::syntax) fn ensure_result_enum(&mut self, ok_ty: TypeId, err_ty: TypeId) -> usize {
+        let eff_ok = if ok_ty == TypeId::UNKNOWN {
+            TypeId::I32
+        } else {
+            ok_ty
+        };
+        let eff_err = if err_ty == TypeId::UNKNOWN {
+            TypeId::I32
+        } else {
+            err_ty
+        };
+        if eff_ok == TypeId::I32 && eff_err == TypeId::I32 {
+            return ensure_builtin_enum(&mut self.table, "Result");
+        }
+        let name_str = format!(
+            "__Result_{}_{}",
+            self.format_type_mangle(eff_ok),
+            self.format_type_mangle(eff_err)
+        );
+        let sym = self.table.symbols.intern(&name_str);
+        if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            return idx;
+        }
+        let zsp = Span::new(0, 0);
+        let err_s = self.table.symbols.intern("Err");
+        let ok_s = self.table.symbols.intern("Ok");
+        let err_slots = self.type_slots(eff_err);
+        let ok_slots = self.type_slots(eff_ok);
+        let max_payload_slots = err_slots.max(ok_slots).max(1);
+        let idx = self.table.enums.len();
+        self.table.enums.push(EnumDef {
+            name: sym,
+            name_span: zsp,
+            variants: vec![
+                EnumVariantDef {
+                    name: err_s,
+                    name_span: zsp,
+                    discriminant: 0,
+                    payload_types: vec![eff_err],
+                    span: zsp,
+                },
+                EnumVariantDef {
+                    name: ok_s,
+                    name_span: zsp,
+                    discriminant: 1,
+                    payload_types: vec![eff_ok],
+                    span: zsp,
+                },
+            ],
+            max_payload_slots,
+            total_slots: 1 + max_payload_slots,
             span: zsp,
         });
         idx
@@ -315,6 +403,7 @@ impl<'a> PodParser<'a> {
                 .resolve_expr_type_inner(target, overrides, depth + 1)
                 .map(|t| TypeId::raw_ptr_of(t, is_mut)),
             ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
+            ExprView::InlineAsm(_) => Some(TypeId::UNIT),
             ExprView::UnsafeBlock(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::FieldAccess { base, field } => {
                 let base_ty = self.resolve_expr_type_inner(base, overrides, depth + 1)?;
@@ -439,6 +528,9 @@ impl<'a> PodParser<'a> {
             }
             ExprView::UnaryNeg(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
+            ExprView::Int64Lit { is_unsigned, .. } => {
+                Some(if is_unsigned { TypeId::U64 } else { TypeId::I64 })
+            }
             ExprView::StrLit(_) => Some(TypeId::STR),
             ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
             ExprView::SubSlice { base, .. } => match self
@@ -486,6 +578,57 @@ impl<'a> PodParser<'a> {
                             .and_then(|t| t.strip_one_raw_ptr().map(|(inner, _)| inner))
                     }
                     "ptr::write" => Some(TypeId::UNIT),
+                    "atomic::new::AtomicBool" => Some(TypeId::ATOMIC_BOOL),
+                    "atomic::new::AtomicI32" => Some(TypeId::ATOMIC_I32),
+                    "atomic::new::AtomicU32" => Some(TypeId::ATOMIC_U32),
+                    "atomic::new::AtomicI64" => Some(TypeId::ATOMIC_I64),
+                    "atomic::new::AtomicU64" => Some(TypeId::ATOMIC_U64),
+                    "atomic::new::AtomicIsize" => Some(TypeId::ATOMIC_ISIZE),
+                    "atomic::new::AtomicUsize" => Some(TypeId::ATOMIC_USIZE),
+                    "atomic::new::AtomicPtr" => {
+                        let inner = if arg_count >= 1 {
+                            let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
+                            self.resolve_expr_type_inner(arg0, overrides, depth + 1)
+                                .and_then(|t| t.strip_one_raw_ptr().map(|(e, _)| e))
+                                .unwrap_or(TypeId::UNIT)
+                        } else {
+                            TypeId::UNIT
+                        };
+                        Some(TypeId::atomic_ptr_of(inner))
+                    }
+                    "atomic::load"
+                    | "atomic::swap"
+                    | "atomic::fetch_add"
+                    | "atomic::fetch_sub"
+                    | "atomic::fetch_and"
+                    | "atomic::fetch_or"
+                    | "atomic::fetch_xor"
+                    | "atomic::into_inner"
+                        if arg_count >= 1 =>
+                    {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        self.resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .and_then(|t| t.strip_ref().atomic_info().map(|(inner, _)| inner))
+                    }
+                    "atomic::compare_exchange" | "atomic::compare_exchange_weak"
+                        if arg_count >= 1 =>
+                    {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        let inner = self
+                            .resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .and_then(|t| t.strip_ref().atomic_info().map(|(i, _)| i))?;
+                        let res_name = if inner == TypeId::I32 {
+                            "Result".to_string()
+                        } else {
+                            let m = self.format_type_mangle(inner);
+                            format!("__Result_{}_{}", m, m)
+                        };
+                        self.lookup_enum_by_name(&res_name)
+                            .map(|(i, _)| TypeId::enum_type(i as u32))
+                    }
+                    "atomic::store" | "atomic::fence" | "atomic::compiler_fence" => {
+                        Some(TypeId::UNIT)
+                    }
                     "__rux_str_starts_with" => Some(TypeId::BOOL),
                     "__rux_str_trim" => {
                         if arg_count >= 1 {
@@ -985,6 +1128,9 @@ impl<'a> PodParser<'a> {
                                 } else {
                                     None
                                 }
+                            }
+                            "atomic::compare_exchange" | "atomic::compare_exchange_weak" => {
+                                rty.strip_ref().atomic_info().map(|(inner, _)| (inner, false))
                             }
                             _ => None,
                         }

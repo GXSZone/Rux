@@ -116,6 +116,7 @@ impl<'a> PodParser<'a> {
             let prev_unions = self.mod_local_unions.clone();
             let prev_aliases = self.use_aliases.clone();
             let prev_consts = self.const_values.clone();
+            let prev_consts64 = self.const_int64_values.clone();
 
             self.mod_stack.push(raw_name);
             let full_mod = self.mod_stack.join("::");
@@ -133,6 +134,7 @@ impl<'a> PodParser<'a> {
             self.mod_local_unions = prev_unions;
             self.use_aliases = prev_aliases;
             self.const_values = prev_consts;
+            self.const_int64_values = prev_consts64;
             return;
         }
         let module_name = self.table.symbols.intern(&raw_name);
@@ -160,6 +162,22 @@ impl<'a> PodParser<'a> {
             self.std_fn_aliases.insert(key, target);
         } else if let Some(al) = alias {
             self.use_aliases.insert(al.to_string(), joined.to_string());
+        } else if joined.starts_with("core::sync::atomic::")
+            || joined.starts_with("std::sync::atomic::")
+            || matches!(
+                joined,
+                "core::sync::atomic"
+                    | "std::sync::atomic"
+                    | "core::arch::asm"
+                    | "std::arch::asm"
+                    | "core::arch"
+                    | "std::arch"
+            )
+        {
+            if let Some(short) = joined.rsplit("::").next() {
+                self.use_aliases
+                    .insert(short.to_string(), joined.to_string());
+            }
         }
     }
 
@@ -1081,6 +1099,8 @@ impl<'a> PodParser<'a> {
         self.current_fn_name = None;
         self.current_fn_params.clear();
         self.expected_float_ty = None;
+        self.expected_int_ty = None;
+        self.expected_atomic_ty = None;
         self.expected_ptr_ty = None;
         let mut is_unsafe = false;
         let mut fn_start_span = self.peek().span;
@@ -1271,6 +1291,11 @@ impl<'a> PodParser<'a> {
         if return_ty == TypeId::F32 {
             if let Some((StmtView::Expr(e) | StmtView::Return(e), _)) = items.last_mut() {
                 let retyped = self.retype_unsuffixed_float_to_f32(*e);
+                *e = retyped;
+            }
+        } else if Self::is_64bit_int_ty(return_ty) {
+            if let Some((StmtView::Expr(e) | StmtView::Return(e), _)) = items.last_mut() {
+                let retyped = self.retype_unsuffixed_int_to_64(*e, return_ty);
                 *e = retyped;
             }
         }

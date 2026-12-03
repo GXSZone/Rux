@@ -2,7 +2,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `state`, `generics`, `sugar`, and `lexer`.
 
-use crate::core::pod_ast::{EnumDef, EnumVariantDef, ExprView, StructDef, StructFieldDef};
+use crate::core::pod_ast::{ExprView, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::{
     build_monomorphized_fn_source, build_monomorphized_source, canonicalize_type_str,
@@ -30,6 +30,14 @@ pub(super) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
         "bool" => Some(TypeId::BOOL),
         "str" => Some(TypeId::STR),
         "String" => Some(TypeId::STRING),
+        "AtomicBool" => Some(TypeId::ATOMIC_BOOL),
+        "AtomicI32" => Some(TypeId::ATOMIC_I32),
+        "AtomicU32" => Some(TypeId::ATOMIC_U32),
+        "AtomicI64" => Some(TypeId::ATOMIC_I64),
+        "AtomicU64" => Some(TypeId::ATOMIC_U64),
+        "AtomicIsize" => Some(TypeId::ATOMIC_ISIZE),
+        "AtomicUsize" => Some(TypeId::ATOMIC_USIZE),
+        "Ordering" => Some(TypeId::ORDERING),
         _ => None,
     }
 }
@@ -128,62 +136,6 @@ impl<'a> PodParser<'a> {
                 .set_struct_field_borrows(sidx, vec![eff_bor_a, eff_bor_b]);
         }
         sidx
-    }
-
-    pub(super) fn ensure_result_enum(&mut self, ok_ty: TypeId, err_ty: TypeId) -> usize {
-        let eff_ok = if ok_ty == TypeId::UNKNOWN {
-            TypeId::I32
-        } else {
-            ok_ty
-        };
-        let eff_err = if err_ty == TypeId::UNKNOWN {
-            TypeId::I32
-        } else {
-            err_ty
-        };
-        if eff_ok == TypeId::I32 && eff_err == TypeId::I32 {
-            return ensure_builtin_enum(&mut self.table, "Result");
-        }
-        let name_str = format!(
-            "__Result_{}_{}",
-            self.format_type_mangle(eff_ok),
-            self.format_type_mangle(eff_err)
-        );
-        let sym = self.table.symbols.intern(&name_str);
-        if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
-            return idx;
-        }
-        let zsp = Span::new(0, 0);
-        let err_s = self.table.symbols.intern("Err");
-        let ok_s = self.table.symbols.intern("Ok");
-        let err_slots = self.type_slots(eff_err);
-        let ok_slots = self.type_slots(eff_ok);
-        let max_payload_slots = err_slots.max(ok_slots).max(1);
-        let idx = self.table.enums.len();
-        self.table.enums.push(EnumDef {
-            name: sym,
-            name_span: zsp,
-            variants: vec![
-                EnumVariantDef {
-                    name: err_s,
-                    name_span: zsp,
-                    discriminant: 0,
-                    payload_types: vec![eff_err],
-                    span: zsp,
-                },
-                EnumVariantDef {
-                    name: ok_s,
-                    name_span: zsp,
-                    discriminant: 1,
-                    payload_types: vec![eff_ok],
-                    span: zsp,
-                },
-            ],
-            max_payload_slots,
-            total_slots: 1 + max_payload_slots,
-            span: zsp,
-        });
-        idx
     }
 
     pub(super) fn skip_angle_args(&mut self) {
@@ -356,6 +308,7 @@ impl<'a> PodParser<'a> {
         let mut sub = PodParser::new(&mono_src, tokens, hook, stmt_hook, expr_hook);
         sub.table = std::mem::take(&mut self.table);
         sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
         sub.std_fn_aliases = self.std_fn_aliases.clone();
         sub.use_aliases = self.use_aliases.clone();
         sub.inline_mods = self.inline_mods.clone();
@@ -603,6 +556,7 @@ impl<'a> PodParser<'a> {
         let mut sub = PodParser::new(&mono_src, tokens, hook, stmt_hook, expr_hook);
         sub.table = std::mem::take(&mut self.table);
         sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
         sub.std_fn_aliases = self.std_fn_aliases.clone();
         sub.use_aliases = self.use_aliases.clone();
         sub.inline_mods = self.inline_mods.clone();
@@ -785,6 +739,7 @@ impl<'a> PodParser<'a> {
         let mut sub = PodParser::new(type_src, tokens, hook, stmt_hook, expr_hook);
         sub.table = std::mem::take(&mut self.table);
         sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
         sub.std_fn_aliases = self.std_fn_aliases.clone();
         sub.use_aliases = self.use_aliases.clone();
         sub.inline_mods = self.inline_mods.clone();
@@ -884,7 +839,22 @@ impl<'a> PodParser<'a> {
                 {
                     return (inner, Some(BorrowKind::Mutable));
                 }
-                if inner.is_explicit_ref() || inner.is_float() {
+                if inner.is_explicit_ref()
+                    || inner.is_float()
+                    || Self::is_64bit_int_ty(inner)
+                    || inner.atomic_info().is_some()
+                    || inner == TypeId::ORDERING
+                    || inner.is_raw_ptr()
+                    || matches!(
+                        inner,
+                        TypeId::BOOL
+                            | TypeId::U8
+                            | TypeId::I8
+                            | TypeId::U16
+                            | TypeId::I16
+                            | TypeId::U32
+                    )
+                {
                     return (
                         TypeId::ref_of_elem(inner, BorrowKind::Mutable),
                         Some(BorrowKind::Mutable),
@@ -912,7 +882,22 @@ impl<'a> PodParser<'a> {
             {
                 return (inner, Some(BorrowKind::Shared));
             }
-            if inner.is_explicit_ref() || inner.is_float() {
+            if inner.is_explicit_ref()
+                || inner.is_float()
+                || Self::is_64bit_int_ty(inner)
+                || inner.atomic_info().is_some()
+                || inner == TypeId::ORDERING
+                || inner.is_raw_ptr()
+                || matches!(
+                    inner,
+                    TypeId::BOOL
+                        | TypeId::U8
+                        | TypeId::I8
+                        | TypeId::U16
+                        | TypeId::I16
+                        | TypeId::U32
+                )
+            {
                 return (
                     TypeId::ref_of_elem(inner, BorrowKind::Shared),
                     Some(BorrowKind::Shared),
@@ -949,8 +934,40 @@ impl<'a> PodParser<'a> {
             }
             let resolved = self.resolve_module_path(&segs);
             if !resolved.is_empty() {
-                raw_ty = resolved.join("::");
+                raw_ty = if resolved.len() >= 2 {
+                    if let Some(pfx_al) = self.use_aliases.get(&resolved[0]) {
+                        format!("{}::{}", pfx_al, resolved[1..].join("::"))
+                    } else {
+                        resolved.join("::")
+                    }
+                } else {
+                    resolved.join("::")
+                };
             }
+        } else if let Some(al) = self.use_aliases.get(&raw_ty) {
+            raw_ty = al.clone();
+        }
+        let atomic_short = raw_ty
+            .strip_prefix("core::sync::atomic::")
+            .or_else(|| raw_ty.strip_prefix("std::sync::atomic::"))
+            .or_else(|| raw_ty.strip_prefix("atomic::"))
+            .unwrap_or(&raw_ty);
+        if atomic_short == "AtomicPtr" {
+            if self.peek().kind == TokenKind::ColonColon && self.peek_n(1).kind == TokenKind::Lt {
+                self.advance();
+            }
+            let inner = if self.peek().kind == TokenKind::Lt {
+                self.advance();
+                let t = self.parse_elem_type_preserving_borrow();
+                self.consume_gt_token();
+                t
+            } else {
+                TypeId::UNIT
+            };
+            return (TypeId::atomic_ptr_of(inner), None);
+        }
+        if let Some(prim) = primitive_type_by_name(atomic_short) {
+            return (prim, None);
         }
         if raw_ty == "Vec" {
             let elem_ty = if self.peek().kind == TokenKind::Lt {

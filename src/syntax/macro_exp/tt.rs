@@ -509,6 +509,7 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Ident
         | TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
+        | TokenKind::Int64Lit(_, _)
         | TokenKind::FloatLit(_, _)
         | TokenKind::StrLit
         | TokenKind::ByteStrLit => None,
@@ -622,6 +623,7 @@ fn slice_token_lexeme(tok: Token, source: &str) -> String {
         match tok.kind {
             TokenKind::IntLit(v) => v.to_string(),
             TokenKind::TypedIntLit(v, _) => v.to_string(),
+            TokenKind::Int64Lit(v, _) => v.to_string(),
             _ => String::new(),
         }
     }
@@ -654,6 +656,7 @@ fn is_word_like(kind: TokenKind, lex: &str) -> bool {
         TokenKind::Ident => lex != "$" && !lex.is_empty(),
         TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
+        | TokenKind::Int64Lit(_, _)
         | TokenKind::FloatLit(_, _)
         | TokenKind::StrLit
         | TokenKind::ByteStrLit => true,

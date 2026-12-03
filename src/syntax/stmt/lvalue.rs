@@ -12,14 +12,20 @@ use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
     fn parse_rhs_with_expected_lhs_ty(&mut self, lhs_ty: Option<TypeId>) -> ExprId {
-        let prev = self.expected_float_ty;
+        let prev_float = self.expected_float_ty;
+        let prev_int = self.expected_int_ty;
+        let prev_ptr = self.expected_ptr_ty;
         self.expected_float_ty = if lhs_ty == Some(TypeId::F32) {
             Some(TypeId::F32)
         } else {
             None
         };
+        self.expected_int_ty = lhs_ty.filter(|&t| Self::is_64bit_int_ty(t));
+        self.expected_ptr_ty = lhs_ty.filter(|t| t.is_raw_ptr());
         let rhs = self.parse_expr(0);
-        self.expected_float_ty = prev;
+        self.expected_float_ty = prev_float;
+        self.expected_int_ty = prev_int;
+        self.expected_ptr_ty = prev_ptr;
         rhs
     }
 
@@ -33,8 +39,11 @@ impl<'a> PodParser<'a> {
         let Some(raw_bop) = Self::compound_binop_for_token(op_kind) else {
             return rhs;
         };
-        let eff_rhs = if self.resolve_expr_type(lhs_read) == Some(TypeId::F32) {
+        let lhs_ty = self.resolve_expr_type(lhs_read);
+        let eff_rhs = if lhs_ty == Some(TypeId::F32) {
             self.retype_unsuffixed_float_to_f32(rhs)
+        } else if let Some(t) = lhs_ty.filter(|&t| Self::is_64bit_int_ty(t)) {
+            self.retype_unsuffixed_int_to_64(rhs, t)
         } else {
             rhs
         };

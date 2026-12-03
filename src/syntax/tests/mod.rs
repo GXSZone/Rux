@@ -7,6 +7,7 @@ mod r3_patterns;
 mod unit_core;
 mod wave_a1_float;
 mod wave_a2_unsafe;
+mod wave_a3_atomic_asm;
 
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{ExprId, StmtId};

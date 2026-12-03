@@ -68,9 +68,12 @@ impl<'a> PodParser<'a> {
 
     fn parse_match_expr(&mut self, kw_tok: Token) -> ExprId {
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         self.expected_float_ty = None;
+        self.expected_int_ty = None;
         let scrutinee = self.parse_sub_expr(0);
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         self.expect(TokenKind::LBrace, "`{`");
         let mut arms: Vec<MatchArm> = Vec::new();
         let mut arm_mut_masks: Vec<u8> = Vec::new();
@@ -226,12 +229,40 @@ impl<'a> PodParser<'a> {
         }
         let (tok, tok_idx) = self.advance_idx();
         match tok.kind {
-            TokenKind::IntLit(v) => self.table.pod.push_expr(ExprView::IntLit(v), tok.span),
+            TokenKind::IntLit(v) => {
+                if let Some(exp_ty) = self.expected_int_ty.filter(|&t| Self::is_64bit_int_ty(t)) {
+                    self.push_int64_expr((v as i64) as u64, exp_ty, tok.span)
+                } else {
+                    let eid = self.table.pod.push_expr(ExprView::IntLit(v), tok.span);
+                    self.unsuffixed_ints.insert(eid);
+                    eid
+                }
+            }
             TokenKind::TypedIntLit(v, ty) => {
                 let inner = self.table.pod.push_expr(ExprView::IntLit(v), tok.span);
                 self.table
                     .pod
                     .push_expr(ExprView::Cast { expr: inner, ty }, tok.span)
+            }
+            TokenKind::Int64Lit(bits, suffix) => {
+                if let Some(ty) = suffix {
+                    self.push_int64_expr(bits, ty, tok.span)
+                } else if let Some(exp_ty) =
+                    self.expected_int_ty.filter(|&t| Self::is_64bit_int_ty(t))
+                {
+                    self.push_int64_expr(bits, exp_ty, tok.span)
+                } else {
+                    let pool_idx = self.table.cold.intern_int64(bits);
+                    let eid = self.table.pod.push_expr(
+                        ExprView::Int64Lit {
+                            is_unsigned: false,
+                            pool_idx,
+                        },
+                        tok.span,
+                    );
+                    self.unsuffixed_ints.insert(eid);
+                    eid
+                }
             }
             TokenKind::FloatLit(bits, suffix) => {
                 if suffix == Some(false) {
@@ -322,9 +353,12 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::Semi {
             self.advance();
             let prev_exp_float = self.expected_float_ty;
+            let prev_exp_int = self.expected_int_ty;
             self.expected_float_ty = None;
+            self.expected_int_ty = None;
             let (n_tok, n_idx) = self.advance_idx();
             self.expected_float_ty = prev_exp_float;
+            self.expected_int_ty = prev_exp_int;
             let count = match n_tok.kind {
                 TokenKind::IntLit(n) if n > 0 => n as usize,
                 TokenKind::Ident => {
@@ -342,8 +376,14 @@ impl<'a> PodParser<'a> {
             );
         }
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         if self.expected_float_ty.is_none() && self.resolve_expr_type(first) == Some(TypeId::F32) {
             self.expected_float_ty = Some(TypeId::F32);
+        }
+        if self.expected_int_ty.is_none() {
+            self.expected_int_ty = self
+                .resolve_expr_type(first)
+                .filter(|&t| Self::is_64bit_int_ty(t));
         }
         let mut items = vec![first];
         while self.peek().kind == TokenKind::Comma {
@@ -355,15 +395,28 @@ impl<'a> PodParser<'a> {
             if self.expected_float_ty.is_none() && self.resolve_expr_type(el) == Some(TypeId::F32) {
                 self.expected_float_ty = Some(TypeId::F32);
             }
+            if self.expected_int_ty.is_none() {
+                self.expected_int_ty = self
+                    .resolve_expr_type(el)
+                    .filter(|&t| Self::is_64bit_int_ty(t));
+            }
             items.push(el);
         }
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         if items
             .iter()
             .any(|&it| self.resolve_expr_type(it) == Some(TypeId::F32))
         {
             for it in &mut items {
                 *it = self.retype_unsuffixed_float_to_f32(*it);
+            }
+        } else if let Some(t64) = items
+            .iter()
+            .find_map(|&it| self.resolve_expr_type(it).filter(|&t| Self::is_64bit_int_ty(t)))
+        {
+            for it in &mut items {
+                *it = self.retype_unsuffixed_int_to_64(*it, t64);
             }
         }
         let rb = self.expect(TokenKind::RBracket, "`]`");
@@ -411,9 +464,12 @@ impl<'a> PodParser<'a> {
         lbr_span: Span,
     ) -> Result<ExprId, (ExprId, Token)> {
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         self.expected_float_ty = None;
+        self.expected_int_ty = None;
         let res = self.parse_bracket_range_or_index_inner(base_expr, span_start, lbr_span);
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         res
     }
 
@@ -668,7 +724,7 @@ impl<'a> PodParser<'a> {
     }
 
     fn parse_ident_or_path_expr(&mut self, tok: Token, tok_idx: usize) -> ExprId {
-        let raw_ident = self.lex_at(tok_idx);
+        let raw_ident = self.lex_at(tok_idx).to_string();
         if raw_ident == "format"
             && self.peek().kind == TokenKind::Bang
             && self.peek_n(1).kind == TokenKind::LParen
@@ -681,13 +737,16 @@ impl<'a> PodParser<'a> {
         {
             return self.parse_vec_macro_expr(tok);
         }
+        if let Some(lowered) = self.try_lower_atomic_unqualified(&raw_ident, tok.span) {
+            return lowered;
+        }
         let mut resolved_ident: String = if raw_ident == "Self" {
             self.current_impl
                 .as_ref()
                 .map(|(_, _, n)| n.clone())
                 .unwrap_or_else(|| "Self".to_string())
         } else {
-            raw_ident.to_string()
+            raw_ident
         };
         if (resolved_ident == "Option" || resolved_ident == "Result")
             && self.peek().kind == TokenKind::ColonColon
@@ -796,6 +855,11 @@ impl<'a> PodParser<'a> {
             };
             let joined = normalize_std_path(&expanded, &self.std_fn_aliases);
             self.ensure_builtin_call_result_enums(&joined);
+            if let Some(lowered) =
+                self.try_lower_atomic_path_expr(&joined, &explicit_targs, tok.span, last_end)
+            {
+                return lowered;
+            }
             if self.peek().kind == TokenKind::LParen {
                 let expected_params = self.lookup_fn_param_types(&joined, false);
                 let (args, end_p) = self.parse_paren_args_with_expected(&expected_params);
@@ -943,11 +1007,17 @@ impl<'a> PodParser<'a> {
             }
         }
 
+        if let Some(&(bits, cty)) = self.const_int64_values.get(&sym) {
+            return self.push_int64_expr(bits, cty, tok.span);
+        }
         if let Some(&cval) = self.const_values.get(&sym) {
             return self.table.pod.push_expr(ExprView::IntLit(cval), tok.span);
         }
         if !self.mod_stack.is_empty() {
             let qual_sym = self.table.symbols.intern(&self.qualify_in_mod(&resolved_ident));
+            if let Some(&(bits, cty)) = self.const_int64_values.get(&qual_sym) {
+                return self.push_int64_expr(bits, cty, tok.span);
+            }
             if let Some(&cval) = self.const_values.get(&qual_sym) {
                 return self.table.pod.push_expr(ExprView::IntLit(cval), tok.span);
             }
@@ -1000,39 +1070,6 @@ impl<'a> PodParser<'a> {
             .unwrap_or_default()
     }
 
-    pub(in crate::syntax) fn parse_paren_args(&mut self) -> (Vec<ExprId>, u32) {
-        self.parse_paren_args_with_expected(&[])
-    }
-
-    pub(in crate::syntax) fn parse_paren_args_with_expected(
-        &mut self,
-        expected_params: &[TypeId],
-    ) -> (Vec<ExprId>, u32) {
-        self.advance();
-        let prev_exp_float = self.expected_float_ty;
-        let prev_exp_ptr = self.expected_ptr_ty;
-        let mut args = Vec::new();
-        let mut idx = 0usize;
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            let exp = expected_params.get(idx).copied();
-            self.expected_float_ty = if exp == Some(TypeId::F32) {
-                Some(TypeId::F32)
-            } else {
-                None
-            };
-            self.expected_ptr_ty = exp.filter(|t| t.is_raw_ptr());
-            args.push(self.parse_sub_expr(0));
-            idx += 1;
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-        }
-        self.expected_float_ty = prev_exp_float;
-        self.expected_ptr_ty = prev_exp_ptr;
-        let rp = self.expect(TokenKind::RParen, "`)`");
-        (args, rp.span.end)
-    }
-
     fn parse_if_expr(&mut self, kw_tok: Token) -> ExprId {
         if self.peek().kind == TokenKind::KwLet {
             self.advance();
@@ -1041,9 +1078,12 @@ impl<'a> PodParser<'a> {
                 self.parse_enum_pattern();
             self.expect(TokenKind::Eq, "`=`");
             let prev_exp_float = self.expected_float_ty;
+            let prev_exp_int = self.expected_int_ty;
             self.expected_float_ty = None;
+            self.expected_int_ty = None;
             let scrutinee = self.parse_sub_expr(0);
             self.expected_float_ty = prev_exp_float;
+            self.expected_int_ty = prev_exp_int;
             let enum_name = self.resolve_scrutinee_concrete_enum(scrutinee, parsed_enum_name);
             let bind_infos =
                 self.infer_arm_binding_types(scrutinee, enum_name, variant_name, binding_count as usize);
@@ -1134,9 +1174,12 @@ impl<'a> PodParser<'a> {
             return match_eid;
         }
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         self.expected_float_ty = None;
+        self.expected_int_ty = None;
         let cond = self.parse_sub_expr(0);
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         self.expect(TokenKind::LBrace, "`{`");
         let then_expr = self.parse_sub_expr(0);
         let rb_then = self.expect(TokenKind::RBrace, "`}`");
@@ -1251,17 +1294,24 @@ impl<'a> PodParser<'a> {
         let mut elems = Vec::new();
         let mut repeat_spec: Option<(ExprId, ExprId)> = None;
         let prev_exp_float = self.expected_float_ty;
+        let prev_exp_int = self.expected_int_ty;
         if self.peek().kind != TokenKind::RBracket {
             let first = self.parse_sub_expr(0);
             if self.peek().kind == TokenKind::Semi {
                 self.advance();
                 self.expected_float_ty = None;
+                self.expected_int_ty = None;
                 repeat_spec = Some((first, self.parse_sub_expr(0)));
             } else {
                 if self.expected_float_ty.is_none()
                     && self.resolve_expr_type(first) == Some(TypeId::F32)
                 {
                     self.expected_float_ty = Some(TypeId::F32);
+                }
+                if self.expected_int_ty.is_none() {
+                    self.expected_int_ty = self
+                        .resolve_expr_type(first)
+                        .filter(|&t| Self::is_64bit_int_ty(t));
                 }
                 elems.push(first);
                 while self.peek().kind == TokenKind::Comma {
@@ -1275,11 +1325,17 @@ impl<'a> PodParser<'a> {
                     {
                         self.expected_float_ty = Some(TypeId::F32);
                     }
+                    if self.expected_int_ty.is_none() {
+                        self.expected_int_ty = self
+                            .resolve_expr_type(el)
+                            .filter(|&t| Self::is_64bit_int_ty(t));
+                    }
                     elems.push(el);
                 }
             }
         }
         self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
         let rb = self.expect(TokenKind::RBracket, "`]`");
         let full_sp = Span::new(kw_tok.span.start, rb.span.end);
         let elem_ty = if repeat_spec
@@ -1292,6 +1348,18 @@ impl<'a> PodParser<'a> {
                 *el = self.retype_unsuffixed_float_to_f32(*el);
             }
             TypeId::F32
+        } else if let Some(t64) = repeat_spec
+            .and_then(|(v, _)| self.resolve_expr_type(v).filter(|&t| Self::is_64bit_int_ty(t)))
+            .or_else(|| {
+                elems
+                    .iter()
+                    .find_map(|&v| self.resolve_expr_type(v).filter(|&t| Self::is_64bit_int_ty(t)))
+            })
+        {
+            for el in &mut elems {
+                *el = self.retype_unsuffixed_int_to_64(*el, t64);
+            }
+            t64
         } else {
             repeat_spec
                 .and_then(|(v, _)| self.resolve_elem_expr_type_preserving_borrow(v))
