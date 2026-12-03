@@ -10,6 +10,8 @@ mod runtime;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod b2_tests;
 
 use crate::core::{OptLevel, TargetTriple};
 use std::collections::HashMap;

@@ -1,9 +1,129 @@
-use super::enc::BranchFixup;
-use super::fp::FrameLayout;
+use super::enc::{BranchFixup, PhysReg};
 use crate::core::AbiKind;
 use crate::mir::regalloc::RegAllocPlan;
 use crate::mir::{MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FrameLayout {
+    pub(super) cs_bytes: i32,
+    pub(super) fp_spill_base: usize,
+    pub(super) xmm_save_base: usize,
+    pub(super) call_xmm_base: usize,
+    pub(super) agg_end: usize,
+}
+
+impl FrameLayout {
+    #[inline]
+    pub(super) fn fp_spill_disp(&self, slot: u16) -> i32 {
+        -((self.fp_spill_base + (slot as usize + 1) * 8) as i32)
+    }
+
+    #[inline]
+    pub(super) fn xmm_save_disp(&self, idx: usize) -> i32 {
+        -((self.xmm_save_base + (idx + 1) * 16) as i32)
+    }
+
+    #[inline]
+    pub(super) fn call_xmm_disp(&self, idx: usize) -> i32 {
+        -((self.call_xmm_base + (idx + 1) * 8) as i32)
+    }
+
+    #[inline]
+    pub(super) fn agg_slot_disp(&self, slot: u16) -> i32 {
+        -(self.agg_end as i32) + (slot as i32) * 4
+    }
+}
+
+/// Ordered parameter signature pre-scanned from `LoadParam` / `LoadParamPtr` / `MirFloatOp::LoadParam`.
+#[derive(Debug, Clone)]
+pub(super) struct ParamAbiTable {
+    is_float: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParamSlotLoc {
+    GpReg(PhysReg),
+    FpReg(u8),
+    Stack(usize),
+}
+
+impl ParamAbiTable {
+    pub(super) fn scan(mir: &[MirInst]) -> Self {
+        let mut max_idx = 0usize;
+        for &inst in mir {
+            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
+                max_idx = max_idx.max(param_idx as usize + 1);
+            }
+        }
+        let mut is_float = vec![false; max_idx];
+        for &inst in mir {
+            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
+                is_float[param_idx as usize] = true;
+            }
+        }
+        Self { is_float }
+    }
+
+    pub(super) fn loc_of(&self, abi: AbiKind, param_idx: u8, param_regs: &[PhysReg]) -> ParamSlotLoc {
+        let idx = param_idx as usize;
+        let is_fp = idx < self.is_float.len() && self.is_float[idx];
+        match abi {
+            AbiKind::Win64 => {
+                if idx < param_regs.len() {
+                    if is_fp {
+                        ParamSlotLoc::FpReg(idx as u8)
+                    } else {
+                        ParamSlotLoc::GpReg(param_regs[idx])
+                    }
+                } else {
+                    ParamSlotLoc::Stack(idx - param_regs.len())
+                }
+            }
+            _ => {
+                let mut gp_rank = 0usize;
+                let mut fp_rank = 0usize;
+                let mut stack_slot = 0usize;
+                for j in 0..idx {
+                    if j < self.is_float.len() && self.is_float[j] {
+                        if fp_rank >= 8 {
+                            stack_slot += 1;
+                        }
+                        fp_rank += 1;
+                    } else {
+                        if gp_rank >= param_regs.len() {
+                            stack_slot += 1;
+                        }
+                        gp_rank += 1;
+                    }
+                }
+                if is_fp {
+                    if fp_rank < 8 {
+                        ParamSlotLoc::FpReg(fp_rank as u8)
+                    } else {
+                        ParamSlotLoc::Stack(stack_slot)
+                    }
+                } else if gp_rank < param_regs.len() {
+                    ParamSlotLoc::GpReg(param_regs[gp_rank])
+                } else {
+                    ParamSlotLoc::Stack(stack_slot)
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_stack_params(&self, mir: &[MirInst], abi: AbiKind, param_regs: &[PhysReg]) -> bool {
+        mir.iter().any(|inst| match *inst {
+            MirInst::LoadParam { param_idx, .. }
+            | MirInst::LoadParam64 { param_idx, .. }
+            | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. })
+            | MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) => {
+                matches!(self.loc_of(abi, param_idx, param_regs), ParamSlotLoc::Stack(_))
+            }
+            _ => false,
+        })
+    }
+}
 
 pub(super) fn try_finish_or_patch_branches(
     pass: usize,

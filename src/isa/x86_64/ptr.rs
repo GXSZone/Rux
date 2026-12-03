@@ -1,6 +1,9 @@
 //! Byte-accurate raw pointer and aggregate stack-slot lowering for `isa::x86_64`.
 
-use super::enc::{emit_rbp_disp, load_vreg, load_vreg_wide, store_vreg_wide, PhysReg, EAX, EDX};
+use super::enc::{
+    emit_load_rbp, emit_pop64, emit_push64, emit_rbp_disp, emit_store_rbp, load_vreg,
+    load_vreg_wide, store_vreg_wide, PhysReg, EAX, ECX, EDX, R10D,
+};
 use super::fp::{self, FrameLayout};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{MirPtrOffsetSpec, MirPtrOp};
@@ -317,5 +320,169 @@ pub(super) fn emit_byte_ptr_op(
             }
         }
         _ => unreachable!("legacy MirPtrOp dispatched in mod.rs"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_slot_ptr_op(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    layout: &FrameLayout,
+    has_calls: bool,
+    regalloc_o2: bool,
+    pop: MirPtrOp,
+) {
+    let cs_bytes = layout.cs_bytes;
+    match pop {
+        MirPtrOp::CopyFromPtr {
+            dst_slot,
+            ptr_slot,
+            slot_count,
+        } => {
+            let preserve_r10 =
+                !has_calls && regalloc_o2 && plan.used_pool_indices.contains(&0);
+            if preserve_r10 {
+                emit_push64(code, R10D);
+            }
+            let ptr_disp = layout.agg_slot_disp(ptr_slot);
+            code.extend_from_slice(&[0x4C, 0x8B]); // mov r10, [rbp + ptr_disp]
+            emit_rbp_disp(code, R10D.hw, ptr_disp);
+            for k in 0..slot_count {
+                let off = (k as i32) * 4;
+                if off == 0 {
+                    code.extend_from_slice(&[0x41, 0x8B, 0x02]); // mov eax, [r10]
+                } else if off <= 127 {
+                    code.extend_from_slice(&[0x41, 0x8B, 0x42, off as u8]);
+                } else {
+                    code.extend_from_slice(&[0x41, 0x8B, 0x82]);
+                    code.extend_from_slice(&off.to_le_bytes());
+                }
+                let ddisp = layout.agg_slot_disp(dst_slot + k);
+                emit_store_rbp(code, ddisp, EAX);
+            }
+            if preserve_r10 {
+                emit_pop64(code, R10D);
+            }
+        }
+        MirPtrOp::CopyToPtr {
+            ptr_slot,
+            src_slot,
+            slot_count,
+        } => {
+            let preserve_r10 =
+                !has_calls && regalloc_o2 && plan.used_pool_indices.contains(&0);
+            if preserve_r10 {
+                emit_push64(code, R10D);
+            }
+            let ptr_disp = layout.agg_slot_disp(ptr_slot);
+            code.extend_from_slice(&[0x4C, 0x8B]); // mov r10, [rbp + ptr_disp]
+            emit_rbp_disp(code, R10D.hw, ptr_disp);
+            for k in 0..slot_count {
+                let sdisp = layout.agg_slot_disp(src_slot + k);
+                emit_load_rbp(code, EAX, sdisp);
+                let off = (k as i32) * 4;
+                if off == 0 {
+                    code.extend_from_slice(&[0x41, 0x89, 0x02]); // mov [r10], eax
+                } else if off <= 127 {
+                    code.extend_from_slice(&[0x41, 0x89, 0x42, off as u8]);
+                } else {
+                    code.extend_from_slice(&[0x41, 0x89, 0x82]);
+                    code.extend_from_slice(&off.to_le_bytes());
+                }
+            }
+            if preserve_r10 {
+                emit_pop64(code, R10D);
+            }
+        }
+        MirPtrOp::AddrOfSlot {
+            ptr_slot,
+            base_slot,
+            index_reg,
+            has_index,
+        } => {
+            let sdisp = layout.agg_slot_disp(base_slot);
+            let pdisp = layout.agg_slot_disp(ptr_slot);
+            if !has_index {
+                code.extend_from_slice(&[0x48, 0x8D]); // lea rax, [rbp + sdisp]
+                emit_rbp_disp(code, EAX.hw, sdisp);
+            } else {
+                load_vreg(code, plan, pool, cs_bytes, EAX, index_reg);
+                code.extend_from_slice(&[0x31, 0xC9, 0x85, 0xC0, 0x0F, 0x48, 0xC1]);
+                code.extend_from_slice(&[0x48, 0x63, 0xC8]);
+                if (-128..=127).contains(&sdisp) {
+                    code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x8D, sdisp as i8 as u8]);
+                } else {
+                    code.extend_from_slice(&[0x48, 0x8D, 0x84, 0x8D]);
+                    code.extend_from_slice(&sdisp.to_le_bytes());
+                }
+            }
+            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + pdisp], rax
+            emit_rbp_disp(code, EAX.hw, pdisp);
+        }
+        MirPtrOp::OffsetPtr {
+            dst_ptr_slot,
+            src_ptr_slot,
+            word_offset,
+            index_reg,
+            has_index,
+        } => {
+            let src_pdisp = layout.agg_slot_disp(src_ptr_slot);
+            let dst_pdisp = layout.agg_slot_disp(dst_ptr_slot);
+            let byte_off = (word_offset as i32) * 4;
+            if !has_index {
+                code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + src_pdisp]
+                emit_rbp_disp(code, EAX.hw, src_pdisp);
+                if byte_off != 0 {
+                    if byte_off <= 127 {
+                        code.extend_from_slice(&[0x48, 0x8D, 0x40, byte_off as u8]);
+                    } else {
+                        code.extend_from_slice(&[0x48, 0x8D, 0x80]);
+                        code.extend_from_slice(&byte_off.to_le_bytes());
+                    }
+                }
+            } else {
+                load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
+                code.extend_from_slice(&[0x31, 0xC0, 0x85, 0xC9, 0x0F, 0x48, 0xC8]);
+                code.extend_from_slice(&[0x48, 0x63, 0xC9]);
+                code.extend_from_slice(&[0x48, 0x8B]);
+                emit_rbp_disp(code, EAX.hw, src_pdisp);
+                if byte_off == 0 {
+                    code.extend_from_slice(&[0x48, 0x8D, 0x04, 0x88]);
+                } else if byte_off <= 127 {
+                    code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x88, byte_off as u8]);
+                } else {
+                    code.extend_from_slice(&[0x48, 0x8D, 0x84, 0x88]);
+                    code.extend_from_slice(&byte_off.to_le_bytes());
+                }
+            }
+            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + dst_pdisp], rax
+            emit_rbp_disp(code, EAX.hw, dst_pdisp);
+        }
+        MirPtrOp::AddrOfVecElem {
+            ptr_slot,
+            vec_slot,
+            index_reg,
+            stride_slots,
+        } => {
+            let vdisp = layout.agg_slot_disp(vec_slot);
+            let pdisp = layout.agg_slot_disp(ptr_slot);
+            let elem_bytes = (stride_slots.max(1) as i32) * 4;
+            load_vreg(code, plan, pool, cs_bytes, EAX, index_reg);
+            code.extend_from_slice(&[0x31, 0xC9, 0x85, 0xC0, 0x0F, 0x48, 0xC1]);
+            code.extend_from_slice(&[0x48, 0x63, 0xC8]);
+            if elem_bytes <= 127 {
+                code.extend_from_slice(&[0x48, 0x6B, 0xC9, elem_bytes as u8]);
+            } else {
+                code.extend_from_slice(&[0x48, 0x69, 0xC9]);
+                code.extend_from_slice(&elem_bytes.to_le_bytes());
+            }
+            code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + vdisp]
+            emit_rbp_disp(code, EAX.hw, vdisp);
+            code.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
+            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + pdisp], rax
+            emit_rbp_disp(code, EAX.hw, pdisp);
+        }
+        _ => unreachable!("non-slot MirPtrOp dispatched in ptr::emit_byte_ptr_op"),
     }
 }

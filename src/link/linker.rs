@@ -959,19 +959,12 @@ impl StaticLinker {
                 Ok(())
             }
             IsaKind::AArch64 => {
-                // 4-byte PC-relative ADR preserving the encoded destination register `Rd`
+                // 4-byte PC-relative ADR preserving `Rd`, with `ADRP + ADD` fallback for offsets >= +/-1MB.
                 if load_pos + 4 > code.len() {
                     return Err(format!(
                         "AArch64 ADR PC-relative relocation at {} exceeds code size {}",
                         load_pos,
                         code.len()
-                    ));
-                }
-                let delta = (target_off as i64) - (load_pos as i64);
-                if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                    return Err(format!(
-                        "AArch64 ADR imm21 displacement overflow: {} bytes",
-                        delta
                     ));
                 }
                 let orig = u32::from_le_bytes([
@@ -981,10 +974,49 @@ impl StaticLinker {
                     code[load_pos + 3],
                 ]);
                 let rd = orig & 0x1F;
-                let u = (delta as i32) as u32;
-                let inst = 0x1000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | rd;
-                code[load_pos..load_pos + 4].copy_from_slice(&inst.to_le_bytes());
-                Ok(())
+                let delta = (target_off as i64) - (load_pos as i64);
+                if (-(1 << 20)..(1 << 20)).contains(&delta) {
+                    let u = (delta as i32) as u32;
+                    let inst = 0x1000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | rd;
+                    code[load_pos..load_pos + 4].copy_from_slice(&inst.to_le_bytes());
+                    return Ok(());
+                }
+                if load_pos + 8 <= code.len() {
+                    let next_inst = u32::from_le_bytes([
+                        code[load_pos + 4],
+                        code[load_pos + 5],
+                        code[load_pos + 6],
+                        code[load_pos + 7],
+                    ]);
+                    let is_nop = next_inst == 0xD503_201F;
+                    let is_add_self =
+                        (next_inst & 0xFFC0_03FF) == (0x9100_0000 | (rd << 5) | rd);
+                    if is_nop || is_add_self {
+                        let pc_page = (load_pos as i64) >> 12;
+                        let target_page = (target_off as i64) >> 12;
+                        let page_delta = target_page - pc_page;
+                        if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
+                            return Err(format!(
+                                "AArch64 ADRP page displacement overflow: {} pages",
+                                page_delta
+                            ));
+                        }
+                        let pu = (page_delta as i32) as u32;
+                        let adrp = 0x9000_0000
+                            | ((pu & 3) << 29)
+                            | (((pu >> 2) & 0x7FFFF) << 5)
+                            | rd;
+                        let imm12 = (target_off & 0xFFF) as u32;
+                        let add = 0x9100_0000 | (imm12 << 10) | (rd << 5) | rd;
+                        code[load_pos..load_pos + 4].copy_from_slice(&adrp.to_le_bytes());
+                        code[load_pos + 4..load_pos + 8].copy_from_slice(&add.to_le_bytes());
+                        return Ok(());
+                    }
+                }
+                Err(format!(
+                    "AArch64 ADR imm21 displacement overflow: {} bytes",
+                    delta
+                ))
             }
         }
     }

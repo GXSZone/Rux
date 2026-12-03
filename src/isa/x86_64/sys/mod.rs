@@ -1,11 +1,15 @@
 //! x86-64 unsigned ALU/comparison encoding and M2-B `SysIntrinsic` lowering helpers.
 
+pub(super) mod asm;
+pub(super) mod atomic;
+
 use super::enc::{
     agg_slot_disp, emit_call_rel32, emit_load_rbp, emit_load_rbp64, emit_mov_reg_imm32,
     emit_mov_rr32, emit_mov_rr64, emit_rbp_disp, load_vreg, store_vreg, store_vreg_wide, PhysReg,
     EAX, ECX,
 };
-use super::fp::{self, FrameLayout, ParamAbiTable, ParamSlotLoc};
+use super::fp::{self, FrameLayout};
+use super::frame::{ParamAbiTable, ParamSlotLoc};
 use crate::core::{AbiKind, BinaryOp};
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};

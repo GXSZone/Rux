@@ -4,12 +4,12 @@ pub(super) mod verifier;
 #[cfg(test)]
 mod tests;
 
+pub(super) use super::frame::{AapcsParamLoc, AapcsParamTable};
 use super::enc::{
     emit_agg_addr_x, emit_load_imm_w, emit_str_sp_word, emit_str_sp_x, enc_add_x_from_sp_imm12,
     enc_add_x_lsl, enc_adr_x, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12, enc_csel_w, enc_cset_w,
-    enc_ldr_x_uoff, enc_str_x_sp, push_inst, read_vreg, read_vreg_64, read_vreg_into,
-    read_vreg_into_64, spill_slot8_offset, spill_word_offset, write_vreg_from_64, SCRATCH0,
-    SCRATCH1,
+    push_inst, read_vreg, read_vreg_64, read_vreg_into, read_vreg_into_64, spill_slot8_offset,
+    spill_word_offset, SCRATCH0, SCRATCH1,
 };
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
@@ -86,7 +86,10 @@ pub(super) fn cvt_src_float_kind(kind: FloatCvtKind) -> Option<bool> {
 }
 
 /// Scans `mir` to identify all floating-point virtual registers and their precision (`false`=`f32`, `true`=`f64`).
-pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
+pub(super) fn collect_fp_vregs(
+    mir: &[MirInst],
+    call_args_pool: &[CallArgEntry],
+) -> HashMap<u16, bool> {
     let mut fp = HashMap::new();
     for &inst in mir {
         match inst {
@@ -138,6 +141,30 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
             MirInst::PtrOp(MirPtrOp::StoreFloatToPtr { src, is_f64, .. }) => {
                 fp.entry(src).or_insert(is_f64);
             }
+            MirInst::Call {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            }
+            | MirInst::CallIndirect {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            } => {
+                if (ret_flags & CallArgEntry::IS_FP) != 0 {
+                    fp.entry(dst)
+                        .or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
+                }
+                for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                    if !entry.is_ptr() && entry.is_fp() {
+                        fp.entry(entry.reg_or_slot).or_insert(entry.is_wide64());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -163,81 +190,6 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
     fp
 }
 
-/// Ordered AAPCS64 parameter descriptor pre-scanned from `LoadParam` / `LoadParamPtr` / `MirFloatOp::LoadParam`.
-#[derive(Debug, Clone)]
-pub(super) struct AapcsParamTable {
-    is_float: Vec<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AapcsParamLoc {
-    GpReg(u8),
-    FpReg(u8),
-    Stack(usize),
-}
-
-impl AapcsParamTable {
-    pub(super) fn scan(mir: &[MirInst]) -> Self {
-        let mut max_idx = 0usize;
-        for &inst in mir {
-            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
-                max_idx = max_idx.max(param_idx as usize + 1);
-            }
-        }
-        let mut is_float = vec![false; max_idx];
-        for &inst in mir {
-            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
-                is_float[param_idx as usize] = true;
-            }
-        }
-        Self { is_float }
-    }
-
-    pub(super) fn loc_of(&self, param_idx: u8) -> AapcsParamLoc {
-        let idx = param_idx as usize;
-        let is_fp = idx < self.is_float.len() && self.is_float[idx];
-        let mut gp_rank = 0usize;
-        let mut fp_rank = 0usize;
-        let mut stack_slot = 0usize;
-        for j in 0..idx {
-            if j < self.is_float.len() && self.is_float[j] {
-                if fp_rank >= 8 {
-                    stack_slot += 1;
-                }
-                fp_rank += 1;
-            } else {
-                if gp_rank >= 8 {
-                    stack_slot += 1;
-                }
-                gp_rank += 1;
-            }
-        }
-        if is_fp {
-            if fp_rank < 8 {
-                AapcsParamLoc::FpReg(fp_rank as u8)
-            } else {
-                AapcsParamLoc::Stack(stack_slot)
-            }
-        } else if gp_rank < 8 {
-            AapcsParamLoc::GpReg(gp_rank as u8)
-        } else {
-            AapcsParamLoc::Stack(stack_slot)
-        }
-    }
-
-    pub(super) fn has_stack_params(&self, mir: &[MirInst]) -> bool {
-        mir.iter().any(|inst| match *inst {
-            MirInst::LoadParam { param_idx, .. }
-            | MirInst::LoadParam64 { param_idx, .. }
-            | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. })
-            | MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) => {
-                matches!(self.loc_of(param_idx), AapcsParamLoc::Stack(_))
-            }
-            _ => false,
-        })
-    }
-}
-
 pub(super) fn collect_callee_saved_fp_regs(plan: &RegAllocPlan) -> Vec<u8> {
     let mut saved = Vec::new();
     for &idx in &plan.used_fp_pool_indices {
@@ -247,45 +199,6 @@ pub(super) fn collect_callee_saved_fp_regs(plan: &RegAllocPlan) -> Vec<u8> {
         }
     }
     saved
-}
-
-pub(super) fn max_call_extra_out_slots(
-    mir: &[MirInst],
-    call_args_pool: &[CallArgEntry],
-    plan: &RegAllocPlan,
-) -> usize {
-    mir.iter()
-        .filter_map(|inst| match *inst {
-            MirInst::Call {
-                arg_start,
-                arg_count,
-                ..
-            } => {
-                let entries = call_args_slice(call_args_pool, arg_start, arg_count);
-                let mut gp_rank = 0usize;
-                let mut fp_rank = 0usize;
-                let mut stack_cnt = 0usize;
-                for entry in entries {
-                    let is_fp = !entry.is_ptr()
-                        && (entry.is_fp() || plan.vreg_float_kind(entry.reg_or_slot).is_some());
-                    if is_fp {
-                        if fp_rank >= 8 {
-                            stack_cnt += 1;
-                        }
-                        fp_rank += 1;
-                    } else {
-                        if gp_rank >= 8 {
-                            stack_cnt += 1;
-                        }
-                        gp_rank += 1;
-                    }
-                }
-                Some(stack_cnt)
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 // ============================================================================
@@ -537,140 +450,6 @@ pub(super) fn emit_fp_move_reg(
             let rd = read_fp_vreg(code, plan, fp_spill_slot8_base, src, D_SCRATCH0);
             emit_str_d_sp(code, rd, fp_spill_slot8_base + slot as usize);
         }
-    }
-}
-
-// ============================================================================
-// Mixed GP/FP Call Lowering
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_mixed_call(
-    code: &mut Vec<u8>,
-    relocs: &mut Vec<CodeReloc>,
-    plan: &RegAllocPlan,
-    pool: &[(u8, bool)],
-    fp_spill_slot8_base: usize,
-    spill_word_base: usize,
-    agg_word_base: usize,
-    callee_name: String,
-    dst: u16,
-    call_args: &[CallArgEntry],
-) {
-    let cnt = call_args.len();
-    let mut destinations = vec![AapcsParamLoc::Stack(0); cnt];
-    let mut arg_fp_kinds = vec![None; cnt];
-    let mut gp_rank = 0usize;
-    let mut fp_rank = 0usize;
-    let mut stack_slot = 0usize;
-
-    for (i, &entry) in call_args.iter().enumerate() {
-        let is_ptr = entry.is_ptr();
-        let fp_kind = if is_ptr {
-            None
-        } else if entry.is_fp() {
-            Some(entry.is_wide64())
-        } else {
-            plan.vreg_float_kind(entry.reg_or_slot)
-        };
-        arg_fp_kinds[i] = fp_kind;
-
-        destinations[i] = if fp_kind.is_some() {
-            let loc = if fp_rank < 8 {
-                AapcsParamLoc::FpReg(fp_rank as u8)
-            } else {
-                let s = stack_slot;
-                stack_slot += 1;
-                AapcsParamLoc::Stack(s)
-            };
-            fp_rank += 1;
-            loc
-        } else {
-            let loc = if gp_rank < 8 {
-                AapcsParamLoc::GpReg(gp_rank as u8)
-            } else {
-                let s = stack_slot;
-                stack_slot += 1;
-                AapcsParamLoc::Stack(s)
-            };
-            gp_rank += 1;
-            loc
-        };
-    }
-
-    // 1. Store all stack-passed arguments first.
-    for (i, &entry) in call_args.iter().enumerate() {
-        if let AapcsParamLoc::Stack(slot8) = destinations[i] {
-            if entry.is_ptr() {
-                emit_agg_addr_x(code, SCRATCH0, agg_word_base, entry.reg_or_slot);
-                if entry.is_deref() {
-                    push_inst(code, enc_ldr_x_uoff(SCRATCH0, SCRATCH0, 0));
-                }
-                push_inst(code, enc_str_x_sp(SCRATCH0, slot8 as u16));
-            } else if let Some(is_f64) = arg_fp_kinds[i] {
-                let rd = read_fp_vreg(
-                    code,
-                    plan,
-                    fp_spill_slot8_base,
-                    entry.reg_or_slot,
-                    D_SCRATCH0,
-                );
-                if is_f64 {
-                    push_inst(code, enc_str_d_uoff(rd, 31, slot8 as u16));
-                } else {
-                    push_inst(code, enc_str_s_uoff(rd, 31, (slot8 * 2) as u16));
-                }
-            } else if entry.is_wide64() || plan.is_wide_vreg(entry.reg_or_slot) {
-                let r = read_vreg_64(code, plan, pool, spill_word_base, entry.reg_or_slot, SCRATCH0);
-                push_inst(code, enc_str_x_sp(r, slot8 as u16));
-            } else {
-                let r = read_vreg(code, plan, pool, spill_word_base, entry.reg_or_slot, SCRATCH0);
-                push_inst(code, super::enc::enc_str_w_uoff(r, 31, (slot8 * 2) as u16));
-            }
-        }
-    }
-
-    // 2. Load all register-passed arguments.
-    for (i, &entry) in call_args.iter().enumerate() {
-        match destinations[i] {
-            AapcsParamLoc::GpReg(reg) => {
-                if entry.is_ptr() {
-                    emit_agg_addr_x(code, reg, agg_word_base, entry.reg_or_slot);
-                    if entry.is_deref() {
-                        push_inst(code, enc_ldr_x_uoff(reg, reg, 0));
-                    }
-                } else {
-                    read_vreg_into_64(code, plan, pool, spill_word_base, entry.reg_or_slot, reg);
-                }
-            }
-            AapcsParamLoc::FpReg(freg) => {
-                let is_f64 = arg_fp_kinds[i].unwrap_or(true);
-                read_fp_vreg_into(
-                    code,
-                    plan,
-                    fp_spill_slot8_base,
-                    is_f64,
-                    entry.reg_or_slot,
-                    freg,
-                );
-            }
-            AapcsParamLoc::Stack(_) => {}
-        }
-    }
-
-    let call_offset = code.len();
-    push_inst(code, enc_bl(0));
-    relocs.push(CodeReloc {
-        call_offset,
-        target: RelocTarget::UserFn(callee_name),
-        addr_load_offset: None,
-        aux_addr_load_offset: None,
-    });
-
-    if let Some(is_f64) = plan.vreg_float_kind(dst) {
-        write_fp_vreg_from(code, plan, fp_spill_slot8_base, is_f64, dst, 0);
-    } else {
-        write_vreg_from_64(code, plan, pool, spill_word_base, dst, 0);
     }
 }
 

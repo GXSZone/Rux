@@ -195,19 +195,52 @@ fn compute_reachable_objects(objects: &[ObjectCode], entry_index: usize) -> Vec<
                 RelocTarget::UserFn(name) | RelocTarget::UserFnAddr { fn_name: name } => name,
                 _ => continue,
             };
-            let mono_prefix = format!("{}$mono_", callee_name);
-            for (idx, cand) in objects.iter().enumerate() {
-                if !reachable[idx]
-                    && (cand.symbol_name == *callee_name
-                        || cand.symbol_name.starts_with(&mono_prefix))
-                {
-                    reachable[idx] = true;
-                    worklist.push(idx);
-                }
-            }
+            mark_callee_reachable(objects, callee_name, &mut reachable, &mut worklist);
         }
     }
     reachable
+}
+
+fn mark_callee_reachable(
+    objects: &[ObjectCode],
+    callee_name: &str,
+    reachable: &mut [bool],
+    worklist: &mut Vec<usize>,
+) {
+    let mono_prefix = format!("{}$mono_", callee_name);
+    let mut matched = false;
+    for (idx, cand) in objects.iter().enumerate() {
+        if cand.symbol_name == callee_name || cand.symbol_name.starts_with(&mono_prefix) {
+            matched = true;
+            if !reachable[idx] {
+                reachable[idx] = true;
+                worklist.push(idx);
+            }
+        }
+    }
+    if matched {
+        return;
+    }
+
+    let short_name = callee_name.rsplit("::").next().unwrap_or(callee_name);
+    let short_mono = format!("{}$mono_", short_name);
+    for (idx, cand) in objects.iter().enumerate() {
+        let obj_short = cand
+            .symbol_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(cand.symbol_name.as_str());
+        if cand.symbol_name == short_name
+            || cand.symbol_name.starts_with(&short_mono)
+            || obj_short == short_name
+            || obj_short.starts_with(&short_mono)
+        {
+            if !reachable[idx] {
+                reachable[idx] = true;
+                worklist.push(idx);
+            }
+        }
+    }
 }
 
 fn canonicalize_relocs(
@@ -367,13 +400,13 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
                 mix(&sym.len().to_le_bytes());
                 mix(sym.as_bytes());
             }
-            CanonicalTarget::UserFnAddrSelf => mix(&[21]),
+            CanonicalTarget::UserFnAddrSelf => mix(&[22]),
             CanonicalTarget::UserFnAddrIndex(idx) => {
-                mix(&[22]);
+                mix(&[23]);
                 mix(&idx.to_le_bytes());
             }
             CanonicalTarget::UserFnAddrSymbol(sym) => {
-                mix(&[23]);
+                mix(&[24]);
                 mix(&sym.len().to_le_bytes());
                 mix(sym.as_bytes());
             }

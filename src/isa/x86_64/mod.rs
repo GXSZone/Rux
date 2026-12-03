@@ -9,11 +9,10 @@ use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
 use std::collections::{HashMap, HashSet};
 
-mod asm;
-mod atomic;
 mod enc;
 mod fp;
 mod frame;
+mod indirect;
 mod intrinsics;
 mod ptr;
 mod sys;
@@ -30,7 +29,16 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
 /// Encodes a single `MirFunction` into self-contained x86-64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectCode {
     let mut plan = if regalloc_o2 {
-        LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64)
+        let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64);
+        let needs_calls = mf
+            .insts
+            .iter()
+            .any(|i| matches!(i, MirInst::CallIndirect { .. }));
+        if needs_calls && !p.has_calls {
+            wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
+        } else {
+            p
+        }
     } else {
         wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
     };
@@ -65,7 +73,7 @@ fn emit_object_with_plan(
     let param_table = fp::ParamAbiTable::scan(&mf.insts);
     let has_stack_params = param_table.has_stack_params(&mf.insts, abi, param_regs);
     let extra_out_slots =
-        fp::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, abi, param_regs, &plan);
+        indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, abi, param_regs, &plan);
 
     let frame::X64FrameMetrics {
         omit_frame,
@@ -472,14 +480,14 @@ fn emit_object_with_plan(
                 callee_idx,
                 arg_start,
                 arg_count,
-                ..
+                ret_flags,
             } => {
                 let callee_name = mf
                     .callees
                     .get(callee_idx as usize)
                     .cloned()
                     .unwrap_or_default();
-                fp::emit_mixed_call(
+                indirect::emit_direct_call(
                     &mut code,
                     &mut relocs,
                     abi,
@@ -491,11 +499,43 @@ fn emit_object_with_plan(
                     &call_save_xmms,
                     callee_name,
                     dst,
+                    ret_flags,
                     mf.call_args(arg_start, arg_count),
                 );
             }
 
-            MirInst::FnAddr { .. } | MirInst::CallIndirect { .. } => {}
+            MirInst::FnAddr { dst_slot, fn_idx } => {
+                let fn_name = mf
+                    .callees
+                    .get(fn_idx as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                indirect::emit_fn_addr(&mut code, &mut relocs, &layout, dst_slot, fn_name);
+            }
+
+            MirInst::CallIndirect {
+                dst,
+                fn_ptr_slot,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                indirect::emit_indirect_call(
+                    &mut code,
+                    &mut relocs,
+                    abi,
+                    &plan,
+                    pool,
+                    &layout,
+                    param_regs,
+                    shadow,
+                    &call_save_xmms,
+                    fn_ptr_slot,
+                    dst,
+                    ret_flags,
+                    mf.call_args(arg_start, arg_count),
+                );
+            }
 
             MirInst::SysCall { dst, op } => {
                 if !call_save_xmms.is_empty() {
@@ -770,155 +810,12 @@ fn emit_object_with_plan(
                         }
                     }
                 }
-                MirPtrOp::CopyFromPtr {
-                    dst_slot,
-                    ptr_slot,
-                    slot_count,
-                } => {
-                    let preserve_r10 = !has_calls
-                        && regalloc_o2
-                        && plan.used_pool_indices.contains(&0);
-                    if preserve_r10 {
-                        emit_push64(&mut code, R10D);
-                    }
-                    let ptr_disp = layout.agg_slot_disp(ptr_slot);
-                    code.extend_from_slice(&[0x4C, 0x8B]); // mov r10, [rbp + ptr_disp]
-                    emit_rbp_disp(&mut code, R10D.hw, ptr_disp);
-                    for k in 0..slot_count {
-                        let off = (k as i32) * 4;
-                        if off == 0 {
-                            code.extend_from_slice(&[0x41, 0x8B, 0x02]); // mov eax, [r10]
-                        } else if off <= 127 {
-                            code.extend_from_slice(&[0x41, 0x8B, 0x42, off as u8]);
-                        } else {
-                            code.extend_from_slice(&[0x41, 0x8B, 0x82]);
-                            code.extend_from_slice(&off.to_le_bytes());
-                        }
-                        let ddisp = layout.agg_slot_disp(dst_slot + k);
-                        emit_store_rbp(&mut code, ddisp, EAX);
-                    }
-                    if preserve_r10 {
-                        emit_pop64(&mut code, R10D);
-                    }
-                }
-                MirPtrOp::CopyToPtr {
-                    ptr_slot,
-                    src_slot,
-                    slot_count,
-                } => {
-                    let preserve_r10 = !has_calls
-                        && regalloc_o2
-                        && plan.used_pool_indices.contains(&0);
-                    if preserve_r10 {
-                        emit_push64(&mut code, R10D);
-                    }
-                    let ptr_disp = layout.agg_slot_disp(ptr_slot);
-                    code.extend_from_slice(&[0x4C, 0x8B]); // mov r10, [rbp + ptr_disp]
-                    emit_rbp_disp(&mut code, R10D.hw, ptr_disp);
-                    for k in 0..slot_count {
-                        let sdisp = layout.agg_slot_disp(src_slot + k);
-                        emit_load_rbp(&mut code, EAX, sdisp);
-                        let off = (k as i32) * 4;
-                        if off == 0 {
-                            code.extend_from_slice(&[0x41, 0x89, 0x02]); // mov [r10], eax
-                        } else if off <= 127 {
-                            code.extend_from_slice(&[0x41, 0x89, 0x42, off as u8]);
-                        } else {
-                            code.extend_from_slice(&[0x41, 0x89, 0x82]);
-                            code.extend_from_slice(&off.to_le_bytes());
-                        }
-                    }
-                    if preserve_r10 {
-                        emit_pop64(&mut code, R10D);
-                    }
-                }
-                MirPtrOp::AddrOfSlot {
-                    ptr_slot,
-                    base_slot,
-                    index_reg,
-                    has_index,
-                } => {
-                    let sdisp = layout.agg_slot_disp(base_slot);
-                    let pdisp = layout.agg_slot_disp(ptr_slot);
-                    if !has_index {
-                        code.extend_from_slice(&[0x48, 0x8D]); // lea rax, [rbp + sdisp]
-                        emit_rbp_disp(&mut code, EAX.hw, sdisp);
-                    } else {
-                        load_vreg(&mut code, &plan, pool, cs_bytes, EAX, index_reg);
-                        code.extend_from_slice(&[0x31, 0xC9, 0x85, 0xC0, 0x0F, 0x48, 0xC1]); // xor ecx, ecx; test eax, eax; cmovs eax, ecx
-                        code.extend_from_slice(&[0x48, 0x63, 0xC8]); // movsxd rcx, eax
-                        if (-128..=127).contains(&sdisp) {
-                            code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x8D, sdisp as i8 as u8]);
-                        } else {
-                            code.extend_from_slice(&[0x48, 0x8D, 0x84, 0x8D]);
-                            code.extend_from_slice(&sdisp.to_le_bytes());
-                        }
-                    }
-                    code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + pdisp], rax
-                    emit_rbp_disp(&mut code, EAX.hw, pdisp);
-                }
-                MirPtrOp::OffsetPtr {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                    word_offset,
-                    index_reg,
-                    has_index,
-                } => {
-                    let src_pdisp = layout.agg_slot_disp(src_ptr_slot);
-                    let dst_pdisp = layout.agg_slot_disp(dst_ptr_slot);
-                    let byte_off = (word_offset as i32) * 4;
-                    if !has_index {
-                        code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + src_pdisp]
-                        emit_rbp_disp(&mut code, EAX.hw, src_pdisp);
-                        if byte_off != 0 {
-                            if byte_off <= 127 {
-                                code.extend_from_slice(&[0x48, 0x8D, 0x40, byte_off as u8]);
-                            } else {
-                                code.extend_from_slice(&[0x48, 0x8D, 0x80]);
-                                code.extend_from_slice(&byte_off.to_le_bytes());
-                            }
-                        }
-                    } else {
-                        load_vreg(&mut code, &plan, pool, cs_bytes, ECX, index_reg);
-                        code.extend_from_slice(&[0x31, 0xC0, 0x85, 0xC9, 0x0F, 0x48, 0xC8]); // xor eax, eax; test ecx, ecx; cmovs ecx, eax
-                        code.extend_from_slice(&[0x48, 0x63, 0xC9]); // movsxd rcx, ecx
-                        code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + src_pdisp]
-                        emit_rbp_disp(&mut code, EAX.hw, src_pdisp);
-                        if byte_off == 0 {
-                            code.extend_from_slice(&[0x48, 0x8D, 0x04, 0x88]); // lea rax, [rax + rcx*4]
-                        } else if byte_off <= 127 {
-                            code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x88, byte_off as u8]);
-                        } else {
-                            code.extend_from_slice(&[0x48, 0x8D, 0x84, 0x88]);
-                            code.extend_from_slice(&byte_off.to_le_bytes());
-                        }
-                    }
-                    code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + dst_pdisp], rax
-                    emit_rbp_disp(&mut code, EAX.hw, dst_pdisp);
-                }
-                MirPtrOp::AddrOfVecElem {
-                    ptr_slot,
-                    vec_slot,
-                    index_reg,
-                    stride_slots,
-                } => {
-                    let vdisp = layout.agg_slot_disp(vec_slot);
-                    let pdisp = layout.agg_slot_disp(ptr_slot);
-                    let elem_bytes = (stride_slots.max(1) as i32) * 4;
-                    load_vreg(&mut code, &plan, pool, cs_bytes, EAX, index_reg);
-                    code.extend_from_slice(&[0x31, 0xC9, 0x85, 0xC0, 0x0F, 0x48, 0xC1]); // clamp non-neg
-                    code.extend_from_slice(&[0x48, 0x63, 0xC8]); // movsxd rcx, eax
-                    if elem_bytes <= 127 {
-                        code.extend_from_slice(&[0x48, 0x6B, 0xC9, elem_bytes as u8]); // imul rcx, rcx, imm8
-                    } else {
-                        code.extend_from_slice(&[0x48, 0x69, 0xC9]); // imul rcx, rcx, imm32
-                        code.extend_from_slice(&elem_bytes.to_le_bytes());
-                    }
-                    code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + vdisp]
-                    emit_rbp_disp(&mut code, EAX.hw, vdisp);
-                    code.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
-                    code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + pdisp], rax
-                    emit_rbp_disp(&mut code, EAX.hw, pdisp);
+                MirPtrOp::CopyFromPtr { .. }
+                | MirPtrOp::CopyToPtr { .. }
+                | MirPtrOp::AddrOfSlot { .. }
+                | MirPtrOp::OffsetPtr { .. }
+                | MirPtrOp::AddrOfVecElem { .. } => {
+                    ptr::emit_slot_ptr_op(&mut code, &plan, pool, &layout, has_calls, regalloc_o2, pop);
                 }
                 MirPtrOp::OffsetBytes { .. }
                 | MirPtrOp::LoadFromPtrBytes { .. }
@@ -1015,11 +912,11 @@ fn emit_object_with_plan(
                 );
             }
             MirInst::AtomicOp(aop) => {
-                atomic::emit_atomic_op(&mut code, &plan, pool, &layout, aop);
+                sys::atomic::emit_atomic_op(&mut code, &plan, pool, &layout, aop);
             }
             MirInst::InlineAsm { spec_idx } => {
                 let spec = &mf.inline_asms[spec_idx as usize];
-                asm::emit_inline_asm(&mut code, &plan, pool, cs_bytes, spec);
+                sys::asm::emit_inline_asm(&mut code, &plan, pool, cs_bytes, spec);
             }
             MirInst::Intrinsic(iop) => {
                 intrinsics::emit_intrinsic_op(
@@ -1075,3 +972,5 @@ fn emit_object_with_plan(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod b2_tests;

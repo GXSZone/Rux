@@ -4,6 +4,7 @@ use super::enc::{
     emit_call_rel32, emit_rbp_disp, load_vreg, load_vreg_wide, store_vreg, store_vreg_wide,
     PhysReg, EAX,
 };
+pub(super) use super::frame::{FrameLayout, ParamAbiTable, ParamSlotLoc};
 use crate::core::AbiKind;
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
@@ -18,35 +19,26 @@ pub(super) const XMM1: u8 = 1;
 pub(super) const XMM2: u8 = 2;
 pub(super) const XMM3: u8 = 3;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FrameLayout {
-    pub(super) cs_bytes: i32,
-    pub(super) fp_spill_base: usize,
-    pub(super) xmm_save_base: usize,
-    pub(super) call_xmm_base: usize,
-    pub(super) agg_end: usize,
-}
-
-impl FrameLayout {
-    #[inline]
-    pub(super) fn fp_spill_disp(&self, slot: u16) -> i32 {
-        -((self.fp_spill_base + (slot as usize + 1) * 8) as i32)
+/// Loads an FP argument for `Call`/`CallIndirect`, reading from the SysV call-save spill slot if saved
+/// to prevent `xmm6`/`xmm7` clobbering across 7+ FP argument moves.
+pub(super) fn load_fp_arg_into(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    layout: &FrameLayout,
+    call_save_xmms: &[(u8, u8)],
+    is_f64: bool,
+    dst_xmm: u8,
+    vreg: u16,
+) {
+    if !call_save_xmms.is_empty() {
+        if let RegLocation::Phys(idx) = plan.fp_loc_of(vreg) {
+            if let Some(pos) = call_save_xmms.iter().position(|&(p, _)| p == idx) {
+                emit_sse_load_rbp(code, is_f64, dst_xmm, layout.call_xmm_disp(pos));
+                return;
+            }
+        }
     }
-
-    #[inline]
-    pub(super) fn xmm_save_disp(&self, idx: usize) -> i32 {
-        -((self.xmm_save_base + (idx + 1) * 16) as i32)
-    }
-
-    #[inline]
-    pub(super) fn call_xmm_disp(&self, idx: usize) -> i32 {
-        -((self.call_xmm_base + (idx + 1) * 8) as i32)
-    }
-
-    #[inline]
-    pub(super) fn agg_slot_disp(&self, slot: u16) -> i32 {
-        -(self.agg_end as i32) + (slot as i32) * 4
-    }
+    load_fp_vreg(code, plan, layout, is_f64, dst_xmm, vreg);
 }
 
 #[inline]
@@ -113,7 +105,10 @@ pub(super) fn cvt_src_float_kind(kind: FloatCvtKind) -> Option<bool> {
 }
 
 /// Scans `mir` to identify all floating-point virtual registers and their precision (`false`=`f32`, `true`=`f64`).
-pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
+pub(super) fn collect_fp_vregs(
+    mir: &[MirInst],
+    call_args_pool: &[CallArgEntry],
+) -> HashMap<u16, bool> {
     let mut fp = HashMap::new();
     for &inst in mir {
         match inst {
@@ -165,6 +160,30 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
             MirInst::PtrOp(MirPtrOp::StoreFloatToPtr { src, is_f64, .. }) => {
                 fp.entry(src).or_insert(is_f64);
             }
+            MirInst::Call {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            }
+            | MirInst::CallIndirect {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            } => {
+                if (ret_flags & CallArgEntry::IS_FP) != 0 {
+                    fp.entry(dst)
+                        .or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
+                }
+                for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                    if !entry.is_ptr() && entry.is_fp() {
+                        fp.entry(entry.reg_or_slot).or_insert(entry.is_wide64());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -188,96 +207,6 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
         }
     }
     fp
-}
-
-/// Ordered parameter signature pre-scanned from `LoadParam` / `LoadParamPtr` / `MirFloatOp::LoadParam`.
-#[derive(Debug, Clone)]
-pub(super) struct ParamAbiTable {
-    is_float: Vec<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParamSlotLoc {
-    GpReg(PhysReg),
-    FpReg(u8),
-    Stack(usize),
-}
-
-impl ParamAbiTable {
-    pub(super) fn scan(mir: &[MirInst]) -> Self {
-        let mut max_idx = 0usize;
-        for &inst in mir {
-            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
-                max_idx = max_idx.max(param_idx as usize + 1);
-            }
-        }
-        let mut is_float = vec![false; max_idx];
-        for &inst in mir {
-            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
-                is_float[param_idx as usize] = true;
-            }
-        }
-        Self { is_float }
-    }
-
-    pub(super) fn loc_of(&self, abi: AbiKind, param_idx: u8, param_regs: &[PhysReg]) -> ParamSlotLoc {
-        let idx = param_idx as usize;
-        let is_fp = idx < self.is_float.len() && self.is_float[idx];
-        match abi {
-            AbiKind::Win64 => {
-                if idx < param_regs.len() {
-                    if is_fp {
-                        ParamSlotLoc::FpReg(idx as u8)
-                    } else {
-                        ParamSlotLoc::GpReg(param_regs[idx])
-                    }
-                } else {
-                    ParamSlotLoc::Stack(idx - param_regs.len())
-                }
-            }
-            _ => {
-                let mut gp_rank = 0usize;
-                let mut fp_rank = 0usize;
-                let mut stack_slot = 0usize;
-                for j in 0..idx {
-                    if j < self.is_float.len() && self.is_float[j] {
-                        if fp_rank >= 8 {
-                            stack_slot += 1;
-                        }
-                        fp_rank += 1;
-                    } else {
-                        if gp_rank >= param_regs.len() {
-                            stack_slot += 1;
-                        }
-                        gp_rank += 1;
-                    }
-                }
-                if is_fp {
-                    if fp_rank < 8 {
-                        ParamSlotLoc::FpReg(fp_rank as u8)
-                    } else {
-                        ParamSlotLoc::Stack(stack_slot)
-                    }
-                } else if gp_rank < param_regs.len() {
-                    ParamSlotLoc::GpReg(param_regs[gp_rank])
-                } else {
-                    ParamSlotLoc::Stack(stack_slot)
-                }
-            }
-        }
-    }
-
-    pub(super) fn has_stack_params(&self, mir: &[MirInst], abi: AbiKind, param_regs: &[PhysReg]) -> bool {
-        mir.iter().any(|inst| match *inst {
-            MirInst::LoadParam { param_idx, .. }
-            | MirInst::LoadParam64 { param_idx, .. }
-            | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. })
-            | MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) => {
-                matches!(self.loc_of(abi, param_idx, param_regs), ParamSlotLoc::Stack(_))
-            }
-            _ => false,
-        })
-    }
 }
 
 /// Computes Win64 callee-saved XMM register indices (`xmm6..xmm15`, full 128-bit save/restore).
@@ -429,7 +358,7 @@ pub(super) fn emit_movdqu_load_rbp(code: &mut Vec<u8>, dst_xmm: u8, disp: i32) {
 }
 
 #[inline]
-fn emit_sse_store_rsp(code: &mut Vec<u8>, is_f64: bool, off: usize, src_xmm: u8) {
+pub(super) fn emit_sse_store_rsp(code: &mut Vec<u8>, is_f64: bool, off: usize, src_xmm: u8) {
     code.push(if is_f64 { 0xF2 } else { 0xF3 });
     if src_xmm >= 8 {
         code.push(0x44);
@@ -560,249 +489,6 @@ pub(super) fn emit_fp_move_reg(
             }
         }
     }
-}
-
-// ============================================================================
-// Call Lowering with Mixed GP/FP ABI Dispatch
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_mixed_call(
-    code: &mut Vec<u8>,
-    relocs: &mut Vec<CodeReloc>,
-    abi: AbiKind,
-    plan: &RegAllocPlan,
-    pool: &[PhysReg],
-    layout: &FrameLayout,
-    param_regs: &[PhysReg],
-    shadow: usize,
-    call_save_xmms: &[(u8, u8)],
-    callee_name: String,
-    dst: u16,
-    call_args: &[CallArgEntry],
-) {
-    let cnt = call_args.len();
-    let mut destinations = vec![ParamSlotLoc::Stack(0); cnt];
-    let mut arg_fp_kinds = vec![None; cnt];
-
-    let mut gp_rank = 0usize;
-    let mut fp_rank = 0usize;
-    let mut stack_slot = 0usize;
-
-    for (i, &entry) in call_args.iter().enumerate() {
-        let is_ptr = entry.is_ptr();
-        let fp_kind = if is_ptr {
-            None
-        } else if entry.is_fp() {
-            Some(entry.is_wide64())
-        } else {
-            plan.vreg_float_kind(entry.reg_or_slot)
-        };
-        arg_fp_kinds[i] = fp_kind;
-
-        destinations[i] = match abi {
-            AbiKind::Win64 => {
-                if i < param_regs.len() {
-                    if fp_kind.is_some() {
-                        ParamSlotLoc::FpReg(i as u8)
-                    } else {
-                        ParamSlotLoc::GpReg(param_regs[i])
-                    }
-                } else {
-                    ParamSlotLoc::Stack(i - param_regs.len())
-                }
-            }
-            _ => {
-                if fp_kind.is_some() {
-                    let loc = if fp_rank < 8 {
-                        ParamSlotLoc::FpReg(fp_rank as u8)
-                    } else {
-                        let s = stack_slot;
-                        stack_slot += 1;
-                        ParamSlotLoc::Stack(s)
-                    };
-                    fp_rank += 1;
-                    loc
-                } else {
-                    let loc = if gp_rank < param_regs.len() {
-                        ParamSlotLoc::GpReg(param_regs[gp_rank])
-                    } else {
-                        let s = stack_slot;
-                        stack_slot += 1;
-                        ParamSlotLoc::Stack(s)
-                    };
-                    gp_rank += 1;
-                    loc
-                }
-            }
-        };
-    }
-
-    // SysV64: save active caller-saved XMM pool registers before touching xmm0..xmm7.
-    if !call_save_xmms.is_empty() {
-        emit_sysv_call_save_xmms(code, layout, call_save_xmms);
-    }
-
-    // 1. Store all stack-passed arguments first.
-    for (i, &entry) in call_args.iter().enumerate() {
-        if let ParamSlotLoc::Stack(slot) = destinations[i] {
-            let out_off = shadow + slot * 8;
-            if entry.is_ptr() {
-                let disp = layout.agg_slot_disp(entry.reg_or_slot);
-                let op = if entry.is_deref() { 0x8B } else { 0x8D };
-                code.extend_from_slice(&[0x48, op]);
-                emit_rbp_disp(code, EAX.hw, disp);
-                if out_off <= 127 {
-                    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, out_off as u8]);
-                } else {
-                    code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
-                    code.extend_from_slice(&(out_off as i32).to_le_bytes());
-                }
-            } else if let Some(is_f64) = arg_fp_kinds[i] {
-                load_fp_arg_into(
-                    code,
-                    plan,
-                    layout,
-                    call_save_xmms,
-                    is_f64,
-                    XMM0,
-                    entry.reg_or_slot,
-                );
-                emit_sse_store_rsp(code, is_f64, out_off, XMM0);
-            } else if entry.is_wide64() || plan.is_wide_vreg(entry.reg_or_slot) {
-                load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, entry.reg_or_slot);
-                if out_off <= 127 {
-                    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, out_off as u8]);
-                } else {
-                    code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
-                    code.extend_from_slice(&(out_off as i32).to_le_bytes());
-                }
-            } else {
-                load_vreg(code, plan, pool, layout.cs_bytes, EAX, entry.reg_or_slot);
-                if out_off <= 127 {
-                    code.extend_from_slice(&[0x89, 0x44, 0x24, out_off as u8]);
-                } else {
-                    code.extend_from_slice(&[0x89, 0x84, 0x24]);
-                    code.extend_from_slice(&(out_off as i32).to_le_bytes());
-                }
-            }
-        }
-    }
-
-    // 2. Load all register-passed arguments.
-    for (i, &entry) in call_args.iter().enumerate() {
-        match destinations[i] {
-            ParamSlotLoc::GpReg(preg) => {
-                if entry.is_ptr() {
-                    let disp = layout.agg_slot_disp(entry.reg_or_slot);
-                    let rex = 0x48 | if preg.ext { 0x04 } else { 0 };
-                    let op = if entry.is_deref() { 0x8B } else { 0x8D };
-                    code.extend_from_slice(&[rex, op]);
-                    emit_rbp_disp(code, preg.hw, disp);
-                } else {
-                    load_vreg_wide(code, plan, pool, layout.cs_bytes, preg, entry.reg_or_slot);
-                }
-            }
-            ParamSlotLoc::FpReg(xmm_arg) => {
-                let is_f64 = arg_fp_kinds[i].unwrap_or(true);
-                load_fp_arg_into(
-                    code,
-                    plan,
-                    layout,
-                    call_save_xmms,
-                    is_f64,
-                    xmm_arg,
-                    entry.reg_or_slot,
-                );
-            }
-            ParamSlotLoc::Stack(_) => {}
-        }
-    }
-
-    let call_offset = emit_call_rel32(code);
-    relocs.push(CodeReloc {
-        call_offset,
-        target: RelocTarget::UserFn(callee_name),
-        addr_load_offset: None,
-        aux_addr_load_offset: None,
-    });
-
-    if !call_save_xmms.is_empty() {
-        emit_sysv_call_restore_xmms(code, layout, call_save_xmms);
-    }
-
-    if let Some(is_f64) = plan.vreg_float_kind(dst) {
-        store_fp_vreg(code, plan, layout, is_f64, dst, XMM0);
-    } else {
-        store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
-    }
-}
-
-/// Loads an FP argument for `Call`, reading from the SysV call-save spill slot if saved to prevent
-/// `xmm6`/`xmm7` clobbering across 7+ FP argument moves.
-fn load_fp_arg_into(
-    code: &mut Vec<u8>,
-    plan: &RegAllocPlan,
-    layout: &FrameLayout,
-    call_save_xmms: &[(u8, u8)],
-    is_f64: bool,
-    dst_xmm: u8,
-    vreg: u16,
-) {
-    if !call_save_xmms.is_empty() {
-        if let RegLocation::Phys(idx) = plan.fp_loc_of(vreg) {
-            if let Some(pos) = call_save_xmms.iter().position(|&(p, _)| p == idx) {
-                emit_sse_load_rbp(code, is_f64, dst_xmm, layout.call_xmm_disp(pos));
-                return;
-            }
-        }
-    }
-    load_fp_vreg(code, plan, layout, is_f64, dst_xmm, vreg);
-}
-
-pub(super) fn max_call_extra_out_slots(
-    mir: &[MirInst],
-    call_args_pool: &[CallArgEntry],
-    abi: AbiKind,
-    param_regs: &[PhysReg],
-    plan: &RegAllocPlan,
-) -> usize {
-    mir.iter()
-        .filter_map(|inst| match *inst {
-            MirInst::Call {
-                arg_start,
-                arg_count,
-                ..
-            } => {
-                let entries = call_args_slice(call_args_pool, arg_start, arg_count);
-                if abi == AbiKind::Win64 {
-                    Some(entries.len().saturating_sub(param_regs.len()))
-                } else {
-                    let mut gp_rank = 0usize;
-                    let mut fp_rank = 0usize;
-                    let mut stack_cnt = 0usize;
-                    for entry in entries {
-                        let is_fp = !entry.is_ptr()
-                            && (entry.is_fp() || plan.vreg_float_kind(entry.reg_or_slot).is_some());
-                        if is_fp {
-                            if fp_rank >= 8 {
-                                stack_cnt += 1;
-                            }
-                            fp_rank += 1;
-                        } else {
-                            if gp_rank >= param_regs.len() {
-                                stack_cnt += 1;
-                            }
-                            gp_rank += 1;
-                        }
-                    }
-                    Some(stack_cnt)
-                }
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 // ============================================================================

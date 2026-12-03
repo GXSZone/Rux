@@ -328,6 +328,7 @@ pub(super) fn build_spill_only_plan(
         matches!(
             inst,
             MirInst::Call { .. }
+                | MirInst::CallIndirect { .. }
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(
                     MirVecOp::Push { .. }
@@ -344,7 +345,7 @@ pub(super) fn build_spill_only_plan(
         )
     });
 
-    let fp_vregs = fp::collect_fp_vregs(mir);
+    let fp_vregs = fp::collect_fp_vregs(mir, call_args_pool);
     let wide_vregs = collect_wide_vregs(mir, call_args_pool);
     let has_64bit_vreg = !wide_vregs.is_empty();
     let mut fp_keys: Vec<u16> = fp_vregs.keys().copied().collect();
@@ -426,7 +427,7 @@ pub(super) fn ensure_o2_ptr_vregs(
     call_args_pool: &[CallArgEntry],
     plan: &mut RegAllocPlan,
 ) {
-    let full_fp = fp::collect_fp_vregs(mir);
+    let full_fp = fp::collect_fp_vregs(mir, call_args_pool);
     let mut fp_missing: Vec<(u16, bool)> = full_fp
         .into_iter()
         .filter(|(v, _)| !plan.fp_vregs.contains_key(v))
@@ -439,6 +440,13 @@ pub(super) fn ensure_o2_ptr_vregs(
             plan.fp_locations
                 .insert(v, RegLocation::Spill(plan.fp_spill_slots as u16));
             plan.fp_spill_slots += 1;
+        }
+    }
+    if plan.has_64bit_vreg || plan.spill_slots == 0 {
+        for v in collect_wide_vregs(mir, call_args_pool) {
+            if !plan.fp_vregs.contains_key(&v) && plan.wide_vregs.insert(v) {
+                plan.has_64bit_vreg = true;
+            }
         }
     }
 
@@ -510,6 +518,13 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry
                 wide.insert(src);
             }
             MirInst::Call {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            }
+            | MirInst::CallIndirect {
                 dst,
                 arg_start,
                 arg_count,

@@ -1,6 +1,6 @@
 //! Deterministic micro-assembler for `MirInst::InlineAsm` on `isa::x86_64`.
 
-use super::enc::{
+use super::super::enc::{
     emit_mov_reg_imm32, emit_mov_reg_imm64, emit_mov_rr32, emit_mov_rr64, emit_pop64, emit_push64,
     load_vreg_wide, store_vreg_wide, PhysReg, EAX, EBX, ECX, EDI, EDX, ESI, R10D, R11D, R12D,
     R13D, R14D, R15D, R8D, R9D,
@@ -331,7 +331,7 @@ fn encode_single_line(code: &mut Vec<u8>, raw_line: &str) -> Result<(), String> 
 }
 
 /// Emits x86-64 machine code for `MirInst::InlineAsm`.
-pub(super) fn emit_inline_asm(
+pub(in crate::isa::x86_64) fn emit_inline_asm(
     code: &mut Vec<u8>,
     plan: &RegAllocPlan,
     pool: &[PhysReg],

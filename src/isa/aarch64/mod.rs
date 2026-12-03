@@ -6,6 +6,7 @@
 mod enc;
 mod fp;
 mod frame;
+mod indirect;
 mod ptr;
 mod sys;
 mod verifier;
@@ -19,7 +20,7 @@ use enc::{
     emit_str_sp_word, emit_str_sp_x, emit_vec_op, enc_add_x_from_sp_imm12, enc_add_x_imm12,
     enc_add_x_lsl, enc_b, enc_b_cond, enc_cbz_w, enc_cbz_x, enc_cmp_w_imm12, enc_cmp_w_reg,
     enc_cmp_x_reg, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff,
-    enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w, enc_umaddl, patch_branches, phys_of,
+    enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w, patch_branches, phys_of,
     push_inst, read_vreg, read_vreg_64, read_vreg_into, read_vreg_into_64, spill_slot8_offset,
     spill_word_offset, write_vreg_from, BranchKind, BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
 };
@@ -72,7 +73,16 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
     let mut plan = if regalloc_o2 {
-        LinearScanRegAlloc::allocate_fn(mf, IsaKind::AArch64)
+        let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::AArch64);
+        let needs_calls = mf
+            .insts
+            .iter()
+            .any(|i| matches!(i, MirInst::CallIndirect { .. }));
+        if needs_calls && !p.has_calls {
+            wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
+        } else {
+            p
+        }
     } else {
         wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
     };
@@ -119,7 +129,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
 
     let param_table = fp::AapcsParamTable::scan(&mf.insts);
     let has_stack_params = param_table.has_stack_params(&mf.insts);
-    let extra_out_slots = fp::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, &plan);
+    let extra_out_slots = indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, &plan);
     let _ = has_stack_params;
 
     let save_lr = plan.has_calls;
@@ -529,14 +539,14 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 callee_idx,
                 arg_start,
                 arg_count,
-                ..
+                ret_flags,
             } => {
                 let callee_name = mf
                     .callees
                     .get(callee_idx as usize)
                     .cloned()
                     .unwrap_or_default();
-                fp::emit_mixed_call(
+                indirect::emit_direct_call(
                     &mut code,
                     &mut relocs,
                     &plan,
@@ -546,11 +556,41 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     agg_word_base,
                     callee_name,
                     dst,
+                    ret_flags,
                     mf.call_args(arg_start, arg_count),
                 );
             }
 
-            MirInst::FnAddr { .. } | MirInst::CallIndirect { .. } => {}
+            MirInst::FnAddr { dst_slot, fn_idx } => {
+                let fn_name = mf
+                    .callees
+                    .get(fn_idx as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                indirect::emit_fn_addr(&mut code, &mut relocs, agg_word_base, dst_slot, fn_name);
+            }
+
+            MirInst::CallIndirect {
+                dst,
+                fn_ptr_slot,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                indirect::emit_indirect_call(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    fp_spill_slot8_base,
+                    spill_word_base,
+                    agg_word_base,
+                    fn_ptr_slot,
+                    dst,
+                    ret_flags,
+                    mf.call_args(arg_start, arg_count),
+                );
+            }
 
             MirInst::SysCall { dst, op } => {
                 match op {
@@ -771,114 +811,12 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                         }
                     }
                 }
-                MirPtrOp::CopyFromPtr {
-                    dst_slot,
-                    ptr_slot,
-                    slot_count,
-                } => {
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                    for k in 0..slot_count {
-                        if k < 4096 {
-                            push_inst(&mut code, enc_ldr_w_uoff(SCRATCH2, SCRATCH1, k));
-                        } else {
-                            emit_load_imm_w(&mut code, SCRATCH2, (k as i32) * 4);
-                            push_inst(&mut code, enc_add_x_lsl(SCRATCH2, SCRATCH1, SCRATCH2, 0));
-                            push_inst(&mut code, enc_ldr_w_uoff(SCRATCH2, SCRATCH2, 0));
-                        }
-                        let dst_word = agg_word_base + dst_slot as usize + k as usize;
-                        emit_str_sp_word(&mut code, SCRATCH2, dst_word);
-                        if dst_word >= 4096 && k + 1 < slot_count {
-                            emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                        }
-                    }
-                }
-                MirPtrOp::CopyToPtr {
-                    ptr_slot,
-                    src_slot,
-                    slot_count,
-                } => {
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                    for k in 0..slot_count {
-                        let src_word = agg_word_base + src_slot as usize + k as usize;
-                        emit_ldr_sp_word(&mut code, SCRATCH2, src_word);
-                        if src_word >= 4096 {
-                            emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                            push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                        }
-                        if k < 4096 {
-                            push_inst(&mut code, enc_str_w_uoff(SCRATCH2, SCRATCH1, k));
-                        } else {
-                            emit_load_imm_w(&mut code, SCRATCH0, (k as i32) * 4);
-                            push_inst(&mut code, enc_add_x_lsl(SCRATCH0, SCRATCH1, SCRATCH0, 0));
-                            push_inst(&mut code, enc_str_w_uoff(SCRATCH2, SCRATCH0, 0));
-                        }
-                    }
-                }
-                MirPtrOp::AddrOfSlot {
-                    ptr_slot,
-                    base_slot,
-                    index_reg,
-                    has_index,
-                } => {
-                    if has_index {
-                        read_vreg_into(&mut code, &plan, pool, spill_word_base, index_reg, SCRATCH2);
-                        push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
-                        push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
-                    }
-                    emit_agg_addr_x(&mut code, SCRATCH1, agg_word_base, base_slot);
-                    if has_index {
-                        push_inst(&mut code, enc_add_x_lsl(SCRATCH1, SCRATCH1, SCRATCH2, 2));
-                    }
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
-                }
-                MirPtrOp::OffsetPtr {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                    word_offset,
-                    index_reg,
-                    has_index,
-                } => {
-                    if has_index {
-                        read_vreg_into(&mut code, &plan, pool, spill_word_base, index_reg, SCRATCH2);
-                        push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
-                        push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
-                    }
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, src_ptr_slot);
-                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                    let mut rem = (word_offset as usize) * 4;
-                    while rem > 0 {
-                        let step = rem.min(4092);
-                        push_inst(&mut code, enc_add_x_imm12(SCRATCH1, SCRATCH1, step as u16));
-                        rem -= step;
-                    }
-                    if has_index {
-                        push_inst(&mut code, enc_add_x_lsl(SCRATCH1, SCRATCH1, SCRATCH2, 2));
-                    }
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, dst_ptr_slot);
-                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
-                }
-                MirPtrOp::AddrOfVecElem {
-                    ptr_slot,
-                    vec_slot,
-                    index_reg,
-                    stride_slots,
-                } => {
-                    read_vreg_into(&mut code, &plan, pool, spill_word_base, index_reg, SCRATCH2);
-                    push_inst(&mut code, enc_cmp_w_imm12(SCRATCH2, 0));
-                    push_inst(&mut code, enc_csel_w(SCRATCH2, SCRATCH2, 31, 0xA));
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, vec_slot);
-                    push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH0, 0));
-                    emit_load_imm_w(&mut code, SCRATCH0, (stride_slots.max(1) as i32) * 4);
-                    push_inst(
-                        &mut code,
-                        enc_umaddl(SCRATCH1, SCRATCH2, SCRATCH0, SCRATCH1),
-                    );
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                    push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+                MirPtrOp::CopyFromPtr { .. }
+                | MirPtrOp::CopyToPtr { .. }
+                | MirPtrOp::AddrOfSlot { .. }
+                | MirPtrOp::OffsetPtr { .. }
+                | MirPtrOp::AddrOfVecElem { .. } => {
+                    frame::emit_slot_ptr_op(&mut code, &plan, pool, spill_word_base, agg_word_base, pop);
                 }
                 MirPtrOp::OffsetBytes { .. }
                 | MirPtrOp::LoadFromPtrBytes { .. }
@@ -1068,3 +1006,5 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod b2_tests;

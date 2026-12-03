@@ -1,10 +1,10 @@
 //! Native x86-TSO hardware atomic instruction encoding for `isa::x86_64`.
 
-use super::enc::{
+use super::super::enc::{
     emit_pop64, emit_push64, emit_rbp_disp, load_vreg_wide, store_vreg_wide, PhysReg, EAX, ECX,
     EDI, EDX,
 };
-use super::fp::FrameLayout;
+use super::super::fp::FrameLayout;
 use crate::mir::regalloc::RegAllocPlan;
 use crate::mir::{AtomicOrdering, AtomicRmwOp, MirAtomicOp};
 
@@ -25,7 +25,7 @@ fn emit_cmpxchg_rdi_dl_edx_rdx(code: &mut Vec<u8>, width_bytes: u8) {
 }
 
 /// Emits x86-64 native atomic instructions for `MirAtomicOp` (`width_bytes` in `{1, 4, 8}`).
-pub(super) fn emit_atomic_op(
+pub(in crate::isa::x86_64) fn emit_atomic_op(
     code: &mut Vec<u8>,
     plan: &RegAllocPlan,
     pool: &[PhysReg],
