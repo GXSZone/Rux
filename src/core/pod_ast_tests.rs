@@ -936,8 +936,8 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
     assert!(!sig_base.is_cold_fn());
     assert!(!sig_base.is_lang_or_intrinsic());
 
-    table.cold.no_std = true;
-    table.cold.no_main = true;
+    table.cold.set_no_std(true);
+    table.cold.set_no_main(true);
     table.cold.set_lang_item(LangItem::Panic, fn_sym);
     table.cold.set_fn_inline_hint(0, InlineHint::Always);
     table.cold.set_fn_cold(0, true);

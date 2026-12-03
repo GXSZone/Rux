@@ -1,0 +1,5 @@
+[package]
+name = "core_subset"
+version = "0.1.0"
+edition = "2021"
+description = "True #![no_std] Rust core-subset golden sample covering lang items, inline/cold/cfg hints, macro_rules!, repr(C, packed(2)), union, atomics, asm!, transmute, and core::intrinsics"

@@ -133,11 +133,11 @@ fn caller() -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("crate and item attributes must parse");
-    assert!(table.cold.no_std);
-    assert!(table.cold.no_main);
+    assert!(table.cold.is_no_std());
+    assert!(table.cold.is_no_main());
     assert_eq!(
-        table.cold.features,
-        vec!["core_intrinsics".to_string(), "lang_items".to_string()]
+        table.cold.features(),
+        &["core_intrinsics".to_string(), "lang_items".to_string()]
     );
 
     let sized_sym = table

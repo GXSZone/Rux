@@ -555,22 +555,15 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
+                MirInst::PtrOp(
+                    MirPtrOp::PtrToInt { dst: r, .. } | MirPtrOp::PtrFromInt { addr_reg: r, .. },
+                ) => {
+                    wide[r as usize] = true; any = true;
+                }
                 MirInst::AtomicOp(aop) => match aop {
-                    MirAtomicOp::Load {
-                        dst,
-                        width_bytes: 8,
-                        ..
-                    } => {
-                        wide[dst as usize] = true;
-                        any = true;
-                    }
-                    MirAtomicOp::Store {
-                        val_reg,
-                        width_bytes: 8,
-                        ..
-                    } => {
-                        wide[val_reg as usize] = true;
-                        any = true;
+                    MirAtomicOp::Load { dst: r, width_bytes: 8, .. }
+                    | MirAtomicOp::Store { val_reg: r, width_bytes: 8, .. } => {
+                        wide[r as usize] = true; any = true;
                     }
                     MirAtomicOp::Swap {
                         dst,

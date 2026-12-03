@@ -639,7 +639,7 @@ impl<'a> PodParser<'a> {
                             };
                             val == ed
                         }
-                        "feature" => self.table.cold.features.iter().any(|f| f == &val),
+                        "feature" => self.table.cold.has_feature(&val),
                         _ => false,
                     };
                     (Some(matched), false)
@@ -653,8 +653,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_inner_attr_item(&mut self, lx: &str) {
         match lx {
-            "no_std" => self.table.cold.no_std = true,
-            "no_main" => self.table.cold.no_main = true,
+            "no_std" => self.table.cold.set_no_std(true),
+            "no_main" => self.table.cold.set_no_main(true),
             "feature" if self.peek().kind == TokenKind::LParen => {
                 self.advance();
                 let mut pdepth = 1usize;
@@ -665,9 +665,7 @@ impl<'a> PodParser<'a> {
                         TokenKind::RParen => pdepth -= 1,
                         TokenKind::Ident if pdepth == 1 => {
                             let feat = self.lex_at(tidx).to_string();
-                            if !self.table.cold.features.iter().any(|f| f == &feat) {
-                                self.table.cold.features.push(feat);
-                            }
+                            self.table.cold.add_feature(feat);
                         }
                         _ => {}
                     }

@@ -360,11 +360,15 @@ pub(super) fn emit_intrinsic_op(
             }
         }
         MirIntrinsicOp::Abort => {
-            if abi == AbiKind::Win64 && !has_calls {
-                let adj = if omit_frame { 40u8 } else { 32u8 };
-                code.extend_from_slice(&[0x48, 0x83, 0xEC, adj]);
+            let stack_adj: u8 = if abi == AbiKind::Win64 && !has_calls {
+                if omit_frame { 40 } else { 32 }
             } else if omit_frame {
-                code.extend_from_slice(&[0x48, 0x83, 0xEC, 8]);
+                8
+            } else {
+                0
+            };
+            if stack_adj > 0 {
+                code.extend_from_slice(&[0x48, 0x83, 0xEC, stack_adj]);
             }
             emit_mov_reg_imm32(code, param_regs[0], 0);
             let call_offset = emit_call_rel32(code);
@@ -374,7 +378,9 @@ pub(super) fn emit_intrinsic_op(
                 addr_load_offset: None,
                 aux_addr_load_offset: None,
             });
-            code.extend_from_slice(&[0x0F, 0x0B]); // ud2 safe halt
+            if stack_adj > 0 {
+                code.extend_from_slice(&[0x48, 0x83, 0xC4, stack_adj]);
+            }
         }
     }
 }
@@ -539,6 +545,5 @@ mod tests {
         let abort_obj = emit_object(&abort_fn, AbiKind::Win64, true);
         assert_eq!(abort_obj.relocs.len(), 1);
         assert_eq!(abort_obj.relocs[0].target, RelocTarget::RuntimeAssertFail);
-        assert!(abort_obj.code.windows(2).any(|w| w == [0x0F, 0x0B])); // ud2
     }
 }

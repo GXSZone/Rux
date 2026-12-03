@@ -529,7 +529,12 @@ fn try_inline_leaf_calls(
             continue;
         }
         let next_agg_slots = (*caller_agg_slots).saturating_add(callee.agg_slots);
-        if next_agg_slots > 64 {
+        let agg_cap = if callee.inline_hint == InlineHint::Always {
+            128
+        } else {
+            64
+        };
+        if callee.agg_slots > 0 && next_agg_slots > agg_cap {
             out.push(inst);
             continue;
         }
@@ -695,6 +700,22 @@ fn try_inline_leaf_calls(
                 }),
                 MirInst::Intrinsic(mut iop) => {
                     iop.rewrite_vregs(true, |r| r + reg_bias);
+                    match &mut iop {
+                        MirIntrinsicOp::MemCopy {
+                            dst_ptr_slot,
+                            src_ptr_slot,
+                            ..
+                        } => {
+                            *dst_ptr_slot += slot_bias;
+                            *src_ptr_slot += slot_bias;
+                        }
+                        MirIntrinsicOp::MemWriteBytes { dst_ptr_slot, .. } => {
+                            *dst_ptr_slot += slot_bias;
+                        }
+                        MirIntrinsicOp::BitOp { .. }
+                        | MirIntrinsicOp::BlackBox { .. }
+                        | MirIntrinsicOp::Abort => {}
+                    }
                     out.push(MirInst::Intrinsic(iop));
                 }
                 MirInst::Ret { src } => {

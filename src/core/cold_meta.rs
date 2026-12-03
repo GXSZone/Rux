@@ -172,6 +172,9 @@ pub struct UnionDef {
     pub span: Span,
 }
 
+const CRATE_FLAG_NO_STD: u8 = 1 << 0;
+const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
+
 /// Cold metadata storage attached to `AstTable`.
 ///
 /// All backing vectors initialize empty with zero heap allocation until populated.
@@ -193,12 +196,10 @@ pub struct AstColdMeta {
     pub fn_is_unsafe: Vec<bool>,
     /// Out-of-line `core::arch::asm!` descriptors indexed by `ExprView::InlineAsm(idx)`.
     pub inline_asms: Vec<InlineAsmSpec>,
-    /// Crate-level `#![no_std]` flag.
-    pub no_std: bool,
-    /// Crate-level `#![no_main]` flag.
-    pub no_main: bool,
+    /// Packed crate-level `#![no_std]` / `#![no_main]` flags.
+    crate_flags: u8,
     /// Crate-level `#![feature(...)]` entries.
-    pub features: Vec<String>,
+    features: Vec<String>,
     /// Registered `#[lang = "..."]` item symbols.
     pub lang_items: HashMap<LangItem, SymbolId>,
     /// Per-function `#[inline(...)]` hints indexed by `fn_idx`.
@@ -304,6 +305,57 @@ impl AstColdMeta {
         self.fn_is_unsafe[fn_idx] = is_unsafe;
     }
 
+    /// Marks the crate as `#![no_std]`.
+    #[inline]
+    pub fn set_no_std(&mut self, enabled: bool) {
+        if enabled {
+            self.crate_flags |= CRATE_FLAG_NO_STD;
+        } else {
+            self.crate_flags &= !CRATE_FLAG_NO_STD;
+        }
+    }
+
+    /// Returns whether `#![no_std]` is enabled.
+    #[inline]
+    pub fn is_no_std(&self) -> bool {
+        (self.crate_flags & CRATE_FLAG_NO_STD) != 0
+    }
+
+    /// Marks the crate as `#![no_main]`.
+    #[inline]
+    pub fn set_no_main(&mut self, enabled: bool) {
+        if enabled {
+            self.crate_flags |= CRATE_FLAG_NO_MAIN;
+        } else {
+            self.crate_flags &= !CRATE_FLAG_NO_MAIN;
+        }
+    }
+
+    /// Returns whether `#![no_main]` is enabled.
+    #[inline]
+    pub fn is_no_main(&self) -> bool {
+        (self.crate_flags & CRATE_FLAG_NO_MAIN) != 0
+    }
+
+    /// Registers a `#![feature(...)]` flag if not already present.
+    pub fn add_feature(&mut self, feature: String) {
+        if !self.features.iter().any(|f| f == &feature) {
+            self.features.push(feature);
+        }
+    }
+
+    /// Returns whether `feature` is registered via `#![feature(...)]`.
+    #[inline]
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    /// Returns all registered `#![feature(...)]` flags in declaration order.
+    #[inline]
+    pub fn features(&self) -> &[String] {
+        &self.features
+    }
+
     /// Registers a `#[lang = "..."]` item symbol.
     #[inline]
     pub fn set_lang_item(&mut self, item: LangItem, sym: SymbolId) {
@@ -327,8 +379,8 @@ impl AstColdMeta {
         symbols: &SymbolInterner,
         out: &mut Vec<u8>,
     ) {
-        out.push(u8::from(self.no_std));
-        out.push(u8::from(self.no_main));
+        out.push(u8::from(self.is_no_std()));
+        out.push(u8::from(self.is_no_main()));
         out.extend_from_slice(&(self.features.len() as u32).to_le_bytes());
         for feat in &self.features {
             let fb = feat.as_bytes();
@@ -548,8 +600,7 @@ impl AstColdMeta {
             && self.unions.is_empty()
             && self.fn_is_unsafe.is_empty()
             && self.inline_asms.is_empty()
-            && !self.no_std
-            && !self.no_main
+            && self.crate_flags == 0
             && self.features.is_empty()
             && self.lang_items.is_empty()
             && self.fn_inline_hints.is_empty()
@@ -579,8 +630,8 @@ impl AstColdMeta {
         for spec in &self.inline_asms {
             Self::append_inline_asm_bytes(out, spec);
         }
-        out.push(u8::from(self.no_std));
-        out.push(u8::from(self.no_main));
+        out.push(u8::from(self.is_no_std()));
+        out.push(u8::from(self.is_no_main()));
         out.extend_from_slice(&(self.features.len() as u32).to_le_bytes());
         for feat in &self.features {
             let fb = feat.as_bytes();
@@ -819,8 +870,8 @@ mod tests {
 
         let mut cold = AstColdMeta::new();
         assert_eq!(cold.heap_bytes(), 0);
-        assert!(!cold.no_std);
-        assert!(!cold.no_main);
+        assert!(!cold.is_no_std());
+        assert!(!cold.is_no_main());
         assert_eq!(cold.fn_inline_hint(0), InlineHint::None);
         assert!(!cold.fn_is_cold(0));
         assert!(!cold.fn_is_intrinsic(0));
@@ -830,9 +881,12 @@ mod tests {
         cold.append_semantic_stream(&mut empty_stream);
         assert!(empty_stream.is_empty());
 
-        cold.no_std = true;
-        cold.no_main = true;
-        cold.features.push("intrinsics".to_string());
+        cold.set_no_std(true);
+        cold.set_no_main(true);
+        cold.add_feature("intrinsics".to_string());
+        assert!(cold.is_no_std());
+        assert!(cold.is_no_main());
+        assert!(cold.has_feature("intrinsics"));
         cold.set_lang_item(LangItem::Panic, SymbolId(10));
         cold.set_lang_item(LangItem::Start, SymbolId(20));
         cold.set_fn_inline_hint(2, InlineHint::Always);
@@ -854,9 +908,9 @@ mod tests {
         assert!(!s1.is_empty());
 
         let mut cold_reordered = AstColdMeta::new();
-        cold_reordered.no_std = true;
-        cold_reordered.no_main = true;
-        cold_reordered.features.push("intrinsics".to_string());
+        cold_reordered.set_no_std(true);
+        cold_reordered.set_no_main(true);
+        cold_reordered.add_feature("intrinsics".to_string());
         cold_reordered.set_lang_item(LangItem::Start, SymbolId(20));
         cold_reordered.set_lang_item(LangItem::Panic, SymbolId(10));
         cold_reordered.set_fn_inline_hint(2, InlineHint::Always);
