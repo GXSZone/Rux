@@ -799,9 +799,14 @@ fn resolve_vec_len_source(
         let defs = inst_defined_vregs(mir[i], None);
         if defs.contains(&cur) {
             match mir[i] {
-                MirInst::MoveReg { dst, src } if dst == cur => {
-                    cur = src;
-                }
+                MirInst::MoveReg { dst, src } if dst == cur => cur = src,
+                MirInst::IntCvt {
+                    dst,
+                    src,
+                    src_bits: 32,
+                    dst_bits: 64,
+                    ..
+                } if dst == cur => cur = src,
                 MirInst::StackLoad {
                     dst,
                     base_slot,
@@ -868,15 +873,22 @@ pub(super) fn pass_bce(
         // Locate the comparison defining `cond_reg` in `head+1..exit_jz_idx`.
         let mut cmp_info = None;
         for (idx, &inst) in out.iter().enumerate().take(exit_jz_idx).skip(head + 1) {
-            if let MirInst::BinOp { op, dst, lhs, rhs } = inst {
-                if dst == cond_reg
-                    && matches!(
-                        op,
-                        BinaryOp::Lt | BinaryOp::ULt | BinaryOp::Gt | BinaryOp::UGt
-                    )
+            match inst {
+                MirInst::BinOp { op, dst, lhs, rhs }
+                    if dst == cond_reg
+                        && matches!(
+                            op,
+                            BinaryOp::Lt | BinaryOp::ULt | BinaryOp::Gt | BinaryOp::UGt
+                        ) =>
                 {
                     cmp_info = Some((idx, op, lhs, rhs));
                 }
+                MirInst::BinOp64 { op, dst, lhs, rhs }
+                    if dst == cond_reg && matches!(op, BinaryOp::ULt | BinaryOp::UGt) =>
+                {
+                    cmp_info = Some((idx, op, lhs, rhs));
+                }
+                _ => {}
             }
         }
         let Some((cmp_idx, cmp_op, lhs, rhs)) = cmp_info else {
@@ -1026,9 +1038,7 @@ pub(super) fn pass_bce(
             }
         }
 
-        // Find first write to `i_reg` after `exit_jz_idx`; any `Get`/`Set` using `i_reg`
-        // (or a direct unmutated copy of `i_reg`) strictly before that write is 100% in bounds.
-        let mut i_mutated = false;
+        // Any `Get`/`Set` using an alias that still holds the validated loop-entry `i_reg` value is in bounds.
         let mut i_aliases = HashSet::new();
         i_aliases.insert(i_reg);
 
@@ -1036,45 +1046,28 @@ pub(super) fn pass_bce(
             if matches!(inst, MirInst::Label(_)) {
                 i_aliases.retain(|&r| r == i_reg);
             }
-            if !i_mutated {
-                match *inst {
-                    MirInst::VecOp(MirVecOp::Get {
-                        dst,
-                        base_slot,
-                        index_reg,
-                    }) if base_slot == vec_slot && i_aliases.contains(&index_reg) => {
-                        *inst = MirInst::VecOp(MirVecOp::GetUnchecked {
-                            dst,
-                            base_slot,
-                            index_reg,
-                        });
-                        stats.branches_folded += 1;
-                    }
-                    MirInst::VecOp(MirVecOp::Set {
-                        base_slot,
-                        index_reg,
-                        val_reg,
-                    }) if base_slot == vec_slot && i_aliases.contains(&index_reg) => {
-                        *inst = MirInst::VecOp(MirVecOp::SetUnchecked {
-                            base_slot,
-                            index_reg,
-                            val_reg,
-                        });
-                        stats.branches_folded += 1;
-                    }
-                    _ => {}
+            match *inst {
+                MirInst::VecOp(MirVecOp::Get { dst, base_slot, index_reg })
+                    if base_slot == vec_slot && i_aliases.contains(&index_reg) =>
+                {
+                    *inst = MirInst::VecOp(MirVecOp::GetUnchecked { dst, base_slot, index_reg });
+                    stats.branches_folded += 1;
                 }
+                MirInst::VecOp(MirVecOp::Set { base_slot, index_reg, val_reg })
+                    if base_slot == vec_slot && i_aliases.contains(&index_reg) =>
+                {
+                    *inst = MirInst::VecOp(MirVecOp::SetUnchecked { base_slot, index_reg, val_reg });
+                    stats.branches_folded += 1;
+                }
+                _ => {}
             }
             match *inst {
-                MirInst::MoveReg { dst, src } if !i_mutated && i_aliases.contains(&src) => {
+                MirInst::MoveReg { dst, src } if i_aliases.contains(&src) => {
                     i_aliases.insert(dst);
                 }
                 other => {
                     for d in inst_defined_vregs(other, None) {
                         i_aliases.remove(&d);
-                        if d == i_reg {
-                            i_mutated = true;
-                        }
                     }
                 }
             }
