@@ -1,10 +1,13 @@
 //! Attribute (`#[repr]`, `#[cfg]`, `#[inline]`, `#[lang]`) and visibility parsing
 //! for `rux::syntax`.
 
-use crate::core::cold_meta::{CrateAttrOp, CrateAttrQuery};
-use crate::core::cold_meta::{InlineHint, LangItem, ProcMacroKind, ProcMacroMeta};
+use crate::core::cold_meta::{CrateAttrOp, InlineHint, LangItem, ProcMacroKind, ProcMacroMeta};
+use crate::core::ext_meta::{ExternLinkLib, LinkLibKind};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
 use crate::core::{Span, SymbolId};
+use crate::syntax::crate_cfg::{
+    eval_cfg_attr_guard, eval_cfg_attr_tokens, CfgEvalMode, CfgTokenView,
+};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::parser::state::{ParseError, ParsedAttrFlags, PodParser};
 
@@ -46,135 +49,90 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn eval_cfg_predicate(&mut self) -> (Option<bool>, bool) {
-        let (tok, tok_idx) = self.advance_idx();
-        let key = self.lex_at(tok_idx).to_string();
-        if tok.kind != TokenKind::Ident {
-            return (Some(false), false);
+    #[inline]
+    fn cfg_eval_mode(&self) -> CfgEvalMode {
+        if self.has_explicit_cfg_env {
+            CfgEvalMode::Strict
+        } else {
+            CfgEvalMode::AttrDualTest
         }
-        match key.as_str() {
-            "all" if self.peek().kind == TokenKind::LParen => {
+    }
+
+    fn eval_cfg_predicate(&mut self) -> (Option<bool>, bool) {
+        let mode = self.cfg_eval_mode();
+        let view = CfgTokenView {
+            source: self.source,
+            tokens: &self.tokens,
+            token_lexemes: self.token_lexemes.as_deref(),
+            cfg_env: &self.cfg_env,
+            table: &self.table,
+        };
+        let mut cursor = self.cursor;
+        let out = eval_cfg_attr_tokens(&view, &mut cursor, mode);
+        self.cursor = cursor;
+        out
+    }
+
+    fn parse_str_attr_value(&mut self) -> Option<String> {
+        if self.peek().kind != TokenKind::Eq {
+            return None;
+        }
+        self.advance();
+        if self.peek().kind == TokenKind::StrLit {
+            let (_, vidx) = self.advance_idx();
+            return Some(Self::strip_attr_quotes(self.lex_at(vidx)).to_string());
+        }
+        if !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+            self.advance();
+        }
+        None
+    }
+
+    fn parse_link_attr_args(&mut self, attr_span: Span, flags: &mut ParsedAttrFlags) {
+        self.expect(TokenKind::LParen, "`(`");
+        let mut lib_name: Option<String> = None;
+        let mut kind = LinkLibKind::Dylib;
+        let mut modifiers = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+            if self.peek().kind == TokenKind::Comma {
                 self.advance();
-                let mut has_unknown_test = false;
-                let mut disabled = false;
-                let mut saw_test = false;
-                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                        continue;
-                    }
-                    let (res, is_t) = self.eval_cfg_predicate();
-                    saw_test |= is_t;
-                    match res {
-                        Some(false) => disabled = true,
-                        None => has_unknown_test = true,
-                        Some(true) => {}
-                    }
-                }
-                if self.peek().kind == TokenKind::RParen {
-                    self.advance();
-                }
-                if disabled {
-                    (Some(false), false)
-                } else if has_unknown_test {
-                    (None, saw_test)
-                } else {
-                    (Some(true), false)
-                }
+                continue;
             }
-            "any" if self.peek().kind == TokenKind::LParen => {
-                self.advance();
-                let mut enabled = false;
-                let mut has_unknown_test = false;
-                let mut saw_test = false;
-                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                        continue;
-                    }
-                    let (res, is_t) = self.eval_cfg_predicate();
-                    saw_test |= is_t;
-                    match res {
-                        Some(true) => enabled = true,
-                        None => has_unknown_test = true,
-                        Some(false) => {}
-                    }
-                }
-                if self.peek().kind == TokenKind::RParen {
-                    self.advance();
-                }
-                if enabled {
-                    (Some(true), false)
-                } else if has_unknown_test {
-                    (None, saw_test)
-                } else {
-                    (Some(false), false)
-                }
+            let (ktok, kidx) = self.advance_idx();
+            if ktok.kind != TokenKind::Ident {
+                continue;
             }
-            "not" if self.peek().kind == TokenKind::LParen => {
-                self.advance();
-                let (inner, _) = if self.peek().kind != TokenKind::RParen {
-                    self.eval_cfg_predicate()
-                } else {
-                    (Some(false), false)
-                };
-                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                    self.advance();
-                }
-                if self.peek().kind == TokenKind::RParen {
-                    self.advance();
-                }
-                match inner {
-                    Some(b) => (Some(!b), false),
-                    None => (None, false),
-                }
+            let key = self.lex_at(kidx).to_string();
+            let Some(val) = self.parse_str_attr_value() else {
+                continue;
+            };
+            match key.as_str() {
+                "name" => lib_name = Some(val),
+                "kind" => match LinkLibKind::parse(&val) {
+                    Some(k) => kind = k,
+                    None => self.errors.push(ParseError {
+                        message: format!("Unsupported `#[link(kind = \"{}\")]` value", val),
+                        span: ktok.span,
+                    }),
+                },
+                "modifiers" => modifiers.push(val),
+                _ => {}
             }
-            "test" => (None, true),
-            "true" => (Some(true), false),
-            "false" => (Some(false), false),
-            "windows" => (Some(cfg!(windows)), false),
-            "unix" => (Some(cfg!(unix)), false),
-            "linux" => (Some(std::env::consts::OS == "linux"), false),
-            "macos" => (Some(std::env::consts::OS == "macos"), false),
-            "debug_assertions" => (Some(cfg!(debug_assertions)), false),
-            _ => {
-                if self.peek().kind == TokenKind::Eq {
-                    self.advance();
-                    let (vtok, vidx) = self.advance_idx();
-                    let val = if vtok.kind == TokenKind::StrLit {
-                        Self::strip_attr_quotes(self.lex_at(vidx)).to_string()
-                    } else {
-                        self.lex_at(vidx).to_string()
-                    };
-                    let matched = match key.as_str() {
-                        "target_arch" => val == std::env::consts::ARCH,
-                        "target_os" => val == std::env::consts::OS,
-                        "target_family" => val == std::env::consts::FAMILY,
-                        "target_pointer_width" => {
-                            let pw = if cfg!(target_pointer_width = "64") {
-                                "64"
-                            } else {
-                                "32"
-                            };
-                            val == pw
-                        }
-                        "target_endian" => {
-                            let ed = if cfg!(target_endian = "little") {
-                                "little"
-                            } else {
-                                "big"
-                            };
-                            val == ed
-                        }
-                        "feature" => self.table.cold.query_crate_attr(CrateAttrQuery::Feature(&val)),
-                        _ => false,
-                    };
-                    (Some(matched), false)
-                } else {
-                    self.skip_balanced_parens();
-                    (Some(false), false)
-                }
-            }
+        }
+        if self.peek().kind == TokenKind::RParen {
+            self.advance();
+        }
+        if let Some(name) = lib_name {
+            flags.link_libs.push(ExternLinkLib {
+                name,
+                kind,
+                modifiers,
+            });
+        } else {
+            self.errors.push(ParseError {
+                message: "`#[link(...)]` attribute requires `name = \"...\"`".to_string(),
+                span: attr_span,
+            });
         }
     }
 
@@ -248,19 +206,66 @@ impl<'a> PodParser<'a> {
             "cfg" if self.peek().kind == TokenKind::LParen => {
                 self.advance();
                 let (res, is_test_cfg) = self.eval_cfg_predicate();
-                let mut pdepth = 1usize;
-                while !self.is_eof() && pdepth > 0 {
-                    match self.advance().kind {
-                        TokenKind::LParen => pdepth += 1,
-                        TokenKind::RParen => pdepth -= 1,
-                        _ => {}
-                    }
-                }
                 if res == Some(false) {
                     flags.cfg_disabled = true;
                 } else if is_test_cfg {
                     flags.is_cfg_test = true;
                 }
+            }
+            "cfg_attr" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let mode = self.cfg_eval_mode();
+                let (enabled, is_test_cfg) = {
+                    let view = CfgTokenView {
+                        source: self.source,
+                        tokens: &self.tokens,
+                        token_lexemes: self.token_lexemes.as_deref(),
+                        cfg_env: &self.cfg_env,
+                        table: &self.table,
+                    };
+                    let mut cursor = self.cursor;
+                    let out = eval_cfg_attr_guard(&view, &mut cursor, mode);
+                    self.cursor = cursor;
+                    out
+                };
+                if is_test_cfg {
+                    flags.is_cfg_test = true;
+                }
+                if enabled {
+                    while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+                        if self.peek().kind == TokenKind::Comma {
+                            self.advance();
+                            continue;
+                        }
+                        let (ntok, nidx) = self.advance_idx();
+                        if ntok.kind == TokenKind::Ident {
+                            let nested = self.lex_at(nidx).to_string();
+                            self.parse_outer_attr_item(&nested, ntok.span, flags);
+                        }
+                    }
+                    if self.peek().kind == TokenKind::RParen {
+                        self.advance();
+                    }
+                }
+            }
+            "no_mangle" => flags.no_mangle = true,
+            "export_name" if self.peek().kind == TokenKind::Eq => {
+                if let Some(val) = self.parse_str_attr_value() {
+                    flags.export_name = Some(val);
+                }
+            }
+            "link_name" if self.peek().kind == TokenKind::Eq => {
+                if let Some(val) = self.parse_str_attr_value() {
+                    flags.link_name = Some(val);
+                }
+            }
+            "link_section" if self.peek().kind == TokenKind::Eq => {
+                if let Some(val) = self.parse_str_attr_value() {
+                    flags.link_section = Some(val);
+                }
+            }
+            "link" if self.peek().kind == TokenKind::LParen => {
+                self.parse_link_attr_args(span, flags);
             }
             "inline" => {
                 if self.peek().kind == TokenKind::LParen {

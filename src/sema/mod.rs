@@ -9,6 +9,7 @@ pub mod borrow;
 mod call_check;
 pub mod diagnostic;
 mod expr_check;
+mod extern_check;
 mod ownership;
 pub mod pattern;
 pub mod trait_sys;
@@ -71,6 +72,7 @@ impl SemaAnalyzer {
             .collect();
         let prev_ext = set_ext_unsafe_hashes(ext_hashes);
         validate_repr_and_unions(table, &mut report);
+        extern_check::validate_extern_and_ffi(table, &mut report);
         report.diagnostics.extend(verify_trait_impls(table));
         let view_masks = ViewMaskIndex::from_table_and_external_sigs(table, ext_sigs);
 
@@ -347,8 +349,11 @@ impl SemaAnalyzer {
                     checker.flow(FlowOp::SetMutOrigins(dest, origs));
                 }
                 StmtView::Assign { target, value } => {
-                    checker.check(table, BorrowCheckOp::CheckVarAssignWritable { target: target, span: sp }, report);
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
+                    if extern_check::check_extern_static_assign(table, target, value, sp, checker, report) {
+                        continue;
+                    }
+                    checker.check(table, BorrowCheckOp::CheckVarAssignWritable { target: target, span: sp }, report);
                     check_type_op(
                         table,
                         checker,

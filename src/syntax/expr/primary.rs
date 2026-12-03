@@ -450,6 +450,28 @@ impl<'a> PodParser<'a> {
 
     fn parse_ident_or_path_expr(&mut self, tok: Token, tok_idx: usize) -> ExprId {
         let raw_ident = self.lex_at(tok_idx).to_string();
+        if raw_ident == "cfg"
+            && self.peek().kind == TokenKind::Bang
+            && matches!(
+                self.peek_n(1).kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+            )
+        {
+            let view = crate::syntax::crate_cfg::CfgTokenView {
+                source: self.source,
+                tokens: &self.tokens,
+                token_lexemes: self.token_lexemes.as_deref(),
+                cfg_env: &self.cfg_env,
+                table: &self.table,
+            };
+            let mut cursor = self.cursor;
+            let (matched, end_pos) = crate::syntax::crate_cfg::eval_cfg_macro_tokens(&view, &mut cursor);
+            self.cursor = cursor;
+            return self
+                .table
+                .pod
+                .push_expr(ExprView::BoolLit(matched), Span::new(tok.span.start, end_pos));
+        }
         if raw_ident == "format"
             && self.peek().kind == TokenKind::Bang
             && self.peek_n(1).kind == TokenKind::LParen
@@ -844,6 +866,18 @@ impl<'a> PodParser<'a> {
             .find(|f| self.table.symbols.resolve(f.name) == fn_name)
         {
             return fdef.params.iter().skip(skip).map(|&(_, ty)| ty).collect();
+        }
+        if !skip_self {
+            if let Some(ef) = self
+                .table
+                .cold
+                .ext
+                .extern_fns
+                .iter()
+                .find(|ef| self.table.symbols.resolve(ef.local_name) == fn_name)
+            {
+                return ef.params.clone();
+            }
         }
         Vec::new()
     }

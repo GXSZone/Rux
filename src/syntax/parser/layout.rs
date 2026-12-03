@@ -736,6 +736,29 @@ impl<'a> PodParser<'a> {
         if let Some(&cached) = self.fn_item_ptr_types.get(&fn_sym) {
             return Some(cached);
         }
+        if let Some(ef) = self
+            .table
+            .cold
+            .ext
+            .extern_fns
+            .iter()
+            .find(|ef| ef.local_name == fn_sym)
+            .cloned()
+        {
+            let fp_ty = self.table.cold.intern_fn_ptr_with_abi(
+                FnPtrSig {
+                    param_types: ef.params,
+                    return_ty: ef.return_ty,
+                    is_unsafe: ef.is_unsafe,
+                    hrtb_lifetimes: Vec::new(),
+                    span: ef.span,
+                },
+                ef.abi,
+                ef.is_variadic,
+            );
+            self.fn_item_ptr_types.insert(fn_sym, fp_ty);
+            return Some(fp_ty);
+        }
         let fn_idx = self.table.functions.iter().position(|f| f.name == fn_sym)?;
         let fdef = &self.table.functions[fn_idx];
         let param_borrows = self.table.fn_param_borrows.get(fn_idx).cloned().unwrap_or_default();
@@ -762,14 +785,27 @@ impl<'a> PodParser<'a> {
             fdef.return_ty
         };
         let is_unsafe = self.table.cold.fn_attrs(fn_idx).is_unsafe;
+        let abi = self
+            .table
+            .cold
+            .ext
+            .fn_exports
+            .iter()
+            .find(|e| e.fn_idx == fn_idx as u32)
+            .map(|e| e.abi)
+            .unwrap_or_default();
         let span = fdef.span;
-        let fp_ty = self.table.cold.intern_fn_ptr(FnPtrSig {
-            param_types,
-            return_ty,
-            is_unsafe,
-            hrtb_lifetimes: Vec::new(),
-            span,
-        });
+        let fp_ty = self.table.cold.intern_fn_ptr_with_abi(
+            FnPtrSig {
+                param_types,
+                return_ty,
+                is_unsafe,
+                hrtb_lifetimes: Vec::new(),
+                span,
+            },
+            abi,
+            false,
+        );
         self.fn_item_ptr_types.insert(fn_sym, fp_ty);
         Some(fp_ty)
     }

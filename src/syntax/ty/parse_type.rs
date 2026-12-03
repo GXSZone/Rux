@@ -2,7 +2,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `state`, `ty::mono_resolve`, `sugar`, and `lexer`.
 
-use crate::core::cold_meta::{AssocProjMeta, FnPtrSig, ImplTraitBoundsMeta};
+use crate::core::cold_meta::{AssocProjMeta, ImplTraitBoundsMeta};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{ParseError, PodParser};
@@ -422,51 +422,6 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_fn_ptr_type(
-        &mut self,
-        is_unsafe: bool,
-        hrtb_lifetimes: Vec<SymbolId>,
-        start_pos: u32,
-    ) -> TypeId {
-        let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
-        self.expect(TokenKind::LParen, "`(`");
-        let mut param_types = Vec::new();
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-                continue;
-            }
-            if Self::is_ident_like(self.peek().kind) && self.peek_n(1).kind == TokenKind::Colon {
-                self.advance();
-                self.advance();
-            }
-            param_types.push(self.parse_elem_type_preserving_borrow());
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-        }
-        let rp = self.expect(TokenKind::RParen, "`)`");
-        let mut end_pos = rp.span.end.max(fn_tok.span.end);
-        let return_ty = if self.peek().kind == TokenKind::Arrow {
-            self.advance();
-            let prev_ret = self.in_return_type_pos;
-            self.in_return_type_pos = true;
-            let rty = self.parse_elem_type_preserving_borrow();
-            self.in_return_type_pos = prev_ret;
-            end_pos = self.previous_tok_end(end_pos);
-            rty
-        } else {
-            TypeId::UNIT
-        };
-        self.table.cold.intern_fn_ptr(FnPtrSig {
-            param_types,
-            return_ty,
-            is_unsafe,
-            hrtb_lifetimes,
-            span: Span::new(start_pos, end_pos),
-        })
-    }
-
     pub(in crate::syntax) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
         if self.peek().kind == TokenKind::KwFor && self.peek_n(1).kind == TokenKind::Lt {
             let start_pos = self.peek().span.start;
@@ -477,15 +432,25 @@ impl<'a> PodParser<'a> {
             } else {
                 false
             };
-            return (self.parse_fn_ptr_type(is_unsafe, hrtb, start_pos), None);
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(is_unsafe, abi, hrtb, start_pos), None);
         }
-        if self.peek().kind == TokenKind::KwUnsafe && self.peek_n(1).kind == TokenKind::KwFn {
+        if self.peek().kind == TokenKind::KwUnsafe
+            && (self.peek_n(1).kind == TokenKind::KwFn
+                || (self.peek_n(1).kind == TokenKind::Ident && self.peek_n_lex(1) == "extern"))
+        {
             let start_pos = self.advance().span.start;
-            return (self.parse_fn_ptr_type(true, Vec::new(), start_pos), None);
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(true, abi, Vec::new(), start_pos), None);
+        }
+        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
+            let start_pos = self.peek().span.start;
+            let abi = self.parse_fn_ptr_abi_prefix();
+            return (self.parse_fn_ptr_type(false, abi, Vec::new(), start_pos), None);
         }
         if self.peek().kind == TokenKind::KwFn {
             let start_pos = self.peek().span.start;
-            return (self.parse_fn_ptr_type(false, Vec::new(), start_pos), None);
+            return (self.parse_fn_ptr_type(false, crate::core::ext_meta::ExternAbi::Rust, Vec::new(), start_pos), None);
         }
         if self.peek().kind == TokenKind::Lt {
             return (self.parse_qualified_assoc_proj_type(), None);

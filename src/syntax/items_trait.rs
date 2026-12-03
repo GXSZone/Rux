@@ -424,8 +424,20 @@ impl<'a> PodParser<'a> {
                 } else {
                     self.skip_prescan_item();
                 }
-            } else if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe) {
-                let m_off = if self.peek().kind == TokenKind::KwUnsafe { 2 } else { 1 };
+            } else if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe)
+                || (self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern")
+            {
+                let mut m_off = 0usize;
+                if self.peek_n(m_off).kind == TokenKind::KwUnsafe {
+                    m_off += 1;
+                }
+                if self.peek_n(m_off).kind == TokenKind::Ident && self.peek_n_lex(m_off) == "extern" {
+                    m_off += 1;
+                    if self.peek_n(m_off).kind == TokenKind::StrLit {
+                        m_off += 1;
+                    }
+                }
+                m_off += 1; // `fn`
                 let m_tok = self.peek_n(m_off);
                 if Self::is_ident_like(m_tok.kind) {
                     let m_str = self.lex_at(self.cursor + m_off).to_string();
@@ -568,14 +580,12 @@ impl<'a> PodParser<'a> {
             is_unsafe = true;
             self.advance();
         }
+        let mut fn_abi = crate::core::ext_meta::ExternAbi::Rust;
         if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
             if !is_unsafe {
                 fn_start_span = self.peek().span;
             }
-            self.advance();
-            if self.peek().kind == TokenKind::StrLit {
-                self.advance();
-            }
+            fn_abi = self.parse_optional_extern_abi();
         }
         if self.peek().kind == TokenKind::KwFn
             && self.peek_n(1).kind == TokenKind::Ident
@@ -746,6 +756,7 @@ impl<'a> PodParser<'a> {
         self.table.set_fn_param_borrows(fn_idx, param_borrows);
         self.table.set_fn_param_muts(fn_idx, param_muts);
         self.table.set_fn_ret_borrow(fn_idx, return_borrow);
+        self.record_fn_export_meta(fn_idx, fn_abi, &attrs);
         if attrs.proc_macro_kind.is_some() {
             self.register_proc_macro_fn(&attrs, name, fn_idx, fn_span);
         }

@@ -1,6 +1,7 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
 use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, ProcMacroKind, UnionDef};
+use crate::core::ext_meta::{CfgEnv, ExternLinkLib};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -113,6 +114,11 @@ pub(in crate::syntax) struct ParsedAttrFlags {
     pub(in crate::syntax) proc_macro_kind: Option<ProcMacroKind>,
     pub(in crate::syntax) proc_macro_derive_name: Option<String>,
     pub(in crate::syntax) proc_macro_helper_attrs: Vec<String>,
+    pub(in crate::syntax) no_mangle: bool,
+    pub(in crate::syntax) export_name: Option<String>,
+    pub(in crate::syntax) link_name: Option<String>,
+    pub(in crate::syntax) link_section: Option<String>,
+    pub(in crate::syntax) link_libs: Vec<ExternLinkLib>,
 }
 
 impl ParsedAttrFlags {
@@ -123,6 +129,7 @@ impl ParsedAttrFlags {
         self.cfg_disabled |= other.cfg_disabled;
         self.is_cold |= other.is_cold;
         self.is_intrinsic |= other.is_intrinsic;
+        self.no_mangle |= other.no_mangle;
         if other.inline_hint != InlineHint::None {
             self.inline_hint = other.inline_hint;
         }
@@ -137,6 +144,18 @@ impl ParsedAttrFlags {
         }
         if !other.proc_macro_helper_attrs.is_empty() {
             self.proc_macro_helper_attrs.extend(other.proc_macro_helper_attrs);
+        }
+        if other.export_name.is_some() {
+            self.export_name = other.export_name;
+        }
+        if other.link_name.is_some() {
+            self.link_name = other.link_name;
+        }
+        if other.link_section.is_some() {
+            self.link_section = other.link_section;
+        }
+        if !other.link_libs.is_empty() {
+            self.link_libs.extend(other.link_libs);
         }
         if let Some(repr) = other.repr {
             match self.repr {
@@ -239,6 +258,8 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) async_machine_by_name: HashMap<String, u32>,
     pub(in crate::syntax) async_machine_by_struct: HashMap<usize, u32>,
     pub(in crate::syntax) async_scope_stack: Vec<AsyncParseCtx>,
+    pub(in crate::syntax) cfg_env: CfgEnv,
+    pub(in crate::syntax) has_explicit_cfg_env: bool,
     pub(in crate::syntax) parse_mono_items: fn(&mut PodParser<'_>),
     pub(in crate::syntax) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
@@ -354,6 +375,8 @@ impl<'a> PodParser<'a> {
             async_machine_by_name: HashMap::new(),
             async_machine_by_struct: HashMap::new(),
             async_scope_stack: Vec::new(),
+            cfg_env: CfgEnv::default(),
+            has_explicit_cfg_env: false,
             parse_mono_items,
             parse_stmt_block,
             parse_expr_hook,
@@ -367,6 +390,14 @@ impl<'a> PodParser<'a> {
         hook: fn(&mut PodParser<'_>, ExprId, TypeId, Span) -> ExprId,
     ) -> Self {
         self.coerce_expected_hook = hook;
+        self
+    }
+
+    /// Configures a target and feature `CfgEnv` for evaluating `#[cfg(...)]` and `cfg!(...)`.
+    pub fn with_cfg_env(mut self, cfg_env: CfgEnv) -> Self {
+        self.table.cold.ext.cfg_env = Some(cfg_env.clone());
+        self.cfg_env = cfg_env;
+        self.has_explicit_cfg_env = true;
         self
     }
 
@@ -405,6 +436,8 @@ impl<'a> PodParser<'a> {
         sub.async_prim_mask = self.async_prim_mask;
         sub.async_machine_by_name = self.async_machine_by_name.clone();
         sub.async_machine_by_struct = self.async_machine_by_struct.clone();
+        sub.cfg_env = self.cfg_env.clone();
+        sub.has_explicit_cfg_env = self.has_explicit_cfg_env;
         sub.coerce_expected_hook = self.coerce_expected_hook;
         sub
     }

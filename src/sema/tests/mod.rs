@@ -14,6 +14,7 @@ mod b3_dyn_trait;
 mod b4_async;
 mod legacy;
 mod m2b;
+mod phase_c_ffi;
 mod tests;
 
 pub(super) fn bind1(a: SymbolId) -> [SymbolId; 8] {

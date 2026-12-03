@@ -321,7 +321,16 @@ fn infer_expr_type_depth(
     let (view, _) = table.pod.expr_node(expr_id)?;
     match view {
         ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
-            lookup_var_type_maps(var_types, var_structs, var_enums, sym)
+            lookup_var_type_maps(var_types, var_structs, var_enums, sym).or_else(|| {
+                table
+                    .cold
+                    .pools()
+                    .ext
+                    .extern_statics
+                    .iter()
+                    .find(|s| s.local_name == sym)
+                    .map(|s| s.ty)
+            })
         }
         ExprView::BorrowField { base, field, .. } => {
             let bty = lookup_var_type_maps(var_types, var_structs, var_enums, base)?;
@@ -502,6 +511,16 @@ fn infer_expr_type_depth(
                 .iter()
                 .find(|f| f.name == callee)
                 .map(|f| f.return_ty)
+                .or_else(|| {
+                    table
+                        .cold
+                        .pools()
+                        .ext
+                        .extern_fns
+                        .iter()
+                        .find(|ef| ef.local_name == callee)
+                        .map(|ef| ef.return_ty)
+                })
                 .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
             {
                 return Some(fty);

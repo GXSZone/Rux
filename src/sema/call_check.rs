@@ -436,6 +436,9 @@ pub(super) fn check_call_expr(
     }
     if !builtin {
         check_closure_trait_method_call(table, callee, call_args, sp, checker, report);
+        if super::extern_check::check_extern_fn_call(table, callee, call_args, sp, checker, report) {
+            return;
+        }
     }
     let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
     check_type_op(table, checker, op, report);
