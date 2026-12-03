@@ -4,11 +4,12 @@
 //! contracts. Isolated from `syntax`, `sema`, `aarch64`, `link`, `emit`, and `service`.
 
 use crate::core::{AbiKind, BinaryOp, IsaKind};
-use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
+use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
 use std::collections::{HashMap, HashSet};
 
+mod c_abi;
 mod enc;
 mod fp;
 mod frame;
@@ -28,12 +29,22 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
 
 /// Encodes a single `MirFunction` into self-contained x86-64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectCode {
+    emit_object_with_c_abi(mf, abi, regalloc_o2, CAbiEmitContext::empty())
+}
+
+/// Encodes a single `MirFunction` into x86-64 `ObjectCode` using module-level C ABI metadata.
+pub fn emit_object_with_c_abi(
+    mf: &MirFunction,
+    abi: AbiKind,
+    regalloc_o2: bool,
+    ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64);
         let needs_calls = mf
             .insts
             .iter()
-            .any(|i| matches!(i, MirInst::CallIndirect { .. }));
+            .any(|i| matches!(i, MirInst::CallIndirect { .. } | MirInst::CallExtern { .. }));
         if needs_calls && !p.has_calls {
             wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
         } else {
@@ -45,14 +56,25 @@ pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectC
     if regalloc_o2 {
         wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
-    emit_object_with_plan(mf, abi, regalloc_o2, plan)
+    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, ctx)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn emit_object_with_plan(
     mf: &MirFunction,
     abi: AbiKind,
     regalloc_o2: bool,
     plan: RegAllocPlan,
+) -> ObjectCode {
+    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, CAbiEmitContext::empty())
+}
+
+fn emit_object_with_plan_and_c_abi(
+    mf: &MirFunction,
+    abi: AbiKind,
+    regalloc_o2: bool,
+    plan: RegAllocPlan,
+    ctx: CAbiEmitContext<'_>,
 ) -> ObjectCode {
     let has_calls = plan.has_calls;
     let pool: &[PhysReg] = if has_calls { &CALL_POOL } else { &LEAF_POOL };
@@ -67,13 +89,20 @@ fn emit_object_with_plan(
     let call_save_xmms = fp::compute_sysv_call_saved_xmms(abi, &plan);
 
     let min_agg_slots = frame::compute_min_agg_slots(mf);
-    let agg_slots = mf.agg_slots.max(min_agg_slots);
+    let base_agg_slots = mf.agg_slots.max(min_agg_slots);
+    let c_callee = c_abi::CAbiCalleeState::new(mf, abi, ctx, base_agg_slots);
+    let agg_slots = base_agg_slots + c_callee.as_ref().map_or(0, |c| c.extra_agg_slots());
 
     let param_regs = arg_regs(abi);
     let param_table = fp::ParamAbiTable::scan(&mf.insts);
-    let has_stack_params = param_table.has_stack_params(&mf.insts, abi, param_regs);
+    let has_stack_params = if let Some(c) = &c_callee {
+        c.has_stack_params(&mf.insts)
+    } else {
+        param_table.has_stack_params(&mf.insts, abi, param_regs)
+    };
     let extra_out_slots =
-        indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, abi, param_regs, &plan);
+        indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, abi, param_regs, &plan)
+            .max(c_abi::max_c_abi_out_slots(mf, abi, ctx));
 
     let frame::X64FrameMetrics {
         omit_frame,
@@ -170,19 +199,23 @@ fn emit_object_with_plan(
                 | MirInst::PtrOp(MirPtrOp::LoadParamPtr { .. })
                 | MirInst::FloatOp(MirFloatOp::LoadParam { .. })
         ) {
-            let consumed = sys::try_emit_param_group(
-                &mut code,
-                &mut relocs,
-                abi,
-                &plan,
-                pool,
-                &layout,
-                param_regs,
-                &param_table,
-                &call_save_xmms,
-                &mf.float_consts,
-                &mf.insts[pc..],
-            );
+            let consumed = if let Some(c) = &c_callee {
+                c.try_emit_param_group(&mut code, &plan, pool, &layout, &mf.insts[pc..])
+            } else {
+                sys::try_emit_param_group(
+                    &mut code,
+                    &mut relocs,
+                    abi,
+                    &plan,
+                    pool,
+                    &layout,
+                    param_regs,
+                    &param_table,
+                    &call_save_xmms,
+                    &mf.float_consts,
+                    &mf.insts[pc..],
+                )
+            };
             if consumed > 0 {
                 pc += consumed;
                 continue;
@@ -297,19 +330,23 @@ fn emit_object_with_plan(
             },
 
             MirInst::LoadParam { dst, param_idx } => {
-                match param_table.loc_of(abi, param_idx, param_regs) {
-                    fp::ParamSlotLoc::GpReg(preg) => {
-                        store_vreg(&mut code, &plan, pool, cs_bytes, dst, preg);
-                    }
-                    fp::ParamSlotLoc::FpReg(_) => {
-                        emit_mov_reg_imm32(&mut code, EAX, 0);
-                        store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
-                    }
-                    fp::ParamSlotLoc::Stack(stack_slot) => {
-                        let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
-                        let disp = 16 + in_shadow + (stack_slot as i32) * 8;
-                        emit_load_rbp(&mut code, EAX, disp);
-                        store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                if let Some(c) = &c_callee {
+                    c.emit_load_scalar_param(&mut code, &plan, pool, &layout, dst, param_idx, false);
+                } else {
+                    match param_table.loc_of(abi, param_idx, param_regs) {
+                        fp::ParamSlotLoc::GpReg(preg) => {
+                            store_vreg(&mut code, &plan, pool, cs_bytes, dst, preg);
+                        }
+                        fp::ParamSlotLoc::FpReg(_) => {
+                            emit_mov_reg_imm32(&mut code, EAX, 0);
+                            store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                        }
+                        fp::ParamSlotLoc::Stack(stack_slot) => {
+                            let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
+                            let disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                            emit_load_rbp(&mut code, EAX, disp);
+                            store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                        }
                     }
                 }
             }
@@ -541,24 +578,61 @@ fn emit_object_with_plan(
                 arg_count,
                 ret_flags,
             } => {
-                indirect::emit_indirect_call(
+                let raw_args = mf.call_args(arg_start, arg_count);
+                if !c_abi::try_emit_c_abi_indirect_call(
                     &mut code,
                     &mut relocs,
                     abi,
                     &plan,
                     pool,
                     &layout,
-                    param_regs,
-                    shadow,
                     &call_save_xmms,
+                    ctx,
                     fn_ptr_slot,
+                    dst,
+                    ret_flags,
+                    raw_args,
+                ) {
+                    indirect::emit_indirect_call(
+                        &mut code,
+                        &mut relocs,
+                        abi,
+                        &plan,
+                        pool,
+                        &layout,
+                        param_regs,
+                        shadow,
+                        &call_save_xmms,
+                        fn_ptr_slot,
+                        dst,
+                        ret_flags,
+                        raw_args,
+                    );
+                }
+            }
+
+            MirInst::CallExtern {
+                dst,
+                ext_idx,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                c_abi::emit_call_extern(
+                    &mut code,
+                    &mut relocs,
+                    abi,
+                    &plan,
+                    pool,
+                    &layout,
+                    &call_save_xmms,
+                    ctx,
+                    ext_idx,
                     dst,
                     ret_flags,
                     mf.call_args(arg_start, arg_count),
                 );
             }
-
-            MirInst::CallExtern { .. } => {}
 
             MirInst::SysCall { dst, op } => {
                 if !call_save_xmms.is_empty() {
@@ -786,7 +860,9 @@ fn emit_object_with_plan(
             }
 
             MirInst::Ret { src } => {
-                if let Some(is_f64) = plan.vreg_float_kind(src) {
+                if let Some(c) = &c_callee {
+                    c.emit_ret_value(&mut code, &plan, pool, &layout, src);
+                } else if let Some(is_f64) = plan.vreg_float_kind(src) {
                     fp::load_fp_vreg(&mut code, &plan, &layout, is_f64, fp::XMM0, src);
                 } else {
                     load_vreg_wide(&mut code, &plan, pool, cs_bytes, EAX, src);
@@ -812,24 +888,28 @@ fn emit_object_with_plan(
                     ptr_slot,
                     param_idx,
                 } => {
-                    let ptr_disp = layout.agg_slot_disp(ptr_slot);
-                    match param_table.loc_of(abi, param_idx, param_regs) {
-                        fp::ParamSlotLoc::GpReg(preg) => {
-                            let rex = 0x48 | if preg.ext { 0x04 } else { 0 };
-                            code.extend_from_slice(&[rex, 0x89]); // mov [rbp + ptr_disp], preg64
-                            emit_rbp_disp(&mut code, preg.hw, ptr_disp);
-                        }
-                        fp::ParamSlotLoc::FpReg(_) => {
-                            code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x89]);
-                            emit_rbp_disp(&mut code, EAX.hw, ptr_disp);
-                        }
-                        fp::ParamSlotLoc::Stack(stack_slot) => {
-                            let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
-                            let param_disp = 16 + in_shadow + (stack_slot as i32) * 8;
-                            code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + param_disp]
-                            emit_rbp_disp(&mut code, EAX.hw, param_disp);
-                            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + ptr_disp], rax
-                            emit_rbp_disp(&mut code, EAX.hw, ptr_disp);
+                    if let Some(c) = &c_callee {
+                        c.emit_load_param_ptr(&mut code, &layout, ptr_slot, param_idx);
+                    } else {
+                        let ptr_disp = layout.agg_slot_disp(ptr_slot);
+                        match param_table.loc_of(abi, param_idx, param_regs) {
+                            fp::ParamSlotLoc::GpReg(preg) => {
+                                let rex = 0x48 | if preg.ext { 0x04 } else { 0 };
+                                code.extend_from_slice(&[rex, 0x89]); // mov [rbp + ptr_disp], preg64
+                                emit_rbp_disp(&mut code, preg.hw, ptr_disp);
+                            }
+                            fp::ParamSlotLoc::FpReg(_) => {
+                                code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x89]);
+                                emit_rbp_disp(&mut code, EAX.hw, ptr_disp);
+                            }
+                            fp::ParamSlotLoc::Stack(stack_slot) => {
+                                let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
+                                let param_disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                                code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + param_disp]
+                                emit_rbp_disp(&mut code, EAX.hw, param_disp);
+                                code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + ptr_disp], rax
+                                emit_rbp_disp(&mut code, EAX.hw, ptr_disp);
+                            }
                         }
                     }
                 }
@@ -853,6 +933,15 @@ fn emit_object_with_plan(
                     ptr::emit_byte_ptr_op(&mut code, &plan, pool, &layout, &mf.ptr_offsets, pop);
                 }
             },
+            MirInst::FloatOp(MirFloatOp::LoadParam {
+                dst,
+                param_idx,
+                is_f64,
+            }) if c_callee.is_some() => {
+                if let Some(c) = &c_callee {
+                    c.emit_load_param_fp(&mut code, &plan, &layout, dst, param_idx, is_f64);
+                }
+            }
             MirInst::FloatOp(fop) => fp::emit_float_op(
                 &mut code,
                 &mut relocs,
@@ -884,17 +973,21 @@ fn emit_object_with_plan(
                 );
             }
             MirInst::LoadParam64 { dst, param_idx } => {
-                wide64::emit_load_param64(
-                    &mut code,
-                    abi,
-                    &plan,
-                    pool,
-                    cs_bytes,
-                    param_regs,
-                    &param_table,
-                    dst,
-                    param_idx,
-                );
+                if let Some(c) = &c_callee {
+                    c.emit_load_scalar_param(&mut code, &plan, pool, &layout, dst, param_idx, true);
+                } else {
+                    wide64::emit_load_param64(
+                        &mut code,
+                        abi,
+                        &plan,
+                        pool,
+                        cs_bytes,
+                        param_regs,
+                        &param_table,
+                        dst,
+                        param_idx,
+                    );
+                }
             }
             MirInst::StackLoad64 {
                 dst,

@@ -354,13 +354,18 @@ pub(super) fn max_call_extra_out_slots(
                 ..
             } => {
                 let entries = call_args_slice(call_args_pool, arg_start, arg_count);
+                let eff_entries: Vec<CallArgEntry> = entries
+                    .iter()
+                    .copied()
+                    .filter(|e| e.kind != CallArgEntry::KIND_C_ABI_SIG)
+                    .collect();
                 if abi == AbiKind::Win64 {
-                    Some(entries.len().saturating_sub(param_regs.len()))
+                    Some(eff_entries.len().saturating_sub(param_regs.len()))
                 } else {
                     let mut gp_rank = 0usize;
                     let mut fp_rank = 0usize;
                     let mut stack_cnt = 0usize;
-                    for entry in entries {
+                    for entry in &eff_entries {
                         let is_fp = !entry.is_ptr()
                             && (entry.is_fp() || plan.vreg_float_kind(entry.reg_or_slot).is_some());
                         if is_fp {
