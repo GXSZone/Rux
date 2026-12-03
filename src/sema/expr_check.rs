@@ -25,15 +25,14 @@ use super::unsafe_check::{
     check_union_field_read, check_union_init, check_unsafe_and_ptr_call, check_unsafe_deref,
     effective_expr_ty_with_ref, is_atomic_builtin_callee,
 };
-use super::view_mask::MethodViewSummary;
+use super::view_mask::ViewMaskIndex;
 use crate::core::cold_meta::AsmDir;
-use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
+use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-use std::collections::HashMap;
 
 pub(super) type StmtCheckerFn = fn(
     &AstTable,
-    &HashMap<SymbolId, MethodViewSummary>,
+    &ViewMaskIndex,
     usize,
     usize,
     bool,
@@ -69,61 +68,6 @@ impl ExprCheckCtx {
             ..self
         }
     }
-}
-
-fn ty_needs_agg_sret(table: &AstTable, ty: TypeId, depth: usize) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    if ty.borrow_kind() == Some(BorrowKind::Mutable) {
-        return true;
-    }
-    if ty.strip_ref() == TypeId::STRING {
-        return true;
-    }
-    match ty.classify() {
-        TypeKind::Vec(_)
-        | TypeKind::Map(_, _)
-        | TypeKind::Struct(_)
-        | TypeKind::Union(_)
-        | TypeKind::RawPtr { .. } => true,
-        TypeKind::Enum(eidx) => table
-            .enums
-            .get(eidx)
-            .is_some_and(|e| e.max_payload_slots > 0),
-        TypeKind::ArrayI32(n) => n > 1,
-        TypeKind::Array(elem, n) => {
-            n > 1
-                || elem.borrow_kind() == Some(BorrowKind::Mutable)
-                || elem.strip_ref().is_float()
-                || ty_needs_agg_sret(table, elem, depth + 1)
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn fn_needs_agg_sret_guard(table: &AstTable, func: &FunctionDef) -> bool {
-    let fn_idx = table.functions.iter().position(|f| std::ptr::eq(f, func));
-    let ret_mut = func.return_ty.borrow_kind() == Some(BorrowKind::Mutable)
-        || fn_idx.and_then(|idx| table.ret_borrow(idx)) == Some(BorrowKind::Mutable);
-    if ret_mut {
-        return true;
-    }
-    if matches!(func.return_ty.strip_ref(), TypeId::STR | TypeId::BYTES) {
-        return func.params.iter().any(|&(_, pty)| {
-            (pty.borrow_kind() != Some(BorrowKind::Mutable)
-                && matches!(pty.strip_ref(), TypeId::STRING | TypeId::STR | TypeId::BYTES))
-                || matches!(
-                    pty.classify(),
-                    TypeKind::Struct(_)
-                        | TypeKind::Enum(_)
-                        | TypeKind::Vec(_)
-                        | TypeKind::Map(_, _)
-                        | TypeKind::Array(_, _)
-                )
-        });
-    }
-    ty_needs_agg_sret(table, func.return_ty, 0)
 }
 
 fn is_placeholder_enum_name(name: &str) -> bool {
@@ -280,7 +224,7 @@ pub(super) fn array_elem_types_compatible(
 
 fn check_elem_borrow_path_indices_and_fields(
     table: &AstTable,
-    view_masks: &HashMap<SymbolId, MethodViewSummary>,
+    view_masks: &ViewMaskIndex,
     loan_arg: ExprId,
     path_expr: ExprId,
     in_loop: bool,
@@ -335,7 +279,7 @@ fn check_elem_borrow_path_indices_and_fields(
 #[inline]
 pub(super) fn check_expr_in(
     table: &AstTable,
-    view_masks: &HashMap<SymbolId, MethodViewSummary>,
+    view_masks: &ViewMaskIndex,
     expr_id: ExprId,
     in_loop: bool,
     check_stmts: StmtCheckerFn,
@@ -354,7 +298,7 @@ pub(super) fn check_expr_in(
 
 fn check_expr(
     table: &AstTable,
-    view_masks: &HashMap<SymbolId, MethodViewSummary>,
+    view_masks: &ViewMaskIndex,
     expr_id: ExprId,
     assigned_to: Option<SymbolId>,
     check_stmts: StmtCheckerFn,
@@ -373,7 +317,7 @@ fn check_expr(
 
 pub(super) fn check_expr_ctx(
     table: &AstTable,
-    view_masks: &HashMap<SymbolId, MethodViewSummary>,
+    view_masks: &ViewMaskIndex,
     expr_id: ExprId,
     ctx: ExprCheckCtx,
     checker: &mut BorrowChecker,
@@ -603,37 +547,27 @@ pub(super) fn check_expr_ctx(
             list_start,
             arg_count,
         } => {
-            verify_call_target(table, callee, sp, report);
+            if !view_masks.has_external_sig(table, callee) {
+                verify_call_target(table, callee, sp, report);
+            }
             let call_args = table.pod.expr_list(list_start, arg_count);
             let cname = table.symbols.resolve(callee);
             let builtin = is_builtin_callee(cname);
-            if !builtin && call_args.len() > 16 {
-                report.push_simple(
-                    "E0401",
-                    format!(
-                        "Call to `{}` passes {} arguments; maximum supported is 16",
-                        cname,
-                        call_args.len()
-                    ),
-                    sp,
-                );
-            } else if !builtin
-                && call_args.len() == 16
-                && table
-                    .functions
-                    .iter()
-                    .find(|f| f.name == callee)
-                    .is_some_and(|f| fn_needs_agg_sret_guard(table, f))
-            {
-                report.push_simple(
-                    "E0401",
-                    format!(
-                        "Call to `{}` passes {} arguments to a function requiring an implicit aggregate return slot; maximum supported is 15",
-                        cname,
-                        call_args.len()
-                    ),
-                    sp,
-                );
+            if !builtin {
+                if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
+                    if !f.is_generic && call_args.len() != f.params.len() {
+                        report.push_simple(
+                            "E0401",
+                            format!(
+                                "Function `{}` expects {} argument(s), but {} were supplied",
+                                cname,
+                                f.params.len(),
+                                call_args.len()
+                            ),
+                            sp,
+                        );
+                    }
+                }
             }
             if cname == "__elem_borrow" {
                 if call_args.len() == 2 {
@@ -794,62 +728,96 @@ pub(super) fn check_expr_ctx(
                     return;
                 }
             }
-            if let (Some(&summary), Some(&first_arg)) = (view_masks.get(&callee), call_args.first())
-            {
-                if let Some((ExprView::Var(base_sym), _)) = table.pod.expr_node(first_arg) {
-                    for (off, &item) in call_args[1..].iter().enumerate() {
-                        check_expr(table, view_masks, item, None, check_stmts, checker, report);
-                        apply_call_arg_ownership(
-                            table,
-                            callee,
-                            off + 1,
-                            item,
-                            sp,
-                            checker,
-                            report,
-                        );
+            if let Some(&first_arg) = call_args.first() {
+                let recv_extract = match table.pod.expr_node(first_arg).map(|(v, _)| v) {
+                    Some(ExprView::Var(base_sym)) => Some((base_sym, None)),
+                    Some(ExprView::Borrow { kind, target }) => Some((target, Some(kind))),
+                    _ => None,
+                };
+                let base_sidx = recv_extract.and_then(|(base_sym, _)| {
+                    match checker.query(table, BorrowQuery::LookupVarType(base_sym)) {
+                        BorrowQueryResult::Type(Some(ty)) => match ty.strip_ref().classify() {
+                            TypeKind::Struct(idx) => Some(idx),
+                            _ => None,
+                        },
+                        _ => None,
                     }
-                    if summary.receiver_borrow.is_some() {
-                        checker.check(table, BorrowCheckOp::CheckMethodViewCall { callee: callee, base: base_sym, summary: summary, span: sp }, report);
-                    } else {
-                        check_expr(table, view_masks, first_arg, None, check_stmts, checker, report);
-                        apply_call_arg_ownership(
+                });
+                if let Some(summary) = view_masks.resolve_call_summary(
+                    table,
+                    callee,
+                    base_sidx,
+                    recv_extract.and_then(|(_, bk)| bk),
+                ) {
+                    if let Some((base_sym, call_borrow)) = recv_extract {
+                        for (off, &item) in call_args[1..].iter().enumerate() {
+                            check_expr(table, view_masks, item, None, check_stmts, checker, report);
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                off + 1,
+                                item,
+                                sp,
+                                checker,
+                                report,
+                            );
+                        }
+                        if summary.receiver_borrow.is_some() {
+                            checker.check(
+                                table,
+                                BorrowCheckOp::CheckMethodViewCall {
+                                    callee,
+                                    base: base_sym,
+                                    summary: summary.as_ref(),
+                                    call_borrow,
+                                    span: sp,
+                                },
+                                report,
+                            );
+                        } else {
+                            check_expr(table, view_masks, first_arg, None, check_stmts, checker, report);
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                0,
+                                first_arg,
+                                sp,
+                                checker,
+                                report,
+                            );
+                        }
+                        check_float_call(table, checker, callee, cname, call_args, sp, report);
+                        check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
+                        return;
+                    } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
+                        for (off, &item) in call_args[1..].iter().enumerate() {
+                            check_expr(table, view_masks, item, None, check_stmts, checker, report);
+                            apply_call_arg_ownership(
+                                table,
+                                callee,
+                                off + 1,
+                                item,
+                                sp,
+                                checker,
+                                report,
+                            );
+                        }
+                        check_mut_receiver_path(
                             table,
-                            callee,
-                            0,
+                            view_masks,
                             first_arg,
+                            cname,
                             sp,
+                            in_loop,
+                            check_stmts,
                             checker,
                             report,
+                            0,
                         );
+                        check_float_call(table, checker, callee, cname, call_args, sp, report);
+                        check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
+                        return;
                     }
-                    check_float_call(table, checker, callee, cname, call_args, sp, report);
-                    check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
-                    return;
-                } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
-                    for (off, &item) in call_args[1..].iter().enumerate() {
-                        check_expr(table, view_masks, item, None, check_stmts, checker, report);
-                        apply_call_arg_ownership(
-                            table,
-                            callee,
-                            off + 1,
-                            item,
-                            sp,
-                            checker,
-                            report,
-                        );
-                    }
-                    check_mut_receiver_path(
-                        table,
-                        view_masks,
-                        first_arg,
-                        cname,
-                        sp,
-                        in_loop,
-                        check_stmts, checker, report, 0);
-                    check_float_call(table, checker, callee, cname, call_args, sp, report);
-                    check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
-                    return;
                 }
             }
             for (arg_idx, &item) in call_args.iter().enumerate() {
@@ -1053,7 +1021,7 @@ pub(super) fn check_expr_ctx(
 
 pub(super) fn check_mut_receiver_path(
     table: &AstTable,
-    view_masks: &HashMap<SymbolId, MethodViewSummary>,
+    view_masks: &ViewMaskIndex,
     expr_id: ExprId,
     cname: &str,
     sp: Span,

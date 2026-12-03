@@ -204,7 +204,8 @@ pub(in crate::sema) enum BorrowCheckOp<'a> {
     CheckMethodViewCall {
         callee: SymbolId,
         base: SymbolId,
-        summary: MethodViewSummary,
+        summary: &'a MethodViewSummary,
+        call_borrow: Option<BorrowKind>,
         span: Span,
     },
     CheckVecMutate {
@@ -584,9 +585,10 @@ impl BorrowChecker {
                 callee,
                 base,
                 summary,
+                call_borrow,
                 span,
             } => {
-                self.check_method_view_call(table, callee, base, summary, span, report);
+                self.check_method_view_call(table, callee, base, summary, call_borrow, span, report);
                 BorrowCheckResult::None
             }
             BorrowCheckOp::CheckVecMutate { method, base, span } => {
@@ -965,12 +967,66 @@ impl BorrowChecker {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
+    fn report_field_view_conflict(
+        &self,
+        table: &AstTable,
+        report: &mut SemaReport,
+        mname: &str,
+        bname: &str,
+        fname: &str,
+        fbit: u32,
+        reads: bool,
+        writes: bool,
+        span: Span,
+    ) -> bool {
+        if writes && self.mutable_loans.contains(fbit) {
+            let msg = format!(
+                "Cannot call `{}`: mutates `{}.{}` while already mutably borrowed",
+                mname, bname, fname
+            );
+            let desc = format!(
+                "method `{}` mutates `{}.{}` which is already mutably borrowed",
+                mname, bname, fname
+            );
+            self.report_loan_conflict(table, report, "E0499", fbit, span, msg, &desc);
+            return true;
+        }
+        if writes && self.shared_loans.contains(fbit) {
+            let msg = format!(
+                "Cannot call `{}`: mutates `{}.{}` while immutably borrowed",
+                mname, bname, fname
+            );
+            let desc = format!(
+                "method `{}` mutates `{}.{}` while immutably borrowed",
+                mname, bname, fname
+            );
+            self.report_loan_conflict(table, report, "E0502", fbit, span, msg, &desc);
+            return true;
+        }
+        if reads && self.mutable_loans.contains(fbit) {
+            let msg = format!(
+                "Cannot call `{}`: reads `{}.{}` while mutably borrowed",
+                mname, bname, fname
+            );
+            let desc = format!(
+                "method `{}` reads `{}.{}` while mutably borrowed",
+                mname, bname, fname
+            );
+            self.report_loan_conflict(table, report, "E0502", fbit, span, msg, &desc);
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_method_view_call(
         &mut self,
         table: &AstTable,
         callee: SymbolId,
         base: SymbolId,
-        summary: MethodViewSummary,
+        summary: &MethodViewSummary,
+        call_borrow: Option<BorrowKind>,
         span: Span,
         report: &mut SemaReport,
     ) {
@@ -981,8 +1037,10 @@ impl BorrowChecker {
         if !self.check_not_moved(table, base, span, "method called here after move", report) {
             return;
         }
-        if summary.receiver_borrow == Some(BorrowKind::Mutable)
-            && !self.is_binding_mutably_accessible(base, bbit)
+        if (summary.receiver_borrow == Some(BorrowKind::Mutable)
+            && !self.is_binding_mutably_accessible(base, bbit))
+            || (call_borrow == Some(BorrowKind::Shared)
+                && (summary.receiver_borrow == Some(BorrowKind::Mutable) || summary.any_write()))
         {
             let msg = format!("Cannot borrow immutable `{}` as mutable for `{}`", bname, mname);
             self.report_immutable_error(
@@ -996,7 +1054,7 @@ impl BorrowChecker {
             );
         }
         if self.mutable_loans.contains(bbit)
-            || (summary.write_mask != 0 && self.shared_loans.contains(bbit))
+            || (summary.any_write() && self.shared_loans.contains(bbit))
         {
             let msg = format!(
                 "Cannot invoke `{}` on `{}` while whole struct is borrowed",
@@ -1014,50 +1072,50 @@ impl BorrowChecker {
             return;
         }
 
+        let resolved_sidx = summary
+            .struct_idx
+            .or_else(|| self.var_structs.get(&base).copied())
+            .or_else(|| {
+                self.var_types.get(&base).and_then(|ty| match ty.classify() {
+                    TypeKind::Struct(idx) => Some(idx),
+                    _ => None,
+                })
+            });
+
         let mut had_conflict = false;
-        if let Some(sdef) = table.structs.get(summary.struct_idx) {
+        if let Some(sdef) = resolved_sidx.and_then(|idx| table.structs.get(idx)) {
             for (ord, fdef) in sdef.fields.iter().enumerate() {
-                let mask_bit = 1u16 << ord.min(15);
-                let writes = (summary.write_mask & mask_bit) != 0;
-                let reads = (summary.read_mask & mask_bit) != 0;
+                let (reads, writes) = summary.accesses_field_pos(ord);
                 if !writes && !reads {
                     continue;
                 }
-                let fbit = self.field_bit(base, fdef.name);
+                let Some(&fbit) = self.field_bits.get(&(base, fdef.name)) else {
+                    continue;
+                };
                 let fname = table.symbols.resolve(fdef.name);
-                if writes && self.mutable_loans.contains(fbit) {
+                if self.report_field_view_conflict(
+                    table, report, mname, bname, fname, fbit, reads, writes, span,
+                ) {
                     had_conflict = true;
-                    let msg = format!(
-                        "Cannot call `{}`: mutates `{}.{}` while already mutably borrowed",
-                        mname, bname, fname
-                    );
-                    let desc = format!(
-                        "method `{}` mutates `{}.{}` which is already mutably borrowed",
-                        mname, bname, fname
-                    );
-                    self.report_loan_conflict(table, report, "E0499", fbit, span, msg, &desc);
-                } else if writes && self.shared_loans.contains(fbit) {
-                    had_conflict = true;
-                    let msg = format!(
-                        "Cannot call `{}`: mutates `{}.{}` while immutably borrowed",
-                        mname, bname, fname
-                    );
-                    let desc = format!(
-                        "method `{}` mutates `{}.{}` while immutably borrowed",
-                        mname, bname, fname
-                    );
-                    self.report_loan_conflict(table, report, "E0502", fbit, span, msg, &desc);
-                } else if reads && self.mutable_loans.contains(fbit) {
-                    had_conflict = true;
-                    let msg = format!(
-                        "Cannot call `{}`: reads `{}.{}` while mutably borrowed",
-                        mname, bname, fname
-                    );
-                    let desc = format!(
-                        "method `{}` reads `{}.{}` while mutably borrowed",
-                        mname, bname, fname
-                    );
-                    self.report_loan_conflict(table, report, "E0502", fbit, span, msg, &desc);
+                }
+            }
+        } else if summary.is_external_sig {
+            let writes = summary.any_write();
+            let reads = summary.any_read();
+            if writes || reads {
+                let mut active_fields: Vec<(SymbolId, u32)> = self
+                    .field_bits
+                    .iter()
+                    .filter_map(|(&(b, f), &bit)| (b == base).then_some((f, bit)))
+                    .collect();
+                active_fields.sort_by_key(|&(_, bit)| bit);
+                for (fsym, fbit) in active_fields {
+                    let fname = table.symbols.resolve(fsym);
+                    if self.report_field_view_conflict(
+                        table, report, mname, bname, fname, fbit, reads, writes, span,
+                    ) {
+                        had_conflict = true;
+                    }
                 }
             }
         }

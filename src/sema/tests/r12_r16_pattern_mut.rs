@@ -56,22 +56,10 @@ fn test_r12_16_param_agg_sret_emits_e0401_while_16_scalar_str_passes() {
     );
 
     let rep = SemaAnalyzer::analyze(&t);
-    let e0401_msgs: Vec<&str> = rep
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == "E0401")
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(e0401_msgs.len(), 4, "Expected 4 E0401 diagnostics (2 defs + 2 calls): {:?}", rep.diagnostics);
     assert!(
-        e0401_msgs.iter().all(|m| m.contains("maximum supported is 15")),
-        "Expected limit 15 wording: {:?}",
-        e0401_msgs
-    );
-    assert!(
-        !e0401_msgs.iter().any(|m| m.contains("fn_16_scalar_str")),
-        "fn_16_scalar_str must remain exempt: {:?}",
-        e0401_msgs
+        rep.diagnostics.is_empty(),
+        "16-param agg sret and scalar str fns/calls must pass Sema without E0401: {:?}",
+        rep.diagnostics
     );
 }
 

@@ -22,7 +22,10 @@ pub use diagnostic::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
     SemaReport,
 };
-pub use view_mask::populate_ast_view_masks;
+pub use view_mask::{
+    populate_ast_view_masks, populate_signature_view_mask, signature_has_view_mask_overflow,
+    VIEW_MASK_OVERFLOW_BIT,
+};
 
 use borrow::{BorrowCheckOp, BorrowCheckResult, BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp, FlowResult};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionSignature, StmtView};
@@ -34,7 +37,7 @@ use unsafe_check::{
 };
 use expr_check::{
     array_elem_types_compatible, check_expr_ctx, check_expr_in, check_mut_receiver_path,
-    fn_needs_agg_sret_guard, ExprCheckCtx,
+    ExprCheckCtx,
 };
 use float_check::{
     check_float_expr_assign, check_float_field_assign, check_float_index_assign,
@@ -57,7 +60,7 @@ use ownership::{
 };
 use std::collections::HashMap;
 use type_info::is_type_copy;
-use view_mask::{compute_method_view_masks, verify_trait_impls, MethodViewSummary};
+use view_mask::{verify_trait_impls, ViewMaskIndex};
 
 pub struct SemaAnalyzer;
 
@@ -81,32 +84,11 @@ impl SemaAnalyzer {
         let prev_ext = set_ext_unsafe_hashes(ext_hashes);
         validate_repr_and_unions(table, &mut report);
         report.diagnostics.extend(verify_trait_impls(table));
-        let view_masks = compute_method_view_masks(table);
+        let view_masks = ViewMaskIndex::from_table_and_external_sigs(table, ext_sigs);
 
         for (fn_idx, func) in table.functions.iter().enumerate() {
             if func.is_generic {
                 continue;
-            }
-            if func.params.len() > 16 {
-                report.push_simple(
-                    "E0401",
-                    format!(
-                        "Function `{}` has {} parameters; maximum supported is 16",
-                        table.symbols.resolve(func.name),
-                        func.params.len()
-                    ),
-                    func.name_span,
-                );
-            } else if func.params.len() == 16 && fn_needs_agg_sret_guard(table, func) {
-                report.push_simple(
-                    "E0401",
-                    format!(
-                        "Function `{}` returns an aggregate type requiring an implicit return slot and has {} explicit parameters; maximum supported is 15",
-                        table.symbols.resolve(func.name),
-                        func.params.len()
-                    ),
-                    func.name_span,
-                );
             }
             if table.fn_attrs.get(fn_idx).is_some_and(|a| a.is_test) && !func.params.is_empty() {
                 report.push_simple(
@@ -198,7 +180,7 @@ impl SemaAnalyzer {
 
     fn check_while_body_once(
         table: &AstTable,
-        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        view_masks: &ViewMaskIndex,
         cond: ExprId,
         body_start: usize,
         body_len: usize,
@@ -226,7 +208,7 @@ impl SemaAnalyzer {
 
     fn check_stmts(
         table: &AstTable,
-        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        view_masks: &ViewMaskIndex,
         start: usize,
         len: usize,
         in_loop: bool,
@@ -656,7 +638,7 @@ impl SemaAnalyzer {
 
     fn check_lvalue_indices(
         table: &AstTable,
-        view_masks: &HashMap<SymbolId, MethodViewSummary>,
+        view_masks: &ViewMaskIndex,
         mut target_expr: ExprId,
         in_loop: bool,
         checker: &mut BorrowChecker,

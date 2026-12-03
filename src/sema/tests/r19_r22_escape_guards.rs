@@ -515,8 +515,8 @@ fn test_r21_rev1_16_param_mut_sret_guard() {
     t.set_fn_ret_borrow(f, Some(BorrowKind::Mutable));
     let rep = SemaAnalyzer::analyze(&t);
     assert!(
-        rep.diagnostics.iter().any(|d| d.code == "E0401"),
-        "expected E0401 for 16-param mut sret fn, got {:?}",
+        rep.diagnostics.is_empty(),
+        "16-param mut sret fn should pass Sema without E0401, got {:?}",
         rep.diagnostics
     );
 }

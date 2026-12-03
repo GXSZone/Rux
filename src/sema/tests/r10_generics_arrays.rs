@@ -127,14 +127,11 @@ fn test_r10_sema_generic_str_sret_15_vs_16_param_limit() {
         vec![(StmtView::Return(ret_m), sp)],
     );
     let rep_err = SemaAnalyzer::analyze(&table_err);
-    assert_eq!(
-        rep_err.diagnostics.len(),
-        1,
-        "Expected single E0401 on monomorphized 16-param sret fn (skipping generic template): {:?}",
+    assert!(
+        rep_err.diagnostics.is_empty(),
+        "Monomorphized >=16-param sret fn and generic template should pass Sema without E0401: {:?}",
         rep_err.diagnostics
     );
-    assert_eq!(rep_err.diagnostics[0].code, "E0401");
-    assert!(rep_err.diagnostics[0].message.contains("gen16__mono___str"));
 }
 
 #[test]

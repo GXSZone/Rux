@@ -5,7 +5,7 @@ use super::{
 };
 
 #[test]
-fn test_r6_2_sema_16_param_limit_enforces_e0401() {
+fn test_r6_2_sema_many_params_and_arity_mismatch_e0401() {
     let mut table = AstTable::default();
     let sp = Span::new(0, 10);
 
@@ -19,38 +19,29 @@ fn test_r6_2_sema_16_param_limit_enforces_e0401() {
     let call16 = push_call(&mut table, "fn_16", &args16, sp);
     add_fn(&mut table, "caller_16", vec![], vec![], vec![], vec![(StmtView::Expr(call16), sp)]);
 
+    let mut params20 = Vec::with_capacity(20);
+    let mut args20 = Vec::with_capacity(20);
+    for idx in 0..20 {
+        params20.push((table.symbols.intern(&format!("q{}", idx)), TypeId::I32));
+        args20.push(table.pod.push_expr(ExprView::IntLit(idx as i32), sp));
+    }
+    add_fn(&mut table, "fn_20", params20, vec![None; 20], vec![false; 20], vec![]);
+    let call20 = push_call(&mut table, "fn_20", &args20, sp);
+    add_fn(&mut table, "caller_20", vec![], vec![], vec![], vec![(StmtView::Expr(call20), sp)]);
+
     let ok_rep = SemaAnalyzer::analyze(&table);
     assert!(
         ok_rep.is_ok(),
-        "16-param fn and 16-arg call must succeed in Sema: {:?}",
+        "16-param and 20-param functions/calls must succeed in Sema: {:?}",
         ok_rep.diagnostics
     );
 
-    let mut params17 = Vec::with_capacity(17);
-    let mut args17 = Vec::with_capacity(17);
-    for idx in 0..17 {
-        params17.push((table.symbols.intern(&format!("q{}", idx)), TypeId::I32));
-        args17.push(table.pod.push_expr(ExprView::IntLit(idx as i32), sp));
-    }
-    add_fn(&mut table, "fn_17", params17, vec![None; 17], vec![false; 17], vec![]);
-    let call17 = push_call(&mut table, "fn_17", &args17, sp);
-    add_fn(&mut table, "caller_17", vec![], vec![], vec![], vec![(StmtView::Expr(call17), sp)]);
-
+    let bad_call = push_call(&mut table, "fn_20", &args16, sp);
+    add_fn(&mut table, "caller_mismatch", vec![], vec![], vec![], vec![(StmtView::Expr(bad_call), sp)]);
     let bad_rep = SemaAnalyzer::analyze(&table);
-    let e0401_msgs: Vec<&str> = bad_rep
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == "E0401")
-        .map(|d| d.message.as_str())
-        .collect();
     assert!(
-        e0401_msgs.iter().any(|m| m.contains("fn_17") && m.contains("17 parameters")),
-        "Expected E0401 on 17-param fn def, got {:?}",
-        bad_rep.diagnostics
-    );
-    assert!(
-        e0401_msgs.iter().any(|m| m.contains("fn_17") && m.contains("17 arguments")),
-        "Expected E0401 on 17-arg call, got {:?}",
+        bad_rep.diagnostics.iter().any(|d| d.code == "E0401" && d.message.contains("fn_20")),
+        "Expected E0401 when argument count != parameter count, got {:?}",
         bad_rep.diagnostics
     );
 }
@@ -251,7 +242,7 @@ fn test_r7_2_pattern_mut_binding_allows_mutation_and_rejects_immutable() {
 }
 
 #[test]
-fn test_r7_1_sema_16_param_sret_guard_enforces_e0401() {
+fn test_r7_1_sema_16_plus_param_sret_allowed() {
     let mut table = AstTable::default();
     let sp = Span::new(0, 10);
 
@@ -293,36 +284,16 @@ fn test_r7_1_sema_16_param_sret_guard_enforces_e0401() {
         vec![(StmtView::Expr(call16_sret), sp)],
     );
 
-    let mut params15_sret = Vec::with_capacity(15);
-    for idx in 0..15 {
-        let pty = if idx == 14 { TypeId::STRING } else { TypeId::I32 };
-        params15_sret.push((table.symbols.intern(&format!("ok{}", idx)), pty));
+    let mut params18_sret = Vec::with_capacity(18);
+    for idx in 0..18 {
+        let pty = if idx == 17 { TypeId::STRING } else { TypeId::I32 };
+        params18_sret.push((table.symbols.intern(&format!("ok{}", idx)), pty));
     }
-    let fn15_sret_sym = table.symbols.intern("fn_15_sret");
+    let fn18_sret_sym = table.symbols.intern("fn_18_sret");
     table.functions.push(FunctionDef {
-        name: fn15_sret_sym,
+        name: fn18_sret_sym,
         name_span: sp,
-        params: params15_sret,
-        return_ty: TypeId::STR,
-        is_generic: false,
-        receiver_struct: None,
-        receiver_borrow: None,
-        self_read_mask: 0,
-        self_write_mask: 0,
-        stmt_start: 0,
-        stmt_len: 0,
-        span: sp,
-    });
-
-    let mut params16_scalar_str = Vec::with_capacity(16);
-    for idx in 0..16 {
-        params16_scalar_str.push((table.symbols.intern(&format!("k{}", idx)), TypeId::I32));
-    }
-    let fn16_scalar_sym = table.symbols.intern("fn_16_scalar_str");
-    table.functions.push(FunctionDef {
-        name: fn16_scalar_sym,
-        name_span: sp,
-        params: params16_scalar_str,
+        params: params18_sret,
         return_ty: TypeId::STR,
         is_generic: false,
         receiver_struct: None,
@@ -335,22 +306,10 @@ fn test_r7_1_sema_16_param_sret_guard_enforces_e0401() {
     });
 
     let rep = SemaAnalyzer::analyze(&table);
-    let e0401_msgs: Vec<&str> = rep
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == "E0401")
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(
-        e0401_msgs.len(),
-        2,
-        "Expected exactly 2 E0401 diagnostics (def + call on fn_16_sret), got {:?}",
-        rep.diagnostics
-    );
     assert!(
-        e0401_msgs.iter().any(|m| m.contains("fn_16_sret") && m.contains("maximum supported is 15")),
-        "Expected E0401 mentioning fn_16_sret and limit 15, got {:?}",
-        e0401_msgs
+        rep.is_ok(),
+        "Expected 16/18-param sret functions and calls to pass Sema, got {:?}",
+        rep.diagnostics
     );
 }
 
@@ -532,17 +491,9 @@ fn test_r9_sema_as_str_16_str_param_sret_and_println_hoist_no_false_moves() {
     );
 
     let rep = SemaAnalyzer::analyze(&table);
-    let e0401: Vec<&str> = rep
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == "E0401")
-        .map(|d| d.message.as_str())
-        .collect();
-    assert_eq!(e0401.len(), 1, "Expected exactly 1 E0401 on fn_16_str_sret, got {:?}", rep.diagnostics);
-    assert!(e0401[0].contains("fn_16_str_sret"));
     assert!(
-        !rep.diagnostics.iter().any(|d| d.code != "E0401"),
-        "Unexpected Sema error (e.g. E0382 or E0507) on as_str / println hoist: {:?}",
+        rep.diagnostics.is_empty(),
+        "Unexpected Sema error on 16-param str sret or as_str / println hoist: {:?}",
         rep.diagnostics
     );
 }
