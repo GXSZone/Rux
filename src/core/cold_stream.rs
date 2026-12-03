@@ -10,6 +10,7 @@ use crate::core::cold_meta::{
     ProcMacroKind, ProcMacroMeta, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig,
     TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
 };
+use crate::core::ext_meta::ExternAbi;
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
 
@@ -34,19 +35,40 @@ impl AstColdMeta {
         self.tuples.get(tuple_idx as usize)
     }
 
-    /// Interns a bare function-pointer signature and returns its `TypeId::fn_ptr` handle.
+    /// Interns a bare Rust function-pointer signature and returns its `TypeId::fn_ptr` handle.
+    #[inline]
     pub fn intern_fn_ptr(&mut self, sig: FnPtrSig) -> TypeId {
-        if let Some(pos) = self.fn_ptrs.iter().position(|existing| {
+        self.intern_fn_ptr_with_abi(sig, ExternAbi::Rust, false)
+    }
+
+    /// Interns a function-pointer signature qualified by `(abi, is_variadic)`.
+    pub fn intern_fn_ptr_with_abi(
+        &mut self,
+        sig: FnPtrSig,
+        abi: ExternAbi,
+        is_variadic: bool,
+    ) -> TypeId {
+        if let Some(pos) = self.fn_ptrs.iter().enumerate().position(|(idx, existing)| {
             existing.param_types == sig.param_types
                 && existing.return_ty == sig.return_ty
                 && existing.is_unsafe == sig.is_unsafe
                 && existing.hrtb_lifetimes == sig.hrtb_lifetimes
+                && self.ext.fn_ptr_abi(idx as u32) == (abi, is_variadic)
         }) {
             return TypeId::fn_ptr(pos as u32);
         }
         let idx = u32::try_from(self.fn_ptrs.len()).expect("FnPtr cold pool exceeded u32 index space");
         self.fn_ptrs.push(sig);
+        if abi != ExternAbi::Rust || is_variadic {
+            self.ext.set_fn_ptr_abi(idx, abi, is_variadic);
+        }
         TypeId::fn_ptr(idx)
+    }
+
+    /// Returns `(abi, is_variadic)` for `TypeId::fn_ptr_idx()`, defaulting to `(ExternAbi::Rust, false)`.
+    #[inline]
+    pub fn fn_ptr_abi(&self, fn_sig_idx: u32) -> (ExternAbi, bool) {
+        self.ext.fn_ptr_abi(fn_sig_idx)
     }
 
     /// Resolves a bare function-pointer signature by `TypeId::fn_ptr_idx()`.

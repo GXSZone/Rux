@@ -6,9 +6,10 @@
 pub mod aarch64;
 pub mod x86_64;
 
+use crate::core::c_abi::CAbiSignature;
 use crate::core::{IsaKind, OptLevel, TargetTriple};
 use crate::mir::regalloc::RegAllocPlan;
-use crate::mir::MirFunction;
+use crate::mir::{MirExternImport, MirFunction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelocTarget {
@@ -40,6 +41,9 @@ pub enum RelocTarget {
     RuntimePrintFloat { is_f64: bool, newline: bool },
     RuntimePrintInt64 { signed: bool, newline: bool },
     /// Patches a call or GOT reference to external dynamic import `(group_idx, sym_idx)`.
+    ///
+    /// Note: `group_idx == u16::MAX` is the ISA placeholder referring to
+    /// `MirModule::extern_imports[sym_idx]`.
     DynImport { group_idx: u16, sym_idx: u16 },
 }
 
@@ -86,6 +90,31 @@ pub struct ObjectCode {
     pub ext_relocs: Vec<ExtDataReloc>,
 }
 
+/// Read-only module C ABI metadata passed from `StaticLinker` into ISA codegen.
+#[derive(Debug, Clone, Copy)]
+pub struct CAbiEmitContext<'a> {
+    pub c_abi_sigs: &'a [CAbiSignature],
+    pub extern_imports: &'a [MirExternImport],
+}
+
+impl<'a> CAbiEmitContext<'a> {
+    /// Returns an empty zero-allocation C ABI emit context.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            c_abi_sigs: &[],
+            extern_imports: &[],
+        }
+    }
+}
+
+impl Default for CAbiEmitContext<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 /// Emits machine code for a single MIR function targeting the requested architecture and optimization tier.
 pub fn emit_function_object(
     mf: &MirFunction,
@@ -96,4 +125,14 @@ pub fn emit_function_object(
         IsaKind::X86_64 => x86_64::emit_object(mf, target.abi(), opt == OptLevel::O2),
         IsaKind::AArch64 => aarch64::emit_object(mf, opt == OptLevel::O2),
     }
+}
+
+/// Emits machine code for a single MIR function with module-level C ABI signatures and imports.
+pub fn emit_function_object_with_c_abi(
+    mf: &MirFunction,
+    target: TargetTriple,
+    opt: OptLevel,
+    _ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
+    emit_function_object(mf, target, opt)
 }

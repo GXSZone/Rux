@@ -1,5 +1,5 @@
 use crate::core::c_abi::{classify_c_abi, CAbiArgClass, CFieldDesc, CFieldKind, CTypeLayout};
-use crate::core::cold_meta::{AstColdMeta, ColdStreamKind};
+use crate::core::cold_meta::{AstColdMeta, ColdStreamKind, FnPtrSig};
 use crate::core::ext_meta::{
     AstExtMeta, CfgEnv, CrateType, ExternAbi, ExternFnDecl, ExternLinkLib, ExternStaticDecl,
     FnExportMeta, LinkLibKind, StdTierMode,
@@ -470,4 +470,47 @@ fn test_classify_c_abi_win64_sysv64_and_aapcs64() {
             ]
         );
     }
+}
+
+#[test]
+fn test_fn_ptr_abi_interning_distinguishes_rust_c_and_variadic() {
+    let mut cold = AstColdMeta::default();
+    let base_sig = FnPtrSig {
+        param_types: vec![TypeId::I32],
+        return_ty: TypeId::I32,
+        is_unsafe: false,
+        hrtb_lifetimes: Vec::new(),
+        span: Span::new(0, 12),
+    };
+
+    let rust_ty = cold.intern_fn_ptr(base_sig.clone());
+    let rust_ty_dup = cold.intern_fn_ptr_with_abi(base_sig.clone(), ExternAbi::Rust, false);
+    let c_ty = cold.intern_fn_ptr_with_abi(base_sig.clone(), ExternAbi::C, false);
+    let c_ty_dup = cold.intern_fn_ptr_with_abi(base_sig.clone(), ExternAbi::C, false);
+    let c_var_ty = cold.intern_fn_ptr_with_abi(base_sig.clone(), ExternAbi::C, true);
+    let sys_ty = cold.intern_fn_ptr_with_abi(base_sig, ExternAbi::System, false);
+
+    assert_eq!(rust_ty, rust_ty_dup);
+    assert_eq!(c_ty, c_ty_dup);
+    assert_ne!(rust_ty, c_ty);
+    assert_ne!(c_ty, c_var_ty);
+    assert_ne!(c_ty, sys_ty);
+
+    assert_eq!(
+        cold.fn_ptr_abi(rust_ty.fn_ptr_idx().unwrap()),
+        (ExternAbi::Rust, false)
+    );
+    assert_eq!(
+        cold.fn_ptr_abi(c_ty.fn_ptr_idx().unwrap()),
+        (ExternAbi::C, false)
+    );
+    assert_eq!(
+        cold.fn_ptr_abi(c_var_ty.fn_ptr_idx().unwrap()),
+        (ExternAbi::C, true)
+    );
+    assert_eq!(
+        cold.fn_ptr_abi(sys_ty.fn_ptr_idx().unwrap()),
+        (ExternAbi::System, false)
+    );
+    assert!(cold.ext.heap_bytes() > 0);
 }

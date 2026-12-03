@@ -239,6 +239,7 @@ pub struct AstExtMeta {
     pub extern_fns: Vec<ExternFnDecl>,
     pub extern_statics: Vec<ExternStaticDecl>,
     pub fn_exports: Vec<FnExportMeta>,
+    pub fn_ptr_abis: Vec<(u32, ExternAbi, bool)>,
     pub cfg_env: Option<CfgEnv>,
     pub crate_type: Option<CrateType>,
     pub std_mode: Option<StdTierMode>,
@@ -307,6 +308,34 @@ impl AstExtMeta {
         idx
     }
 
+    /// Returns `(abi, is_variadic)` for `fn_sig_idx`, defaulting to `(ExternAbi::Rust, false)`.
+    #[inline]
+    pub fn fn_ptr_abi(&self, fn_sig_idx: u32) -> (ExternAbi, bool) {
+        self.fn_ptr_abis
+            .iter()
+            .find(|&&(idx, _, _)| idx == fn_sig_idx)
+            .map_or((ExternAbi::Rust, false), |&(_, abi, is_var)| (abi, is_var))
+    }
+
+    /// Records non-default `(abi, is_variadic)` metadata for `fn_sig_idx`.
+    pub fn set_fn_ptr_abi(&mut self, fn_sig_idx: u32, abi: ExternAbi, is_variadic: bool) {
+        if let Some(pos) = self
+            .fn_ptr_abis
+            .iter()
+            .position(|&(idx, _, _)| idx == fn_sig_idx)
+        {
+            if abi == ExternAbi::Rust && !is_variadic {
+                self.fn_ptr_abis.swap_remove(pos);
+            } else {
+                self.fn_ptr_abis[pos] = (fn_sig_idx, abi, is_variadic);
+            }
+            return;
+        }
+        if abi != ExternAbi::Rust || is_variadic {
+            self.fn_ptr_abis.push((fn_sig_idx, abi, is_variadic));
+        }
+    }
+
     /// Returns `true` when no Phase C extension metadata has been populated.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -314,6 +343,7 @@ impl AstExtMeta {
             && self.extern_fns.is_empty()
             && self.extern_statics.is_empty()
             && self.fn_exports.is_empty()
+            && self.fn_ptr_abis.is_empty()
             && self.cfg_env.is_none()
             && self.crate_type.is_none()
             && self.std_mode.is_none()
@@ -325,6 +355,7 @@ impl AstExtMeta {
             + self.extern_fns.capacity() * std::mem::size_of::<ExternFnDecl>()
             + self.extern_statics.capacity() * std::mem::size_of::<ExternStaticDecl>()
             + self.fn_exports.capacity() * std::mem::size_of::<FnExportMeta>()
+            + self.fn_ptr_abis.capacity() * std::mem::size_of::<(u32, ExternAbi, bool)>()
             + self.cfg_env.as_ref().map_or(0, CfgEnv::heap_bytes)
     }
 
@@ -374,6 +405,12 @@ impl AstExtMeta {
             } else {
                 out.extend_from_slice(&u32::MAX.to_le_bytes());
             }
+        }
+        out.extend_from_slice(&(self.fn_ptr_abis.len() as u32).to_le_bytes());
+        for &(idx, abi, is_var) in &self.fn_ptr_abis {
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.push(abi as u8);
+            out.push(u8::from(is_var));
         }
     }
 }

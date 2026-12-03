@@ -601,6 +601,8 @@ impl CallArgEntry {
     pub const KIND_C_BYVAL_COPY: u8 = 5;
     /// Hidden indirect return buffer pointer (`sret`) slot (`reg_or_slot` = base agg slot).
     pub const KIND_C_SRET: u8 = 6;
+    /// Trailing metadata entry packing `c_abi_sig_idx`: `reg_or_slot` = lo16, `flags` = hi8.
+    pub const KIND_C_ABI_SIG: u8 = 7;
 
     #[inline]
     pub const fn new(reg_or_slot: u16, flags: u8, kind: u8) -> Self {
@@ -638,7 +640,7 @@ impl CallArgEntry {
 
     #[inline(always)]
     pub fn rewrite_vreg<F: FnOnce(u16) -> u16>(&mut self, f: F) {
-        if !self.is_stack_slot() {
+        if !self.is_stack_slot() && self.kind != Self::KIND_C_ABI_SIG {
             self.reg_or_slot = f(self.reg_or_slot);
         }
     }

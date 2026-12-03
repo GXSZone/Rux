@@ -242,12 +242,15 @@ fn test_mir_inst_and_float_op_remain_copy() {
     }
     let mut byval_entry = CallArgEntry::new(12, 0, CallArgEntry::KIND_C_BYVAL_COPY);
     let mut sret_entry = CallArgEntry::new(14, CallArgEntry::IS_PTR, CallArgEntry::KIND_C_SRET);
+    let mut sig_entry = CallArgEntry::new(7, 1, CallArgEntry::KIND_C_ABI_SIG);
     assert!(byval_entry.is_stack_slot());
     assert!(sret_entry.is_stack_slot());
     byval_entry.rewrite_vreg(|r| r + 100);
     sret_entry.rewrite_vreg(|r| r + 100);
+    sig_entry.rewrite_vreg(|r| r + 100);
     assert_eq!(byval_entry.reg_or_slot, 12);
     assert_eq!(sret_entry.reg_or_slot, 14);
+    assert_eq!(sig_entry.reg_or_slot, 7);
     let ext = MirExternImport {
         link_name: "puts".to_string(),
         lib_name: None,
