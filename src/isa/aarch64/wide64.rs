@@ -504,6 +504,7 @@ pub(super) fn build_o0_plan(
             i,
             MirInst::Call { .. }
                 | MirInst::CallIndirect { .. }
+                | MirInst::CallExtern { .. }
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(
                     MirVecOp::Push { .. }
