@@ -278,6 +278,28 @@ impl BorrowChecker {
         mutable: bool,
         span: Span,
     ) {
+        self.register_param_inner(sym, ty, borrow_kind, mutable, span);
+    }
+
+    pub(super) fn register_external_ref_var(
+        &mut self,
+        sym: SymbolId,
+        ty: TypeId,
+        bk: BorrowKind,
+        sp: Span,
+    ) {
+        self.register_param_inner(sym, ty, Some(bk), bk == BorrowKind::Mutable, sp);
+        self.external_ref_vars.insert(sym);
+    }
+
+    fn register_param_inner(
+        &mut self,
+        sym: SymbolId,
+        ty: TypeId,
+        borrow_kind: Option<BorrowKind>,
+        mutable: bool,
+        span: Span,
+    ) {
         self.declared_vars.insert(sym);
         self.param_vars.insert(sym);
         self.decl_spans.insert(sym, span);

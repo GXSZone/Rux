@@ -297,6 +297,9 @@ impl TypeUnifier {
                             && self.unify_concrete_pair(table, i1, side1, i2, side2, depth + 1);
                     }
                 }
+                if let (Some(p1), Some(p2)) = (a.pin_inner_ty(), b.pin_inner_ty()) {
+                    return self.unify_concrete_pair(table, p1, side1, p2, side2, depth + 1);
+                }
                 if let (Some(ta), Some(tb)) = (
                     a.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
                     b.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),

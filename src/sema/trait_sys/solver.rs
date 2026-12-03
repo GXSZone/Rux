@@ -285,6 +285,29 @@ impl<'a> TraitSolver<'a> {
             }
         }
 
+        // 2c. Built-in `Future` implementation for `FutureStateMachine`.
+        if let Some(machine_idx) = target_ty.future_sm_idx() {
+            let canon = strip_trait_path(self.table.symbols.resolve(trait_name));
+            if canon == "Future" && trait_args.is_empty() {
+                if let Some(meta) = self.table.cold.pools().async_machines.get(machine_idx as usize) {
+                    for ab in assoc_bindings {
+                        if self.table.symbols.resolve(ab.name) == "Output"
+                            && ab.ty != meta.output_ty
+                            && !matches!(ab.ty, TypeId::UNKNOWN | TypeId::GENERIC_T)
+                            && !matches!(meta.output_ty, TypeId::UNKNOWN | TypeId::GENERIC_T)
+                        {
+                            return SolveResult::Failed(format!(
+                                "future output type mismatch: expected `{}`, found `{}`",
+                                format_ty(self.table, ab.ty),
+                                format_ty(self.table, meta.output_ty)
+                            ));
+                        }
+                    }
+                }
+                return SolveResult::Proven;
+            }
+        }
+
         // 3. Delegate core markers (`Sized`, `Copy`, `Clone`, `Send`, `Sync`) to `auto_traits`.
         if let Some(marker) = classify_marker_trait(self.table, trait_name) {
             if !self.has_custom_required_methods(trait_name) {
@@ -934,6 +957,7 @@ fn is_known_std_trait_name(name: &str) -> bool {
             | "Deref"
             | "DerefMut"
             | "Iterator"
+            | "Future"
             | "From"
             | "Into"
     )
@@ -966,4 +990,90 @@ fn format_bound(table: &AstTable, bound: &TraitBoundSpec) -> String {
         out.push('>');
     }
     out
+}
+
+/// Resolves `<ty as Future>::Output` for built-in state machines, `impl Future`, `dyn Future`,
+/// or explicit `impl Future for Ty` blocks without emitting diagnostics.
+pub(in crate::sema) fn resolve_future_output_ty(table: &AstTable, ty: TypeId) -> Option<TypeId> {
+    if let Some(out_ty) = projection::resolve_builtin_future_output_ty(table, ty) {
+        return Some(out_ty);
+    }
+    let impls = super::collect_normalized_impls(table);
+    let mut solver = TraitSolver::new(table, &impls);
+    let env = ParamEnv::empty();
+    for imp in &impls {
+        if imp.is_negative || strip_trait_path(table.symbols.resolve(imp.trait_name)) != "Future" {
+            continue;
+        }
+        let mut unifier = TypeUnifier::new();
+        let has_gen = imp.generic_params.iter().any(|g| g.kind == GenericParamKind::Type);
+        if !unifier.unify_types(table, imp.target_ty, imp.target_name, has_gen, ty, SymbolId::NONE, false) {
+            continue;
+        }
+        if let Some(raw_out) = imp
+            .assoc_types
+            .iter()
+            .find(|a| table.symbols.resolve(a.name) == "Output")
+            .and_then(|a| a.assigned_ty)
+        {
+            let subst = unifier.resolve_left_subst(table, imp.generic_params);
+            let inst = substitute_ty(table, raw_out, &subst, Some(ty));
+            return Some(projection::normalize_type_with_solver(&mut solver, &env, inst));
+        }
+    }
+    None
+}
+
+/// Verifies that `ty` implements `Future` and returns its resolved `Output` type.
+pub(in crate::sema) fn verify_future_trait_and_output(
+    table: &AstTable,
+    ty: TypeId,
+) -> Result<TypeId, String> {
+    if matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER) {
+        return Ok(TypeId::UNKNOWN);
+    }
+    if let Some(out) = projection::resolve_builtin_future_output_ty(table, ty) {
+        return Ok(out);
+    }
+    if let Some(it) = table.cold.find_impl_trait_by_type(ty) {
+        if let Some(resolved) = it.resolved_ty {
+            return verify_future_trait_and_output(table, resolved);
+        }
+        let has_fut = it.bounds.iter().any(|b| {
+            !b.is_negative && !b.is_maybe && strip_trait_path(table.symbols.resolve(b.trait_name)) == "Future"
+        });
+        return if has_fut {
+            Ok(TypeId::UNKNOWN)
+        } else {
+            Err(format!("opaque type `{}` does not implement `Future`", format_ty(table, ty)))
+        };
+    }
+    if let Some(didx) = ty.dyn_trait_idx() {
+        let is_dyn_fut = table.cold.pools().dyn_traits.get(didx as usize).is_some_and(|s| {
+            strip_trait_path(table.symbols.resolve(s.trait_name)) == "Future"
+        });
+        return if is_dyn_fut {
+            Ok(TypeId::UNKNOWN)
+        } else {
+            Err(format!("trait object `{}` does not implement `Future`", format_ty(table, ty)))
+        };
+    }
+    let impls = super::collect_normalized_impls(table);
+    let mut solver = TraitSolver::new(table, &impls);
+    let fut_sym = solver.find_trait_symbol_by_canon("Future").or_else(|| {
+        impls
+            .iter()
+            .find(|i| strip_trait_path(table.symbols.resolve(i.trait_name)) == "Future")
+            .map(|i| i.trait_name)
+    });
+    let Some(fut_trait) = fut_sym else {
+        return Err(format!("`{}` is not a `Future`", format_ty(table, ty)));
+    };
+    let env = ParamEnv::empty();
+    let norm_ty = projection::normalize_type_with_solver(&mut solver, &env, ty);
+    match solver.solve_trait(&env, norm_ty, fut_trait, &[], &[], 0) {
+        SolveResult::Proven => Ok(resolve_future_output_ty(table, norm_ty).unwrap_or(TypeId::UNKNOWN)),
+        SolveResult::Failed(reason) => Err(reason),
+        SolveResult::RecursionLimit => Err(format!("overflow evaluating whether `{}` implements `Future`", format_ty(table, ty))),
+    }
 }

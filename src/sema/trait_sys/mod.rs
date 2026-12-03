@@ -11,6 +11,8 @@ pub mod object_safety;
 pub mod projection;
 pub mod solver;
 
+pub(in crate::sema) use solver::{resolve_future_output_ty, verify_future_trait_and_output};
+
 use crate::core::cold_meta::{TraitExtKey, ColdEntryUpdate};
 use super::diagnostic::{DiagnosticLabel, SemaDiagnostic, SemaReport};
 use crate::core::cold_meta::{
@@ -235,6 +237,9 @@ fn contains_generic_depth(
         if inner != ty {
             return contains_generic_depth(table, inner, generic_names, depth + 1);
         }
+    }
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return contains_generic_depth(table, pin_inner, generic_names, depth + 1);
     }
     match ty.classify() {
         TypeKind::Vec(e) | TypeKind::Array(e, _) | TypeKind::RawPtr { inner: e, .. } => {
@@ -478,6 +483,14 @@ fn substitute_ty_depth(
         }
         return ty;
     }
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        let new_inner = substitute_ty_depth(_table, pin_inner, type_map, self_ty, depth + 1);
+        return if new_inner != pin_inner {
+            TypeId::pin_ty(new_inner)
+        } else {
+            ty
+        };
+    }
     match ty.classify() {
         TypeKind::RawPtr { inner, mutable } => {
             let new_inner = substitute_ty_depth(_table, inner, type_map, self_ty, depth + 1);
@@ -562,6 +575,15 @@ pub(super) fn format_ty(table: &AstTable, ty: TypeId) -> String {
     }
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);
+    }
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return format!("Pin<{}>", format_ty(table, pin_inner));
+    }
+    if let Some(m_idx) = ty.future_sm_idx() {
+        if let Some(meta) = table.cold.pools().async_machines.get(m_idx as usize) {
+            return format!("impl Future<Output = {}>", format_ty(table, meta.output_ty));
+        }
+        return format!("[async_future@{}]", m_idx);
     }
     if let Some(didx) = ty.dyn_trait_idx() {
         if let Some(spec) = table.cold.pools().dyn_traits.get(didx as usize) {
@@ -931,6 +953,10 @@ fn match_generic_pattern(
     }
     if pattern.is_explicit_ref() && actual.is_explicit_ref() {
         match_generic_pattern(pattern.strip_one_ref(), actual.strip_one_ref(), map);
+        return;
+    }
+    if let (Some(pi), Some(ai)) = (pattern.pin_inner_ty(), actual.pin_inner_ty()) {
+        match_generic_pattern(pi, ai, map);
         return;
     }
     match (pattern.classify(), actual.classify()) {

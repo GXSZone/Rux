@@ -13,7 +13,9 @@ mod scope;
 mod scope_nll;
 mod views;
 
-pub(in crate::sema) use scope::{BorrowChecker, BranchStateSnapshot, MutBorrowOrigin};
+pub(in crate::sema) use scope::{
+    ActiveLoanEntry, BorrowChecker, BranchStateSnapshot, MutBorrowOrigin,
+};
 
 use super::diagnostic::SemaReport;
 use super::types::SemaBorrowEnv;
@@ -30,6 +32,8 @@ pub(in crate::sema) enum FlowOp<'a> {
     BeginLetInit(SymbolId),
     RecordUse(SymbolId, usize, Option<usize>),
     RegisterParam(SymbolId, TypeId, Option<BorrowKind>, bool, Span),
+    RegisterExternalRefVar(SymbolId, TypeId, BorrowKind, Span),
+    RegisterAsyncLocal(SymbolId, TypeId, bool, Span),
     SnapshotBranch,
     RestoreBranch(&'a BranchStateSnapshot),
     MergeBranches(&'a [BranchStateSnapshot]),
@@ -70,6 +74,7 @@ pub(in crate::sema) enum BorrowCheckOp<'a> {
         span: Span,
     },
     PropagateBorrowedAlias(SymbolId, SymbolId),
+    InheritHolderLoans(SymbolId, SymbolId),
     CopySrcTypeHintsIfMissing(SymbolId, SymbolId),
     CheckMove {
         source: SymbolId,
@@ -272,6 +277,8 @@ pub(in crate::sema) enum BorrowQuery<'a> {
     MutOriginsOf(SymbolId),
     GetExprMutOrigins(ExprId),
     MakeMutOrigin(SymbolId),
+    ActiveAsyncLoans,
+    StmtTempLoansLen,
 }
 
 /// Output produced by [`BorrowChecker::query`].
@@ -284,6 +291,7 @@ pub(in crate::sema) enum BorrowQueryResult<'a> {
     Usize(usize),
     Origins(&'a [MutBorrowOrigin]),
     Origin(MutBorrowOrigin),
+    AsyncLoans(Vec<ActiveLoanEntry>),
 }
 
 impl BorrowChecker {
@@ -317,6 +325,14 @@ impl BorrowChecker {
             }
             FlowOp::RegisterParam(sym, ty, bk, is_mut, sp) => {
                 self.register_param(sym, ty, bk, is_mut, sp);
+                FlowResult::None
+            }
+            FlowOp::RegisterExternalRefVar(sym, ty, bk, sp) => {
+                self.register_external_ref_var(sym, ty, bk, sp);
+                FlowResult::None
+            }
+            FlowOp::RegisterAsyncLocal(sym, ty, is_mut, sp) => {
+                self.declare_let(sym, is_mut, ty, None, None, sp);
                 FlowResult::None
             }
             FlowOp::SnapshotBranch => FlowResult::Snapshot(self.snapshot_branch_state()),
@@ -409,6 +425,10 @@ impl BorrowChecker {
             }
             BorrowCheckOp::PropagateBorrowedAlias(src, dst) => {
                 self.propagate_borrowed_alias(src, dst);
+                BorrowCheckResult::None
+            }
+            BorrowCheckOp::InheritHolderLoans(src, dst) => {
+                self.inherit_holder_loans(src, dst);
                 BorrowCheckResult::None
             }
             BorrowCheckOp::CopySrcTypeHintsIfMissing(src, dst) => {
@@ -695,6 +715,12 @@ impl BorrowChecker {
                 BorrowQueryResult::Origins(self.get_expr_mut_origins(eid))
             }
             BorrowQuery::MakeMutOrigin(sym) => BorrowQueryResult::Origin(self.make_mut_origin(sym)),
+            BorrowQuery::ActiveAsyncLoans => {
+                BorrowQueryResult::AsyncLoans(self.collect_active_async_loans())
+            }
+            BorrowQuery::StmtTempLoansLen => {
+                BorrowQueryResult::Usize(self.stmt_temp_loans.len())
+            }
         }
     }
 }

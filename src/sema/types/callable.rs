@@ -430,6 +430,19 @@ fn callable_elem_types_compat(
     {
         return true;
     }
+    if let (Some(ep), Some(ap)) = (expected.pin_inner_ty(), actual.pin_inner_ty()) {
+        return callable_elem_types_compat(table, ep, ap, allow_ref_downgrade);
+    }
+    if let Some(ep) = expected.pin_inner_ty() {
+        if let Some(ap) = unwrap_pin_struct_inner(table, actual) {
+            return callable_elem_types_compat(table, ep, ap, allow_ref_downgrade);
+        }
+    }
+    if let Some(ap) = actual.pin_inner_ty() {
+        if let Some(ep) = unwrap_pin_struct_inner(table, expected) {
+            return callable_elem_types_compat(table, ep, ap, allow_ref_downgrade);
+        }
+    }
     if let (Some(ebk), Some(abk)) = (expected.borrow_kind(), actual.borrow_kind()) {
         let exp_inner = expected.strip_one_ref();
         let act_inner = actual.strip_one_ref();
@@ -514,4 +527,38 @@ fn expr_matches_expected_type(
             && (ei == ai || ei == TypeId::UNKNOWN || ai == TypeId::UNKNOWN);
     }
     false
+}
+
+fn unwrap_pin_struct_inner(table: &AstTable, ty: TypeId) -> Option<TypeId> {
+    if let TypeKind::Struct(sidx) = ty.classify() {
+        let sdef = table.structs.get(sidx)?;
+        let sname = table.symbols.resolve(sdef.name);
+        if (sname == "Pin" || sname.starts_with("__Pin_")) && sdef.fields.len() == 1 {
+            return Some(sdef.fields[0].ty);
+        }
+    }
+    None
+}
+
+/// Validates transparent `Pin<P>` assignment, parameter passing, and return compatibility (`E0308`).
+pub(in crate::sema) fn check_pin_assign_compat(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expected: TypeId,
+    value: ExprId,
+    span: Span,
+    context: &str,
+    report: &mut SemaReport,
+) {
+    if !expected.is_pin() && !matches!(env.infer_expr_ty(table, value), Some(t) if t.is_pin()) {
+        return;
+    }
+    if expected == TypeId::UNKNOWN
+        || matches!(expected, TypeId::GENERIC_T | TypeId::NEVER)
+        || expected.is_self_type()
+        || value == ExprId::NONE
+    {
+        return;
+    }
+    check_value_against_expected(table, env, expected, value, span, context, report);
 }

@@ -20,7 +20,8 @@ pub(in crate::sema) use scan::{
 use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult};
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
 use super::types::{
-    extract_field_path_shared, is_atomic_builtin_callee, is_struct_non_copy, is_type_copy,
+    extract_field_path_shared, is_async_builtin_callee, is_atomic_builtin_callee,
+    is_struct_non_copy, is_type_copy,
 };
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -123,6 +124,7 @@ pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
                 | "std::mem::align_of"
         )
         || is_atomic_builtin_callee(cname)
+        || is_async_builtin_callee(cname)
 }
 
 enum CallArgOwnership {

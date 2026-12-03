@@ -174,6 +174,15 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);
     }
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return format!("Pin<{}>", describe_type(table, pin_inner));
+    }
+    if let Some(m_idx) = ty.future_sm_idx() {
+        if let Some(meta) = table.cold.pools().async_machines.get(m_idx as usize) {
+            return format!("impl Future<Output = {}>", describe_type(table, meta.output_ty));
+        }
+        return format!("[async_future@{}]", m_idx);
+    }
     if let Some(didx) = ty.dyn_trait_idx() {
         if let Some(spec) = table.cold.pools().dyn_traits.get(didx as usize) {
             return super::super::trait_sys::format_dyn_trait_spec(table, spec);
@@ -275,8 +284,11 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         }
         return false;
     }
-    if ty.is_self_type() || ty.is_dyn_trait() {
+    if ty.is_self_type() || ty.is_dyn_trait() || ty.is_future_sm() {
         return false;
+    }
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return is_type_copy_depth(table, pin_inner, depth + 1);
     }
     if ty.is_fn_ptr() {
         return true;
@@ -365,6 +377,29 @@ pub(super) fn lookup_composite_field_ty(
     field: SymbolId,
 ) -> Option<TypeId> {
     let base = bty.strip_ref();
+    if let Some(pin_inner) = base.pin_inner_ty() {
+        if table.symbols.resolve(field) == "pointer" {
+            return Some(pin_inner);
+        }
+        return lookup_composite_field_ty(table, pin_inner, field);
+    }
+    if let Some(m_idx) = base.future_sm_idx() {
+        if let Some(sidx) = table
+            .cold
+            .pools()
+            .async_machines
+            .get(m_idx as usize)
+            .and_then(|m| m.state_struct_idx)
+        {
+            return table
+                .structs
+                .get(sidx)?
+                .fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| f.ty);
+        }
+    }
     if let Some(tmeta) = base.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
         let idx = parse_tuple_field_index(table.symbols.resolve(field))?;
         return tmeta.elem_types.get(idx).copied();
@@ -748,6 +783,150 @@ pub(super) fn infer_builtin_call_ty(
                 TypeKind::Map(kty, _) => Some(kty),
                 _ => None,
             })
+        }
+        _ => return infer_async_builtin_call_ty(table, cname, args, infer_arg),
+    };
+    Some(res)
+}
+
+#[inline]
+pub(super) fn strip_async_path(cname: &str) -> &str {
+    cname
+        .strip_prefix("core::pin::")
+        .or_else(|| cname.strip_prefix("std::pin::"))
+        .or_else(|| cname.strip_prefix("core::future::"))
+        .or_else(|| cname.strip_prefix("std::future::"))
+        .or_else(|| cname.strip_prefix("core::task::"))
+        .or_else(|| cname.strip_prefix("std::task::"))
+        .unwrap_or(cname)
+}
+
+/// Returns `true` when `cname` is a compiler-recognized `Pin`, `Future`, `Waker`, `Context`,
+/// or `block_on` built-in helper.
+#[inline]
+pub(in crate::sema) fn is_async_builtin_callee(cname: &str) -> bool {
+    matches!(
+        strip_async_path(cname),
+        "Pin::new"
+            | "Pin::new_unchecked"
+            | "Pin::as_ref"
+            | "Pin::as_mut"
+            | "Pin::get_ref"
+            | "Pin::get_mut"
+            | "Pin::get_unchecked_mut"
+            | "Pin::into_inner"
+            | "Pin::into_inner_unchecked"
+            | "Future::poll"
+            | "Context::from_waker"
+            | "Context::waker"
+            | "Waker::noop"
+            | "Waker::wake"
+            | "Waker::wake_by_ref"
+            | "Waker::clone"
+            | "RawWaker::new"
+            | "RawWakerVTable::new"
+            | "block_on"
+    )
+}
+
+/// Returns `true` when `cname` is a single-arg `Pin` wrapper that preserves its operand's NLL loan.
+#[inline]
+pub(in crate::sema) fn is_pin_loan_wrapper_callee(cname: &str) -> bool {
+    matches!(
+        strip_async_path(cname),
+        "Pin::new" | "Pin::new_unchecked" | "Pin::as_mut" | "Pin::as_ref"
+    )
+}
+
+fn effective_arg_ptr_ty(
+    table: &AstTable,
+    arg_eid: ExprId,
+    infer_arg: &mut dyn FnMut(ExprId) -> Option<TypeId>,
+) -> Option<TypeId> {
+    let base = infer_arg(arg_eid)?;
+    if base.is_pin() || base.is_explicit_ref() || base.is_raw_ptr() {
+        return Some(base);
+    }
+    match table.pod.expr_node(arg_eid).map(|(v, _)| v) {
+        Some(ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. }) => {
+            Some(TypeId::ref_of_elem(base, kind))
+        }
+        _ => Some(base),
+    }
+}
+
+fn infer_async_builtin_call_ty(
+    table: &AstTable,
+    cname: &str,
+    args: &[ExprId],
+    infer_arg: &mut dyn FnMut(ExprId) -> Option<TypeId>,
+) -> Option<Option<TypeId>> {
+    let short = strip_async_path(cname);
+    let res = match short {
+        "Pin::new" | "Pin::new_unchecked" => args
+            .first()
+            .and_then(|&a| effective_arg_ptr_ty(table, a, infer_arg))
+            .map(TypeId::pin_ty),
+        "Pin::as_mut" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|t| t.strip_ref().pin_inner_ty())
+            .map(|p| TypeId::pin_ty(TypeId::ref_of_elem(p.strip_one_ref(), BorrowKind::Mutable))),
+        "Pin::as_ref" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|t| t.strip_ref().pin_inner_ty())
+            .map(|p| TypeId::pin_ty(TypeId::ref_of_elem(p.strip_one_ref(), BorrowKind::Shared))),
+        "Pin::get_mut" | "Pin::get_unchecked_mut" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|t| t.strip_ref().pin_inner_ty())
+            .map(|p| TypeId::ref_of_elem(p.strip_one_ref(), BorrowKind::Mutable)),
+        "Pin::get_ref" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|t| t.strip_ref().pin_inner_ty())
+            .map(|p| TypeId::ref_of_elem(p.strip_one_ref(), BorrowKind::Shared)),
+        "Pin::into_inner" | "Pin::into_inner_unchecked" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|t| t.strip_ref().pin_inner_ty()),
+        "Waker::noop" => Some(TypeId::WAKER),
+        "Waker::wake" | "Waker::wake_by_ref" => Some(TypeId::UNIT),
+        "Waker::clone" | "Context::waker" => Some(TypeId::WAKER),
+        "block_on" => args
+            .first()
+            .and_then(|&a| infer_arg(a))
+            .and_then(|fty| super::super::trait_sys::resolve_future_output_ty(table, fty)),
+        "Future::poll" => {
+            let fut_out = args
+                .first()
+                .and_then(|&a| infer_arg(a))
+                .map(|t| t.strip_ref().pin_inner_ty().unwrap_or(t).strip_ref())
+                .and_then(|ft| super::super::trait_sys::resolve_future_output_ty(table, ft));
+            if let Some(out_ty) = fut_out {
+                table
+                    .enums
+                    .iter()
+                    .position(|e| {
+                        let en = table.symbols.resolve(e.name);
+                        (en == "Poll" || en.starts_with("__Poll_"))
+                            && e.variants.iter().any(|v| v.payload_types.first() == Some(&out_ty))
+                    })
+                    .or_else(|| {
+                        table
+                            .enums
+                            .iter()
+                            .position(|e| table.symbols.resolve(e.name) == "Poll")
+                    })
+                    .map(|i| TypeId::enum_type(i as u32))
+            } else {
+                table
+                    .enums
+                    .iter()
+                    .position(|e| table.symbols.resolve(e.name) == "Poll")
+                    .map(|i| TypeId::enum_type(i as u32))
+            }
         }
         _ => return None,
     };

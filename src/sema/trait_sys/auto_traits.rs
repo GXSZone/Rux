@@ -318,6 +318,17 @@ fn eval_marker_step(
         return eval_dyn_trait_marker(table, kind, ty, dyn_idx);
     }
 
+    // 3c. Transparent `Pin<P>` delegates all marker traits directly to inner pointer `P`.
+    if let Some(inner_ptr) = ty.pin_inner_ty() {
+        return eval_marker_inner(table, impls, env, kind, inner_ptr, depth + 1, visited);
+    }
+
+    // 3d. Stackless async `FutureStateMachine`: `Sized`, `!Copy`, `!Clone`, and
+    // `Send`/`Sync` iff every variable live across `.await` implements `Send`/`Sync`.
+    if let Some(machine_idx) = ty.future_sm_idx() {
+        return eval_future_sm_marker(table, impls, env, kind, machine_idx, depth, visited);
+    }
+
     // 4. Built-in lattice rules for references, raw pointers, atomics, primitives, and containers.
     if let Some(bk) = ty.borrow_kind() {
         let inner = ty.strip_one_ref();
@@ -658,6 +669,94 @@ fn eval_dyn_trait_marker(
                     kind.as_str()
                 ))
             }
+        }
+    }
+}
+
+fn eval_future_sm_marker(
+    table: &AstTable,
+    impls: &[NormalizedImpl<'_>],
+    env: &ParamEnv,
+    kind: AutoTraitKind,
+    machine_idx: u32,
+    depth: usize,
+    visited: &mut HashSet<(AutoTraitKind, TypeId)>,
+) -> AutoTraitOutcome {
+    match kind {
+        AutoTraitKind::Sized => AutoTraitOutcome::Satisfied,
+        AutoTraitKind::Copy | AutoTraitKind::Clone => AutoTraitOutcome::Unsatisfied(format!(
+            "`Future` state machine `{}` does not implement `{}`",
+            format_ty(table, TypeId::future_sm(machine_idx)),
+            kind.as_str()
+        )),
+        AutoTraitKind::Send | AutoTraitKind::Sync => {
+            let Some(meta) = table.cold.pools().async_machines.get(machine_idx as usize) else {
+                return AutoTraitOutcome::Satisfied;
+            };
+            for sv in &meta.suspend_vars {
+                let sub = eval_marker_inner(table, impls, env, kind, sv.ty, depth + 1, visited);
+                if sub != AutoTraitOutcome::Satisfied {
+                    let vname = if sv.name != SymbolId::NONE {
+                        table.symbols.resolve(sv.name)
+                    } else {
+                        "<captured>"
+                    };
+                    return match sub {
+                        AutoTraitOutcome::RecursionLimit => AutoTraitOutcome::RecursionLimit,
+                        AutoTraitOutcome::Unsatisfied(reason) => AutoTraitOutcome::Unsatisfied(format!(
+                            "future cannot be {} between threads safely because `{}` of type `{}` is live across `.await` ({})",
+                            if kind == AutoTraitKind::Send { "sent" } else { "shared" },
+                            vname,
+                            format_ty(table, sv.ty),
+                            reason
+                        )),
+                        AutoTraitOutcome::Satisfied => unreachable!(),
+                    };
+                }
+            }
+            if meta.suspend_vars.is_empty() && meta.suspend_count == 0 {
+                if let Some(sidx) = meta.state_struct_idx {
+                    if let Some(sdef) = table.structs.get(sidx) {
+                        for field in &sdef.fields {
+                            let fname = table.symbols.resolve(field.name);
+                            if fname == "__state"
+                                || fname.starts_with("__await_fut_")
+                                || fname.starts_with("__live_slot_")
+                            {
+                                continue;
+                            }
+                            let sub = eval_marker_inner(
+                                table,
+                                impls,
+                                env,
+                                kind,
+                                field.ty,
+                                depth + 1,
+                                visited,
+                            );
+                            if sub != AutoTraitOutcome::Satisfied {
+                                return match sub {
+                                    AutoTraitOutcome::RecursionLimit => {
+                                        AutoTraitOutcome::RecursionLimit
+                                    }
+                                    AutoTraitOutcome::Unsatisfied(reason) => {
+                                        AutoTraitOutcome::Unsatisfied(format!(
+                                            "future cannot be {} between threads safely because captured `{}` of type `{}` is not `{}` ({})",
+                                            if kind == AutoTraitKind::Send { "sent" } else { "shared" },
+                                            fname,
+                                            format_ty(table, field.ty),
+                                            kind.as_str(),
+                                            reason
+                                        ))
+                                    }
+                                    AutoTraitOutcome::Satisfied => unreachable!(),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            AutoTraitOutcome::Satisfied
         }
     }
 }

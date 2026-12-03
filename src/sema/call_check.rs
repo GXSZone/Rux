@@ -17,7 +17,8 @@ use super::ownership::{
 };
 use super::trait_sys::verify_call_trait_bounds_with_mono_suffix;
 use super::types::{
-    check_type_op, is_atomic_builtin_callee, CallTypeCheckKind, SemaBorrowEnv, TypeCheckOp,
+    check_type_op, is_atomic_builtin_callee, is_pin_loan_wrapper_callee, CallTypeCheckKind,
+    SemaBorrowEnv, TypeCheckOp,
 };
 use super::view_mask::ViewMaskIndex;
 use crate::core::pod_ast::{AstTable, ExprView};
@@ -427,7 +428,8 @@ pub(super) fn check_call_expr(
         }
     }
     for (arg_idx, &item) in call_args.iter().enumerate() {
-        (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
+        let holder = if arg_idx == 0 && is_pin_loan_wrapper_callee(cname) { assigned_to } else { None };
+        (cb.check_expr)(table, view_masks, item, holder, cb.check_stmts, checker, report);
         if !builtin {
             apply_call_arg_ownership(table, callee, arg_idx, item, sp, checker, report);
         }

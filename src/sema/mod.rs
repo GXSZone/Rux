@@ -4,6 +4,7 @@
 //! operating purely on immutable `&AstTable`).
 //! Submodule DAG: `diagnostic -> trait_sys -> types -> {borrow, view_mask} -> ownership -> call_check -> expr_check -> mod`.
 
+mod async_check;
 pub mod borrow;
 mod call_check;
 pub mod diagnostic;
@@ -134,6 +135,9 @@ impl SemaAnalyzer {
                 &mut sym_depths,
                 &mut checker,
             );
+            let async_ctx = async_check::resolve_async_fn_context(table, fn_idx, func.name);
+            async_check::seed_async_fn_bindings(table, &async_ctx, fn_idx, &mut checker);
+            let prev_async_ctx = async_check::replace_async_fn_ctx(async_ctx);
             let prev_ret_ty = CURRENT_FN_RET_TY.with(|c| c.replace(func.return_ty));
             let fn_is_unsafe = table.cold.fn_attrs(fn_idx).is_unsafe;
             if fn_is_unsafe {
@@ -152,6 +156,7 @@ impl SemaAnalyzer {
                 checker.flow(FlowOp::ExitUnsafe);
             }
             CURRENT_FN_RET_TY.with(|c| c.set(prev_ret_ty));
+            let _ = async_check::replace_async_fn_ctx(prev_async_ctx);
             checker.flow(FlowOp::ExitScope);
         }
         let _ = set_ext_unsafe_hashes(prev_ext);
@@ -202,10 +207,12 @@ impl SemaAnalyzer {
         checker: &mut BorrowChecker,
         report: &mut SemaReport,
     ) {
+        let prev_stmt_idx = async_check::replace_cur_stmt_idx(start);
         for idx in start..(start + len) {
             let Some((stmt, sp)) = table.pod.stmt_node(StmtId(idx as u32)) else {
                 break;
             };
+            let _ = async_check::replace_cur_stmt_idx(idx);
             match stmt {
                 StmtView::Let {
                     name,
@@ -752,7 +759,19 @@ impl SemaAnalyzer {
                 }
                 StmtView::Return(value) => {
                     check_expr_in(table, view_masks, value, in_loop, Self::check_stmts, checker, report);
-                    let ret_ty = CURRENT_FN_RET_TY.with(|c| c.get());
+                    let mut ret_ty = CURRENT_FN_RET_TY.with(|c| c.get());
+                    let async_ctx = async_check::current_async_fn_ctx();
+                    if async_ctx.is_poll_fn {
+                        if let Some(out_ty) = async_ctx.logical_output_ty {
+                            let val_is_poll_enum = matches!(
+                                checker.query(table, BorrowQuery::InferExprType(value)),
+                                BorrowQueryResult::Type(Some(vt)) if vt == ret_ty
+                            );
+                            if !val_is_poll_enum {
+                                ret_ty = out_ty;
+                            }
+                        }
+                    }
                     check_type_op(
                         table,
                         checker,
@@ -817,6 +836,7 @@ impl SemaAnalyzer {
             }
             checker.flow(FlowOp::ReleaseExpiredNll(idx));
         }
+        let _ = async_check::replace_cur_stmt_idx(prev_stmt_idx);
     }
 
     fn check_lvalue_indices(

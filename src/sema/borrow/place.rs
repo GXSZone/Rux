@@ -69,6 +69,32 @@ impl BorrowChecker {
         }
         let fname = table.symbols.resolve(field);
         let eff_ty = ty.strip_ref();
+        if let Some(pin_inner) = eff_ty.pin_inner_ty() {
+            if fname == "pointer" {
+                return;
+            }
+            self.verify_type_has_field(table, pin_inner, base_sym, field, span, report);
+            return;
+        }
+        if let Some(m_idx) = eff_ty.future_sm_idx() {
+            if let Some(sidx) = table
+                .cold
+                .pools()
+                .async_machines
+                .get(m_idx as usize)
+                .and_then(|m| m.state_struct_idx)
+            {
+                self.verify_type_has_field(
+                    table,
+                    TypeId::struct_type(sidx as u32),
+                    base_sym,
+                    field,
+                    span,
+                    report,
+                );
+                return;
+            }
+        }
         if let Some(tmeta) = eff_ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
             if parse_tuple_field_index(fname).is_some_and(|idx| idx < tmeta.elem_types.len()) {
                 return;

@@ -133,6 +133,15 @@ pub(super) fn normalize_ty_depth<'a>(
         );
     }
 
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        let ni = normalize_ty_depth(solver, env, pin_inner, depth + 1)?;
+        return Ok(if ni != pin_inner {
+            TypeId::pin_ty(ni)
+        } else {
+            ty
+        });
+    }
+
     if let Some(bk) = ty.borrow_kind() {
         let inner = ty.strip_one_ref();
         if inner != ty {
@@ -209,6 +218,17 @@ fn normalize_assoc_proj_parts<'a>(
     let mut norm_args = Vec::with_capacity(trait_args.len());
     for &a in trait_args {
         norm_args.push(normalize_ty_depth(solver, env, a, depth + 1)?);
+    }
+
+    // 0b. Built-in `<FutureStateMachine as Future>::Output` and `<impl Future as Future>::Output`.
+    if solver.ast_table().symbols.resolve(assoc_name) == "Output"
+        && trait_name.is_none_or(|tn| {
+            super::strip_trait_path(solver.ast_table().symbols.resolve(tn)) == "Future"
+        })
+    {
+        if let Some(out_ty) = resolve_builtin_future_output_ty(solver.ast_table(), norm_self) {
+            return normalize_ty_depth(solver, env, out_ty, depth + 1);
+        }
     }
 
     // 1. Check ambient `ParamEnv` associated type equality bindings (`T: Trait<Item = U>`).
@@ -560,4 +580,53 @@ fn format_proj(
     } else {
         format!("{}::{}", base, assoc)
     }
+}
+
+/// Resolves the `Output` type for built-in `FutureStateMachine`, `impl Future<Output = T>`,
+/// and `dyn Future<Output = T>` types when present.
+pub(in crate::sema) fn resolve_builtin_future_output_ty(
+    table: &AstTable,
+    ty: TypeId,
+) -> Option<TypeId> {
+    if let Some(m_idx) = ty.future_sm_idx() {
+        return table
+            .cold
+            .pools()
+            .async_machines
+            .get(m_idx as usize)
+            .map(|m| m.output_ty);
+    }
+    if let Some(it) = table.cold.find_impl_trait_by_type(ty) {
+        if let Some(resolved) = it.resolved_ty {
+            return resolve_builtin_future_output_ty(table, resolved);
+        }
+        for b in &it.bounds {
+            if !b.is_negative
+                && !b.is_maybe
+                && super::strip_trait_path(table.symbols.resolve(b.trait_name)) == "Future"
+            {
+                if let Some(ab) = b
+                    .assoc_bindings
+                    .iter()
+                    .find(|ab| table.symbols.resolve(ab.name) == "Output")
+                {
+                    return Some(ab.ty);
+                }
+            }
+        }
+    }
+    if let Some(didx) = ty.dyn_trait_idx() {
+        if let Some(spec) = table.cold.pools().dyn_traits.get(didx as usize) {
+            if super::strip_trait_path(table.symbols.resolve(spec.trait_name)) == "Future" {
+                if let Some(ab) = spec
+                    .assoc_bindings
+                    .iter()
+                    .find(|ab| table.symbols.resolve(ab.name) == "Output")
+                {
+                    return Some(ab.ty);
+                }
+            }
+        }
+    }
+    None
 }

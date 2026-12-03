@@ -8,6 +8,19 @@ use super::super::types::DynBitSet;
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Debug, Clone)]
+pub(in crate::sema) struct ActiveLoanEntry {
+    pub bit: u32,
+    pub target: SymbolId,
+    pub holder: Option<SymbolId>,
+    pub kind: BorrowKind,
+    pub loan_span: Span,
+    pub holder_last_use: Option<usize>,
+    pub is_temp: bool,
+    pub temp_index: Option<usize>,
+    pub target_is_external_ref: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sema) struct MutBorrowOrigin {
     pub(in crate::sema) sym: SymbolId,
@@ -96,6 +109,7 @@ pub(in crate::sema) struct BorrowChecker {
     pub(super) moved_vars: DynBitSet,
     pub(super) declared_vars: HashSet<SymbolId>,
     pub(super) param_vars: HashSet<SymbolId>,
+    pub(super) external_ref_vars: HashSet<SymbolId>,
     pub(super) decl_spans: HashMap<SymbolId, Span>,
     pub(super) move_origins: HashMap<u32, Span>,
     pub(super) nested_moved_paths: HashMap<(SymbolId, Vec<SymbolId>), Span>,
@@ -137,6 +151,7 @@ impl BorrowChecker {
             moved_vars: DynBitSet::new(),
             declared_vars: HashSet::new(),
             param_vars: HashSet::new(),
+            external_ref_vars: HashSet::new(),
             decl_spans: HashMap::new(),
             move_origins: HashMap::new(),
             nested_moved_paths: HashMap::new(),
@@ -483,6 +498,14 @@ impl BorrowChecker {
                         entry.push(orig);
                     }
                 }
+            }
+        }
+    }
+
+    pub(super) fn inherit_holder_loans(&mut self, src: SymbolId, dst: SymbolId) {
+        if let Some(loans) = self.holder_loans.get(&src).cloned() {
+            for (bit, kind) in loans {
+                self.push_holder_loan(dst, bit, kind);
             }
         }
     }
@@ -898,6 +921,74 @@ impl BorrowChecker {
                 }
             }
         }
+    }
+
+    fn resolve_loan_target_sym(&self, bit: u32) -> Option<(SymbolId, bool)> {
+        for (&sym, &vbit) in &self.var_bits {
+            if vbit == bit {
+                return Some((sym, false));
+            }
+        }
+        for (base_sym, mask) in &self.base_field_masks {
+            if mask.contains(bit) {
+                return Some((*base_sym, true));
+            }
+        }
+        None
+    }
+
+    fn push_loan_entry(
+        &self,
+        out: &mut Vec<ActiveLoanEntry>,
+        bit: u32,
+        kind: BorrowKind,
+        holder: Option<SymbolId>,
+        loan_span: Span,
+        temp_index: Option<usize>,
+    ) {
+        let Some((target, is_field)) = self.resolve_loan_target_sym(bit) else {
+            return;
+        };
+        let holder_last_use = holder.and_then(|h| self.last_use_stmt.get(&h).copied());
+        let target_is_external_ref = self.external_ref_vars.contains(&target)
+            || (is_field
+                && self.param_vars.contains(&target)
+                && self.ref_kinds.contains_key(&target));
+        out.push(ActiveLoanEntry {
+            bit,
+            target,
+            holder,
+            kind,
+            loan_span,
+            holder_last_use,
+            is_temp: temp_index.is_some(),
+            temp_index,
+            target_is_external_ref,
+        });
+    }
+
+    pub(super) fn collect_active_async_loans(&self) -> Vec<ActiveLoanEntry> {
+        let mut out = Vec::new();
+        for (&holder, loans) in &self.holder_loans {
+            for &(bit, kind) in loans {
+                let sp = self.loan_origins.get(&bit).map(|o| o.loan_span).unwrap_or_default();
+                self.push_loan_entry(&mut out, bit, kind, Some(holder), sp, None);
+            }
+        }
+        for &(bit, kind, loan_span) in &self.staged_let_loans {
+            self.push_loan_entry(&mut out, bit, kind, self.staging_let_sym, loan_span, None);
+        }
+        for (&holder, bits) in &self.container_held_loans {
+            for &bit in bits {
+                let sp = self.loan_origins.get(&bit).map(|o| o.loan_span).unwrap_or_default();
+                self.push_loan_entry(&mut out, bit, BorrowKind::Mutable, Some(holder), sp, None);
+            }
+        }
+        for (tidx, &(bit, kind)) in self.stmt_temp_loans.iter().enumerate() {
+            let sp = self.loan_origins.get(&bit).map(|o| o.loan_span).unwrap_or_default();
+            self.push_loan_entry(&mut out, bit, kind, None, sp, Some(tidx));
+        }
+        out
     }
 
 }

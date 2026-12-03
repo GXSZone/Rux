@@ -77,7 +77,11 @@ impl BorrowChecker {
         }
         let is_closure_or_tuple_init = matches!(
             table.pod.expr_node(init).map(|(v, _)| v),
-            Some(ExprView::Closure { .. } | ExprView::TupleLit { .. })
+            Some(
+                ExprView::Closure { .. }
+                    | ExprView::AsyncBlock { .. }
+                    | ExprView::TupleLit { .. }
+            )
         );
         for (bit, kind, lspan) in staged {
             self.loan_origins.insert(
@@ -107,7 +111,7 @@ impl BorrowChecker {
         }
         if matches!(
             table.pod.expr_node(init).map(|(v, _)| v),
-            Some(ExprView::Closure { .. })
+            Some(ExprView::Closure { .. } | ExprView::AsyncBlock { .. })
         ) {
             return;
         }

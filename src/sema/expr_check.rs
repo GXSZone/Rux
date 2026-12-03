@@ -4,6 +4,9 @@
 //! `super::{borrow, call_check, diagnostic, ownership, types, view_mask}` and `crate::core`
 //! (never imports `super::SemaAnalyzer`).
 
+use super::async_check::{
+    check_async_block, check_await_expr, pop_pending_tail, push_pending_tail,
+};
 use super::borrow::{
     BorrowCheckOp, BorrowCheckResult, BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp,
     FlowResult,
@@ -487,6 +490,21 @@ pub(super) fn check_expr_ctx(
                 check_expr(table, view_masks, env_init, assigned_to, check_stmts, checker, report);
             }
         }
+        ExprView::AsyncBlock {
+            machine_idx,
+            env_init,
+            is_move,
+        } => {
+            let cb = ExprCheckCallbacks { check_expr, check_expr_in, check_stmts };
+            check_async_block(table, view_masks, machine_idx, env_init, is_move, assigned_to, in_loop, sp, cb, checker, report);
+        }
+        ExprView::Await {
+            future_expr,
+            suspend_id,
+        } => {
+            let cb = ExprCheckCallbacks { check_expr, check_expr_in, check_stmts };
+            check_await_expr(table, view_masks, expr_id, future_expr, suspend_id, in_loop, sp, cb, checker, report);
+        }
         ExprView::TupleLit {
             list_start,
             list_len,
@@ -721,6 +739,7 @@ pub(super) fn check_expr_ctx(
             tail,
         } => {
             checker.flow(FlowOp::EnterScope);
+            push_pending_tail(tail);
             (check_stmts)(
                 table,
                 view_masks,
@@ -730,6 +749,7 @@ pub(super) fn check_expr_ctx(
                 checker,
                 report,
             );
+            pop_pending_tail(tail);
             if tail != ExprId::NONE {
                 check_expr_ctx(table, view_masks, tail, ctx, checker, report);
             }

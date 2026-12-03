@@ -377,6 +377,9 @@ fn check_dispatchable_receiver(table: &AstTable, m: &TraitMethodSig) -> (bool, b
 }
 
 fn is_dispatchable_receiver_ty(table: &AstTable, ty: TypeId) -> bool {
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return is_dispatchable_receiver_ty(table, pin_inner);
+    }
     if ty.is_explicit_ref() {
         return ty.strip_one_ref().is_self_type();
     }
@@ -436,6 +439,10 @@ fn type_mentions_bare_self(
                 .iter()
                 .chain(ap.gat_args.iter())
                 .any(|&a| type_mentions_bare_self(table, a, assoc_bindings, visited, depth + 1));
+    }
+
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return type_mentions_bare_self(table, pin_inner, assoc_bindings, visited, depth + 1);
     }
 
     if ty.is_explicit_ref() {
@@ -520,6 +527,9 @@ fn is_sized_trait(table: &AstTable, trait_name: SymbolId) -> bool {
 }
 
 fn is_non_concrete_ty(table: &AstTable, ty: TypeId) -> bool {
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return is_non_concrete_ty(table, pin_inner);
+    }
     if matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T) || ty.is_self_type() {
         return true;
     }

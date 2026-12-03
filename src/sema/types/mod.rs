@@ -18,10 +18,10 @@ pub(in crate::sema) use callable::{
     check_value_against_expected,
 };
 pub(in crate::sema) use compat::{
-    describe_type, extract_field_access_chain, extract_field_path_shared, is_struct_non_copy,
-    is_type_copy, lookup_var_type_maps, parse_tuple_field_index, step_struct_init_chain,
-    struct_field_borrow_from_type, struct_field_borrow_is_leaf_ref, struct_has_drop_impl,
-    DynBitSet, SemaBorrowEnv,
+    describe_type, extract_field_access_chain, extract_field_path_shared, is_async_builtin_callee,
+    is_pin_loan_wrapper_callee, is_struct_non_copy, is_type_copy, lookup_var_type_maps,
+    parse_tuple_field_index, step_struct_init_chain, struct_field_borrow_from_type,
+    struct_field_borrow_is_leaf_ref, struct_has_drop_impl, DynBitSet, SemaBorrowEnv,
 };
 #[cfg(test)]
 pub(in crate::sema) use unsafe_op::fnv1a_64_str;
@@ -29,7 +29,8 @@ pub(in crate::sema) use unsafe_op::{set_ext_unsafe_hashes, validate_repr_and_uni
 
 use super::diagnostic::SemaReport;
 use atomic::{check_atomic_call, infer_atomic_call_ty};
-use compat::{infer_builtin_call_ty, infer_concrete_ty, lookup_composite_field_ty};
+use callable::check_pin_assign_compat;
+use compat::{infer_builtin_call_ty, infer_concrete_ty, lookup_composite_field_ty, strip_async_path};
 use dyn_trait::{check_dyn_call, check_dyn_coerce, check_dyn_fat_ptr_assign, unwrap_dyn_base};
 use float::{
     check_float_binary, check_float_call, check_float_cast, check_float_expr_assign,
@@ -44,7 +45,7 @@ use unsafe_op::{
     check_union_init, check_unsafe_and_ptr_call, check_unsafe_deref,
 };
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
-use crate::core::{BinaryOp, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
 
 pub(in crate::sema) enum CallTypeCheckKind {
@@ -148,6 +149,7 @@ pub(in crate::sema) fn check_type_op(
         TypeCheckOp::FnPtrOrTupleAssign { expected, value, span, context } => {
             check_fn_ptr_or_tuple_assign(table, env, expected, value, span, context, report);
             check_dyn_fat_ptr_assign(table, env, expected, value, span, context, report);
+            check_pin_assign_compat(table, env, expected, value, span, context, report);
         }
         TypeCheckOp::DynCoerce { expr, vtable_spec_idx, is_mut, span } => {
             check_dyn_coerce(table, env, expr, vtable_spec_idx, is_mut, span, report);
@@ -159,6 +161,9 @@ pub(in crate::sema) fn check_type_op(
             CallTypeCheckKind::FloatAndUnsafe => {
                 check_float_call(table, env, callee, cname, args, span, report);
                 check_unsafe_and_ptr_call(table, env, callee, cname, args, span, report);
+                if is_async_builtin_callee(cname) && !table.functions.iter().any(|f| f.name == callee) {
+                    check_async_builtin_call(table, env, cname, args, span, report);
+                }
                 if let Some(func) = table.functions.iter().find(|f| f.name == callee) {
                     for (&(_, pty), &arg_eid) in func.params.iter().zip(args.iter()) {
                         check_fn_ptr_or_tuple_assign(
@@ -171,6 +176,15 @@ pub(in crate::sema) fn check_type_op(
                             report,
                         );
                         check_dyn_fat_ptr_assign(
+                            table,
+                            env,
+                            pty,
+                            arg_eid,
+                            span,
+                            "function call",
+                            report,
+                        );
+                        check_pin_assign_compat(
                             table,
                             env,
                             pty,
@@ -315,7 +329,8 @@ fn infer_expr_type_depth(
         }
         ExprView::Deref(inner) => {
             infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
-                .map(|t| {
+                .map(|raw_t| {
+                    let t = raw_t.pin_inner_ty().unwrap_or(raw_t);
                     t.strip_one_raw_ptr()
                         .map(|(pointee, _)| pointee)
                         .unwrap_or_else(|| t.strip_ref())
@@ -639,6 +654,18 @@ fn infer_expr_type_depth(
             )
         }
         ExprView::Closure { closure_idx, .. } => Some(TypeId::closure_ty(closure_idx)),
+        ExprView::AsyncBlock { machine_idx, .. } => Some(TypeId::future_sm(machine_idx)),
+        ExprView::Await { future_expr, .. } => {
+            let fut_ty = infer_expr_type_depth(
+                table,
+                var_types,
+                var_structs,
+                var_enums,
+                future_expr,
+                depth + 1,
+            )?;
+            super::trait_sys::resolve_future_output_ty(table, fut_ty)
+        }
         ExprView::TupleLit {
             list_start,
             list_len,
@@ -905,5 +932,86 @@ pub(in crate::sema) fn infer_match_payload_info_with(
                 _ => None,
             }
         }),
+    }
+}
+
+fn check_async_builtin_call(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    cname: &str,
+    args: &[ExprId],
+    span: Span,
+    report: &mut SemaReport,
+) {
+    let short = strip_async_path(cname);
+    if matches!(
+        short,
+        "Pin::new_unchecked" | "Pin::get_unchecked_mut" | "Pin::into_inner_unchecked"
+    ) && !env.is_in_unsafe()
+    {
+        report.push_simple(
+            "E0133",
+            format!("Call to unsafe function `{}` requires an `unsafe` function or block", short),
+            span,
+        );
+    }
+    if matches!(short, "Pin::new" | "Pin::new_unchecked") {
+        if let Some(&arg0) = args.first() {
+            let is_borrow_expr = matches!(
+                table.pod.expr_node(arg0).map(|(v, _)| v),
+                Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. } | ExprView::RawAddrOf { .. })
+            );
+            if !is_borrow_expr {
+                if let Some(aty) = infer_concrete_ty(table, env, arg0) {
+                    if !aty.is_explicit_ref() && !aty.is_raw_ptr() && !aty.is_pin() {
+                        report.push_simple(
+                            "E0308",
+                            format!(
+                                "Mismatched types in `{}`: expected pointer or reference, found `{}`",
+                                short,
+                                describe_type(table, aty)
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+        }
+    } else if matches!(short, "Pin::get_mut" | "Pin::get_unchecked_mut") {
+        if let Some(&arg0) = args.first() {
+            if let Some(aty) = infer_concrete_ty(table, env, arg0) {
+                if let Some(inner) = aty.strip_ref().pin_inner_ty() {
+                    if inner.borrow_kind() == Some(BorrowKind::Shared) {
+                        report.push_simple(
+                            "E0308",
+                            format!(
+                                "Mismatched types in `{}`: expected `Pin<&mut _>`, found `{}`",
+                                short,
+                                describe_type(table, aty)
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+        }
+    } else if short == "block_on" {
+        if let Some(&arg0) = args.first() {
+            if let Some(fty) = infer_concrete_ty(table, env, arg0) {
+                if let Err(reason) = super::trait_sys::verify_future_trait_and_output(table, fty) {
+                    report.push_rich(
+                        "E0277",
+                        format!(
+                            "The trait bound `{}: Future` is not satisfied",
+                            describe_type(table, fty)
+                        ),
+                        span,
+                        Vec::new(),
+                        Some(reason),
+                        None,
+                    );
+                }
+            }
+        }
     }
 }

@@ -241,6 +241,14 @@ fn scan_expr(
                 scan_expr(table, env_init, stmt_idx, depth_anchors, sym_depths, checker);
             }
         }
+        ExprView::AsyncBlock { env_init, .. } => {
+            if env_init != ExprId::NONE {
+                scan_expr(table, env_init, stmt_idx, depth_anchors, sym_depths, checker);
+            }
+        }
+        ExprView::Await { future_expr, .. } => {
+            scan_expr(table, future_expr, stmt_idx, depth_anchors, sym_depths, checker);
+        }
         ExprView::EnumInit {
             list_start,
             payload_len,

@@ -79,6 +79,9 @@ pub(in crate::sema) fn effective_dyn_expr_ty(
 }
 
 fn classify_fat_ptr_source(ty: TypeId) -> Option<FatPtrSource> {
+    if let Some(pin_inner) = ty.pin_inner_ty() {
+        return classify_fat_ptr_source(pin_inner);
+    }
     if let Some(bk) = ty.borrow_kind() {
         let inner = ty.strip_one_ref();
         return Some(FatPtrSource::Ref {
