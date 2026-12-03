@@ -73,8 +73,12 @@ pub(in crate::syntax) fn scan_std_requirements(
         };
     }
 
+    let local_types = collect_local_type_decls(tokens, &lex_at);
     let mut mask = StdModuleMask::NONE;
     let mut inject_mask = StdModuleMask::NONE;
+    let mut imported_fs = false;
+    let mut imported_env = false;
+    let mut imported_proc = false;
     let len = tokens.len();
     let mut i = 0usize;
 
@@ -104,6 +108,13 @@ pub(in crate::syntax) fn scan_std_requirements(
                     } else {
                         ""
                     };
+                    if sub1 == "fs" && sub2.is_empty() {
+                        imported_fs = true;
+                    } else if sub1 == "env" && sub2.is_empty() {
+                        imported_env = true;
+                    } else if sub1 == "process" && sub2.is_empty() {
+                        imported_proc = true;
+                    }
                     classify_std_path_deps(sub1, sub2, &mut mask, &mut inject_mask);
                     // Handle grouped imports such as `use std::fs::{File, OpenOptions};`
                     if tokens.get(i + 3).is_some_and(|t| t.kind == TokenKind::ColonColon)
@@ -111,7 +122,27 @@ pub(in crate::syntax) fn scan_std_requirements(
                     {
                         scan_grouped_use_items(tokens, i + 5, &lex_at, sub1, &mut mask, &mut inject_mask);
                     }
-                } else {
+                } else if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                {
+                    let sub = tokens.get(i + 2).map(|_| lex_at(i + 2)).unwrap_or("");
+                    if lx == "fs" && imported_fs && !sub.is_empty() && !is_legacy_builtin_fs_item(sub) {
+                        inject_mask.insert(StdModuleMask::IO_FS);
+                    } else if lx == "env" && imported_env && !sub.is_empty() && sub != "args" {
+                        inject_mask.insert(StdModuleMask::ENV_PROC);
+                    } else if lx == "process" && imported_proc && !sub.is_empty() && sub != "exit" {
+                        if sub == "abort" {
+                            mask.insert(StdModuleMask::PANIC_TLS);
+                            inject_mask.insert(StdModuleMask::PANIC_TLS);
+                        } else {
+                            inject_mask.insert(StdModuleMask::ENV_PROC);
+                        }
+                    } else if !local_types.iter().any(|n| n == lx) {
+                        let next_kind = tokens.get(i + 1).map(|t| t.kind);
+                        classify_unqualified_std_ident(lx, next_kind, &mut mask, &mut inject_mask);
+                    }
+                } else if !local_types.iter().any(|n| n == lx) {
                     let next_kind = tokens.get(i + 1).map(|t| t.kind);
                     classify_unqualified_std_ident(lx, next_kind, &mut mask, &mut inject_mask);
                 }
@@ -126,6 +157,25 @@ pub(in crate::syntax) fn scan_std_requirements(
         mask: resolve_transitive_std_mask(mask),
         inject_mask: resolve_transitive_std_mask(inject_mask),
     }
+}
+
+fn collect_local_type_decls<'a>(
+    tokens: &[Token],
+    lex_at: &impl Fn(usize) -> &'a str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if matches!(
+            tokens[i].kind,
+            TokenKind::KwStruct | TokenKind::KwEnum | TokenKind::KwTrait | TokenKind::KwUnion
+        ) && tokens[i + 1].kind == TokenKind::Ident
+        {
+            out.push(lex_at(i + 1).to_string());
+        }
+        i += 1;
+    }
+    out
 }
 
 fn has_no_std_crate_attr<'a>(tokens: &[Token], lex_at: &impl Fn(usize) -> &'a str) -> bool {
@@ -436,6 +486,11 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
             "Barrier",
             "mpsc",
         ],
+        "std::boxed" => &["Box"],
+        "std::rc" => &["Rc", "RcBox"],
+        "std::alloc" => &["alloc", "alloc_zeroed", "realloc", "dealloc"],
+        "std::collections" => &["HashMap", "BTreeMap"],
+        "std::sync::mpsc" => &["Sender", "Receiver", "ChannelState", "ChannelPair", "channel"],
         "std::net" => &[
             "TcpListener",
             "TcpStream",
@@ -452,23 +507,6 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
 }
 
 /// Resolves a qualified or aliased generic template key (e.g. `"std::boxed::Box"` -> `"Box"`).
-pub(in crate::syntax) fn resolve_std_generic_template_name<'a>(
-    raw_name: &'a str,
-    generic_templates: &std::collections::HashMap<String, crate::syntax::state::GenericTemplate>,
-) -> Option<&'a str> {
-    if generic_templates.contains_key(raw_name) {
-        return Some(raw_name);
-    }
-    if raw_name.starts_with("std::") || raw_name.starts_with("core::") {
-        if let Some((_, short)) = raw_name.rsplit_once("::") {
-            if generic_templates.contains_key(short) {
-                return Some(short);
-            }
-        }
-    }
-    None
-}
-
 impl<'a> PodParser<'a> {
     /// Lazily detects `#![no_std]` or reachable `std` modules, updates `AstExtMeta`
     /// (`SetStdMode` + `SetStdMask`), and injects ONLY the needed `assets/rux_std/*.rs` shards.

@@ -1004,7 +1004,7 @@ impl<'a> PodParser<'a> {
             let idx = self.ensure_result_enum(ok_ty, err_ty);
             return (TypeId::enum_type(idx as u32), None);
         }
-        if let Some(tmpl_key) = crate::syntax::std_inject::resolve_std_generic_template_name(
+        if let Some(tmpl_key) = super::mono_resolve::resolve_std_generic_template_name(
             &raw_ty,
             &self.generic_templates,
         )

@@ -288,7 +288,7 @@ pub mod std {
 
         #[inline]
         pub unsafe fn from_raw_parts<T>(ptr: *const T, len: usize) -> SliceParts<T> {
-            SliceParts { ptr, len }
+            SliceParts::<T> { ptr, len }
         }
     }
 
@@ -439,7 +439,7 @@ pub mod std {
                     let boxed: *mut RcBox<T> = raw as *mut RcBox<T>;
                     core::ptr::write(
                         boxed,
-                        RcBox {
+                        RcBox::<T> {
                             strong: 1usize,
                             weak: 1usize,
                             value,

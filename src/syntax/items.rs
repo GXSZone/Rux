@@ -515,12 +515,27 @@ impl<'a> PodParser<'a> {
         if let Some(lang) = lang_item {
             self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
-        let sidx = self
+        let sidx = if let Some(pos) = self
             .table
             .structs
             .iter()
             .position(|s| s.name == name && s.fields.is_empty() && s.total_slots == 0)
-            .unwrap_or(self.table.structs.len());
+        {
+            pos
+        } else {
+            let pos = self.table.structs.len();
+            self.table.structs.push(crate::core::pod_ast::StructDef {
+                name,
+                name_span: name_tok.span,
+                fields: Vec::new(),
+                size_bytes: 0,
+                align_bytes: 1,
+                total_slots: 0,
+                is_copy,
+                span: name_tok.span,
+            });
+            pos
+        };
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
         }

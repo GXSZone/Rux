@@ -845,6 +845,7 @@ impl<'a> PodParser<'a> {
                 full_sp,
             );
             self.pending_stmts.push((StmtView::Expr(call), full_sp));
+            let _ = crate::syntax::sugar::ensure_builtin_enum(&mut self.table, "Result");
             let res_sym = self.table.symbols.intern("Result");
             let ok_sym = self.table.symbols.intern("Ok");
             let zero = self.table.pod.push_expr(ExprView::IntLit(0), full_sp);

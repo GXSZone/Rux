@@ -661,7 +661,8 @@ impl<'a> PodParser<'a> {
                     let _ = self.ensure_trait_default_method_monomorphized(prefix, method);
                 }
                 let final_name = self
-                    .try_monomorphize_fn_call(&joined, &explicit_targs, &args)
+                    .resolve_qualified_std_generic_call(&joined, &explicit_targs)
+                    .or_else(|| self.try_monomorphize_fn_call(&joined, &explicit_targs, &args))
                     .unwrap_or(joined);
                 let qual_sym = self.table.symbols.intern(&final_name);
                 let (list_start, arg_count) = self.table.pod.push_expr_list(&args);

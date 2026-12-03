@@ -80,7 +80,7 @@ impl<'a> PodParser<'a> {
             TokenKind::KwPrint | TokenKind::KwPrintln => {
                 let kw = self.advance();
                 let newline = kw.kind == TokenKind::KwPrintln;
-                self.expand_print_macro(kw, newline, out);
+                self.expand_upgraded_print_macro(kw, newline, false, out);
             }
             TokenKind::KwLoop => {
                 let kw = self.advance();

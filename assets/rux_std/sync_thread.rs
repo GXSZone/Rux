@@ -222,7 +222,7 @@ pub mod std {
                     let inner: *mut ArcInner<T> = raw as *mut ArcInner<T>;
                     core::ptr::write(
                         inner,
-                        ArcInner {
+                        ArcInner::<T> {
                             strong: core::sync::atomic::AtomicUsize::new(1usize),
                             weak: core::sync::atomic::AtomicUsize::new(1usize),
                             value,
@@ -246,7 +246,7 @@ pub mod std {
                     (*this.ptr)
                         .weak
                         .fetch_add(1usize, core::sync::atomic::Ordering::Relaxed);
-                    Weak { ptr: this.ptr }
+                    Weak::<T> { ptr: this.ptr }
                 }
             }
 
@@ -293,7 +293,7 @@ pub mod std {
                     (*self.ptr)
                         .strong
                         .fetch_add(1usize, core::sync::atomic::Ordering::Relaxed);
-                    Some(Arc { ptr: self.ptr })
+                    Some(Arc::<T> { ptr: self.ptr })
                 }
             }
         }
@@ -347,7 +347,7 @@ pub mod std {
                 unsafe {
                     AcquireSRWLockExclusive(lp);
                 }
-                Ok(MutexGuard {
+                Ok(MutexGuard::<T> {
                     lock_ptr: lp,
                     data_ptr: &mut self.data as *mut T,
                 })
@@ -359,7 +359,7 @@ pub mod std {
                 unsafe {
                     pthread_mutex_lock(lp);
                 }
-                Ok(MutexGuard {
+                Ok(MutexGuard::<T> {
                     lock_ptr: lp,
                     data_ptr: &mut self.data as *mut T,
                 })
@@ -568,14 +568,14 @@ pub mod std {
                     let st: *mut ChannelState<T> = raw as *mut ChannelState<T>;
                     core::ptr::write(
                         st,
-                        ChannelState {
+                        ChannelState::<T> {
                             queue: Vec::new(),
                             closed: false,
                         },
                     );
-                    ChannelPair {
-                        tx: Sender { state: st },
-                        rx: Receiver { state: st },
+                    ChannelPair::<T> {
+                        tx: Sender::<T> { state: st },
+                        rx: Receiver::<T> { state: st },
                     }
                 }
             }

@@ -1,6 +1,9 @@
-//! Phase C Wave C1 frontend unit tests: `extern` blocks, variadics,
+//! Phase C Wave C1 & C2 frontend unit tests: `extern` blocks, variadics,
 //! `#[link]`/`#[no_mangle]`/`#[export_name]`/`#[repr(transparent)]`,
-//! `extern "C" fn` pointer types, and target-aware `CfgEnv` evaluation.
+//! `extern "C" fn` pointer types, target-aware `CfgEnv` evaluation,
+//! modular `std` shards, lazy `StdModuleMask` injection, and format/macro expansion.
+
+mod std_wave_c2;
 
 use crate::core::ext_meta::{CfgEnv, ExternAbi, LinkLibKind};
 use crate::core::layout::ReprKind;

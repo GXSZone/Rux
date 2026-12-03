@@ -37,6 +37,7 @@ impl<'a> PodParser<'a> {
         let mono_src = build_monomorphized_source(&tmpl, &canon_args, &mangled);
         let hook = self.parse_mono_items;
         let mut sub = self.spawn_sub_parser(&mono_src);
+        sub.mod_stack.clear();
         (hook)(&mut sub);
         self.absorb_sub_parser(sub);
         Some(mangled)
@@ -885,4 +886,46 @@ impl<'a> PodParser<'a> {
             sp,
         ))
     }
+
+    /// Resolves qualified generic `std` type method calls such as `std::boxed::Box::<i32>::new`
+    /// or `std::boxed::Box::new` (guided by `expected_struct_name`) into monomorphized callees.
+    pub(in crate::syntax) fn resolve_qualified_std_generic_call(
+        &mut self,
+        joined: &str,
+        explicit_targs: &[String],
+    ) -> Option<String> {
+        if !(joined.starts_with("std::") || joined.starts_with("core::")) {
+            return None;
+        }
+        let (prefix, method) = joined.rsplit_once("::")?;
+        let tmpl = resolve_std_generic_template_name(prefix, &self.generic_templates)?.to_string();
+        if !explicit_targs.is_empty() {
+            let mangled = self.ensure_monomorphized(&tmpl, explicit_targs)?;
+            return Some(format!("{}::{}", mangled, method));
+        }
+        if let Some(ref exp) = self.expected_struct_name {
+            let pfx = format!("{}__", tmpl);
+            if exp.starts_with(&pfx) {
+                return Some(format!("{}::{}", exp, method));
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn resolve_std_generic_template_name<'a>(
+    raw_name: &'a str,
+    generic_templates: &HashMap<String, crate::syntax::state::GenericTemplate>,
+) -> Option<&'a str> {
+    if generic_templates.contains_key(raw_name) {
+        return Some(raw_name);
+    }
+    if raw_name.starts_with("std::") || raw_name.starts_with("core::") {
+        if let Some((_, short)) = raw_name.rsplit_once("::") {
+            if generic_templates.contains_key(short) {
+                return Some(short);
+            }
+        }
+    }
+    None
 }

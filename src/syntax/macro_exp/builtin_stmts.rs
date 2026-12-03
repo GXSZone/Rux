@@ -95,15 +95,6 @@ impl<'a> PodParser<'a> {
         self.classify_print_hoist_action(arg)
     }
 
-    pub(in crate::syntax) fn expand_print_macro(
-        &mut self,
-        kw: Token,
-        newline: bool,
-        out: &mut Vec<(StmtView, Span)>,
-    ) {
-        self.expand_upgraded_print_macro(kw, newline, false, out);
-    }
-
     fn skip_assert_trailing_args(&mut self) {
         if self.peek().kind == TokenKind::Comma {
             self.advance();
@@ -199,9 +190,5 @@ impl<'a> PodParser<'a> {
         };
         out.extend(self.pending_stmts.drain(..));
         out.push(stmt);
-    }
-
-    pub(in crate::syntax) fn parse_format_macro_expr(&mut self, kw_tok: Token) -> ExprId {
-        self.parse_upgraded_format_macro_expr(kw_tok)
     }
 }
