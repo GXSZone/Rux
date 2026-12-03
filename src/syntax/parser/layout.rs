@@ -739,6 +739,7 @@ impl<'a> PodParser<'a> {
         if let Some(ef) = self
             .table
             .cold
+            .pools()
             .ext
             .extern_fns
             .iter()
@@ -788,6 +789,7 @@ impl<'a> PodParser<'a> {
         let abi = self
             .table
             .cold
+            .pools()
             .ext
             .fn_exports
             .iter()

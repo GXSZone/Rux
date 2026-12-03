@@ -78,6 +78,7 @@ impl<'a> PodParser<'a> {
         } else {
             self.table
                 .cold
+                .pools()
                 .ext
                 .extern_statics
                 .iter()
@@ -520,6 +521,7 @@ impl<'a> PodParser<'a> {
                                 .or_else(|| {
                                     self.table
                                         .cold
+                                        .pools()
                                         .ext
                                         .extern_fns
                                         .iter()

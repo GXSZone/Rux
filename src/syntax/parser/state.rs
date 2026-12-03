@@ -395,7 +395,7 @@ impl<'a> PodParser<'a> {
 
     /// Configures a target and feature `CfgEnv` for evaluating `#[cfg(...)]` and `cfg!(...)`.
     pub fn with_cfg_env(mut self, cfg_env: CfgEnv) -> Self {
-        self.table.cold.ext.cfg_env = Some(cfg_env.clone());
+        self.table.cold.pools_mut().ext.cfg_env = Some(cfg_env.clone());
         self.cfg_env = cfg_env;
         self.has_explicit_cfg_env = true;
         self

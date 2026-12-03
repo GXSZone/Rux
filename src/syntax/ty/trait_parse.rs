@@ -4,12 +4,11 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
 //! `state`, and `ty::generics`.
 
-use crate::core::cold_meta::{AssocTypeSpec, FnPtrSig, GenericParamKind, TraitMethodSig};
-use crate::core::ext_meta::ExternAbi;
+use crate::core::cold_meta::{AssocTypeSpec, GenericParamKind, TraitMethodSig};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::snapshot_body_tokens;
 use crate::syntax::lexer::TokenKind;
-use crate::syntax::state::{ParseError, PodParser, TraitDefaultMethodTemplate};
+use crate::syntax::state::{PodParser, TraitDefaultMethodTemplate};
 use std::collections::HashMap;
 
 pub(in crate::syntax) struct ParsedImplTarget {
@@ -22,97 +21,6 @@ pub(in crate::syntax) struct ParsedImplTarget {
 }
 
 impl<'a> PodParser<'a> {
-    pub(super) fn parse_fn_ptr_type(
-        &mut self,
-        is_unsafe: bool,
-        abi: ExternAbi,
-        hrtb_lifetimes: Vec<SymbolId>,
-        start_pos: u32,
-    ) -> TypeId {
-        let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
-        self.expect(TokenKind::LParen, "`(`");
-        let mut param_types = Vec::new();
-        let mut is_variadic = false;
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-                continue;
-            }
-            if self.peek().kind == TokenKind::DotDotDot {
-                let dtok = self.advance();
-                is_variadic = true;
-                if !abi.is_c_abi() {
-                    self.errors.push(ParseError {
-                        message: "variadic `...` is only allowed on `extern \"C\"` function pointer types".to_string(),
-                        span: dtok.span,
-                    });
-                }
-                if self.peek().kind == TokenKind::Comma {
-                    self.advance();
-                }
-                break;
-            }
-            if Self::is_ident_like(self.peek().kind) && self.peek_n(1).kind == TokenKind::Colon {
-                self.advance();
-                self.advance();
-            }
-            param_types.push(self.parse_elem_type_preserving_borrow());
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-        }
-        let rp = self.expect(TokenKind::RParen, "`)`");
-        let mut end_pos = rp.span.end.max(fn_tok.span.end);
-        let return_ty = if self.peek().kind == TokenKind::Arrow {
-            self.advance();
-            let prev_ret = self.in_return_type_pos;
-            self.in_return_type_pos = true;
-            let rty = self.parse_elem_type_preserving_borrow();
-            self.in_return_type_pos = prev_ret;
-            end_pos = self.previous_tok_end(end_pos);
-            rty
-        } else {
-            TypeId::UNIT
-        };
-        self.table.cold.intern_fn_ptr_with_abi(
-            FnPtrSig {
-                param_types,
-                return_ty,
-                is_unsafe,
-                hrtb_lifetimes,
-                span: Span::new(start_pos, end_pos),
-            },
-            abi,
-            is_variadic,
-        )
-    }
-
-    pub(super) fn parse_fn_ptr_abi_prefix(&mut self) -> ExternAbi {
-        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
-            self.advance();
-            if self.peek().kind == TokenKind::StrLit {
-                let (atok, aidx) = self.advance_idx();
-                let raw = self.lex_at(aidx);
-                let trimmed = raw
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(raw)
-                    .to_string();
-                if let Some(abi) = ExternAbi::parse(&trimmed) {
-                    return abi;
-                }
-                self.errors.push(ParseError {
-                    message: format!("Unsupported ABI `{}`", trimmed),
-                    span: atok.span,
-                });
-                return ExternAbi::C;
-            }
-            return ExternAbi::C;
-        }
-        ExternAbi::Rust
-    }
-
     pub(in crate::syntax) fn type_contains_generic(ty: TypeId, depth: usize) -> bool {
         if depth > 16 {
             return false;

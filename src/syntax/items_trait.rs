@@ -64,29 +64,6 @@ impl<'a> PodParser<'a> {
         self.cursor = saved;
     }
 
-    pub(super) fn skip_prescan_item(&mut self) {
-        let mut brace = 0usize;
-        let mut brack = 0usize;
-        let mut paren = 0usize;
-        while !self.is_eof() {
-            match self.advance().kind {
-                TokenKind::LBrace => brace += 1,
-                TokenKind::RBrace => {
-                    brace = brace.saturating_sub(1);
-                    if brace == 0 && brack == 0 && paren == 0 {
-                        break;
-                    }
-                }
-                TokenKind::LBracket => brack += 1,
-                TokenKind::RBracket => brack = brack.saturating_sub(1),
-                TokenKind::LParen => paren += 1,
-                TokenKind::RParen => paren = paren.saturating_sub(1),
-                TokenKind::Semi if brace == 0 && brack == 0 && paren == 0 => break,
-                _ => {}
-            }
-        }
-    }
-
     pub(super) fn capture_body_tokens(&mut self) -> Vec<(bool, String)> {
         let start = self.cursor;
         self.expect(TokenKind::LBrace, "`{`");

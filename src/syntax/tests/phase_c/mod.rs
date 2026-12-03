@@ -265,3 +265,37 @@ fn add(a: i32, b: i32) -> i32 {
     assert!(table.cold.ext.is_empty());
     assert_eq!(table.cold.ext.heap_bytes(), 0);
 }
+
+#[test]
+fn test_mod_no_mangle_variadic_fn_ptr_binding_and_repr_c_enum() {
+    let src = r#"
+#[repr(u8)]
+enum Status {
+    Ok = 0,
+    Err = 1,
+}
+
+mod a {
+    #[no_mangle]
+    pub extern "C" fn shared_sym() -> i32 { 1 }
+}
+
+extern "C" {
+    fn c_printf(fmt: *const u8, ...) -> i32;
+}
+
+unsafe fn bind_var_fn_ptr(fmt: *const u8) -> i32 {
+    let fp: unsafe extern "C" fn(*const u8, ...) -> i32 = c_printf;
+    fp(fmt, 99)
+}
+"#;
+    let table = PodParser::parse_module(src).expect("mod no_mangle + variadic fn ptr must parse");
+    assert_eq!(table.cold.ext_meta().fn_exports().len(), 1);
+    assert!(table.cold.ext_meta().fn_exports()[0].no_mangle);
+    assert_eq!(table.cold.ext_meta().extern_fns().len(), 1);
+    assert!(table.cold.ext_meta().extern_fns()[0].is_variadic);
+    assert_eq!(
+        table.cold.repr(ColdReprTarget::Enum(0)).int_repr,
+        Some(crate::core::layout::ReprInt::U8)
+    );
+}
