@@ -134,6 +134,11 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             format!("{}::{}", base, assoc)
         };
     }
+    if let Some(it) = table.cold.find_impl_trait_by_type(ty) {
+        if let Some(resolved) = it.resolved_ty {
+            return describe_type(table, resolved);
+        }
+    }
     let stripped = ty.strip_ref();
     if stripped != ty {
         let pfx = match ty.borrow_kind() {
@@ -219,7 +224,19 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         }
         return false;
     }
-    if ty.is_impl_trait() || ty.is_self_type() {
+    if ty.is_impl_trait() {
+        if let Some(resolved) = table
+            .cold
+            .find_impl_trait_by_type(ty)
+            .and_then(|m| m.resolved_ty)
+        {
+            if resolved != ty {
+                return is_type_copy_depth(table, resolved, depth + 1);
+            }
+        }
+        return false;
+    }
+    if ty.is_self_type() {
         return false;
     }
     if let Some(bk) = ty.borrow_kind() {

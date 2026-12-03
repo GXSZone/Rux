@@ -64,7 +64,7 @@ impl TypeUnifier {
         var_id: u32,
     ) -> Option<TypeId> {
         let mut cur = Term::Var(side, var_id);
-        for _ in 0..32 {
+        for _ in 0..128 {
             match cur {
                 Term::Var(s, id) => {
                     if let Some(&next) = self.bindings.get(&(s, id)) {
@@ -84,7 +84,7 @@ impl TypeUnifier {
     }
 
     fn instantiate_ty(&self, table: &AstTable, ty: TypeId, side: UnifySide, depth: usize) -> TypeId {
-        if depth >= 32 {
+        if depth >= 128 {
             return ty;
         }
         if ty == TypeId::GENERIC_T {
@@ -137,7 +137,7 @@ impl TypeUnifier {
     }
 
     fn walk(&self, mut term: Term) -> Term {
-        for _ in 0..32 {
+        for _ in 0..128 {
             if let Term::Var(s, id) = term {
                 if let Some(&next) = self.bindings.get(&(s, id)) {
                     if next != term {
@@ -152,7 +152,7 @@ impl TypeUnifier {
     }
 
     fn occurs_in(&self, target_var: (UnifySide, u32), ty: TypeId, side: UnifySide, depth: usize) -> bool {
-        if depth >= 32 {
+        if depth >= 128 {
             return true;
         }
         if ty == TypeId::GENERIC_T {
@@ -205,7 +205,7 @@ impl TypeUnifier {
         side_b: UnifySide,
         depth: usize,
     ) -> bool {
-        if depth >= 32 {
+        if depth >= 128 {
             return false;
         }
         let ta = self.walk(if a == TypeId::GENERIC_T {
@@ -230,7 +230,7 @@ impl TypeUnifier {
         side2: UnifySide,
         depth: usize,
     ) -> bool {
-        if depth >= 32 {
+        if depth >= 128 {
             return false;
         }
         let t1 = self.walk(t1);

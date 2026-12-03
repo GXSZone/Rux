@@ -9,9 +9,33 @@ use crate::syntax::state::PodParser;
 use std::collections::HashMap;
 
 impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn unwrap_resolved_cold_ty(&self, mut ty: TypeId) -> TypeId {
+        for _ in 0..8 {
+            if let Some(m) = self.table.cold.find_impl_trait_by_type(ty) {
+                if let Some(r) = m.resolved_ty {
+                    if r != ty && r != TypeId::UNKNOWN {
+                        ty = r;
+                        continue;
+                    }
+                }
+            }
+            if let Some(m) = self.table.cold.find_assoc_proj_by_type(ty) {
+                if let Some(r) = m.resolved_ty {
+                    if r != ty && r != TypeId::UNKNOWN {
+                        ty = r;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        ty
+    }
+
     pub(in crate::syntax) fn resolve_expr_type(&self, expr: ExprId) -> Option<TypeId> {
         let overrides = HashMap::new();
         self.resolve_expr_type_inner(expr, &overrides, 0)
+            .map(|t| self.unwrap_resolved_cold_ty(t))
     }
 
     pub(in crate::syntax) fn resolve_sym_type_with_overrides(

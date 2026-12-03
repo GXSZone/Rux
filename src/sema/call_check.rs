@@ -14,7 +14,7 @@ use super::ownership::{
     apply_call_arg_ownership, check_mut_origins, consume_collection_value_arg,
     extract_store_root_sym, is_builtin_callee, verify_call_target, MutOriginOp,
 };
-use super::trait_sys::verify_call_trait_bounds;
+use super::trait_sys::verify_call_trait_bounds_with_mono_suffix;
 use super::types::{
     check_type_op, is_atomic_builtin_callee, CallTypeCheckKind, SemaBorrowEnv, TypeCheckOp,
 };
@@ -432,14 +432,35 @@ fn verify_callee_trait_bounds(
     let Some(fn_idx) = table.functions.iter().position(|f| f.name == callee) else {
         return;
     };
-    if !table.cold.fn_has_trait_bounds(fn_idx) {
-        return;
-    }
     let arg_tys: Vec<Option<TypeId>> = call_args
         .iter()
         .map(|&arg| effective_call_arg_ty(table, checker, arg))
         .collect();
-    verify_call_trait_bounds(table, fn_idx, &arg_tys, sp, report);
+    if table.cold.fn_has_trait_bounds(fn_idx) {
+        verify_call_trait_bounds_with_mono_suffix(table, fn_idx, &arg_tys, None, sp, report);
+    }
+    let cname = table.symbols.resolve(callee);
+    if let Some((orig_name, mono_suffix)) = cname.split_once("__mono__") {
+        if let Some(orig_idx) = table
+            .functions
+            .iter()
+            .enumerate()
+            .position(|(i, f)| {
+                table.symbols.resolve(f.name) == orig_name && table.cold.fn_has_trait_bounds(i)
+            })
+        {
+            if orig_idx != fn_idx && !table.cold.fn_has_trait_bounds(fn_idx) {
+                verify_call_trait_bounds_with_mono_suffix(
+                    table,
+                    orig_idx,
+                    &arg_tys,
+                    Some(mono_suffix),
+                    sp,
+                    report,
+                );
+            }
+        }
+    }
 }
 
 fn effective_call_arg_ty(

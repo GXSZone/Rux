@@ -248,7 +248,10 @@ pub(super) fn resolve_named_type(table: &AstTable, sym: SymbolId) -> TypeId {
     if sym == SymbolId::NONE {
         return TypeId::UNKNOWN;
     }
-    let name = table.symbols.resolve(sym);
+    resolve_type_by_name_str(table, table.symbols.resolve(sym))
+}
+
+pub(super) fn resolve_type_by_name_str(table: &AstTable, name: &str) -> TypeId {
     match name {
         "()" => return TypeId::UNIT,
         "!" => return TypeId::NEVER,
@@ -282,14 +285,26 @@ pub(super) fn resolve_named_type(table: &AstTable, sym: SymbolId) -> TypeId {
         "T" => return TypeId::GENERIC_T,
         _ => {}
     }
-    if let Some(sidx) = table.structs.iter().position(|s| s.name == sym) {
+    if let Some(sidx) = table
+        .structs
+        .iter()
+        .position(|s| table.symbols.resolve(s.name) == name)
+    {
         return TypeId::struct_type(sidx as u32);
     }
-    if let Some(eidx) = table.enums.iter().position(|e| e.name == sym) {
+    if let Some(eidx) = table
+        .enums
+        .iter()
+        .position(|e| table.symbols.resolve(e.name) == name)
+    {
         return TypeId::enum_type(eidx as u32);
     }
-    if let Some(uidx) = table.cold.find_union_index(sym) {
-        return TypeId::union_type(uidx as u32);
+    let mut uidx = 0usize;
+    while let Some(u) = table.cold.union_def(uidx) {
+        if table.symbols.resolve(u.name) == name {
+            return TypeId::union_type(uidx as u32);
+        }
+        uidx += 1;
     }
     TypeId::UNKNOWN
 }
@@ -438,7 +453,7 @@ fn substitute_ty_depth(
     self_ty: Option<TypeId>,
     depth: usize,
 ) -> TypeId {
-    if depth >= 32 {
+    if depth >= 128 {
         return ty;
     }
     if ty.is_self_type() {
@@ -650,13 +665,27 @@ fn verify_module_bounds_and_projections(
         }
     }
 
-    // 2. Validate associated type bounds declared on TraitDefExt against TraitImplExt assignments.
+    // 2. Validate supertrait requirements and associated type bounds on TraitImplExt.
     for imp in impls {
         if imp.is_negative {
             continue;
         }
         let env = ParamEnv::from_generic_and_where(table, imp.generic_params, imp.where_clauses);
         if let Some(tdef) = table.cold.find_trait_ext(imp.trait_name) {
+            if !tdef.super_traits.is_empty()
+                && imp.target_ty != TypeId::UNKNOWN
+                && !imp.target_ty.is_self_type()
+            {
+                let norm_target = projection::normalize_type_with_solver(&mut solver, &env, imp.target_ty);
+                for sup in &tdef.super_traits {
+                    if sup.is_maybe {
+                        continue;
+                    }
+                    if let Some(diag) = solver.require_bound(&env, norm_target, sup, imp.span) {
+                        diags.push(diag);
+                    }
+                }
+            }
             for assoc_decl in &tdef.assoc_types {
                 if assoc_decl.bounds.is_empty() {
                     continue;
@@ -695,6 +724,32 @@ fn verify_module_bounds_and_projections(
             diags.push(diag);
         }
     }
+
+    // 4. Validate resolved concrete types of return-position `impl Trait` signatures.
+    let mut it_idx = 0u32;
+    while let Some(it) = table.cold.impl_trait_bounds(it_idx) {
+        it_idx += 1;
+        if !it.is_return_position {
+            continue;
+        }
+        let Some(resolved_ty) = it.resolved_ty else {
+            continue;
+        };
+        if resolved_ty == TypeId::UNKNOWN
+            || resolved_ty == TypeId::GENERIC_T
+            || resolved_ty.is_self_type()
+            || resolved_ty.is_impl_trait()
+        {
+            continue;
+        }
+        let empty_env = ParamEnv::empty();
+        let norm = projection::normalize_type_with_solver(&mut solver, &empty_env, resolved_ty);
+        for bound in &it.bounds {
+            if let Some(diag) = solver.require_bound(&empty_env, norm, bound, it.span) {
+                diags.push(diag);
+            }
+        }
+    }
 }
 
 /// Validates trait bounds at a function call site (`E0277` / `E0275`).
@@ -702,6 +757,20 @@ pub fn verify_call_trait_bounds(
     table: &AstTable,
     fn_idx: usize,
     arg_tys: &[Option<TypeId>],
+    call_span: Span,
+    report: &mut SemaReport,
+) {
+    verify_call_trait_bounds_with_mono_suffix(table, fn_idx, arg_tys, None, call_span, report);
+}
+
+/// Validates trait bounds at a function call site (`E0277` / `E0275`),
+/// optionally falling back to `mono_suffix` (e.g. `MyStruct` from `foo__mono__MyStruct`)
+/// when a generic parameter does not appear in the function's parameter types.
+pub fn verify_call_trait_bounds_with_mono_suffix(
+    table: &AstTable,
+    fn_idx: usize,
+    arg_tys: &[Option<TypeId>],
+    mono_suffix: Option<&str>,
     call_span: Span,
     report: &mut SemaReport,
 ) {
@@ -720,6 +789,14 @@ pub fn verify_call_trait_bounds(
         if let Some(Some(actual_ty)) = arg_tys.get(idx) {
             if !matches!(*actual_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
                 match_generic_pattern(param_ty, *actual_ty, &mut type_map);
+            }
+        }
+    }
+    if !type_map.contains_key(&TypeId::GENERIC_T) {
+        if let Some(suffix) = mono_suffix {
+            let hint_ty = resolve_type_by_name_str(table, suffix);
+            if !matches!(hint_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+                type_map.insert(TypeId::GENERIC_T, hint_ty);
             }
         }
     }

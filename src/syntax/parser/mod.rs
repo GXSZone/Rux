@@ -784,11 +784,15 @@ impl<'a> PodParser<'a> {
                 ty = inferred;
             }
         }
-        if let TypeKind::Struct(sidx) = ty.classify() {
+        let eff_ty = self.unwrap_resolved_cold_ty(ty);
+        if ty.is_impl_trait() && eff_ty != ty {
+            ty = eff_ty;
+        }
+        if let TypeKind::Struct(sidx) = eff_ty.classify() {
             self.local_structs.insert(name, sidx);
-        } else if let TypeKind::Union(uidx) = ty.classify() {
+        } else if let TypeKind::Union(uidx) = eff_ty.classify() {
             self.local_unions.insert(name, uidx);
-        } else if let TypeKind::Enum(eidx) = ty.classify() {
+        } else if let TypeKind::Enum(eidx) = eff_ty.classify() {
             self.local_enums.insert(name, eidx);
         } else if let Some((ExprView::UnionInit { union_name, .. }, _)) =
             self.table.pod.expr_node(init)

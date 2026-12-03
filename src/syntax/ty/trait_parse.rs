@@ -51,6 +51,7 @@ impl<'a> PodParser<'a> {
         let kw_tok = self.advance(); // `type`
         let (_, name_idx) = self.expect_idx(TokenKind::Ident, "associated type name");
         let raw_name = self.lex_at(name_idx).to_string();
+        self.known_assoc_type_names.insert(raw_name.clone());
         let name = self.table.symbols.intern(&raw_name);
 
         let saved_active = self.active_generic_params.clone();
@@ -95,6 +96,7 @@ impl<'a> PodParser<'a> {
         let kw_tok = self.advance(); // `type`
         let (_, name_idx) = self.expect_idx(TokenKind::Ident, "associated type name");
         let raw_name = self.lex_at(name_idx).to_string();
+        self.known_assoc_type_names.insert(raw_name.clone());
         let name = self.table.symbols.intern(&raw_name);
 
         let saved_active = self.active_generic_params.clone();
@@ -452,5 +454,128 @@ impl<'a> PodParser<'a> {
             }
         }
         out
+    }
+
+    pub(in crate::syntax) fn infer_rpit_concrete_ty(
+        &self,
+        items: &[(crate::core::pod_ast::StmtView, Span)],
+    ) -> Option<TypeId> {
+        let try_expr = |e: crate::core::ExprId| {
+            self.resolve_expr_type(e)
+                .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT && !ty.is_impl_trait())
+        };
+        if let Some((
+            crate::core::pod_ast::StmtView::Expr(e) | crate::core::pod_ast::StmtView::Return(e),
+            _,
+        )) = items.last()
+        {
+            if let Some(ty) = try_expr(*e) {
+                return Some(ty);
+            }
+        }
+        items.iter().find_map(|&(stmt, _)| match stmt {
+            crate::core::pod_ast::StmtView::Return(e) => try_expr(e),
+            _ => None,
+        })
+    }
+
+    pub(in crate::syntax) fn collect_called_methods_in_stmt(
+        &self,
+        stmt: crate::core::pod_ast::StmtView,
+        prefix: &str,
+        candidates: &[String],
+        out: &mut Vec<String>,
+    ) {
+        use crate::core::pod_ast::StmtView;
+        let (e1, e2) = match stmt {
+            StmtView::Let { init, .. }
+            | StmtView::Assign { value: init, .. }
+            | StmtView::DerefAssign { value: init, .. }
+            | StmtView::FieldAssign { value: init, .. }
+            | StmtView::Return(init)
+            | StmtView::Print { value: init, .. }
+            | StmtView::Expr(init) => (init, crate::core::ExprId::NONE),
+            StmtView::RawDerefAssign { ptr_expr, value } => (ptr_expr, value),
+            _ => return,
+        };
+        self.collect_called_methods_in_expr(e1, prefix, candidates, out, 0);
+        if e2 != crate::core::ExprId::NONE {
+            self.collect_called_methods_in_expr(e2, prefix, candidates, out, 0);
+        }
+    }
+
+    fn collect_called_methods_in_expr(
+        &self,
+        expr: crate::core::ExprId,
+        prefix: &str,
+        candidates: &[String],
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        use crate::core::pod_ast::ExprView;
+        if expr == crate::core::ExprId::NONE || depth > 24 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr) else {
+            return;
+        };
+        match view {
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
+                if let Some((p, m)) = self.table.symbols.resolve(callee).rsplit_once("::") {
+                    if p == prefix
+                        && candidates.iter().any(|c| c == m)
+                        && !out.iter().any(|x| x == m)
+                    {
+                        out.push(m.to_string());
+                    }
+                }
+                for a in self.table.pod.expr_list(list_start, arg_count).to_vec() {
+                    self.collect_called_methods_in_expr(a, prefix, candidates, out, depth + 1);
+                }
+            }
+            ExprView::Binary { lhs, rhs, .. } => {
+                self.collect_called_methods_in_expr(lhs, prefix, candidates, out, depth + 1);
+                self.collect_called_methods_in_expr(rhs, prefix, candidates, out, depth + 1);
+            }
+            ExprView::If {
+                cond,
+                then_expr,
+                else_expr,
+                has_else,
+            } => {
+                self.collect_called_methods_in_expr(cond, prefix, candidates, out, depth + 1);
+                self.collect_called_methods_in_expr(then_expr, prefix, candidates, out, depth + 1);
+                if has_else {
+                    self.collect_called_methods_in_expr(
+                        else_expr,
+                        prefix,
+                        candidates,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                for off in 0..stmt_len as usize {
+                    if let Some((st, _)) = self
+                        .table
+                        .pod
+                        .stmt_node(crate::core::StmtId(stmt_start + off as u32))
+                    {
+                        self.collect_called_methods_in_stmt(st, prefix, candidates, out);
+                    }
+                }
+                self.collect_called_methods_in_expr(tail, prefix, candidates, out, depth + 1);
+            }
+            _ => {}
+        }
     }
 }

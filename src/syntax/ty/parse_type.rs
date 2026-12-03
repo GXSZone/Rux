@@ -605,13 +605,57 @@ impl<'a> PodParser<'a> {
             return (proj_ty, None);
         }
         if self.peek().kind == TokenKind::ColonColon && self.peek_n(1).kind != TokenKind::Lt {
+            let path_start = first_tok.span.start;
             let mut segs = vec![raw_ty.clone()];
+            let mut last_end = first_tok.span.end;
             while self.peek().kind == TokenKind::ColonColon
                 && self.peek_n(1).kind != TokenKind::Lt
             {
                 self.advance();
-                let (_, seg_idx) = self.expect_idx(TokenKind::Ident, "type path segment");
+                let (seg_tok, seg_idx) = self.expect_idx(TokenKind::Ident, "type path segment");
+                last_end = seg_tok.span.end;
                 segs.push(self.lex_at(seg_idx).to_string());
+            }
+            if segs.len() == 2 {
+                let base_name = &segs[0];
+                let assoc_name_str = &segs[1];
+                let is_known_assoc = self.known_assoc_type_names.contains(assoc_name_str);
+                if is_known_assoc
+                    && self.lookup_struct_by_name(&segs.join("::")).is_none()
+                    && self.lookup_enum_by_name(&segs.join("::")).is_none()
+                {
+                    let base_ty_opt = primitive_type_by_name(base_name)
+                        .or_else(|| {
+                            self.lookup_struct_by_name(base_name)
+                                .map(|(i, _)| TypeId::struct_type(i as u32))
+                        })
+                        .or_else(|| {
+                            self.lookup_enum_by_name(base_name)
+                                .map(|(i, _)| TypeId::enum_type(i as u32))
+                        })
+                        .or_else(|| {
+                            self.lookup_union_by_name(base_name)
+                                .map(|(i, _)| TypeId::union_type(i as u32))
+                        });
+                    if let Some(self_ty) = base_ty_opt {
+                        let assoc_sym = self.table.symbols.intern(assoc_name_str);
+                        let gat_args = if self.peek().kind == TokenKind::Lt {
+                            self.parse_gat_type_args()
+                        } else {
+                            Vec::new()
+                        };
+                        let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
+                            self_ty,
+                            trait_name: None,
+                            trait_args: Vec::new(),
+                            assoc_name: assoc_sym,
+                            gat_args,
+                            resolved_ty: None,
+                            span: Span::new(path_start, last_end),
+                        });
+                        return (proj_ty, None);
+                    }
+                }
             }
             let resolved = self.resolve_module_path(&segs);
             if !resolved.is_empty() {

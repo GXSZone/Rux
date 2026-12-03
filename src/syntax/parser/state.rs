@@ -182,6 +182,7 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) trait_templates: HashMap<String, TraitTemplateEntry>,
     pub(in crate::syntax) trait_impl_candidates: Vec<TraitImplDefaultCandidate>,
     pub(in crate::syntax) monomorphized_trait_methods: HashSet<String>,
+    pub(in crate::syntax) known_assoc_type_names: HashSet<String>,
     pub(in crate::syntax) active_generic_params: HashSet<String>,
     pub(in crate::syntax) current_fn_name: Option<SymbolId>,
     pub(in crate::syntax) current_fn_params: Vec<(SymbolId, TypeId)>,
@@ -275,6 +276,7 @@ impl<'a> PodParser<'a> {
             trait_templates: HashMap::new(),
             trait_impl_candidates: Vec::new(),
             monomorphized_trait_methods: HashSet::new(),
+            known_assoc_type_names: HashSet::new(),
             active_generic_params: HashSet::new(),
             current_fn_name: None,
             current_fn_params: Vec::new(),
@@ -331,6 +333,7 @@ impl<'a> PodParser<'a> {
         sub.trait_templates = self.trait_templates.clone();
         sub.trait_impl_candidates = self.trait_impl_candidates.clone();
         sub.monomorphized_trait_methods = self.monomorphized_trait_methods.clone();
+        sub.known_assoc_type_names = self.known_assoc_type_names.clone();
         sub.synth_counter = self.synth_counter;
         sub
     }
@@ -345,6 +348,7 @@ impl<'a> PodParser<'a> {
         self.trait_templates = sub.trait_templates;
         self.trait_impl_candidates = sub.trait_impl_candidates;
         self.monomorphized_trait_methods = sub.monomorphized_trait_methods;
+        self.known_assoc_type_names = sub.known_assoc_type_names;
         self.synth_counter = sub.synth_counter;
         self.errors.extend(sub.errors);
     }

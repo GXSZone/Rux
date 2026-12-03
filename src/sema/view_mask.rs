@@ -505,7 +505,8 @@ pub(super) fn compute_method_view_masks(table: &AstTable) -> HashMap<SymbolId, M
     map
 }
 
-/// Writes computed `(self_read_mask, self_write_mask)` summaries back into `AstTable` (64B signatures).
+/// Writes computed `(self_read_mask, self_write_mask)` summaries back into `AstTable` (64B signatures),
+/// and normalizes concrete associated type projections in `AstColdMeta`.
 pub fn populate_ast_view_masks(table: &mut AstTable) {
     let summaries = compute_method_view_masks(table);
     for func in &mut table.functions {
@@ -515,6 +516,7 @@ pub fn populate_ast_view_masks(table: &mut AstTable) {
             func.self_write_mask = w;
         }
     }
+    let _ = super::trait_sys::normalize_and_record_projections(table);
 }
 
 fn extract_top_self_field(

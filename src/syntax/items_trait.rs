@@ -567,6 +567,7 @@ impl<'a> PodParser<'a> {
         let mut overridden_methods = HashSet::new();
         let mut assoc_types = Vec::new();
         let mut assoc_type_srcs = HashMap::new();
+        let fn_start_idx = self.table.functions.len();
 
         self.current_impl = Some(ImplTargetContext {
             struct_idx: target.struct_idx,
@@ -627,8 +628,40 @@ impl<'a> PodParser<'a> {
             {
                 if let Some(sidx) = target.struct_idx {
                     self.table.set_struct_has_drop(sidx, true);
-                    if let Some(sdef) = self.table.structs.get_mut(sidx) {
-                        sdef.is_copy = false;
+                    let derived_copy_span = self
+                        .table
+                        .structs
+                        .get_mut(sidx)
+                        .and_then(|sdef| {
+                            if sdef.is_copy {
+                                sdef.is_copy = false;
+                                Some(sdef.span)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(copy_span) = derived_copy_span {
+                        let copy_sym = self.table.symbols.intern("Copy");
+                        let copy_idx = self.table.trait_impls.len() as u32;
+                        self.table.trait_impls.push(TraitImplDef {
+                            trait_name: copy_sym,
+                            struct_name: target.target_sym,
+                            implemented_methods: Vec::new(),
+                            span: copy_span,
+                        });
+                        self.table.cold.add_trait_impl_ext(TraitImplExt {
+                            impl_idx: copy_idx,
+                            trait_name: copy_sym,
+                            trait_args: Vec::new(),
+                            target_ty: target.target_ty,
+                            target_name: target.target_sym,
+                            generic_params: Vec::new(),
+                            where_clauses: Vec::new(),
+                            assoc_types: Vec::new(),
+                            is_negative: false,
+                            is_unsafe: false,
+                            span: copy_span,
+                        });
                     }
                 }
             }
@@ -654,6 +687,19 @@ impl<'a> PodParser<'a> {
             });
             if target.is_concrete && !is_negative {
                 if let Some(tr_str) = trait_name_str {
+                    let t_prefix = target.target_prefix.clone();
+                    let default_names: Vec<String> = self
+                        .trait_templates
+                        .get(&tr_str)
+                        .or_else(|| tr_str.rsplit_once("::").and_then(|(_, s)| self.trait_templates.get(s)))
+                        .map(|te| {
+                            te.default_methods
+                                .keys()
+                                .filter(|m| !overridden_methods.contains(*m))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     self.trait_impl_candidates.push(TraitImplDefaultCandidate {
                         trait_name: tr_str,
                         target_src: target.target_src,
@@ -663,6 +709,20 @@ impl<'a> PodParser<'a> {
                         assoc_type_srcs,
                         overridden_methods,
                     });
+                    if !default_names.is_empty() && fn_start_idx < self.table.functions.len() {
+                        let fn_end_idx = self.table.functions.len();
+                        let mut to_synth = Vec::new();
+                        for f in &self.table.functions[fn_start_idx..fn_end_idx] {
+                            for off in 0..f.stmt_len as usize {
+                                if let Some((stmt, _)) = self.table.pod.stmt_node(crate::core::StmtId(f.stmt_start + off as u32)) {
+                                    self.collect_called_methods_in_stmt(stmt, &t_prefix, &default_names, &mut to_synth);
+                                }
+                            }
+                        }
+                        for mname in to_synth {
+                            let _ = self.ensure_trait_default_method_monomorphized(&t_prefix, &mname);
+                        }
+                    }
                 }
             }
         }
@@ -898,12 +958,8 @@ impl<'a> PodParser<'a> {
                 *e = retyped;
             }
         } else if let Some(bidx) = return_ty.impl_trait_idx() {
-            if let Some((StmtView::Expr(e) | StmtView::Return(e), _)) = items.last() {
-                if let Some(inferred_ty) = self.resolve_expr_type(*e) {
-                    if inferred_ty != TypeId::UNKNOWN && !inferred_ty.is_impl_trait() {
-                        self.table.cold.set_impl_trait_resolved(bidx, inferred_ty);
-                    }
-                }
+            if let Some(inferred_ty) = self.infer_rpit_concrete_ty(&items) {
+                self.table.cold.set_impl_trait_resolved(bidx, inferred_ty);
             }
         }
         self.current_fn_name = None;
