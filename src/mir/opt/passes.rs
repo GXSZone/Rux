@@ -988,7 +988,3 @@ pub(super) fn pass_canonical_renumber_with_pools(
     }
     out
 }
-
-#[cfg(test)]
-#[path = "passes_tests.rs"]
-mod tests;

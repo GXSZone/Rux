@@ -13,6 +13,7 @@ mod magic_div;
 mod passes;
 mod slot_promo;
 #[cfg(test)]
+#[path = "../tests/opt/mod.rs"]
 mod tests;
 
 pub use crate::mir::MirOptStats;

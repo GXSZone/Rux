@@ -1,3 +1,5 @@
+mod passes;
+
 use super::MirOptimizer;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, IsaKind, OptLevel, Span, SymbolId, TypeId};
