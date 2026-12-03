@@ -527,15 +527,19 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir::lower) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
-        if self
+        if let Some((src_agg_ty, _)) = self
             .infer_expr_agg_info(expr)
-            .is_some_and(|(st, _)| st.is_raw_ptr())
+            .filter(|(st, _)| st.is_raw_ptr() || st.strip_ref().is_fn_ptr())
         {
-            if ty.is_raw_ptr() {
+            if ty.is_raw_ptr() || ty.is_fn_ptr() {
                 return 0;
             }
             let ptr_slot = self.alloc_agg(2);
-            let _ = self.lower_raw_ptr_into_slot(expr, ptr_slot);
+            if src_agg_ty.is_raw_ptr() {
+                let _ = self.lower_raw_ptr_into_slot(expr, ptr_slot);
+            } else {
+                let _ = self.lower_owned_agg_into_slots(expr, ptr_slot, src_agg_ty);
+            }
             let dst = self.alloc_reg();
             self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
                 dst,

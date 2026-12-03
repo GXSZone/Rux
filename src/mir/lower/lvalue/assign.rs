@@ -225,6 +225,10 @@ impl<'a> FnLowerer<'a> {
         if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
             let layout =
                 resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+            if layout.ty == TypeId::UNIT || layout.ty == TypeId::NEVER {
+                let _ = (self.eval_expr_cb)(self, value);
+                return 0;
+            }
             let is_mut_field = self.field_is_mut_borrow(sty, field, layout.ty);
             let has_ancestor_user_drop = match sty.classify() {
                 TypeKind::Struct(sidx) => self.struct_has_direct_drop(sidx),
@@ -1070,28 +1074,17 @@ impl<'a> FnLowerer<'a> {
                 return self.assign_indirect_slot_at_offset(ptr_slot, total_bytes, cur_ty, value);
             }
         }
-        if let Some((ExprView::Deref(ptr_expr), _)) = self.table.pod.expr_node(lhs) {
-            if self
-                .infer_expr_agg_info(ptr_expr)
-                .is_some_and(|(t, _)| t.is_raw_ptr())
-            {
-                let ptr_slot = self.alloc_agg(2);
-                if let Some(pty) = self.lower_raw_ptr_into_slot(ptr_expr, ptr_slot) {
-                    let elem_ty = pty
-                        .strip_one_raw_ptr()
-                        .map(|(t, _)| t)
-                        .unwrap_or(TypeId::I32);
-                    return self.assign_indirect_slot_at_offset(ptr_slot, 0, elem_ty, value);
-                }
-            }
-            return self.lower_path_field_assign_stmt(lhs, value);
-        }
+        let deref_target = match self.table.pod.expr_node(lhs) {
+            Some((ExprView::Deref(ptr_expr), _)) => Some(ptr_expr),
+            _ => None,
+        };
+        let check_expr = deref_target.unwrap_or(lhs);
         if self
-            .infer_expr_agg_info(lhs)
+            .infer_expr_agg_info(check_expr)
             .is_some_and(|(t, _)| t.is_raw_ptr())
         {
             let ptr_slot = self.alloc_agg(2);
-            if let Some(pty) = self.lower_raw_ptr_into_slot(lhs, ptr_slot) {
+            if let Some(pty) = self.lower_raw_ptr_into_slot(check_expr, ptr_slot) {
                 let elem_ty = pty
                     .strip_one_raw_ptr()
                     .map(|(t, _)| t)

@@ -149,6 +149,10 @@ fn scan_expr_has_dyn_str_source(
         | ExprView::ArrayLit {
             list_start,
             list_len,
+        }
+        | ExprView::TupleLit {
+            list_start,
+            list_len,
         } => {
             let args = table.pod.expr_list(list_start, list_len).to_vec();
             args.into_iter().any(|a| {
@@ -161,6 +165,32 @@ fn scan_expr_has_dyn_str_source(
                     depth + 1,
                 )
             })
+        }
+        ExprView::Closure { env_init, .. } => scan_expr_has_dyn_str_source(
+            table,
+            all_modules,
+            import_aliases,
+            env_init,
+            visited,
+            depth + 1,
+        ),
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => {
+            let args = table.pod.expr_list(list_start, arg_count).to_vec();
+            scan_expr_has_dyn_str_source(table, all_modules, import_aliases, fn_expr, visited, depth + 1)
+                || args.into_iter().any(|a| {
+                    scan_expr_has_dyn_str_source(
+                        table,
+                        all_modules,
+                        import_aliases,
+                        a,
+                        visited,
+                        depth + 1,
+                    )
+                })
         }
         ExprView::EnumInit {
             list_start,
@@ -428,6 +458,20 @@ pub(in crate::mir) fn ty_contains_str_like(table: &AstTable, ty: TypeId, depth: 
     if is_str_like_ty(ty) {
         return true;
     }
+    if let Some(tidx) = ty.tuple_idx() {
+        return table.cold.tuple_meta(tidx).is_some_and(|m| {
+            m.elem_types
+                .iter()
+                .any(|&et| ty_contains_str_like(table, et, depth + 1))
+        });
+    }
+    if let Some(cidx) = ty.closure_idx() {
+        return table.cold.closure_meta(cidx).is_some_and(|m| {
+            m.captures
+                .iter()
+                .any(|c| ty_contains_str_like(table, c.ty, depth + 1))
+        });
+    }
     match ty.classify() {
         TypeKind::Vec(elem) | TypeKind::Array(elem, _) => {
             ty_contains_str_like(table, elem, depth + 1)
@@ -491,6 +535,27 @@ pub(in crate::mir) fn fn_effective_return_ty(table: &AstTable, func: &FunctionDe
     }
 }
 
+pub(in crate::mir) fn ret_ty_uses_agg_sret(
+    table: &AstTable,
+    param_count: usize,
+    eff_ret: TypeId,
+) -> Option<(TypeId, u16)> {
+    if param_count >= 255 {
+        return None;
+    }
+    let eff_ret = resolve_mir_type(table, eff_ret);
+    if eff_ret.borrow_kind() == Some(BorrowKind::Mutable) {
+        return Some((eff_ret, 2));
+    }
+    if matches!(eff_ret.strip_ref(), TypeId::STR | TypeId::BYTES) {
+        return Some((eff_ret, 4));
+    }
+    if ty_is_agg(table, eff_ret) {
+        return Some((eff_ret, agg_type_slots(table, eff_ret).max(1)));
+    }
+    None
+}
+
 pub(in crate::mir) fn fn_uses_agg_sret(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
@@ -500,14 +565,228 @@ pub(in crate::mir) fn fn_uses_agg_sret(
         return None;
     }
     let eff_ret = fn_effective_return_ty(table, func);
-    if eff_ret.borrow_kind() == Some(BorrowKind::Mutable) {
-        return Some((eff_ret, 2));
-    }
-    if matches!(eff_ret.strip_ref(), TypeId::STR | TypeId::BYTES) {
+    if matches!(eff_ret.strip_ref(), TypeId::STR | TypeId::BYTES)
+        && eff_ret.borrow_kind() != Some(BorrowKind::Mutable)
+    {
         return fn_uses_str_sret(table, all_modules, func).then_some((eff_ret, 4));
     }
-    if ty_is_agg(table, eff_ret) {
-        return Some((eff_ret, agg_type_slots(table, eff_ret).max(1)));
+    ret_ty_uses_agg_sret(table, func.params.len(), eff_ret)
+}
+
+fn scan_expr_for_reassigned(
+    table: &AstTable,
+    expr_id: ExprId,
+    out: &mut HashSet<crate::core::SymbolId>,
+    depth: usize,
+) {
+    if expr_id == ExprId::NONE || depth >= 32 {
+        return;
     }
-    None
+    let Some((view, _)) = table.pod.expr_node(expr_id) else {
+        return;
+    };
+    match view {
+        ExprView::Borrow {
+            kind: BorrowKind::Mutable,
+            target,
+        } => {
+            out.insert(target);
+        }
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            scan_stmts_for_reassigned(
+                table,
+                stmt_start as usize,
+                stmt_len as usize,
+                out,
+                depth + 1,
+            );
+            scan_expr_for_reassigned(table, tail, out, depth + 1);
+        }
+        ExprView::If {
+            cond,
+            then_expr,
+            else_expr,
+            has_else,
+        } => {
+            scan_expr_for_reassigned(table, cond, out, depth + 1);
+            scan_expr_for_reassigned(table, then_expr, out, depth + 1);
+            if has_else {
+                scan_expr_for_reassigned(table, else_expr, out, depth + 1);
+            }
+        }
+        ExprView::Match {
+            scrutinee,
+            arm_start,
+            arm_count,
+        } => {
+            scan_expr_for_reassigned(table, scrutinee, out, depth + 1);
+            for arm in table.pod.match_arms(arm_start, arm_count) {
+                scan_expr_for_reassigned(table, arm.body, out, depth + 1);
+            }
+        }
+        ExprView::Call {
+            list_start,
+            arg_count,
+            ..
+        }
+        | ExprView::StructInit {
+            list_start,
+            list_len: arg_count,
+            ..
+        }
+        | ExprView::ArrayLit {
+            list_start,
+            list_len: arg_count,
+        }
+        | ExprView::TupleLit {
+            list_start,
+            list_len: arg_count,
+        } => {
+            for &e in table.pod.expr_list(list_start, arg_count) {
+                scan_expr_for_reassigned(table, e, out, depth + 1);
+            }
+        }
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => {
+            scan_expr_for_reassigned(table, fn_expr, out, depth + 1);
+            for &e in table.pod.expr_list(list_start, arg_count) {
+                scan_expr_for_reassigned(table, e, out, depth + 1);
+            }
+        }
+        ExprView::EnumInit {
+            list_start,
+            payload_len,
+            ..
+        } => {
+            for &e in table.pod.expr_list(list_start, payload_len as u16) {
+                scan_expr_for_reassigned(table, e, out, depth + 1);
+            }
+        }
+        ExprView::UnsafeBlock(value)
+        | ExprView::UnionInit { value, .. }
+        | ExprView::RawAddrOf { target: value, .. }
+        | ExprView::Cast { expr: value, .. }
+        | ExprView::Transmute { expr: value, .. }
+        | ExprView::Closure { env_init: value, .. }
+        | ExprView::Deref(value) => {
+            scan_expr_for_reassigned(table, value, out, depth + 1);
+        }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx) {
+                for op in &spec.operands {
+                    if matches!(
+                        op.dir,
+                        crate::core::cold_meta::AsmDir::Out
+                            | crate::core::cold_meta::AsmDir::InOut
+                            | crate::core::cold_meta::AsmDir::LateOut
+                    ) {
+                        if let Some(sym) = op.out_target {
+                            out.insert(sym);
+                        } else if let Some((ExprView::Var(sym), _)) =
+                            table.pod.expr_node(op.expr)
+                        {
+                            out.insert(sym);
+                        }
+                    }
+                    if op.expr != ExprId::NONE {
+                        scan_expr_for_reassigned(table, op.expr, out, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_stmts_for_reassigned(
+    table: &AstTable,
+    start: usize,
+    len: usize,
+    out: &mut HashSet<crate::core::SymbolId>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    for idx in start..(start + len) {
+        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
+            break;
+        };
+        match stmt {
+            StmtView::Assign { target, value } => {
+                out.insert(target);
+                scan_expr_for_reassigned(table, value, out, depth + 1);
+            }
+            StmtView::Let { init, .. }
+            | StmtView::FieldAssign { value: init, .. }
+            | StmtView::PathFieldAssign { value: init, .. }
+            | StmtView::DerefAssign { value: init, .. }
+            | StmtView::IndexAssign { value: init, .. }
+            | StmtView::Print { value: init, .. }
+            | StmtView::Return(init)
+            | StmtView::Expr(init) => {
+                scan_expr_for_reassigned(table, init, out, depth + 1);
+            }
+            StmtView::RawDerefAssign { ptr_expr, value } => {
+                scan_expr_for_reassigned(table, ptr_expr, out, depth + 1);
+                scan_expr_for_reassigned(table, value, out, depth + 1);
+            }
+            StmtView::IfStmt {
+                cond,
+                then_start,
+                then_len,
+                else_len,
+            } => {
+                scan_expr_for_reassigned(table, cond, out, depth + 1);
+                scan_stmts_for_reassigned(
+                    table,
+                    then_start as usize,
+                    then_len as usize,
+                    out,
+                    depth + 1,
+                );
+                if else_len > 0 {
+                    scan_stmts_for_reassigned(
+                        table,
+                        then_start as usize + then_len as usize,
+                        else_len as usize,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            StmtView::While {
+                cond,
+                body_start,
+                body_len,
+            } => {
+                scan_expr_for_reassigned(table, cond, out, depth + 1);
+                scan_stmts_for_reassigned(
+                    table,
+                    body_start as usize,
+                    body_len as usize,
+                    out,
+                    depth + 1,
+                );
+            }
+            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => {}
+        }
+    }
+}
+
+pub(super) fn collect_reassigned_vars(
+    table: &AstTable,
+    stmt_start: usize,
+    stmt_len: usize,
+) -> HashSet<crate::core::SymbolId> {
+    let mut out = HashSet::new();
+    scan_stmts_for_reassigned(table, stmt_start, stmt_len, &mut out, 0);
+    out
 }

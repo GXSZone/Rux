@@ -199,6 +199,8 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::Intrinsic(_)
+                | MirInst::FnAddr { .. }
+                | MirInst::CallIndirect { .. }
                 | MirInst::InlineAsm { .. } => false,
                 MirInst::Call {
                     callee_idx,
@@ -269,6 +271,8 @@ fn is_inlinable_leaf(
         !matches!(
             inst,
             MirInst::Call { .. }
+                | MirInst::FnAddr { .. }
+                | MirInst::CallIndirect { .. }
                 | MirInst::PtrOp(_)
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(_)
@@ -671,6 +675,7 @@ fn fold_ctfe_calls(
                 out.push(inst);
             }
             MirInst::LoadParam { dst, .. }
+            | MirInst::CallIndirect { dst, .. }
             | MirInst::LoadByteSlice { dst, .. }
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }

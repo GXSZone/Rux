@@ -115,6 +115,7 @@ impl LinearScanRegAlloc {
             matches!(
                 i,
                 MirInst::Call { .. }
+                    | MirInst::CallIndirect { .. }
                     | MirInst::SysCall { .. }
                     | MirInst::VecOp(
                         MirVecOp::PrintDynStr { .. }
@@ -465,6 +466,13 @@ impl LinearScanRegAlloc {
                     arg_count,
                     ret_flags,
                     ..
+                }
+                | MirInst::CallIndirect {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
                 } => {
                     if (ret_flags & CallArgEntry::IS_FP) != 0 {
                         fp_vregs[dst as usize]
@@ -538,6 +546,13 @@ impl LinearScanRegAlloc {
                     }
                 }
                 MirInst::Call {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
+                }
+                | MirInst::CallIndirect {
                     dst,
                     arg_start,
                     arg_count,

@@ -364,6 +364,7 @@ pub(super) fn pass_float_const_fold(
             | MirInst::BinOp { dst, .. }
             | MirInst::StackLoad { dst, .. }
             | MirInst::Call { dst, .. }
+            | MirInst::CallIndirect { dst, .. }
             | MirInst::SysCall { dst, .. } => {
                 fconsts.remove(&dst);
                 iconsts.remove(&dst);

@@ -5,6 +5,7 @@ use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashSet;
 use super::sret_scan::fn_effective_return_ty;
+pub(super) use super::sret_scan::collect_reassigned_vars;
 use super::ir::{MirInst, MirVecOp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropResource {
@@ -48,6 +49,10 @@ pub(super) enum DropResource {
         elem_ty: TypeId,
         elem_stride: u16,
     },
+    TupleElems {
+        base_slot: u16,
+        tuple_idx: u32,
+    },
 }
 
 impl DropResource {
@@ -61,7 +66,8 @@ impl DropResource {
             | DropResource::StructFields { base_slot, .. }
             | DropResource::OptionPayload { tag_slot: base_slot, .. }
             | DropResource::EnumVariants { tag_slot: base_slot, .. }
-            | DropResource::ArrayElems { base_slot, .. } => base_slot,
+            | DropResource::ArrayElems { base_slot, .. }
+            | DropResource::TupleElems { base_slot, .. } => base_slot,
         }
     }
 }
@@ -330,6 +336,20 @@ fn ty_contains_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     if ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return true;
     }
+    if let Some(tidx) = ty.tuple_idx() {
+        return table.cold.tuple_meta(tidx).is_some_and(|m| {
+            m.elem_types
+                .iter()
+                .any(|&e| ty_contains_mut_ref(table, e, depth + 1))
+        });
+    }
+    if let Some(cidx) = ty.closure_idx() {
+        return table.cold.closure_meta(cidx).is_some_and(|m| {
+            m.captures
+                .iter()
+                .any(|c| ty_contains_mut_ref(table, c.ty, depth + 1))
+        });
+    }
     match ty.classify() {
         TypeKind::Vec(e) | TypeKind::Array(e, _) => ty_contains_mut_ref(table, e, depth + 1),
         TypeKind::Map(_, v) => ty_contains_mut_ref(table, v, depth + 1),
@@ -348,209 +368,6 @@ fn ty_contains_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         }),
         _ => false,
     }
-}
-
-fn scan_expr_for_reassigned(
-    table: &AstTable,
-    expr_id: ExprId,
-    out: &mut HashSet<SymbolId>,
-    depth: usize,
-) {
-    if expr_id == ExprId::NONE || depth >= 32 {
-        return;
-    }
-    let Some((view, _)) = table.pod.expr_node(expr_id) else {
-        return;
-    };
-    match view {
-        ExprView::Borrow {
-            kind: BorrowKind::Mutable,
-            target,
-        } => {
-            out.insert(target);
-        }
-        ExprView::Block {
-            stmt_start,
-            stmt_len,
-            tail,
-        } => {
-            scan_stmts_for_reassigned(
-                table,
-                stmt_start as usize,
-                stmt_len as usize,
-                out,
-                depth + 1,
-            );
-            scan_expr_for_reassigned(table, tail, out, depth + 1);
-        }
-        ExprView::If {
-            cond,
-            then_expr,
-            else_expr,
-            has_else,
-        } => {
-            scan_expr_for_reassigned(table, cond, out, depth + 1);
-            scan_expr_for_reassigned(table, then_expr, out, depth + 1);
-            if has_else {
-                scan_expr_for_reassigned(table, else_expr, out, depth + 1);
-            }
-        }
-        ExprView::Match {
-            scrutinee,
-            arm_start,
-            arm_count,
-        } => {
-            scan_expr_for_reassigned(table, scrutinee, out, depth + 1);
-            for arm in table.pod.match_arms(arm_start, arm_count) {
-                scan_expr_for_reassigned(table, arm.body, out, depth + 1);
-            }
-        }
-        ExprView::Call {
-            list_start,
-            arg_count,
-            ..
-        }
-        | ExprView::StructInit {
-            list_start,
-            list_len: arg_count,
-            ..
-        }
-        | ExprView::ArrayLit {
-            list_start,
-            list_len: arg_count,
-        } => {
-            for &e in table.pod.expr_list(list_start, arg_count) {
-                scan_expr_for_reassigned(table, e, out, depth + 1);
-            }
-        }
-        ExprView::EnumInit {
-            list_start,
-            payload_len,
-            ..
-        } => {
-            for &e in table.pod.expr_list(list_start, payload_len as u16) {
-                scan_expr_for_reassigned(table, e, out, depth + 1);
-            }
-        }
-        ExprView::UnsafeBlock(value)
-        | ExprView::UnionInit { value, .. }
-        | ExprView::RawAddrOf { target: value, .. }
-        | ExprView::Cast { expr: value, .. }
-        | ExprView::Transmute { expr: value, .. }
-        | ExprView::Deref(value) => {
-            scan_expr_for_reassigned(table, value, out, depth + 1);
-        }
-        ExprView::InlineAsm(asm_idx) => {
-            if let Some(spec) = table.cold.inline_asm(asm_idx) {
-                for op in &spec.operands {
-                    if matches!(
-                        op.dir,
-                        crate::core::cold_meta::AsmDir::Out
-                            | crate::core::cold_meta::AsmDir::InOut
-                            | crate::core::cold_meta::AsmDir::LateOut
-                    ) {
-                        if let Some(sym) = op.out_target {
-                            out.insert(sym);
-                        } else if let Some((ExprView::Var(sym), _)) =
-                            table.pod.expr_node(op.expr)
-                        {
-                            out.insert(sym);
-                        }
-                    }
-                    if op.expr != ExprId::NONE {
-                        scan_expr_for_reassigned(table, op.expr, out, depth + 1);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn scan_stmts_for_reassigned(
-    table: &AstTable,
-    start: usize,
-    len: usize,
-    out: &mut HashSet<SymbolId>,
-    depth: usize,
-) {
-    if depth >= 32 {
-        return;
-    }
-    for idx in start..(start + len) {
-        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
-            break;
-        };
-        match stmt {
-            StmtView::Assign { target, value } => {
-                out.insert(target);
-                scan_expr_for_reassigned(table, value, out, depth + 1);
-            }
-            StmtView::Let { init, .. }
-            | StmtView::FieldAssign { value: init, .. }
-            | StmtView::PathFieldAssign { value: init, .. }
-            | StmtView::DerefAssign { value: init, .. }
-            | StmtView::IndexAssign { value: init, .. }
-            | StmtView::Print { value: init, .. }
-            | StmtView::Return(init)
-            | StmtView::Expr(init) => {
-                scan_expr_for_reassigned(table, init, out, depth + 1);
-            }
-            StmtView::RawDerefAssign { ptr_expr, value } => {
-                scan_expr_for_reassigned(table, ptr_expr, out, depth + 1);
-                scan_expr_for_reassigned(table, value, out, depth + 1);
-            }
-            StmtView::IfStmt {
-                cond,
-                then_start,
-                then_len,
-                else_len,
-            } => {
-                scan_expr_for_reassigned(table, cond, out, depth + 1);
-                scan_stmts_for_reassigned(
-                    table,
-                    then_start as usize,
-                    then_len as usize,
-                    out,
-                    depth + 1,
-                );
-                if else_len > 0 {
-                    scan_stmts_for_reassigned(
-                        table,
-                        then_start as usize + then_len as usize,
-                        else_len as usize,
-                        out,
-                        depth + 1,
-                    );
-                }
-            }
-            StmtView::While {
-                cond,
-                body_start,
-                body_len,
-            } => {
-                scan_expr_for_reassigned(table, cond, out, depth + 1);
-                scan_stmts_for_reassigned(
-                    table,
-                    body_start as usize,
-                    body_len as usize,
-                    out,
-                    depth + 1,
-                );
-            }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => {}
-        }
-    }
-}
-
-pub(super) fn collect_reassigned_vars(
-    table: &AstTable,
-    stmt_start: usize,
-    stmt_len: usize,
-) -> HashSet<SymbolId> {
-    let mut out = HashSet::new();
-    scan_stmts_for_reassigned(table, stmt_start, stmt_len, &mut out, 0);
-    out
 }
 
 fn scan_expr_mut_capture(
@@ -602,12 +419,53 @@ fn scan_expr_mut_capture(
             list_start,
             list_len,
         }
+        | ExprView::TupleLit {
+            list_start,
+            list_len,
+        }
         | ExprView::StructInit {
             list_start,
             list_len,
             ..
         } => {
             for &e in table.pod.expr_list(list_start, list_len) {
+                scan_expr_mut_capture(
+                    table,
+                    e,
+                    true,
+                    include_bare_var,
+                    reassigned,
+                    captured,
+                    depth + 1,
+                );
+            }
+        }
+        ExprView::Closure { env_init, .. } => {
+            scan_expr_mut_capture(
+                table,
+                env_init,
+                true,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => {
+            scan_expr_mut_capture(
+                table,
+                fn_expr,
+                false,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+            for &e in table.pod.expr_list(list_start, arg_count) {
                 scan_expr_mut_capture(
                     table,
                     e,

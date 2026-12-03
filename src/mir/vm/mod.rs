@@ -17,6 +17,10 @@ use ptr_vm::{
     exec_byte_ptr_op, is_stack_ptr_tag, stack_ptr_abs_bytes, stack_read_byte, stack_write_byte,
 };
 use std::collections::HashMap;
+/// Sentinel upper-32 tag for valid function-pointer handles in `MirVm` stack slots.
+/// Must have bits `[62:32] == 0` so `PtrToInt` / `PtrFromInt` preserves it without colliding with heap IDs.
+const VM_FN_PTR_TAG: i32 = i32::MIN;
+
 /// Authoritative multi-function MIR reference interpreter.
 pub struct MirVm;
 
@@ -477,18 +481,31 @@ impl MirVm {
                 }
                 MirInst::FnAddr { dst_slot, fn_idx } => {
                     let s = frame_base + (dst_slot as usize).min(stack_cap.saturating_sub(2));
-                    vm_stack[s] = fn_idx as i32;
-                    vm_stack[s + 1] = 0;
+                    let resolved_idx = if let Some(cname) = mf.callees.get(fn_idx as usize) {
+                        Self::resolve_callee_index(module, cname)
+                    } else if mf.callees.is_empty() && (fn_idx as usize) < module.functions.len() {
+                        Some(fn_idx as usize)
+                    } else {
+                        None
+                    };
+                    if let Some(target_idx) = resolved_idx {
+                        vm_stack[s] = target_idx as i32;
+                        vm_stack[s + 1] = VM_FN_PTR_TAG;
+                    } else {
+                        vm_stack[s] = 0;
+                        vm_stack[s + 1] = 0;
+                    }
                 }
                 MirInst::CallIndirect {
                     dst,
                     fn_ptr_slot,
                     arg_start,
                     arg_count,
-                    ..
+                    ret_flags,
                 } => {
                     let s = frame_base + (fn_ptr_slot as usize).min(stack_cap.saturating_sub(2));
                     let target_fn_idx = vm_stack[s] as u32 as usize;
+                    let fn_tag = vm_stack[s + 1];
                     let sub = Self::collect_call_args(
                         mf,
                         arg_start,
@@ -498,7 +515,7 @@ impl MirVm {
                         frame_base,
                         stack_cap,
                     );
-                    if target_fn_idx < module.functions.len() {
+                    if fn_tag == VM_FN_PTR_TAG && target_fn_idx < module.functions.len() {
                         let (ri, ru, r_fp, r_64) = Self::eval_fn(
                             module,
                             target_fn_idx,
@@ -516,14 +533,15 @@ impl MirVm {
                             vm_stack.truncate(frame_base);
                             return (101, 101, false, false);
                         }
-                        if r_fp {
+                        if r_fp || (ret_flags & crate::mir::CallArgEntry::IS_FP) != 0 {
                             rf.set_fp(dst, ru);
-                        } else if r_64 {
+                        } else if r_64 || (ret_flags & crate::mir::CallArgEntry::IS_WIDE64) != 0 {
                             rf.set_gp64(dst, ru as i64);
                         } else {
                             rf.set_gp32(dst, ri);
                         }
                     } else {
+                        heap.record_null_deref();
                         rf.set_gp32(dst, 0);
                     }
                 }

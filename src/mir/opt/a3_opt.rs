@@ -268,6 +268,12 @@ pub(super) fn find_max_vreg(mir: &[MirInst], call_args_pool: &[CallArgEntry]) ->
                 arg_start,
                 arg_count,
                 ..
+            }
+            | MirInst::CallIndirect {
+                dst,
+                arg_start,
+                arg_count,
+                ..
             } => {
                 max_r = max_r.max(dst);
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
@@ -366,6 +372,7 @@ pub(super) fn inst_defined_vregs(
         | MirInst::BinOp { dst, .. }
         | MirInst::StackLoad { dst, .. }
         | MirInst::Call { dst, .. }
+        | MirInst::CallIndirect { dst, .. }
         | MirInst::SysCall { dst, .. } => out.push(dst),
         MirInst::PtrOp(pop) => match pop {
             MirPtrOp::LoadFromPtrBytes { dst, .. }
@@ -446,6 +453,11 @@ pub(super) fn visit_inst_uses(
             f(src);
         }
         MirInst::Call {
+            arg_start,
+            arg_count,
+            ..
+        }
+        | MirInst::CallIndirect {
             arg_start,
             arg_count,
             ..

@@ -133,7 +133,18 @@ pub(in crate::mir) fn subword_array_elem_bytes(elem: TypeId) -> Option<(u8, bool
     ty_byte_width_and_signed(elem).filter(|&(w, _)| w < 4)
 }
 
-fn resolve_type_layout_mir_depth(
+pub(in crate::mir) fn resolve_tuple_layout(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    tuple_idx: u32,
+    depth: usize,
+) -> Option<super::b2_meta::TupleLayoutInfo> {
+    super::b2_meta::resolve_tuple_layout_with(table, all_modules, tuple_idx, depth, &mut |t, ety, d| {
+        resolve_type_layout_mir_depth(t, all_modules, ety, d)
+    })
+}
+
+pub(in crate::mir) fn resolve_type_layout_mir_depth(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     ty: TypeId,
@@ -143,7 +154,11 @@ fn resolve_type_layout_mir_depth(
         return None;
     }
     let ty = resolve_mir_type(table, ty);
-    if let Some(pair) = primitive_size_align(ty) {
+    if let Some(pair) = primitive_size_align(ty).or_else(|| {
+        super::b2_meta::b2_type_layout_with(table, all_modules, ty, depth, &mut |t, ety, d| {
+            resolve_type_layout_mir_depth(t, all_modules, ety, d)
+        })
+    }) {
         return Some(pair);
     }
     if let Some((_, w)) = ty.strip_ref().atomic_info() {
@@ -241,6 +256,28 @@ pub(in crate::mir) fn resolve_composite_field_layout(
 ) -> CompositeFieldLayout {
     let bare = resolve_mir_type(table, sty).strip_ref();
     let fname = table.symbols.resolve(field);
+    if let Some(tidx) = bare.tuple_idx() {
+        if let Some(idx) = super::b2_meta::parse_tuple_field_index(fname) {
+            if let Some(tlayout) = resolve_tuple_layout(table, all_modules, tidx, 0)
+            {
+                if let Some(elem) = tlayout.elems.get(idx) {
+                    return CompositeFieldLayout {
+                        slot_index: elem.slot_index,
+                        offset_bytes: elem.offset_bytes,
+                        ty: elem.ty,
+                        is_packed_or_union: !elem.offset_bytes.is_multiple_of(4),
+                    };
+                }
+            }
+        }
+    }
+    let bare = if let Some(cidx) = bare.closure_idx() {
+        super::b2_meta::resolve_closure_env_struct(table, all_modules, cidx)
+            .map(|(_, sidx, _)| TypeId::struct_type(sidx as u32))
+            .unwrap_or(bare)
+    } else {
+        bare
+    };
     match bare.classify() {
         TypeKind::Union(uidx) => {
             if let Some(udef) = table.cold.union_def(uidx) {
@@ -709,6 +746,11 @@ pub(in crate::mir) fn map_callee_agg_type(
     if is_str_like_ty(cty) {
         return Some((cty, 4));
     }
+    if let Some(slots) = super::b2_meta::b2_type_slots_with(ctable, cty, &mut |t, ety, d| {
+        resolve_type_layout_mir_depth(t, &[], ety, d)
+    }) {
+        return Some((cty, slots));
+    }
     match cty.classify() {
         TypeKind::Vec(elem) => {
             let local_elem = map_callee_agg_type(local_table, ctable, elem)
@@ -823,7 +865,8 @@ pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
         }
         return true;
     }
-    if is_str_like_ty(ty) {
+    let bare = ty.strip_ref();
+    if is_str_like_ty(ty) || bare.is_tuple() || bare.is_fn_ptr() || bare.is_closure_ty() {
         return true;
     }
     match ty.classify() {
@@ -869,6 +912,11 @@ pub(in crate::mir) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
     }
     if matches!(ty.classify(), TypeKind::Vec(_)) || is_str_like_ty(ty) {
         return 4;
+    }
+    if let Some(slots) = super::b2_meta::b2_type_slots_with(table, ty, &mut |t, ety, d| {
+        resolve_type_layout_mir_depth(t, &[], ety, d)
+    }) {
+        return slots;
     }
     if matches!(ty.classify(), TypeKind::Map(_, _)) {
         return 6;
@@ -932,6 +980,11 @@ pub(in crate::mir) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
     let elem_ty = resolve_mir_type(table, elem_ty);
     if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
+    }
+    if let Some(slots) = super::b2_meta::b2_type_slots_with(table, elem_ty, &mut |t, ety, d| {
+        resolve_type_layout_mir_depth(t, &[], ety, d)
+    }) {
+        return slots;
     }
     if let Some((_, w)) = elem_ty.strip_ref().atomic_info() {
         return if w == 8 { 2 } else { 1 };

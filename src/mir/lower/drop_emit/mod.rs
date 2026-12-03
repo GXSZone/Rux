@@ -3,8 +3,10 @@
 
 mod scope;
 
+use crate::core::cold_meta::CaptureMode;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
-use crate::mir::agg_help::is_str_like_ty;
+use crate::mir::agg_help::{is_str_like_ty, resolve_tuple_layout};
+use crate::mir::b2_meta::resolve_closure_env_struct;
 use crate::mir::drop_lower::{
     emit_primitive_drop_resource, emit_set_drop_flag, DropEntry, DropResource,
 };
@@ -167,6 +169,34 @@ impl<'a> FnLowerer<'a> {
         if depth >= 16 || !self.agg_contains_str_like(ty, depth) {
             return;
         }
+        if let Some(tidx) = ty.tuple_idx() {
+            if let Some(layout) = resolve_tuple_layout(self.table, self.all_modules, tidx, depth) {
+                for elem in layout.elems {
+                    if self.agg_contains_str_like(elem.ty, depth + 1) {
+                        self.copy_agg_with_str_clone(
+                            src_base + elem.slot_index,
+                            dst_base + elem.slot_index,
+                            elem.ty,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            if let Some((_, sidx, _)) =
+                resolve_closure_env_struct(self.table, self.all_modules, cidx)
+            {
+                self.copy_agg_with_str_clone(
+                    src_base,
+                    dst_base,
+                    TypeId::struct_type(sidx as u32),
+                    depth,
+                );
+            }
+            return;
+        }
         match ty.classify() {
             TypeKind::Struct(sidx) => {
                 let fields: Vec<(u16, TypeId)> = self
@@ -284,6 +314,22 @@ impl<'a> FnLowerer<'a> {
                     has_index: false,
                     src: zr,
                 });
+            }
+            return;
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            if let Some(layout) = resolve_tuple_layout(self.table, self.all_modules, tidx, depth) {
+                for elem in layout.elems {
+                    self.emit_zero_moved_agg(base_slot + elem.slot_index, elem.ty, depth + 1);
+                }
+            }
+            return;
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            if let Some((_, sidx, _)) =
+                resolve_closure_env_struct(self.table, self.all_modules, cidx)
+            {
+                self.emit_zero_moved_agg(base_slot, TypeId::struct_type(sidx as u32), depth);
             }
             return;
         }
@@ -783,6 +829,26 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
             }
+            DropResource::TupleElems {
+                base_slot,
+                tuple_idx,
+            } => {
+                if let Some(layout) =
+                    resolve_tuple_layout(self.table, self.all_modules, tuple_idx, depth)
+                {
+                    for elem in layout.elems.into_iter().rev() {
+                        if !elem.ty.is_explicit_ref() {
+                            if let Some(eres) = self.drop_resource_for_ty_depth(
+                                base_slot.saturating_add(elem.slot_index),
+                                elem.ty,
+                                depth + 1,
+                            ) {
+                                self.emit_drop_resource(eres, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -862,6 +928,25 @@ impl<'a> FnLowerer<'a> {
 
     #[inline]
     pub(super) fn struct_field_skips_drop(&self, sidx: usize, fi: usize, fty: TypeId) -> bool {
+        let closure_borrowed = self.table.structs.get(sidx).is_some_and(|sd| {
+            for cidx in 0u32.. {
+                let Some(cm) = self.table.cold.closure_meta(cidx) else {
+                    break;
+                };
+                if (cm.env_struct_idx == Some(sidx) || cm.env_struct_name == sd.name)
+                    && cm
+                        .captures
+                        .get(fi)
+                        .is_some_and(|c| c.mode != CaptureMode::ByMove)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if closure_borrowed {
+            return !(is_str_like_ty(fty) && fty != TypeId::STRING);
+        }
         let bor = self.table.struct_field_borrow(sidx, fi);
         bor.is_some()
             && !(bor == Some(BorrowKind::Shared)

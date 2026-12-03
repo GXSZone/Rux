@@ -3,6 +3,7 @@
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax`, `sema`, `isa`, and `emit`).
 
 mod agg_help;
+mod b2_meta;
 mod drop_lower;
 mod fn_ctx;
 mod ir;

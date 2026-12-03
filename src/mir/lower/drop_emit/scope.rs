@@ -4,6 +4,8 @@
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, resolve_agg_root_and_rel_offset};
+use crate::mir::agg_help::resolve_tuple_layout;
+use crate::mir::b2_meta::{closure_capture_is_borrowed, resolve_closure_env_struct};
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::FnLowerer;
 use std::collections::HashSet;
@@ -27,6 +29,17 @@ impl<'a> FnLowerer<'a> {
                         .sum()
                 })
                 .unwrap_or(0),
+            Some(DropResource::TupleElems { tuple_idx, .. }) => {
+                resolve_tuple_layout(self.table, self.all_modules, tuple_idx, 0)
+                    .map(|l| {
+                        l.elems
+                            .iter()
+                            .filter(|e| !e.ty.is_explicit_ref())
+                            .map(|e| self.count_var_drop_entries(e.ty, depth + 1))
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            }
             Some(_) => 1,
             None => 0,
         }
@@ -152,6 +165,23 @@ impl<'a> FnLowerer<'a> {
                         .register_at_depth(target_depth, sym, res, span, None);
                 }
             }
+            DropResource::TupleElems { tuple_idx, .. } => {
+                if let Some(layout) =
+                    resolve_tuple_layout(self.table, self.all_modules, tuple_idx, 0)
+                {
+                    for elem in layout.elems.iter().rev() {
+                        if !elem.ty.is_explicit_ref() {
+                            self.register_var_drops_depth(
+                                sym,
+                                slot.saturating_add(elem.slot_index),
+                                rel_off.saturating_add(elem.slot_index),
+                                elem.ty,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -174,6 +204,51 @@ impl<'a> FnLowerer<'a> {
                 base_slot,
                 elem_bytes: 1,
             });
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            if let Some(layout) = resolve_tuple_layout(self.table, self.all_modules, tidx, depth) {
+                let has_droppable = layout.elems.iter().any(|e| {
+                    !e.ty.is_explicit_ref()
+                        && self
+                            .drop_resource_for_ty_depth(
+                                base_slot + e.slot_index,
+                                e.ty,
+                                depth + 1,
+                            )
+                            .is_some()
+                });
+                if has_droppable {
+                    return Some(DropResource::TupleElems {
+                        base_slot,
+                        tuple_idx: tidx,
+                    });
+                }
+            }
+            return None;
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            if let Some((_, sidx, sdef)) =
+                resolve_closure_env_struct(self.table, self.all_modules, cidx)
+            {
+                let has_droppable = sdef.fields.iter().enumerate().any(|(fi, f)| {
+                    !closure_capture_is_borrowed(self.table, cidx, fi)
+                        && !self.struct_field_skips_drop(sidx, fi, f.ty)
+                        && self
+                            .drop_resource_for_ty_depth(
+                                base_slot + f.slot_index as u16,
+                                f.ty,
+                                depth + 1,
+                            )
+                            .is_some()
+                });
+                if has_droppable {
+                    return Some(DropResource::StructFields {
+                        base_slot,
+                        struct_idx: sidx,
+                    });
+                }
+            }
+            return None;
         }
         if let TypeKind::Vec(elem_ty) = ty.classify() {
             if elem_ty == TypeId::U8 {
@@ -455,6 +530,42 @@ impl<'a> FnLowerer<'a> {
                         depth + 1,
                     );
                 }
+            }
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => {
+                if let Some((tty, _)) = self.infer_expr_agg_info(expr_id) {
+                    if let Some(tidx) = tty.tuple_idx() {
+                        if let Some(layout) =
+                            resolve_tuple_layout(self.table, self.all_modules, tidx, 0)
+                        {
+                            let items = self.table.pod.expr_list(list_start, list_len).to_vec();
+                            for (fi, eid) in items.into_iter().enumerate() {
+                                if let Some(elem) = layout.elems.get(fi) {
+                                    let foff = base_off + elem.slot_index;
+                                    if !self.is_type_copy_mir(elem.ty)
+                                        && (elem.ty.is_explicit_ref()
+                                            || self.infer_expr_is_borrowed_agg(eid))
+                                    {
+                                        out.insert((target_sym, foff, elem.ty));
+                                    } else {
+                                        self.collect_borrowed_struct_fields(
+                                            eid,
+                                            foff,
+                                            target_sym,
+                                            out,
+                                            depth + 1,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::Closure { env_init, .. } if env_init != ExprId::NONE => {
+                self.collect_borrowed_struct_fields(env_init, base_off, target_sym, out, depth + 1);
             }
             ExprView::ArrayLit {
                 list_start,

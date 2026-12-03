@@ -1,5 +1,6 @@
 //! Aggregate expression MIR lowering methods for [super::super::super::fn_ctx::FnLowerer].
 
+mod b2_agg;
 mod collections;
 mod inline;
 pub(in crate::mir::lower) mod scan_str;
@@ -8,7 +9,7 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     is_str_like_ty, resolve_composite_field_layout, resolve_nested_agg_slot,
-    resolve_struct_field_layout, ty_byte_width_and_signed,
+    ty_byte_width_and_signed,
 };
 use crate::mir::sret_scan::fn_uses_agg_sret;
 use crate::mir::drop_lower::DropScopeTracker;
@@ -43,6 +44,7 @@ impl<'a> FnLowerer<'a> {
                 | ExprView::UnsafeBlock { .. }
                 | ExprView::Try(_)
                 | ExprView::Call { .. }
+                | ExprView::FnPtrCall { .. }
         );
         if dest_ty.borrow_kind() == Some(BorrowKind::Mutable) && !is_mut_branch {
             self.emit_store_mut_ptr(expr_id, dest_base);
@@ -54,6 +56,8 @@ impl<'a> FnLowerer<'a> {
                 ExprView::StructInit { .. }
                     | ExprView::UnionInit { .. }
                     | ExprView::ArrayLit { .. }
+                    | ExprView::TupleLit { .. }
+                    | ExprView::Closure { .. }
                     | ExprView::EnumInit { .. }
                     | ExprView::Block { .. }
                     | ExprView::UnsafeBlock { .. }
@@ -62,6 +66,7 @@ impl<'a> FnLowerer<'a> {
                     | ExprView::Transmute { .. }
                     | ExprView::If { .. }
                     | ExprView::Match { .. }
+                    | ExprView::FnPtrCall { .. }
                     | ExprView::Try(_)
             )
             && self.expr_yields_mut_ptr(expr_id, 0).is_none()
@@ -102,7 +107,26 @@ impl<'a> FnLowerer<'a> {
                 return 0;
             }
         }
+        if dest_ty.strip_ref().is_fn_ptr()
+            && self.lower_fn_ptr_value_into_slots(expr_id, dest_base, dest_ty)
+        {
+            return 0;
+        }
         match view {
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => self.lower_tuple_lit_into_slots(expr_id, list_start, list_len, dest_base, dest_ty),
+            ExprView::Closure {
+                closure_idx,
+                env_init,
+                ..
+            } => self.lower_closure_into_slots(closure_idx, env_init, dest_base, dest_ty),
+            ExprView::FnPtrCall {
+                fn_expr,
+                list_start,
+                arg_count,
+            } => self.lower_fn_ptr_call(fn_expr, list_start, arg_count, Some(dest_base)),
             ExprView::RawAddrOf { .. } => {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
@@ -689,6 +713,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some((ptr_slot, sty)) = self.resolve_raw_deref_base_ptr(base) {
                     let layout =
                         resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    if layout.ty == TypeId::UNIT || layout.ty == TypeId::NEVER {
+                        return 0;
+                    }
                     let eff_p = self.offset_ptr_slot_by_bytes(ptr_slot, layout.offset_bytes);
                     let slots = self.agg_type_slots(layout.ty).max(1);
                     self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
@@ -705,6 +732,9 @@ impl<'a> FnLowerer<'a> {
                         resolve_composite_field_layout(self.table, self.all_modules, sty, field);
                     let fslot = layout.slot_index;
                     let fty = layout.ty;
+                    if fty == TypeId::UNIT || fty == TypeId::NEVER {
+                        return 0;
+                    }
                     if fty.is_raw_ptr() && !layout.offset_bytes.is_multiple_of(4) {
                         let addr_r = self.emit_stack_load_bytes_exact(
                             bslot,
@@ -782,8 +812,9 @@ impl<'a> FnLowerer<'a> {
                     }
                     let _ = self.lower_agg_into_slots(base, tmp_base, sty);
                     self.own_agg_dest = prev_own;
-                    let (fslot, fty) =
-                        resolve_struct_field_layout(self.table, self.all_modules, sty, field);
+                    let flayout =
+                        resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    let (fslot, fty) = (flayout.slot_index, flayout.ty);
                     let allow_alias = matches!(dest_ty, TypeId::STR | TypeId::BYTES);
                     let need_clone_for_drop_owner = base_owns
                         && match sty.classify() {
@@ -791,7 +822,9 @@ impl<'a> FnLowerer<'a> {
                             _ => false,
                         }
                         && self.is_type_copy_mir(fty);
-                    let r = if dest_ty.is_explicit_ref() || fty.is_explicit_ref() {
+                    let r = if fty == TypeId::UNIT || fty == TypeId::NEVER {
+                        0
+                    } else if dest_ty.is_explicit_ref() || fty.is_explicit_ref() {
                         let slots = self.agg_type_slots(fty);
                         self.copy_agg_slots(tmp_base + fslot, dest_base, slots)
                     } else if (!base_owns || need_clone_for_drop_owner)
@@ -833,6 +866,20 @@ impl<'a> FnLowerer<'a> {
                                     if foff != fslot {
                                         if let Some(fres) =
                                             self.drop_resource_for_ty(tmp_base + foff, other_ty)
+                                        {
+                                            self.emit_drop_resource(fres, 0);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(tidx) = sty.tuple_idx() {
+                            if let Some(tlayout) =
+                                crate::mir::agg_help::resolve_tuple_layout(self.table, self.all_modules, tidx, 0)
+                            {
+                                for el in tlayout.elems.iter().rev() {
+                                    if el.slot_index != fslot && el.size_bytes > 0 {
+                                        if let Some(fres) =
+                                            self.drop_resource_for_ty(tmp_base + el.slot_index, el.ty)
                                         {
                                             self.emit_drop_resource(fres, 0);
                                         }

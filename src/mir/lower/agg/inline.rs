@@ -103,16 +103,19 @@ impl<'a> FnLowerer<'a> {
                         || matches!(src_ty.classify(), TypeKind::ArrayI32(_))
                     {
                         src_ty
-                    } else if matches!(
-                        pty.classify(),
-                        TypeKind::Struct(_)
-                            | TypeKind::Union(_)
-                            | TypeKind::RawPtr { .. }
-                            | TypeKind::Enum(_)
-                            | TypeKind::Vec(_)
-                            | TypeKind::Map(_, _)
-                            | TypeKind::Array(_, _)
-                    ) {
+                    } else if pty.is_tuple()
+                        || pty.is_fn_ptr()
+                        || pty.is_closure_ty()
+                        || matches!(
+                            pty.classify(),
+                            TypeKind::Struct(_)
+                                | TypeKind::Union(_)
+                                | TypeKind::RawPtr { .. }
+                                | TypeKind::Enum(_)
+                                | TypeKind::Vec(_)
+                                | TypeKind::Map(_, _)
+                                | TypeKind::Array(_, _)
+                        ) {
                         pty
                     } else {
                         src_ty
@@ -197,16 +200,19 @@ impl<'a> FnLowerer<'a> {
                                 ))
                         {
                             orig.target_ty
-                        } else if matches!(
-                            pty.classify(),
-                            TypeKind::Struct(_)
-                                | TypeKind::Union(_)
-                                | TypeKind::RawPtr { .. }
-                                | TypeKind::Enum(_)
-                                | TypeKind::Vec(_)
-                                | TypeKind::Map(_, _)
-                                | TypeKind::Array(_, _)
-                        ) {
+                        } else if pty.is_tuple()
+                            || pty.is_fn_ptr()
+                            || pty.is_closure_ty()
+                            || matches!(
+                                pty.classify(),
+                                TypeKind::Struct(_)
+                                    | TypeKind::Union(_)
+                                    | TypeKind::RawPtr { .. }
+                                    | TypeKind::Enum(_)
+                                    | TypeKind::Vec(_)
+                                    | TypeKind::Map(_, _)
+                                    | TypeKind::Array(_, _)
+                            ) {
                             pty
                         } else {
                             orig.target_ty

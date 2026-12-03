@@ -342,6 +342,9 @@ impl<'a> FnLowerer<'a> {
                         total_bytes = total_bytes.saturating_add(layout.offset_bytes);
                         cur_ty = layout.ty;
                     }
+                    if cur_ty == TypeId::UNIT || cur_ty == TypeId::NEVER {
+                        return 0;
+                    }
                     return self.emit_ptr_load_bytes_exact(ptr_slot, total_bytes, cur_ty);
                 }
                 if let Some((bslot, mut cur_ty)) =
@@ -360,11 +363,17 @@ impl<'a> FnLowerer<'a> {
                         force_bytes |= layout.is_packed_or_union;
                         cur_ty = layout.ty;
                     }
+                    if cur_ty == TypeId::UNIT || cur_ty == TypeId::NEVER {
+                        return 0;
+                    }
                     return self.emit_stack_load_bytes_exact(bslot, total_bytes, cur_ty, force_bytes);
                 }
                 if let Some((bslot, sty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
                     let layout =
                         resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    if layout.ty == TypeId::UNIT || layout.ty == TypeId::NEVER {
+                        return 0;
+                    }
                     return self.emit_stack_load_bytes_exact(
                         bslot,
                         layout.offset_bytes,
@@ -378,6 +387,9 @@ impl<'a> FnLowerer<'a> {
                     let _ = self.lower_temp_agg_with_ownership(base, tmp, sty, owned);
                     let layout =
                         resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    if layout.ty == TypeId::UNIT || layout.ty == TypeId::NEVER {
+                        return 0;
+                    }
                     return self.emit_stack_load_bytes_exact(
                         tmp,
                         layout.offset_bytes,
@@ -982,6 +994,36 @@ impl<'a> FnLowerer<'a> {
                     DropScopeTracker::reconcile_branch(snap_before, snap_after_then, snap_after_else);
                 self.insts.push(MirInst::Label(ld));
                 d
+            }
+            ExprView::FnPtrCall {
+                fn_expr,
+                list_start,
+                arg_count,
+            } => self.lower_fn_ptr_call(fn_expr, list_start, arg_count, None),
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => {
+                let (tty, tslots) = self
+                    .infer_expr_agg_info(expr_id)
+                    .unwrap_or((TypeId::UNKNOWN, 1));
+                let tmp = self.alloc_agg(tslots.max(1));
+                let r = self.lower_tuple_lit_into_slots(expr_id, list_start, list_len, tmp, tty);
+                self.push_stmt_temp_drop(tmp, tty, Some(expr_id));
+                r
+            }
+            ExprView::Closure {
+                closure_idx,
+                env_init,
+                ..
+            } => {
+                let (cty, cslots) = self
+                    .infer_expr_agg_info(expr_id)
+                    .unwrap_or((TypeId::closure_ty(closure_idx), 1));
+                let tmp = self.alloc_agg(cslots.max(1));
+                let r = self.lower_closure_into_slots(closure_idx, env_init, tmp, cty);
+                self.push_stmt_temp_drop(tmp, cty, Some(expr_id));
+                r
             }
             _ => 0,
         }

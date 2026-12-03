@@ -12,6 +12,9 @@ impl<'a> FnLowerer<'a> {
             | ExprView::UnionInit { .. }
             | ExprView::EnumInit { .. }
             | ExprView::ArrayLit { .. }
+            | ExprView::TupleLit { .. }
+            | ExprView::Closure { .. }
+            | ExprView::FnPtrCall { .. }
             | ExprView::Try(_) => true,
             ExprView::Var(s) if self.dyn_slice_vars.contains(&s) => true,
             ExprView::SubSlice { .. } => self.is_dyn_subslice_expr(expr_id),
@@ -275,6 +278,9 @@ impl<'a> FnLowerer<'a> {
                 | TypeKind::Map(_, _)
                 | TypeKind::Array(_, _)
         ) || is_str_like_ty(val_ty)
+            || val_ty.is_tuple()
+            || val_ty.is_fn_ptr()
+            || val_ty.is_closure_ty()
         {
             Some(val_ty)
         } else {
@@ -286,7 +292,7 @@ impl<'a> FnLowerer<'a> {
         self.is_type_copy_mir_depth(ty, 0)
     }
 
-    fn is_type_copy_mir_depth(&self, ty: TypeId, depth: usize) -> bool {
+    pub(super) fn is_type_copy_mir_depth(&self, ty: TypeId, depth: usize) -> bool {
         if depth > 16 {
             return false;
         }
@@ -301,6 +307,9 @@ impl<'a> FnLowerer<'a> {
         }
         if ty.is_atomic() || ty == TypeId::STRING || ty == TypeId::MUT_REF_I32 {
             return false;
+        }
+        if let Some(c) = self.is_b2_type_copy_mir(ty, depth) {
+            return c;
         }
         match ty.classify() {
             TypeKind::Primitive(_) | TypeKind::ArrayI32(_) | TypeKind::RawPtr { .. } => true,
@@ -348,6 +357,71 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn is_b2_type_copy_mir(&self, ty: TypeId, depth: usize) -> Option<bool> {
+        let bare = ty.strip_ref();
+        if bare.is_fn_ptr() {
+            return Some(true);
+        }
+        if let Some(tidx) = bare.tuple_idx() {
+            let Some(layout) =
+                crate::mir::agg_help::resolve_tuple_layout(self.table, self.all_modules, tidx, depth)
+            else {
+                return Some(false);
+            };
+            return Some(
+                layout
+                    .elems
+                    .iter()
+                    .all(|e| self.is_type_copy_mir_depth(e.ty, depth + 1)),
+            );
+        }
+        if let Some(cidx) = bare.closure_idx() {
+            let Some((_, meta)) =
+                crate::mir::b2_meta::find_closure_meta(self.table, self.all_modules, cidx)
+            else {
+                return Some(false);
+            };
+            if !meta.is_copy {
+                return Some(false);
+            }
+            return Some(meta.captures.iter().all(|c| match c.mode {
+                crate::core::cold_meta::CaptureMode::ByRef => true,
+                crate::core::cold_meta::CaptureMode::ByMutRef => false,
+                crate::core::cold_meta::CaptureMode::ByMove => {
+                    self.is_type_copy_mir_depth(c.ty, depth + 1)
+                }
+            }));
+        }
+        None
+    }
+
+    fn b2_agg_contains_str_like(&self, ty: TypeId, depth: usize) -> Option<bool> {
+        if ty.is_fn_ptr() {
+            return Some(false);
+        }
+        if let Some(tidx) = ty.tuple_idx() {
+            let has_str =
+                crate::mir::agg_help::resolve_tuple_layout(self.table, self.all_modules, tidx, depth)
+                    .is_some_and(|l| {
+                        l.elems
+                            .iter()
+                            .any(|e| self.agg_contains_str_like(e.ty, depth + 1))
+                    });
+            return Some(has_str);
+        }
+        if let Some(cidx) = ty.closure_idx() {
+            let has_str =
+                crate::mir::b2_meta::find_closure_meta(self.table, self.all_modules, cidx)
+                    .is_some_and(|(_, meta)| {
+                        meta.captures
+                            .iter()
+                            .any(|c| self.agg_contains_str_like(c.ty, depth + 1))
+                    });
+            return Some(has_str);
+        }
+        None
+    }
+
     pub(in crate::mir) fn agg_contains_str_like(&self, ty: TypeId, depth: usize) -> bool {
         let ty = self.resolve_mir_ty(ty);
         if depth > 16 || ty.is_explicit_ref() {
@@ -355,6 +429,9 @@ impl<'a> FnLowerer<'a> {
         }
         if matches!(ty, TypeId::STR | TypeId::BYTES) {
             return true;
+        }
+        if let Some(has_str) = self.b2_agg_contains_str_like(ty, depth) {
+            return has_str;
         }
         match ty.classify() {
             TypeKind::Struct(sidx) => self
@@ -384,5 +461,4 @@ impl<'a> FnLowerer<'a> {
             _ => false,
         }
     }
-
 }

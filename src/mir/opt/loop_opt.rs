@@ -449,11 +449,16 @@ pub(super) fn loop_memory_effects(
     for &inst in slice {
         match inst {
             MirInst::Call { .. }
+            | MirInst::CallIndirect { .. }
             | MirInst::SysCall { .. }
             | MirInst::InlineAsm { .. }
             | MirInst::AtomicOp(_)
             | MirInst::Intrinsic(MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. } | MirIntrinsicOp::Abort) => {
                 has_opaque_mem = true;
+            }
+            MirInst::FnAddr { dst_slot, .. } => {
+                written_slots.insert(dst_slot);
+                written_slots.insert(dst_slot.saturating_add(1));
             }
             MirInst::PtrOp(pop) => match pop {
                 MirPtrOp::CopyFromPtr {
@@ -797,6 +802,13 @@ fn collect_non32_vregs(
             MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr { dst, .. }) => mark_wide_or_fp(dst),
             MirInst::PtrOp(MirPtrOp::StoreFloatToPtr { src, .. }) => mark_wide_or_fp(src),
             MirInst::Call {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            }
+            | MirInst::CallIndirect {
                 dst,
                 arg_start,
                 arg_count,
