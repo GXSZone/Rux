@@ -6,19 +6,18 @@
 
 use crate::core::{IsaKind, OptLevel, SymbolInterner, TargetTriple};
 use crate::isa::{emit_function_object, ObjectCode, RelocTarget};
+use crate::link::ext::reloc::{
+    patch_byte_slice_handle, patch_call_reloc, patch_float_const_reloc, patch_pc_rel_addr,
+};
+use crate::link::ext::{
+    has_ext_features, link_objects_with_ext, ExtExportSpec, ExtLinkOptions, PoolStrEntry,
+};
 use crate::link::icf::{fold_and_layout_objects, fold_and_layout_objects_with_vtables};
 use crate::link::runtime::{RuntimeKind, RuntimeNeeds, SynthesizedRuntime};
 use crate::link::vtable::{append_vtable_pool, link_vtables_from_mir, resolve_user_fn};
 use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkVTable, LinkedImage};
 use crate::mir::{MirInst, MirModule};
 use std::collections::{BTreeSet, HashMap};
-
-#[derive(Clone, Copy)]
-pub(super) struct PoolStrEntry {
-    pub(super) raw_off: usize,
-    pub(super) raw_len: usize,
-    pub(super) nl_off: Option<usize>,
-}
 
 pub struct StaticLinker;
 
@@ -36,6 +35,60 @@ impl StaticLinker {
         objects
     }
 
+    fn build_mir_ext_opts(mir_mod: &MirModule, base: Option<&ExtLinkOptions>) -> ExtLinkOptions {
+        let mut opts = base.cloned().unwrap_or_default();
+        if opts.extern_imports.is_empty() && !mir_mod.extern_imports.is_empty() {
+            opts.extern_imports = mir_mod.extern_imports.clone();
+        }
+        for mf in &mir_mod.functions {
+            if let Some(ref exp_name) = mf.export_symbol {
+                opts.exports.push(ExtExportSpec {
+                    export_name: exp_name.clone(),
+                    internal_symbol: mf.symbol_name.clone(),
+                    is_data: false,
+                });
+            }
+        }
+        opts
+    }
+
+    fn link_objects_dispatch(
+        objects: &[ObjectCode],
+        vtables: &[LinkVTable],
+        entry_index: usize,
+        target: TargetTriple,
+        opt: OptLevel,
+        rt_kind: RuntimeKind,
+        entry_uses_params: bool,
+        ext_opts: &ExtLinkOptions,
+    ) -> Result<LinkedImage, String> {
+        if has_ext_features(objects, ext_opts) {
+            link_objects_with_ext(
+                objects,
+                vtables,
+                entry_index,
+                target,
+                opt,
+                rt_kind,
+                entry_uses_params,
+                ext_opts,
+                Self::scan_runtime_needs,
+                Self::append_string_pool,
+                Self::append_float_pool,
+            )
+        } else {
+            Self::link_objects_impl(
+                objects,
+                vtables,
+                entry_index,
+                target,
+                opt,
+                rt_kind,
+                entry_uses_params,
+            )
+        }
+    }
+
     /// Links pre-compiled `ObjectCode` units into a standalone native `LinkedImage`.
     pub fn link_standalone_objects(
         objects: &[ObjectCode],
@@ -43,8 +96,17 @@ impl StaticLinker {
         target: TargetTriple,
         opt: OptLevel,
     ) -> Result<LinkedImage, String> {
-        // Without MIR metadata, conservatively preserve CLI parsing for standalone object links.
-        Self::link_objects_impl(objects, &[], entry_index, target, opt, RuntimeKind::Standalone, true)
+        let opts = ExtLinkOptions::default();
+        Self::link_objects_dispatch(
+            objects,
+            &[],
+            entry_index,
+            target,
+            opt,
+            RuntimeKind::Standalone,
+            true,
+            &opts,
+        )
     }
 
     /// Links pre-compiled `ObjectCode` units alongside `.rodata` PIC vtables into a `LinkedImage`.
@@ -55,7 +117,38 @@ impl StaticLinker {
         target: TargetTriple,
         opt: OptLevel,
     ) -> Result<LinkedImage, String> {
-        Self::link_objects_impl(objects, vtables, entry_index, target, opt, RuntimeKind::Standalone, true)
+        let opts = ExtLinkOptions::default();
+        Self::link_objects_dispatch(
+            objects,
+            vtables,
+            entry_index,
+            target,
+            opt,
+            RuntimeKind::Standalone,
+            true,
+            &opts,
+        )
+    }
+
+    /// Links pre-compiled `ObjectCode` units with external `.obj`/`.o`/`.lib`/`.a` inputs and imports.
+    pub fn link_standalone_objects_with_ext(
+        objects: &[ObjectCode],
+        vtables: &[LinkVTable],
+        entry_index: usize,
+        target: TargetTriple,
+        opt: OptLevel,
+        ext_opts: &ExtLinkOptions,
+    ) -> Result<LinkedImage, String> {
+        Self::link_objects_dispatch(
+            objects,
+            vtables,
+            entry_index,
+            target,
+            opt,
+            RuntimeKind::Standalone,
+            true,
+            ext_opts,
+        )
     }
 
     /// Compiles and links a `MirModule` into a standalone OS-native `LinkedImage`.
@@ -63,6 +156,16 @@ impl StaticLinker {
         mir_mod: &MirModule,
         target: TargetTriple,
         opt: OptLevel,
+    ) -> Result<LinkedImage, String> {
+        Self::link_standalone_with_ext(mir_mod, target, opt, &ExtLinkOptions::default())
+    }
+
+    /// Compiles and links a `MirModule` alongside external `.obj`/`.o`/`.lib`/`.a` inputs.
+    pub fn link_standalone_with_ext(
+        mir_mod: &MirModule,
+        target: TargetTriple,
+        opt: OptLevel,
+        ext_opts: &ExtLinkOptions,
     ) -> Result<LinkedImage, String> {
         if mir_mod.functions.is_empty() {
             return Err("Cannot link empty MirModule: no functions defined".to_string());
@@ -80,7 +183,8 @@ impl StaticLinker {
             .any(|inst| matches!(inst, MirInst::LoadParam { .. }));
         let objects = Self::compile_module_objects(mir_mod, target, opt);
         let vtables = link_vtables_from_mir(&mir_mod.vtables);
-        Self::link_objects_impl(
+        let merged_opts = Self::build_mir_ext_opts(mir_mod, Some(ext_opts));
+        Self::link_objects_dispatch(
             &objects,
             &vtables,
             mir_mod.entry_index,
@@ -88,6 +192,7 @@ impl StaticLinker {
             opt,
             RuntimeKind::Standalone,
             entry_uses_params,
+            &merged_opts,
         )
     }
 
@@ -107,6 +212,16 @@ impl StaticLinker {
         opt: OptLevel,
         callbacks: HostRuntimeCallbacks,
     ) -> Result<LinkedImage, String> {
+        Self::link_host_jit_with_ext(mir_mod, opt, callbacks, &ExtLinkOptions::default())
+    }
+
+    /// Compiles and links a `MirModule` with external objects/archives for host JIT execution.
+    pub fn link_host_jit_with_ext(
+        mir_mod: &MirModule,
+        opt: OptLevel,
+        callbacks: HostRuntimeCallbacks,
+        ext_opts: &ExtLinkOptions,
+    ) -> Result<LinkedImage, String> {
         if mir_mod.functions.is_empty() {
             return Err("Cannot link empty MirModule: no functions defined".to_string());
         }
@@ -120,7 +235,8 @@ impl StaticLinker {
         let target = TargetTriple::host();
         let objects = Self::compile_module_objects(mir_mod, target, opt);
         let vtables = link_vtables_from_mir(&mir_mod.vtables);
-        Self::link_objects_impl(
+        let merged_opts = Self::build_mir_ext_opts(mir_mod, Some(ext_opts));
+        Self::link_objects_dispatch(
             &objects,
             &vtables,
             mir_mod.entry_index,
@@ -128,6 +244,7 @@ impl StaticLinker {
             opt,
             RuntimeKind::HostJit(callbacks),
             true,
+            &merged_opts,
         )
     }
 
@@ -242,7 +359,7 @@ impl StaticLinker {
                                         callee_name, obj.symbol_name
                                     )
                                 })?;
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -260,11 +377,11 @@ impl StaticLinker {
                                     )
                                 })?;
                         let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
+                        patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
                     }
 
                     RelocTarget::RuntimePrintInt => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -273,7 +390,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimePrintIntLn => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -299,8 +416,8 @@ impl StaticLinker {
                                 obj.symbol_name
                             )
                         })?;
-                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, str_off)?;
-                        Self::patch_call_reloc(
+                        patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, str_off)?;
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -310,7 +427,7 @@ impl StaticLinker {
 
                     RelocTarget::ByteSliceHandle { str_idx } => {
                         let entry = Self::lookup_str(&fn_strings, fn_idx, *str_idx, &obj.symbol_name)?;
-                        Self::patch_byte_slice_handle(
+                        patch_byte_slice_handle(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -322,7 +439,7 @@ impl StaticLinker {
                     RelocTarget::RodataAddr { str_idx } => {
                         let entry = Self::lookup_str(&fn_strings, fn_idx, *str_idx, &obj.symbol_name)?;
                         let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, entry.raw_off)?;
+                        patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, entry.raw_off)?;
                     }
                     RelocTarget::VTableAddr { vtable_idx } => {
                         let target_off = vtable_offsets
@@ -336,12 +453,12 @@ impl StaticLinker {
                                 )
                             })?;
                         let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
+                        patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
                     }
 
                     RelocTarget::ImageBaseAddr => {
                         let rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + rel, 0)?;
+                        patch_pc_rel_addr(&mut code, isa, fn_base + rel, 0)?;
                     }
 
                     RelocTarget::RuntimeFsWrite {
@@ -364,19 +481,19 @@ impl StaticLinker {
                                 obj.symbol_name
                             )
                         })?;
-                        Self::patch_pc_rel_addr(
+                        patch_pc_rel_addr(
                             &mut code,
                             isa,
                             fn_base + path_rel,
                             path_entry.raw_off,
                         )?;
-                        Self::patch_pc_rel_addr(
+                        patch_pc_rel_addr(
                             &mut code,
                             isa,
                             fn_base + content_rel,
                             content_entry.raw_off,
                         )?;
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -393,13 +510,13 @@ impl StaticLinker {
                                 obj.symbol_name
                             )
                         })?;
-                        Self::patch_pc_rel_addr(
+                        patch_pc_rel_addr(
                             &mut code,
                             isa,
                             fn_base + path_rel,
                             path_entry.raw_off,
                         )?;
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -416,13 +533,13 @@ impl StaticLinker {
                                 obj.symbol_name
                             )
                         })?;
-                        Self::patch_pc_rel_addr(
+                        patch_pc_rel_addr(
                             &mut code,
                             isa,
                             fn_base + path_rel,
                             path_entry.raw_off,
                         )?;
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -431,7 +548,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeOsAllocPage => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -440,7 +557,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeVecGrow => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -449,7 +566,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeVecFree => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -458,7 +575,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimePrintDynStr => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -467,7 +584,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeFsReadAll => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -476,7 +593,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeCliArgs => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -485,7 +602,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimeAssertFail => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -501,7 +618,7 @@ impl StaticLinker {
                                 key.0, key.1, obj.symbol_name
                             )
                         })?;
-                        Self::patch_float_const_reloc(
+                        patch_float_const_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -511,7 +628,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimePrintFloat { is_f64, newline } => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -520,7 +637,7 @@ impl StaticLinker {
                     }
 
                     RelocTarget::RuntimePrintInt64 { signed, newline } => {
-                        Self::patch_call_reloc(
+                        patch_call_reloc(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
@@ -824,267 +941,5 @@ impl StaticLinker {
                     str_idx, sym_name
                 )
             })
-    }
-
-    fn patch_byte_slice_handle(
-        code: &mut [u8],
-        isa: IsaKind,
-        patch_pos: usize,
-        str_off: usize,
-        str_len: usize,
-    ) -> Result<(), String> {
-        if str_off > 0xFFFF {
-            return Err(format!(
-                "Read-only string pool offset {} exceeds 16-bit slice handle limit (65535)",
-                str_off
-            ));
-        }
-        if str_len > 0xFFFF {
-            return Err(format!(
-                "Read-only string length {} exceeds 16-bit slice handle limit (65535)",
-                str_len
-            ));
-        }
-
-        match isa {
-            IsaKind::X86_64 => {
-                if patch_pos + 4 > code.len() {
-                    return Err(format!(
-                        "x86_64 ByteSliceHandle relocation at {} exceeds code size {}",
-                        patch_pos,
-                        code.len()
-                    ));
-                }
-                let packed: u32 = (((str_off & 0xFFFF) << 16) | (str_len & 0xFFFF)) as u32;
-                code[patch_pos..patch_pos + 4].copy_from_slice(&packed.to_le_bytes());
-                Ok(())
-            }
-            IsaKind::AArch64 => {
-                if patch_pos + 8 > code.len() {
-                    return Err(format!(
-                        "AArch64 ByteSliceHandle movz/movk pair at {} exceeds code size {}",
-                        patch_pos,
-                        code.len()
-                    ));
-                }
-                let orig = u32::from_le_bytes([
-                    code[patch_pos],
-                    code[patch_pos + 1],
-                    code[patch_pos + 2],
-                    code[patch_pos + 3],
-                ]);
-                let rd = orig & 0x1F;
-                let movz = 0x5280_0000 | (((str_len as u32) & 0xFFFF) << 5) | rd;
-                let movk = 0x72A0_0000 | (((str_off as u32) & 0xFFFF) << 5) | rd;
-                code[patch_pos..patch_pos + 4].copy_from_slice(&movz.to_le_bytes());
-                code[patch_pos + 4..patch_pos + 8].copy_from_slice(&movk.to_le_bytes());
-                Ok(())
-            }
-        }
-    }
-
-    fn patch_call_reloc(
-        code: &mut [u8],
-        isa: IsaKind,
-        call_pos: usize,
-        target_off: usize,
-    ) -> Result<(), String> {
-        match isa {
-            IsaKind::X86_64 => {
-                if call_pos + 5 > code.len() {
-                    return Err(format!(
-                        "x86_64 CALL relocation at {} exceeds code size {}",
-                        call_pos,
-                        code.len()
-                    ));
-                }
-                let rel64 = (target_off as i64) - ((call_pos + 5) as i64);
-                let rel32 = i32::try_from(rel64)
-                    .map_err(|_| format!("x86_64 CALL rel32 displacement overflow: {}", rel64))?;
-                code[call_pos] = 0xE8;
-                code[call_pos + 1..call_pos + 5].copy_from_slice(&rel32.to_le_bytes());
-                Ok(())
-            }
-            IsaKind::AArch64 => {
-                if call_pos + 4 > code.len() {
-                    return Err(format!(
-                        "AArch64 BL relocation at {} exceeds code size {}",
-                        call_pos,
-                        code.len()
-                    ));
-                }
-                let delta = (target_off as i64) - (call_pos as i64);
-                if delta % 4 != 0 {
-                    return Err(format!(
-                        "AArch64 BL target misalignment: call_pos={}, target_off={}",
-                        call_pos, target_off
-                    ));
-                }
-                let rel_words = delta / 4;
-                if !(-(1 << 25)..(1 << 25)).contains(&rel_words) {
-                    return Err(format!(
-                        "AArch64 BL imm26 displacement overflow: {} words",
-                        rel_words
-                    ));
-                }
-                let inst = 0x9400_0000 | (((rel_words as i32) as u32) & 0x03FF_FFFF);
-                code[call_pos..call_pos + 4].copy_from_slice(&inst.to_le_bytes());
-                Ok(())
-            }
-        }
-    }
-
-    fn patch_pc_rel_addr(
-        code: &mut [u8],
-        isa: IsaKind,
-        load_pos: usize,
-        target_off: usize,
-    ) -> Result<(), String> {
-        match isa {
-            IsaKind::X86_64 => {
-                // 7-byte RIP-relative LEA: `<REX> 8D <ModRM> <disp32>`
-                if load_pos + 7 > code.len() {
-                    return Err(format!(
-                        "x86_64 LEA PC-relative relocation at {} exceeds code size {}",
-                        load_pos,
-                        code.len()
-                    ));
-                }
-                let disp64 = (target_off as i64) - ((load_pos + 7) as i64);
-                let disp32 = i32::try_from(disp64).map_err(|_| {
-                    format!("x86_64 LEA RIP disp32 displacement overflow: {}", disp64)
-                })?;
-                code[load_pos + 3..load_pos + 7].copy_from_slice(&disp32.to_le_bytes());
-                Ok(())
-            }
-            IsaKind::AArch64 => {
-                // 4-byte PC-relative ADR preserving `Rd`, with `ADRP + ADD` fallback for offsets >= +/-1MB.
-                if load_pos + 4 > code.len() {
-                    return Err(format!(
-                        "AArch64 ADR PC-relative relocation at {} exceeds code size {}",
-                        load_pos,
-                        code.len()
-                    ));
-                }
-                let orig = u32::from_le_bytes([
-                    code[load_pos],
-                    code[load_pos + 1],
-                    code[load_pos + 2],
-                    code[load_pos + 3],
-                ]);
-                let rd = orig & 0x1F;
-                let delta = (target_off as i64) - (load_pos as i64);
-                if (-(1 << 20)..(1 << 20)).contains(&delta) {
-                    let u = (delta as i32) as u32;
-                    let inst = 0x1000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | rd;
-                    code[load_pos..load_pos + 4].copy_from_slice(&inst.to_le_bytes());
-                    return Ok(());
-                }
-                if load_pos + 8 <= code.len() {
-                    let next_inst = u32::from_le_bytes([
-                        code[load_pos + 4],
-                        code[load_pos + 5],
-                        code[load_pos + 6],
-                        code[load_pos + 7],
-                    ]);
-                    let is_nop = next_inst == 0xD503_201F;
-                    let is_add_self =
-                        (next_inst & 0xFFC0_03FF) == (0x9100_0000 | (rd << 5) | rd);
-                    if is_nop || is_add_self {
-                        let pc_page = (load_pos as i64) >> 12;
-                        let target_page = (target_off as i64) >> 12;
-                        let page_delta = target_page - pc_page;
-                        if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
-                            return Err(format!(
-                                "AArch64 ADRP page displacement overflow: {} pages",
-                                page_delta
-                            ));
-                        }
-                        let pu = (page_delta as i32) as u32;
-                        let adrp = 0x9000_0000
-                            | ((pu & 3) << 29)
-                            | (((pu >> 2) & 0x7FFFF) << 5)
-                            | rd;
-                        let imm12 = (target_off & 0xFFF) as u32;
-                        let add = 0x9100_0000 | (imm12 << 10) | (rd << 5) | rd;
-                        code[load_pos..load_pos + 4].copy_from_slice(&adrp.to_le_bytes());
-                        code[load_pos + 4..load_pos + 8].copy_from_slice(&add.to_le_bytes());
-                        return Ok(());
-                    }
-                }
-                Err(format!(
-                    "AArch64 ADR imm21 displacement overflow: {} bytes",
-                    delta
-                ))
-            }
-        }
-    }
-
-    fn patch_float_const_reloc(
-        code: &mut [u8],
-        isa: IsaKind,
-        call_pos: usize,
-        addr_load_pos: Option<usize>,
-        target_off: usize,
-    ) -> Result<(), String> {
-        let pos = addr_load_pos.unwrap_or(call_pos);
-        match isa {
-            IsaKind::X86_64 => {
-                if pos + 4 > code.len() {
-                    return Err(format!(
-                        "x86_64 FloatConst disp32 at {} exceeds code size {}",
-                        pos,
-                        code.len()
-                    ));
-                }
-                let disp64 = (target_off as i64) - ((pos + 4) as i64);
-                let disp32 = i32::try_from(disp64).map_err(|_| {
-                    format!("x86_64 FloatConst RIP disp32 overflow: {}", disp64)
-                })?;
-                code[pos..pos + 4].copy_from_slice(&disp32.to_le_bytes());
-                Ok(())
-            }
-            IsaKind::AArch64 => {
-                if pos + 4 > code.len() {
-                    return Err(format!(
-                        "AArch64 FloatConst instruction at {} exceeds code size {}",
-                        pos,
-                        code.len()
-                    ));
-                }
-                let orig = u32::from_le_bytes([
-                    code[pos],
-                    code[pos + 1],
-                    code[pos + 2],
-                    code[pos + 3],
-                ]);
-                if (orig & 0x9F00_0000) == 0x1000_0000 {
-                    Self::patch_pc_rel_addr(code, isa, pos, target_off)
-                } else if (orig & 0x3F00_0000) == 0x1C00_0000 {
-                    let delta = (target_off as i64) - (pos as i64);
-                    if delta % 4 != 0 {
-                        return Err(format!(
-                            "AArch64 LDR literal target misalignment: pos={}, target_off={}",
-                            pos, target_off
-                        ));
-                    }
-                    let words = delta / 4;
-                    if !(-(1 << 18)..(1 << 18)).contains(&words) {
-                        return Err(format!(
-                            "AArch64 LDR literal imm19 overflow: {} words",
-                            words
-                        ));
-                    }
-                    let patched = (orig & 0xFF00_001F) | ((((words as i32) as u32) & 0x7FFFF) << 5);
-                    code[pos..pos + 4].copy_from_slice(&patched.to_le_bytes());
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "Unsupported AArch64 FloatConst instruction 0x{:08X} at {}",
-                        orig, pos
-                    ))
-                }
-            }
-        }
     }
 }
