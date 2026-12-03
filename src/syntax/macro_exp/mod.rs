@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod builtin_stmts;
+pub(in crate::syntax) mod format_args;
 pub mod fragments;
 pub mod hygiene;
 pub(in crate::syntax) mod legacy_builtin;

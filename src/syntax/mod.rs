@@ -11,6 +11,7 @@ mod items_trait;
 pub mod lexer;
 pub mod macro_exp;
 pub mod parser;
+mod std_inject;
 mod stmt;
 #[cfg(test)]
 mod tests;

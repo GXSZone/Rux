@@ -942,7 +942,13 @@ impl<'a> PodParser<'a> {
         if let Some(res) = self.resolve_async_struct_or_machine(&raw_ty) {
             return res;
         }
-        if raw_ty == "Vec" {
+        let std_prelude_short = raw_ty
+            .strip_prefix("std::vec::")
+            .or_else(|| raw_ty.strip_prefix("std::collections::"))
+            .or_else(|| raw_ty.strip_prefix("std::option::"))
+            .or_else(|| raw_ty.strip_prefix("std::result::"))
+            .unwrap_or(&raw_ty);
+        if std_prelude_short == "Vec" {
             let elem_ty = if self.peek().kind == TokenKind::Lt {
                 self.advance();
                 let inner = self.parse_elem_type_preserving_borrow();
@@ -953,7 +959,7 @@ impl<'a> PodParser<'a> {
             };
             return (TypeId::vec_of(elem_ty), None);
         }
-        if raw_ty == "HashMap" {
+        if std_prelude_short == "HashMap" {
             let (k_ty, v_ty) = if self.peek().kind == TokenKind::Lt {
                 self.advance();
                 let k = self.parse_elem_type_preserving_borrow();
@@ -968,7 +974,7 @@ impl<'a> PodParser<'a> {
             };
             return (TypeId::map_of(k_ty, v_ty), None);
         }
-        if raw_ty == "Option" {
+        if std_prelude_short == "Option" {
             let inner_ty = if self.peek().kind == TokenKind::Lt {
                 self.advance();
                 let inner = self.parse_elem_type_preserving_borrow();
@@ -980,7 +986,7 @@ impl<'a> PodParser<'a> {
             let idx = self.ensure_option_enum(inner_ty);
             return (TypeId::enum_type(idx as u32), None);
         }
-        if raw_ty == "Result" {
+        if std_prelude_short == "Result" {
             let (ok_ty, err_ty) = if self.peek().kind == TokenKind::Lt {
                 self.advance();
                 let ok = self.parse_elem_type_preserving_borrow();
@@ -998,18 +1004,25 @@ impl<'a> PodParser<'a> {
             let idx = self.ensure_result_enum(ok_ty, err_ty);
             return (TypeId::enum_type(idx as u32), None);
         }
-        if self.generic_templates.contains_key(&raw_ty) && self.peek().kind == TokenKind::Lt {
-            let targs = self.parse_angle_type_args();
-            if let Some(mangled) = self.ensure_monomorphized(&raw_ty, &targs) {
-                let sym = self.table.symbols.intern(&mangled);
-                if let Some((i, _)) = self.lookup_struct(sym) {
-                    return (TypeId::struct_type(i as u32), None);
+        if let Some(tmpl_key) = crate::syntax::std_inject::resolve_std_generic_template_name(
+            &raw_ty,
+            &self.generic_templates,
+        )
+        .map(str::to_string)
+        {
+            if self.peek().kind == TokenKind::Lt {
+                let targs = self.parse_angle_type_args();
+                if let Some(mangled) = self.ensure_monomorphized(&tmpl_key, &targs) {
+                    let sym = self.table.symbols.intern(&mangled);
+                    if let Some((i, _)) = self.lookup_struct(sym) {
+                        return (TypeId::struct_type(i as u32), None);
+                    }
+                    if let Some((i, _)) = self.lookup_enum(sym) {
+                        return (TypeId::enum_type(i as u32), None);
+                    }
                 }
-                if let Some((i, _)) = self.lookup_enum(sym) {
-                    return (TypeId::enum_type(i as u32), None);
-                }
+                return (TypeId::UNIT, None);
             }
-            return (TypeId::UNIT, None);
         }
         self.skip_angle_args();
         let ty = match raw_ty.as_str() {

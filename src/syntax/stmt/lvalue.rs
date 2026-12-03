@@ -390,6 +390,17 @@ impl<'a> PodParser<'a> {
                 self.parse_assert_macro(kw, &macro_name, out);
                 return;
             }
+            if matches!(macro_name.as_str(), "eprint" | "eprintln") {
+                let kw = self.advance();
+                let newline = macro_name == "eprintln";
+                self.expand_upgraded_print_macro(kw, newline, true, out);
+                return;
+            }
+            if macro_name == "thread_local" {
+                let hook = self.parse_mono_items;
+                self.parse_thread_local_macro(hook);
+                return;
+            }
         }
 
         let next_k = self.peek_n(1).kind;

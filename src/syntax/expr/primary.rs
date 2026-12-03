@@ -472,15 +472,15 @@ impl<'a> PodParser<'a> {
                 .pod
                 .push_expr(ExprView::BoolLit(matched), Span::new(tok.span.start, end_pos));
         }
-        if raw_ident == "format"
-            && self.peek().kind == TokenKind::Bang
-            && self.peek_n(1).kind == TokenKind::LParen
-        {
-            return self.parse_format_macro_expr(tok);
+        if let Some(macro_expr) = self.try_parse_expr_builtin_macro(&raw_ident, tok) {
+            return macro_expr;
         }
         if raw_ident == "vec"
             && self.peek().kind == TokenKind::Bang
-            && self.peek_n(1).kind == TokenKind::LBracket
+            && matches!(
+                self.peek_n(1).kind,
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace
+            )
         {
             return self.parse_vec_macro_expr(tok);
         }

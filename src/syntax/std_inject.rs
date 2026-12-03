@@ -1,0 +1,534 @@
+//! Lazy reachable `std` shard scanner and demand-driven injector for `rux::syntax`.
+//!
+//! Guarantees zero bloat on `#![no_std]` crates (`StdTierMode::NoStd`, `StdModuleMask::NONE`,
+//! zero injected items) while transitively resolving `StdModuleMask` dependencies and
+//! parsing only the required `assets/rux_std/*.rs` shards on `StdTiered` crates.
+
+use crate::core::ext_meta::{ExtConfigOp, StdModuleMask, StdTierMode};
+use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
+use crate::syntax::state::PodParser;
+
+pub(in crate::syntax) const SHARD_CORE_ALLOC: &str =
+    include_str!("../../assets/rux_std/core_alloc.rs");
+pub(in crate::syntax) const SHARD_PANIC_TLS: &str =
+    include_str!("../../assets/rux_std/panic_tls.rs");
+pub(in crate::syntax) const SHARD_IO_FS: &str = include_str!("../../assets/rux_std/io_fs.rs");
+pub(in crate::syntax) const SHARD_ENV_PROC: &str =
+    include_str!("../../assets/rux_std/env_proc.rs");
+pub(in crate::syntax) const SHARD_SYNC_THREAD: &str =
+    include_str!("../../assets/rux_std/sync_thread.rs");
+pub(in crate::syntax) const SHARD_NET_TIME: &str =
+    include_str!("../../assets/rux_std/net_time.rs");
+
+/// Result of scanning crate tokens for `#![no_std]` and reachable `std` module requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::syntax) struct StdScanResult {
+    pub has_no_std: bool,
+    pub mask: StdModuleMask,
+    pub inject_mask: StdModuleMask,
+}
+
+/// Resolves transitive dependencies across `StdModuleMask` bits.
+///
+/// Dependency DAG:
+/// - `PANIC_TLS` -> `CORE_ALLOC`
+/// - `IO_FS` -> `CORE_ALLOC`
+/// - `ENV_PROC` -> `IO_FS` -> `CORE_ALLOC`
+/// - `SYNC_THREAD` -> `PANIC_TLS` -> `CORE_ALLOC`
+/// - `NET_TIME` -> `IO_FS` -> `CORE_ALLOC`
+pub(in crate::syntax) const fn resolve_transitive_std_mask(mut mask: StdModuleMask) -> StdModuleMask {
+    if mask.contains(StdModuleMask::ENV_PROC) || mask.contains(StdModuleMask::NET_TIME) {
+        mask = mask.union(StdModuleMask::IO_FS);
+    }
+    if mask.contains(StdModuleMask::SYNC_THREAD) {
+        mask = mask.union(StdModuleMask::PANIC_TLS);
+    }
+    if mask.contains(StdModuleMask::PANIC_TLS) || mask.contains(StdModuleMask::IO_FS) {
+        mask = mask.union(StdModuleMask::CORE_ALLOC);
+    }
+    mask
+}
+
+/// Scans `tokens` (ignoring comments/string literals) to detect `#![no_std]` and compute
+/// both the logical `StdModuleMask` and the demand-driven shard `inject_mask`.
+pub(in crate::syntax) fn scan_std_requirements(
+    source: &str,
+    tokens: &[Token],
+    token_lexemes: Option<&[String]>,
+) -> StdScanResult {
+    let lex_at = |idx: usize| -> &str {
+        if let Some(lexs) = token_lexemes {
+            if let Some(s) = lexs.get(idx) {
+                return s.as_str();
+            }
+        }
+        tokens.get(idx).map(|t| t.lexeme(source)).unwrap_or("")
+    };
+
+    if has_no_std_crate_attr(tokens, &lex_at) {
+        return StdScanResult {
+            has_no_std: true,
+            mask: StdModuleMask::NONE,
+            inject_mask: StdModuleMask::NONE,
+        };
+    }
+
+    let mut mask = StdModuleMask::NONE;
+    let mut inject_mask = StdModuleMask::NONE;
+    let len = tokens.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let tok = tokens[i];
+        match tok.kind {
+            TokenKind::KwPrint | TokenKind::KwPrintln => {
+                if tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Bang) {
+                    mask.insert(StdModuleMask::CORE_ALLOC);
+                }
+            }
+            TokenKind::Ident => {
+                let lx = lex_at(i);
+                if tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Bang) {
+                    classify_macro_std_deps(lx, &mut mask, &mut inject_mask);
+                } else if lx == "std"
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                {
+                    let sub1 = tokens.get(i + 2).map(|_| lex_at(i + 2)).unwrap_or("");
+                    let sub2 = if tokens
+                        .get(i + 3)
+                        .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                    {
+                        tokens.get(i + 4).map(|_| lex_at(i + 4)).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    classify_std_path_deps(sub1, sub2, &mut mask, &mut inject_mask);
+                    // Handle grouped imports such as `use std::fs::{File, OpenOptions};`
+                    if tokens.get(i + 3).is_some_and(|t| t.kind == TokenKind::ColonColon)
+                        && tokens.get(i + 4).is_some_and(|t| t.kind == TokenKind::LBrace)
+                    {
+                        scan_grouped_use_items(tokens, i + 5, &lex_at, sub1, &mut mask, &mut inject_mask);
+                    }
+                } else {
+                    let next_kind = tokens.get(i + 1).map(|t| t.kind);
+                    classify_unqualified_std_ident(lx, next_kind, &mut mask, &mut inject_mask);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    StdScanResult {
+        has_no_std: false,
+        mask: resolve_transitive_std_mask(mask),
+        inject_mask: resolve_transitive_std_mask(inject_mask),
+    }
+}
+
+fn has_no_std_crate_attr<'a>(tokens: &[Token], lex_at: &impl Fn(usize) -> &'a str) -> bool {
+    let mut i = 0usize;
+    while i + 4 < tokens.len() {
+        if tokens[i].kind == TokenKind::Hash
+            && tokens[i + 1].kind == TokenKind::Bang
+            && tokens[i + 2].kind == TokenKind::LBracket
+            && tokens[i + 3].kind == TokenKind::Ident
+            && lex_at(i + 3) == "no_std"
+            && tokens[i + 4].kind == TokenKind::RBracket
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn classify_macro_std_deps(
+    macro_name: &str,
+    mask: &mut StdModuleMask,
+    inject_mask: &mut StdModuleMask,
+) {
+    match macro_name {
+        "print" | "println" | "format" | "vec" | "format_args" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "eprint" | "eprintln" | "write" | "writeln" => {
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
+        }
+        "panic" | "thread_local" => {
+            mask.insert(StdModuleMask::PANIC_TLS);
+            inject_mask.insert(StdModuleMask::PANIC_TLS);
+        }
+        _ => {}
+    }
+}
+
+fn is_legacy_builtin_fs_item(sub2: &str) -> bool {
+    matches!(sub2, "read" | "write" | "read_to_string" | "metadata_len")
+}
+
+fn classify_std_path_deps(
+    sub1: &str,
+    sub2: &str,
+    mask: &mut StdModuleMask,
+    inject_mask: &mut StdModuleMask,
+) {
+    match sub1 {
+        "boxed" | "rc" | "fmt" | "slice" | "alloc" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+            inject_mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "str" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+            if sub2 == "from_utf8" {
+                inject_mask.insert(StdModuleMask::CORE_ALLOC);
+            }
+        }
+        "collections" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+            if sub2 == "BTreeMap" {
+                inject_mask.insert(StdModuleMask::CORE_ALLOC);
+            }
+        }
+        "option" | "result" | "vec" | "string" | "ops" | "cmp" | "mem" | "ptr" | "hint"
+        | "future" | "pin" | "task" | "arch" | "intrinsics" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "panic" => {
+            mask.insert(StdModuleMask::PANIC_TLS);
+            inject_mask.insert(StdModuleMask::PANIC_TLS);
+        }
+        "io" => {
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
+        }
+        "fs" => {
+            mask.insert(StdModuleMask::IO_FS);
+            if !sub2.is_empty() && !is_legacy_builtin_fs_item(sub2) {
+                inject_mask.insert(StdModuleMask::IO_FS);
+            }
+        }
+        "env" => {
+            mask.insert(StdModuleMask::ENV_PROC);
+            if !sub2.is_empty() && sub2 != "args" {
+                inject_mask.insert(StdModuleMask::ENV_PROC);
+            }
+        }
+        "process" => {
+            if sub2 == "abort" {
+                mask.insert(StdModuleMask::PANIC_TLS);
+                inject_mask.insert(StdModuleMask::PANIC_TLS);
+            } else {
+                mask.insert(StdModuleMask::ENV_PROC);
+                if !sub2.is_empty() && sub2 != "exit" {
+                    inject_mask.insert(StdModuleMask::ENV_PROC);
+                }
+            }
+        }
+        "thread" => {
+            mask.insert(StdModuleMask::SYNC_THREAD);
+            inject_mask.insert(StdModuleMask::SYNC_THREAD);
+        }
+        "sync" => {
+            if sub2 == "atomic" {
+                mask.insert(StdModuleMask::CORE_ALLOC);
+            } else {
+                mask.insert(StdModuleMask::SYNC_THREAD);
+                inject_mask.insert(StdModuleMask::SYNC_THREAD);
+            }
+        }
+        "net" | "time" => {
+            mask.insert(StdModuleMask::NET_TIME);
+            inject_mask.insert(StdModuleMask::NET_TIME);
+        }
+        _ => {}
+    }
+}
+
+fn scan_grouped_use_items<'a>(
+    tokens: &[Token],
+    start: usize,
+    lex_at: &impl Fn(usize) -> &'a str,
+    sub1: &str,
+    mask: &mut StdModuleMask,
+    inject_mask: &mut StdModuleMask,
+) {
+    let mut k = start;
+    while k < tokens.len() && tokens[k].kind != TokenKind::RBrace {
+        if tokens[k].kind == TokenKind::Ident {
+            classify_std_path_deps(sub1, lex_at(k), mask, inject_mask);
+        }
+        k += 1;
+    }
+}
+
+fn classify_unqualified_std_ident(
+    ident: &str,
+    next_kind: Option<TokenKind>,
+    mask: &mut StdModuleMask,
+    inject_mask: &mut StdModuleMask,
+) {
+    let is_path_or_generic = matches!(next_kind, Some(TokenKind::ColonColon | TokenKind::Lt));
+    match ident {
+        "Box" | "Rc" | "BTreeMap" if is_path_or_generic => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+            inject_mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "Formatter" => {
+            mask.insert(StdModuleMask::CORE_ALLOC);
+            inject_mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "PanicInfo" | "catch_unwind" => {
+            mask.insert(StdModuleMask::PANIC_TLS);
+            inject_mask.insert(StdModuleMask::PANIC_TLS);
+        }
+        "BufReader" | "BufWriter" | "OpenOptions" | "ErrorKind" => {
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
+        }
+        "Command" | "ExitStatus" | "Stdio" if is_path_or_generic => {
+            mask.insert(StdModuleMask::ENV_PROC);
+            inject_mask.insert(StdModuleMask::ENV_PROC);
+        }
+        "Arc" | "Mutex" | "RwLock" | "JoinHandle" if is_path_or_generic => {
+            mask.insert(StdModuleMask::SYNC_THREAD);
+            inject_mask.insert(StdModuleMask::SYNC_THREAD);
+        }
+        "Condvar" | "OnceLock" | "Barrier" => {
+            mask.insert(StdModuleMask::SYNC_THREAD);
+            inject_mask.insert(StdModuleMask::SYNC_THREAD);
+        }
+        "TcpListener" | "TcpStream" | "UdpSocket" | "SocketAddr" | "Ipv4Addr" | "ToSocketAddrs"
+        | "Duration" | "Instant" | "SystemTime" | "UNIX_EPOCH" => {
+            mask.insert(StdModuleMask::NET_TIME);
+            inject_mask.insert(StdModuleMask::NET_TIME);
+        }
+        _ => {}
+    }
+}
+
+/// Resolves a `std::...` or `core::...` `use` path into alias mappings and glob exports.
+pub(in crate::syntax) fn register_std_use_aliases(
+    joined: &str,
+    alias: Option<&str>,
+    is_glob: bool,
+    std_fn_aliases: &mut std::collections::HashMap<String, &'static str>,
+    use_aliases: &mut std::collections::HashMap<String, String>,
+) {
+    let joined = joined.strip_suffix("::self").unwrap_or(joined);
+    if is_glob {
+        for item in glob_items_for_std_module(joined) {
+            let full = format!("{}::{}", joined, item);
+            register_single_std_alias(&full, None, std_fn_aliases, use_aliases);
+        }
+        return;
+    }
+    register_single_std_alias(joined, alias, std_fn_aliases, use_aliases);
+}
+
+fn register_single_std_alias(
+    joined: &str,
+    alias: Option<&str>,
+    std_fn_aliases: &mut std::collections::HashMap<String, &'static str>,
+    use_aliases: &mut std::collections::HashMap<String, String>,
+) {
+    let mapped: Option<&'static str> = match joined {
+        "std::fs::write" => Some("fs_write"),
+        "std::process::exit" => Some("process_exit"),
+        "std::fs::read_to_string" => Some("__rux_fs_read_to_string"),
+        "std::fs::read" => Some("__rux_fs_read"),
+        "std::env::args" => Some("__rux_env_args"),
+        _ => None,
+    };
+    if let Some(target) = mapped {
+        let key = alias
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| joined.rsplit("::").next().unwrap_or(joined).to_string());
+        std_fn_aliases.insert(key, target);
+        return;
+    }
+    if let Some(al) = alias {
+        use_aliases.insert(al.to_string(), joined.to_string());
+        return;
+    }
+    // Preserve built-in prelude types (`Vec`, `String`, `HashMap`, `Option`, `Result`)
+    // directly so `parse_type.rs` fast paths remain intact.
+    if matches!(
+        joined,
+        "std::vec::Vec"
+            | "std::string::String"
+            | "std::collections::HashMap"
+            | "std::option::Option"
+            | "std::result::Result"
+    ) {
+        return;
+    }
+    if let Some(short) = joined.rsplit("::").next() {
+        let canon = if let Some(rest) = joined.strip_prefix("core::") {
+            if is_wave_c2_std_module_or_item(joined) {
+                format!("std::{}", rest)
+            } else {
+                joined.to_string()
+            }
+        } else {
+            joined.to_string()
+        };
+        use_aliases.insert(short.to_string(), canon);
+    }
+}
+
+fn is_wave_c2_std_module_or_item(path: &str) -> bool {
+    path.starts_with("std::")
+        || path.starts_with("core::fmt")
+        || path.starts_with("core::slice")
+        || path.starts_with("core::str")
+        || path.starts_with("core::panic")
+}
+
+fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
+    match module_path {
+        "std::io" => &[
+            "Read", "Write", "BufRead", "Seek", "BufReader", "BufWriter", "Error", "ErrorKind",
+            "SeekFrom", "Stdin", "Stdout", "Stderr", "stdin", "stdout", "stderr",
+        ],
+        "std::fs" => &[
+            "File",
+            "OpenOptions",
+            "Metadata",
+            "DirEntry",
+            "ReadDir",
+            "read",
+            "write",
+            "read_to_string",
+            "read_dir",
+            "metadata",
+            "create_dir_all",
+            "remove_file",
+            "remove_dir_all",
+        ],
+        "std::env" => &[
+            "Args",
+            "Vars",
+            "VarError",
+            "args",
+            "vars",
+            "var",
+            "set_var",
+            "current_dir",
+            "temp_dir",
+            "current_exe",
+        ],
+        "std::process" => &["Command", "Child", "Output", "ExitStatus", "Stdio", "exit"],
+        "std::thread" => &["Thread", "JoinHandle", "spawn", "sleep", "yield_now", "current"],
+        "std::sync" => &[
+            "Arc",
+            "Weak",
+            "Mutex",
+            "MutexGuard",
+            "RwLock",
+            "RwLockReadGuard",
+            "RwLockWriteGuard",
+            "Condvar",
+            "OnceLock",
+            "Barrier",
+            "mpsc",
+        ],
+        "std::net" => &[
+            "TcpListener",
+            "TcpStream",
+            "UdpSocket",
+            "SocketAddr",
+            "Ipv4Addr",
+            "ToSocketAddrs",
+        ],
+        "std::time" => &["Duration", "Instant", "SystemTime", "UNIX_EPOCH"],
+        "std::fmt" => &["Display", "Debug", "Formatter", "LowerHex", "UpperHex", "Error"],
+        "std::panic" => &["PanicInfo", "Location", "catch_unwind", "resume_unwind"],
+        _ => &[],
+    }
+}
+
+/// Resolves a qualified or aliased generic template key (e.g. `"std::boxed::Box"` -> `"Box"`).
+pub(in crate::syntax) fn resolve_std_generic_template_name<'a>(
+    raw_name: &'a str,
+    generic_templates: &std::collections::HashMap<String, crate::syntax::state::GenericTemplate>,
+) -> Option<&'a str> {
+    if generic_templates.contains_key(raw_name) {
+        return Some(raw_name);
+    }
+    if raw_name.starts_with("std::") || raw_name.starts_with("core::") {
+        if let Some((_, short)) = raw_name.rsplit_once("::") {
+            if generic_templates.contains_key(short) {
+                return Some(short);
+            }
+        }
+    }
+    None
+}
+
+impl<'a> PodParser<'a> {
+    /// Lazily detects `#![no_std]` or reachable `std` modules, updates `AstExtMeta`
+    /// (`SetStdMode` + `SetStdMask`), and injects ONLY the needed `assets/rux_std/*.rs` shards.
+    pub(in crate::syntax) fn apply_lazy_std_injection(
+        &mut self,
+        parse_items: fn(&mut PodParser<'_>),
+    ) {
+        let scan = scan_std_requirements(
+            self.source,
+            &self.tokens,
+            self.token_lexemes.as_deref(),
+        );
+        if scan.has_no_std {
+            let ext = &mut self.table.cold.pools_mut().ext;
+            ext.apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::NoStd)));
+            ext.apply_config(ExtConfigOp::SetStdMask(StdModuleMask::NONE));
+            return;
+        }
+        if !scan.mask.is_empty() {
+            let ext = &mut self.table.cold.pools_mut().ext;
+            ext.apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::StdTiered)));
+            ext.apply_config(ExtConfigOp::SetStdMask(scan.mask));
+        }
+        if scan.inject_mask.is_empty() {
+            return;
+        }
+
+        let ordered_shards = [
+            (StdModuleMask::CORE_ALLOC, SHARD_CORE_ALLOC),
+            (StdModuleMask::PANIC_TLS, SHARD_PANIC_TLS),
+            (StdModuleMask::IO_FS, SHARD_IO_FS),
+            (StdModuleMask::ENV_PROC, SHARD_ENV_PROC),
+            (StdModuleMask::SYNC_THREAD, SHARD_SYNC_THREAD),
+            (StdModuleMask::NET_TIME, SHARD_NET_TIME),
+        ];
+        for (bit, shard_src) in ordered_shards {
+            if scan.inject_mask.contains(bit) {
+                self.parse_embedded_std_shard(shard_src, parse_items);
+            }
+        }
+    }
+
+    fn parse_embedded_std_shard(
+        &mut self,
+        shard_src: &'static str,
+        parse_items: fn(&mut PodParser<'_>),
+    ) {
+        let shard_tokens = SwarLexer::tokenize(shard_src);
+        let saved_source = self.source;
+        let saved_tokens = std::mem::replace(&mut self.tokens, shard_tokens);
+        let saved_lexemes = self.token_lexemes.take();
+        let saved_cursor = std::mem::replace(&mut self.cursor, 0);
+
+        // Temporarily extend lifetime of static shard text into `PodParser<'a>` cursor.
+        self.source = shard_src;
+        parse_items(self);
+
+        self.source = saved_source;
+        self.tokens = saved_tokens;
+        self.token_lexemes = saved_lexemes;
+        self.cursor = saved_cursor;
+    }
+}

@@ -314,11 +314,18 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::Ident
             && self.peek_lex() == "vec"
             && self.peek_n(1).kind == TokenKind::Bang
-            && self.peek_n(2).kind == TokenKind::LBracket
+            && matches!(
+                self.peek_n(2).kind,
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace
+            )
         {
             let m_tok = self.advance();
             self.advance();
-            self.advance();
+            let vec_close = match self.advance().kind {
+                TokenKind::LParen => TokenKind::RParen,
+                TokenKind::LBrace => TokenKind::RBrace,
+                _ => TokenKind::RBracket,
+            };
             let new_callee = self.table.symbols.intern("Vec::new");
             let init_call = self.table.pod.push_expr(
                 ExprView::Call {
@@ -340,7 +347,7 @@ impl<'a> PodParser<'a> {
             };
             let mut elems = Vec::new();
             let mut repeat_spec: Option<(ExprId, ExprId)> = None;
-            if self.peek().kind != TokenKind::RBracket {
+            if self.peek().kind != vec_close {
                 let first = self.parse_expr(0);
                 if self.peek().kind == TokenKind::Semi {
                     self.advance();
@@ -361,7 +368,7 @@ impl<'a> PodParser<'a> {
                     elems.push(first);
                     while self.peek().kind == TokenKind::Comma {
                         self.advance();
-                        if self.peek().kind == TokenKind::RBracket {
+                        if self.peek().kind == vec_close {
                             break;
                         }
                         let el = self.parse_expr(0);
@@ -381,7 +388,7 @@ impl<'a> PodParser<'a> {
             }
             self.expected_float_ty = prev_exp_float;
             self.expected_int_ty = prev_exp_int;
-            self.expect(TokenKind::RBracket, "`]`");
+            self.expect(vec_close, "closing `vec!` delimiter");
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.extend(self.pending_stmts.drain(..));
             let elem_ty = match ty.classify() {
