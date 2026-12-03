@@ -494,6 +494,106 @@ pub enum MirIntrinsicOp {
     Abort,
 }
 
+/// Wave C2 runtime operations for heap allocation, TLS, panic, and stack unwinding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StdRtOp {
+    Alloc = 0,
+    AllocZeroed = 1,
+    Realloc = 2,
+    Dealloc = 3,
+    TlsGet = 4,
+    PanicAbort = 5,
+    CatchUnwind = 6,
+    UnwindPush = 7,
+    UnwindPop = 8,
+    UnwindRaise = 9,
+}
+
+impl StdRtOp {
+    /// Returns `true` when this runtime op writes a return value to `dst`.
+    #[inline]
+    pub const fn has_dst(self) -> bool {
+        matches!(
+            self,
+            Self::Alloc
+                | Self::AllocZeroed
+                | Self::Realloc
+                | Self::TlsGet
+                | Self::CatchUnwind
+                | Self::UnwindPush
+        )
+    }
+
+    /// Returns `Some(dst)` when `self.has_dst()` and `dst != u16::MAX`.
+    #[inline]
+    pub const fn dst_vreg(self, dst: u16) -> Option<u16> {
+        if self.has_dst() && dst != u16::MAX {
+            Some(dst)
+        } else {
+            None
+        }
+    }
+
+    /// Visits all active operand virtual registers, passing `(vreg, is_def)`.
+    /// Unused slots use `u16::MAX` as sentinel and are skipped.
+    #[inline]
+    pub fn visit_vregs(
+        self,
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+        mut on_vreg: impl FnMut(u16, bool),
+    ) {
+        if a != u16::MAX {
+            on_vreg(a, false);
+        }
+        if b != u16::MAX {
+            on_vreg(b, false);
+        }
+        if c != u16::MAX {
+            on_vreg(c, false);
+        }
+        if let Some(d) = self.dst_vreg(dst) {
+            on_vreg(d, true);
+        }
+    }
+
+    /// Returns the highest active virtual register ID referenced by this instruction.
+    #[inline]
+    pub fn max_vreg(self, dst: u16, a: u16, b: u16, c: u16) -> u16 {
+        let mut max_r = 0u16;
+        self.visit_vregs(dst, a, b, c, |r, _| max_r = max_r.max(r));
+        max_r
+    }
+
+    /// Rewrites active operand virtual registers via `f` (including `dst` when `include_defs` is set).
+    #[inline]
+    pub fn rewrite_vregs(
+        self,
+        dst: &mut u16,
+        a: &mut u16,
+        b: &mut u16,
+        c: &mut u16,
+        include_defs: bool,
+        mut f: impl FnMut(u16) -> u16,
+    ) {
+        if *a != u16::MAX {
+            *a = f(*a);
+        }
+        if *b != u16::MAX {
+            *b = f(*b);
+        }
+        if *c != u16::MAX {
+            *c = f(*c);
+        }
+        if include_defs && self.has_dst() && *dst != u16::MAX {
+            *dst = f(*dst);
+        }
+    }
+}
+
 impl MirIntrinsicOp {
     #[inline]
     pub fn visit_vregs(self, mut on_vreg: impl FnMut(u16, bool)) {
@@ -820,6 +920,13 @@ pub enum MirInst {
     },
     AtomicOp(MirAtomicOp),
     Intrinsic(MirIntrinsicOp),
+    StdRt {
+        op: StdRtOp,
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
     InlineAsm {
         spec_idx: u32,
     },

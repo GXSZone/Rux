@@ -431,6 +431,9 @@ impl LinearScanRegAlloc {
                     }
                 }
                 MirInst::Intrinsic(iop) => iop.visit_vregs(|r, _| touch(r, i)),
+                MirInst::StdRt { op, dst, a, b, c } => {
+                    op.visit_vregs(dst, a, b, c, |r, _| touch(r, i))
+                }
             }
         }
 

@@ -1,7 +1,7 @@
 //! Host `extern "C"` runtime callbacks, thread-local stdout/arena/CLI state, and callback table builder.
 
 use super::platform;
-use crate::link::HostRuntimeCallbacks;
+use crate::link::{HostRuntimeCallbacks, StdHostCallbacks};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::fmt::{Display, Write as _};
@@ -407,6 +407,7 @@ pub(super) fn build_host_callbacks() -> HostRuntimeCallbacks {
         print_f64_fn: p_f64 as usize,
         print_i64_fn: p_i64 as usize,
         print_u64_fn: p_u64 as usize,
+        std_cb: StdHostCallbacks::default(),
     }
 }
 

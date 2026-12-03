@@ -1,8 +1,8 @@
 use crate::core::c_abi::{classify_c_abi, CAbiArgClass, CFieldDesc, CFieldKind, CTypeLayout};
 use crate::core::cold_meta::{AstColdMeta, ColdStreamKind, FnPtrSig};
 use crate::core::ext_meta::{
-    AstExtMeta, CfgEnv, CrateType, ExternAbi, ExternFnDecl, ExternLinkLib, ExternStaticDecl,
-    FnExportMeta, LinkLibKind, StdTierMode,
+    AstExtMeta, CfgEnv, CrateType, ExtConfigOp, ExternAbi, ExternFnDecl, ExternLinkLib,
+    ExternStaticDecl, FnExportMeta, LinkLibKind, StdModuleMask, StdTierMode,
 };
 use crate::core::layout::primitive_size_align;
 use crate::core::pod_ast::FunctionSignature;
@@ -529,4 +529,61 @@ fn test_fn_ptr_abi_interning_distinguishes_rust_c_and_variadic() {
         (ExternAbi::System, false)
     );
     assert!(cold.ext.heap_bytes() > 0);
+}
+
+#[test]
+fn test_std_module_mask_and_ext_config_semantic_hash_contract() {
+    assert_eq!(StdModuleMask::default(), StdModuleMask::NONE);
+    assert!(StdModuleMask::NONE.is_empty());
+    assert_eq!(StdModuleMask::ALL.0, 0x3F);
+
+    let mut mask = StdModuleMask::NONE;
+    mask.insert(StdModuleMask::CORE_ALLOC);
+    assert!(!mask.is_empty());
+    assert!(mask.contains(StdModuleMask::CORE_ALLOC));
+    assert!(!mask.contains(StdModuleMask::IO_FS));
+
+    let combined = mask.union(StdModuleMask::PANIC_TLS).union(StdModuleMask::NET_TIME);
+    assert!(combined.contains(StdModuleMask::CORE_ALLOC));
+    assert!(combined.contains(StdModuleMask::PANIC_TLS));
+    assert!(combined.contains(StdModuleMask::NET_TIME));
+    assert!(!combined.contains(StdModuleMask::SYNC_THREAD));
+    assert!(StdModuleMask::ALL.contains(combined));
+
+    let mut cold = AstColdMeta::default();
+    assert_eq!(cold.ext.view().std_mask, StdModuleMask::NONE);
+    assert!(cold.ext.is_empty());
+    let mut no_std_stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut no_std_stream);
+    assert!(no_std_stream.is_empty());
+    assert_eq!(cold.heap_bytes(), 0);
+
+    cold.pools_mut().ext.apply_config(ExtConfigOp::SetStdMask(
+        StdModuleMask::CORE_ALLOC.union(StdModuleMask::IO_FS),
+    ));
+    assert!(!cold.ext.is_empty());
+    assert_eq!(
+        cold.ext.view().std_mask,
+        StdModuleMask::CORE_ALLOC.union(StdModuleMask::IO_FS)
+    );
+    assert_eq!(cold.heap_bytes(), 0);
+
+    let mut std_stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut std_stream);
+    assert!(!std_stream.is_empty());
+
+    cold.pools_mut()
+        .ext
+        .apply_config(ExtConfigOp::SetStdMask(StdModuleMask::ALL));
+    let mut all_stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut all_stream);
+    assert_ne!(std_stream, all_stream);
+
+    cold.pools_mut()
+        .ext
+        .apply_config(ExtConfigOp::SetStdMask(StdModuleMask::NONE));
+    assert!(cold.ext.is_empty());
+    let mut reset_stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut reset_stream);
+    assert!(reset_stream.is_empty());
 }

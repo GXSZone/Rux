@@ -128,6 +128,7 @@ impl LinearScanRegAlloc {
                     | MirInst::PrintStr { .. }
                     | MirInst::FloatOp(MirFloatOp::Print { .. })
                     | MirInst::Intrinsic(MirIntrinsicOp::Abort)
+                    | MirInst::StdRt { .. }
             )
         });
         let gp_pool_size = match (isa, has_calls) {
@@ -407,6 +408,9 @@ impl LinearScanRegAlloc {
                     }
                 }
                 MirInst::Intrinsic(iop) => max_r = max_r.max(iop.max_vreg()),
+                MirInst::StdRt { op, dst, a, b, c } => {
+                    max_r = max_r.max(op.max_vreg(dst, a, b, c))
+                }
                 MirInst::PrintStr { .. } => {}
             }
         }
@@ -652,6 +656,12 @@ impl LinearScanRegAlloc {
                     }
                     _ => {}
                 },
+                MirInst::StdRt { op, dst, a, b, c } => {
+                    op.visit_vregs(dst, a, b, c, |r, _| {
+                        wide[r as usize] = true;
+                        any = true;
+                    });
+                }
                 _ => {}
             }
         }

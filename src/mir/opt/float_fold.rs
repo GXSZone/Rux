@@ -574,6 +574,13 @@ pub(super) fn pass_float_const_fold(
                     out.push(inst);
                 }
             },
+            MirInst::StdRt { op, dst, .. } => {
+                if let Some(d) = op.dst_vreg(dst) {
+                    fconsts.remove(&d);
+                    iconsts.remove(&d);
+                }
+                out.push(inst);
+            }
             _ => out.push(inst),
         }
     }

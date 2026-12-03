@@ -876,5 +876,6 @@ pub(in crate::link) fn link_objects_with_ext(
         rw_data,
         bss_size,
         exports,
+        std_rt_mask: 0,
     })
 }

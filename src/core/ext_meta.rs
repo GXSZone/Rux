@@ -230,6 +230,45 @@ pub enum StdTierMode {
     StdTiered = 1,
 }
 
+/// Bitmask of lazily reachable `std` modules required by the crate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StdModuleMask(pub u8);
+
+impl StdModuleMask {
+    pub const NONE: Self = Self(0);
+    pub const CORE_ALLOC: Self = Self(1 << 0);
+    pub const PANIC_TLS: Self = Self(1 << 1);
+    pub const IO_FS: Self = Self(1 << 2);
+    pub const ENV_PROC: Self = Self(1 << 3);
+    pub const SYNC_THREAD: Self = Self(1 << 4);
+    pub const NET_TIME: Self = Self(1 << 5);
+    pub const ALL: Self = Self(0x3F);
+
+    /// Returns `true` when no `std` modules are enabled.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when every module bit in `other` is present in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Sets all module bits in `other` on `self`.
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns the union of module bits in `self` and `other`.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 /// Read-only slice view over all Phase C extension metadata pools.
 #[derive(Debug, Clone, Copy)]
 pub struct AstExtView<'a> {
@@ -241,6 +280,7 @@ pub struct AstExtView<'a> {
     pub cfg_env: Option<&'a CfgEnv>,
     pub crate_type: Option<CrateType>,
     pub std_mode: Option<StdTierMode>,
+    pub std_mask: StdModuleMask,
 }
 
 /// Multi-variant configuration update operation for `AstExtMeta`.
@@ -249,6 +289,7 @@ pub enum ExtConfigOp {
     SetCfgEnv(Option<CfgEnv>),
     SetCrateType(Option<CrateType>),
     SetStdMode(Option<StdTierMode>),
+    SetStdMask(StdModuleMask),
 }
 
 /// Deep Phase C extension metadata facade attached to `AstColdMeta`.
@@ -264,6 +305,7 @@ pub struct AstExtMeta {
     pub cfg_env: Option<CfgEnv>,
     pub crate_type: Option<CrateType>,
     pub std_mode: Option<StdTierMode>,
+    pub std_mask: StdModuleMask,
 }
 
 impl AstExtMeta {
@@ -279,16 +321,18 @@ impl AstExtMeta {
             cfg_env: self.cfg_env.as_ref(),
             crate_type: self.crate_type,
             std_mode: self.std_mode,
+            std_mask: self.std_mask,
         }
     }
 
-    /// Applies a crate-level Phase C configuration update (`cfg_env`, `crate_type`, `std_mode`).
+    /// Applies a crate-level Phase C configuration update (`cfg_env`, `crate_type`, `std_mode`, `std_mask`).
     #[inline]
     pub fn apply_config(&mut self, op: ExtConfigOp) {
         match op {
             ExtConfigOp::SetCfgEnv(env) => self.cfg_env = env,
             ExtConfigOp::SetCrateType(ct) => self.crate_type = ct,
             ExtConfigOp::SetStdMode(mode) => self.std_mode = mode,
+            ExtConfigOp::SetStdMask(mask) => self.std_mask = mask,
         }
     }
 
@@ -393,6 +437,7 @@ impl AstExtMeta {
             && self.cfg_env.is_none()
             && self.crate_type.is_none()
             && self.std_mode.is_none()
+            && self.std_mask.is_empty()
     }
 
     /// Returns total allocated heap capacity in bytes across extension pools.
@@ -413,6 +458,7 @@ impl AstExtMeta {
         out.push(b'C');
         out.push(self.crate_type.map_or(u8::MAX, |c| c as u8));
         out.push(self.std_mode.map_or(u8::MAX, |m| m as u8));
+        out.push(self.std_mask.0);
         out.extend_from_slice(&(self.link_libs.len() as u32).to_le_bytes());
         for lib in &self.link_libs {
             out.push(lib.kind as u8);

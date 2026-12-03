@@ -73,6 +73,18 @@ pub struct IatPatch {
     pub import: Win64Import,
 }
 
+/// Host function pointers injected for Wave C2 `std` allocator, TLS, panic, and unwind hooks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdHostCallbacks {
+    pub heap_alloc_fn: usize,
+    pub heap_alloc_zeroed_fn: usize,
+    pub heap_realloc_fn: usize,
+    pub heap_dealloc_fn: usize,
+    pub tls_get_fn: usize,
+    pub panic_abort_fn: usize,
+    pub catch_unwind_fn: usize,
+}
+
 /// Host function pointers injected into in-memory JIT runtime trampolines.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HostRuntimeCallbacks {
@@ -92,6 +104,7 @@ pub struct HostRuntimeCallbacks {
     pub print_f64_fn: usize,
     pub print_i64_fn: usize,
     pub print_u64_fn: usize,
+    pub std_cb: StdHostCallbacks,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,9 +195,16 @@ pub struct LinkedImage {
     pub rw_data: Vec<u8>,
     pub bss_size: usize,
     pub exports: Vec<ExportSymbol>,
+    pub std_rt_mask: u8,
 }
 
 impl LinkedImage {
+    /// Returns `true` when this image requires Wave C2 `std` runtime hooks (`std_rt_mask != 0`).
+    #[inline]
+    pub const fn has_std_rt(&self) -> bool {
+        self.std_rt_mask != 0
+    }
+
     /// Returns the deduplicated, order-preserving list of active `KERNEL32.dll` imports
     /// required by this image (`ExitProcess`, optional `GetCommandLineA`, and `win64_iat_patches`).
     pub fn active_win64_imports(&self) -> Vec<Win64Import> {

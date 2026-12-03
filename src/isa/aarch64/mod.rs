@@ -93,7 +93,14 @@ pub fn emit_object_with_c_abi(
         let needs_calls = mf
             .insts
             .iter()
-            .any(|i| matches!(i, MirInst::CallIndirect { .. } | MirInst::CallExtern { .. }));
+            .any(|i| {
+                matches!(
+                    i,
+                    MirInst::CallIndirect { .. }
+                        | MirInst::CallExtern { .. }
+                        | MirInst::StdRt { .. }
+                )
+            });
         if needs_calls && !p.has_calls {
             wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
         } else {
@@ -1031,6 +1038,7 @@ fn emit_object_with_plan_for_target(
                     iop,
                 );
             }
+            MirInst::StdRt { .. } => {}
             MirInst::Select {
                 dst,
                 cond_reg,

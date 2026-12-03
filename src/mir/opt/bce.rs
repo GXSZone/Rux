@@ -21,6 +21,10 @@ fn prove_reg_non_negative_before(mir: &[MirInst], before_idx: usize, target_reg:
                 | MirInst::Ret { .. }
                 | MirInst::InlineAsm { .. }
                 | MirInst::Intrinsic(MirIntrinsicOp::Abort)
+                | MirInst::StdRt {
+                    op: crate::mir::StdRtOp::PanicAbort | crate::mir::StdRtOp::UnwindRaise,
+                    ..
+                }
         ) {
             start = i + 1;
             break;

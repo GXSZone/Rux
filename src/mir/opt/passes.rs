@@ -570,6 +570,30 @@ pub(super) fn pass_local_cse_into(
                 }
                 out.push(MirInst::Intrinsic(iop));
             }
+            MirInst::StdRt {
+                op,
+                mut dst,
+                mut a,
+                mut b,
+                mut c,
+            } => {
+                op.rewrite_vregs(&mut dst, &mut a, &mut b, &mut c, false, |r| {
+                    canon(r, &alias)
+                });
+                if let Some(d) = op.dst_vreg(dst) {
+                    kill_reg(d, &mut expr_map, &mut alias);
+                }
+                if matches!(
+                    op,
+                    crate::mir::StdRtOp::PanicAbort
+                        | crate::mir::StdRtOp::UnwindRaise
+                        | crate::mir::StdRtOp::CatchUnwind
+                ) {
+                    expr_map.clear();
+                    alias.clear();
+                }
+                out.push(MirInst::StdRt { op, dst, a, b, c });
+            }
         }
     }
 }
@@ -1013,6 +1037,16 @@ pub(super) fn pass_canonical_renumber_with_pools(
             MirInst::Intrinsic(mut iop) => {
                 iop.rewrite_vregs(true, &mut map_v);
                 MirInst::Intrinsic(iop)
+            }
+            MirInst::StdRt {
+                op,
+                mut dst,
+                mut a,
+                mut b,
+                mut c,
+            } => {
+                op.rewrite_vregs(&mut dst, &mut a, &mut b, &mut c, true, &mut map_v);
+                MirInst::StdRt { op, dst, a, b, c }
             }
         };
         out.push(mapped);

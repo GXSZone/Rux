@@ -41,10 +41,9 @@ pub fn emit_object_with_c_abi(
 ) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64);
-        let needs_calls = mf
-            .insts
-            .iter()
-            .any(|i| matches!(i, MirInst::CallIndirect { .. } | MirInst::CallExtern { .. }));
+        let needs_calls = mf.insts.iter().any(|i| {
+            matches!(i, MirInst::CallIndirect { .. } | MirInst::CallExtern { .. } | MirInst::StdRt { .. })
+        });
         if needs_calls && !p.has_calls {
             wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
         } else {
@@ -1048,6 +1047,7 @@ fn emit_object_with_plan_and_c_abi(
                     iop,
                 );
             }
+            MirInst::StdRt { .. } => {}
             MirInst::Select {
                 dst,
                 cond_reg,

@@ -199,6 +199,7 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::Intrinsic(_)
+                | MirInst::StdRt { .. }
                 | MirInst::FnAddr { .. }
                 | MirInst::VTableAddr { .. }
                 | MirInst::VTableLoadMethod { .. }
@@ -286,6 +287,7 @@ fn is_inlinable_leaf(
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::FloatOp(_)
                 | MirInst::AtomicOp(_)
+                | MirInst::StdRt { .. }
                 | MirInst::InlineAsm { .. }
         ) && (is_always
             || !matches!(
@@ -717,6 +719,19 @@ fn fold_ctfe_calls(
                 ) {
                     consts.clear();
                 } else if let Some(d) = iop.dst_vreg() {
+                    consts.remove(d);
+                }
+                out.push(inst);
+            }
+            MirInst::StdRt { op, dst, .. } => {
+                if matches!(
+                    op,
+                    crate::mir::StdRtOp::PanicAbort
+                        | crate::mir::StdRtOp::UnwindRaise
+                        | crate::mir::StdRtOp::CatchUnwind
+                ) {
+                    consts.clear();
+                } else if let Some(d) = op.dst_vreg(dst) {
                     consts.remove(d);
                 }
                 out.push(inst);

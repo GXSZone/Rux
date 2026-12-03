@@ -353,6 +353,9 @@ impl MirVm {
                     x
                 }
                 MirInst::Intrinsic(iop) => m.max(iop.max_vreg() as usize),
+                MirInst::StdRt { op, dst, a, b, c } => {
+                    m.max(op.max_vreg(dst, a, b, c) as usize)
+                }
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
@@ -843,6 +846,7 @@ impl MirVm {
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::Intrinsic(_)
+                | MirInst::StdRt { .. }
                 | MirInst::InlineAsm { .. } => {
                     a3_vm::exec_wave_a3_inst(
                         mf.insts[pc],

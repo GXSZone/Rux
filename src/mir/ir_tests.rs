@@ -13,6 +13,7 @@ fn test_mir_inst_and_float_op_remain_copy() {
     assert_copy::<MirAtomicOp>();
     assert_copy::<BitIntrinsicKind>();
     assert_copy::<MirIntrinsicOp>();
+    assert_copy::<StdRtOp>();
     assert_copy::<CallArgEntry>();
     assert_copy::<MirPtrOffsetSpec>();
     assert_copy::<MirInst>();
@@ -267,4 +268,101 @@ fn test_mir_inst_and_float_op_remain_copy() {
         methods: vec!["Impl::m0".to_string()],
     };
     assert_eq!(vt.methods.len(), 1);
+
+    let std_rt_insts = [
+        MirInst::StdRt {
+            op: StdRtOp::Alloc,
+            dst: 3,
+            a: 1,
+            b: 2,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::AllocZeroed,
+            dst: 4,
+            a: 1,
+            b: 2,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::Realloc,
+            dst: 5,
+            a: 3,
+            b: 1,
+            c: 2,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::Dealloc,
+            dst: u16::MAX,
+            a: 5,
+            b: 1,
+            c: 2,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::TlsGet,
+            dst: 6,
+            a: 4,
+            b: u16::MAX,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::PanicAbort,
+            dst: u16::MAX,
+            a: 1,
+            b: 2,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::CatchUnwind,
+            dst: 7,
+            a: 1,
+            b: 2,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::UnwindPush,
+            dst: 8,
+            a: 1,
+            b: u16::MAX,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::UnwindPop,
+            dst: u16::MAX,
+            a: 8,
+            b: u16::MAX,
+            c: u16::MAX,
+        },
+        MirInst::StdRt {
+            op: StdRtOp::UnwindRaise,
+            dst: u16::MAX,
+            a: 9,
+            b: u16::MAX,
+            c: u16::MAX,
+        },
+    ];
+    for inst in std_rt_insts {
+        let copied = inst;
+        assert_eq!(inst, copied);
+    }
+
+    let mut visited = Vec::new();
+    StdRtOp::Dealloc.visit_vregs(99, 5, 1, u16::MAX, |r, is_def| visited.push((r, is_def)));
+    assert_eq!(visited, vec![(5, false), (1, false)]);
+    assert_eq!(StdRtOp::Dealloc.dst_vreg(99), None);
+    assert_eq!(StdRtOp::Dealloc.max_vreg(99, 5, 1, u16::MAX), 5);
+
+    let mut visited_alloc = Vec::new();
+    StdRtOp::Alloc.visit_vregs(7, 2, 4, u16::MAX, |r, is_def| {
+        visited_alloc.push((r, is_def))
+    });
+    assert_eq!(visited_alloc, vec![(2, false), (4, false), (7, true)]);
+    assert_eq!(StdRtOp::Alloc.dst_vreg(7), Some(7));
+    assert_eq!(StdRtOp::Alloc.max_vreg(7, 2, 4, u16::MAX), 7);
+
+    let (mut d, mut a, mut b, mut c) = (7, 2, 4, u16::MAX);
+    StdRtOp::Alloc.rewrite_vregs(&mut d, &mut a, &mut b, &mut c, false, |r| r + 10);
+    assert_eq!((d, a, b, c), (7, 12, 14, u16::MAX));
+    StdRtOp::Alloc.rewrite_vregs(&mut d, &mut a, &mut b, &mut c, true, |r| r + 1);
+    assert_eq!((d, a, b, c), (8, 13, 15, u16::MAX));
 }

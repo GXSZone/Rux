@@ -6,7 +6,7 @@ use super::float_fold::{float_op_dst, float_op_max_vreg, float_op_uses};
 use crate::core::cold_meta::AsmDir;
 use crate::mir::{
     call_args_slice, BitIntrinsicKind, CallArgEntry, MirAsmSpec, MirAtomicOp, MirInst,
-    MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic,
+    MirIntrinsicOp, MirPtrOp, MirVecOp, StdRtOp, SysIntrinsic,
 };
 
 /// Returns `([def0, def1], [use0, use1])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
@@ -84,6 +84,13 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
             MirIntrinsicOp::BlackBox { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
             MirIntrinsicOp::Abort => ([None, None], [None, None]),
         },
+        MirInst::StdRt { op, dst, a, b, .. } => (
+            [op.dst_vreg(dst), None],
+            [
+                (a != u16::MAX).then_some(a),
+                (b != u16::MAX).then_some(b),
+            ],
+        ),
         MirInst::InlineAsm { .. } => ([None, None], [None, None]),
         _ => ([None, None], [None, None]),
     }
@@ -177,6 +184,16 @@ pub(super) fn rewrite_a3_inst_uses(
             iop.rewrite_vregs(false, |r| map_use(r));
             MirInst::Intrinsic(iop)
         }
+        MirInst::StdRt {
+            op,
+            mut dst,
+            mut a,
+            mut b,
+            mut c,
+        } => {
+            op.rewrite_vregs(&mut dst, &mut a, &mut b, &mut c, false, |r| map_use(r));
+            MirInst::StdRt { op, dst, a, b, c }
+        }
         other => other,
     }
 }
@@ -193,6 +210,13 @@ pub(super) fn wave_a3_barrier_flags(
             MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. },
         ) => (false, true),
         MirInst::Intrinsic(MirIntrinsicOp::Abort) => (true, true),
+        MirInst::StdRt { op, .. } => (
+            matches!(
+                op,
+                StdRtOp::PanicAbort | StdRtOp::UnwindRaise | StdRtOp::CatchUnwind
+            ),
+            true,
+        ),
         MirInst::InlineAsm { spec_idx } => {
             if let Some(spec) = inline_asms.and_then(|s| s.get(spec_idx as usize)) {
                 if spec.options.nomem && spec.options.pure {
@@ -548,6 +572,13 @@ pub(super) fn visit_inst_uses(
             for u in inline_asm_in_vregs(spec_idx, inline_asms) {
                 f(u);
             }
+        }
+        MirInst::StdRt { op, dst, a, b, c } => {
+            op.visit_vregs(dst, a, b, c, |r, is_def| {
+                if !is_def {
+                    f(r);
+                }
+            });
         }
         other => {
             for u in wave_a3_defs_uses(other).1.into_iter().flatten() {

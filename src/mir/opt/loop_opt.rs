@@ -96,6 +96,7 @@ pub(super) fn collect_block_entry_consts(mir: &[MirInst], before_idx: usize) -> 
                 | MirInst::Ret { .. }
                 | MirInst::InlineAsm { .. }
                 | MirInst::Intrinsic(MirIntrinsicOp::Abort)
+                | MirInst::StdRt { op: crate::mir::StdRtOp::PanicAbort | crate::mir::StdRtOp::UnwindRaise, .. }
         ) {
             start = i + 1;
             break;
@@ -453,7 +454,7 @@ pub(super) fn loop_memory_effects(
             | MirInst::CallExtern { .. }
             | MirInst::SysCall { .. }
             | MirInst::InlineAsm { .. }
-            | MirInst::AtomicOp(_)
+            | MirInst::AtomicOp(_) | MirInst::StdRt { .. }
             | MirInst::Intrinsic(MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. } | MirIntrinsicOp::Abort) => {
                 has_opaque_mem = true;
             }
@@ -873,6 +874,7 @@ fn collect_non32_vregs(
                 MirIntrinsicOp::BlackBox { dst, src, is_64: true } => { mark_wide_or_fp(src); mark_wide_or_fp(dst); }
                 _ => {}
             },
+            MirInst::StdRt { op, dst, a, b, c } => op.visit_vregs(dst, a, b, c, |r, _| mark_wide_or_fp(r)),
             _ => {}
         }
     }
@@ -933,33 +935,13 @@ fn remap_branch_slice(
                 let nd = def(dst, &mut map);
                 out.push(MirInst::MoveReg { dst: nd, src: ns });
             }
-            MirInst::Select {
-                dst,
-                cond_reg,
-                true_val,
-                false_val,
-            } => {
-                let nc = get(cond_reg, &map);
-                let nt = get(true_val, &map);
-                let nf = get(false_val, &map);
-                let nd = def(dst, &mut map);
-                out.push(MirInst::Select {
-                    dst: nd,
-                    cond_reg: nc,
-                    true_val: nt,
-                    false_val: nf,
-                });
+            MirInst::Select { dst, cond_reg, true_val, false_val } => {
+                let (nc, nt, nf, nd) = (get(cond_reg, &map), get(true_val, &map), get(false_val, &map), def(dst, &mut map));
+                out.push(MirInst::Select { dst: nd, cond_reg: nc, true_val: nt, false_val: nf });
             }
             MirInst::BinOp { op, dst, lhs, rhs } => {
-                let nl = get(lhs, &map);
-                let nr = get(rhs, &map);
-                let nd = def(dst, &mut map);
-                out.push(MirInst::BinOp {
-                    op,
-                    dst: nd,
-                    lhs: nl,
-                    rhs: nr,
-                });
+                let (nl, nr, nd) = (get(lhs, &map), get(rhs, &map), def(dst, &mut map));
+                out.push(MirInst::BinOp { op, dst: nd, lhs: nl, rhs: nr });
             }
             _ => {}
         }

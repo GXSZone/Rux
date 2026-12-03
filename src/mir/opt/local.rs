@@ -958,7 +958,7 @@ impl MirOptimizer {
                 }
                 MirInst::BinOp64 { .. } | MirInst::IntCvt { .. } | MirInst::StackLoad64 { .. }
                 | MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. }
-                | MirInst::AtomicOp(_) | MirInst::InlineAsm { .. } => {
+                | MirInst::AtomicOp(_) | MirInst::StdRt { .. } | MirInst::InlineAsm { .. } => {
                     let rewritten = rewrite_a3_inst_uses(inst, &mut |r| resolve(r, &copies));
                     let (clr_cc, clr_mem) = wave_a3_barrier_flags(rewritten, inline_asms);
                     if clr_cc { consts.clear(); copies.clear(); }

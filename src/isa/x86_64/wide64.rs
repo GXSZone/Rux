@@ -302,6 +302,11 @@ pub(super) fn visit_inst_vregs(
         MirInst::Intrinsic(iop) => {
             iop.visit_vregs(|r, is_def| if is_def { on_def(r) } else { on_read(r) })
         }
+        MirInst::StdRt { op, dst, a, b, c } => {
+            op.visit_vregs(dst, a, b, c, |r, is_def| {
+                if is_def { on_def(r) } else { on_read(r) }
+            })
+        }
     }
 }
 
@@ -351,6 +356,7 @@ pub(super) fn build_spill_only_plan(
                 | MirInst::PrintInt64 { .. }
                 | MirInst::PrintStr { .. }
                 | MirInst::FloatOp(MirFloatOp::Print { .. })
+                | MirInst::StdRt { .. }
         )
     });
 
@@ -666,6 +672,9 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry
                 }
                 _ => {}
             },
+            MirInst::StdRt { op, dst, a, b, c } => {
+                op.visit_vregs(dst, a, b, c, |r, _| { wide.insert(r); });
+            }
             _ => {}
         }
     }
