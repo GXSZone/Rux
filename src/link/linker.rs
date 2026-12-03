@@ -213,7 +213,15 @@ impl StaticLinker {
         let rodata_start = code.len();
         let fn_strings = Self::append_string_pool(&mut code, objects, &emitted_offsets)?;
         let float_pool = Self::append_float_pool(&mut code, objects, &emitted_offsets);
-        let vtable_offsets = append_vtable_pool(&mut code, vtables, objects, &mut symbol_offsets)?;
+        let vtable_offsets = append_vtable_pool(
+            &mut code,
+            vtables,
+            objects,
+            &emitted_offsets,
+            opt == OptLevel::O2,
+            gc_entry.is_some(),
+            &mut symbol_offsets,
+        )?;
         let rodata_bytes = code.len().saturating_sub(rodata_start);
 
         // Apply inter-procedural, runtime, byte-slice handle, and image-base relocations.
@@ -317,7 +325,16 @@ impl StaticLinker {
                         Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, entry.raw_off)?;
                     }
                     RelocTarget::VTableAddr { vtable_idx } => {
-                        let target_off = *vtable_offsets.get(*vtable_idx as usize).ok_or_else(|| format!("Undefined vtable index {} in `{}`", vtable_idx, obj.symbol_name))?;
+                        let target_off = vtable_offsets
+                            .get(*vtable_idx as usize)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| {
+                                format!(
+                                    "Undefined vtable index {} in `{}`",
+                                    vtable_idx, obj.symbol_name
+                                )
+                            })?;
                         let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
                         Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
                     }

@@ -570,7 +570,33 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 indirect::emit_fn_addr(&mut code, &mut relocs, agg_word_base, dst_slot, fn_name);
             }
 
-            MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => {}
+            MirInst::VTableAddr {
+                dst_slot,
+                vtable_idx,
+            } => {
+                indirect::emit_vtable_addr(
+                    &mut code,
+                    &mut relocs,
+                    agg_word_base,
+                    dst_slot,
+                    vtable_idx,
+                );
+            }
+
+            MirInst::VTableLoadMethod {
+                dst_fn_slot,
+                vtable_ptr_slot,
+                method_slot,
+            } => {
+                indirect::emit_vtable_load_method(
+                    &mut code,
+                    &plan,
+                    agg_word_base,
+                    dst_fn_slot,
+                    vtable_ptr_slot,
+                    method_slot,
+                );
+            }
 
             MirInst::CallIndirect {
                 dst,
@@ -1010,3 +1036,5 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
 mod tests;
 #[cfg(test)]
 mod b2_tests;
+#[cfg(test)]
+mod b3_tests;

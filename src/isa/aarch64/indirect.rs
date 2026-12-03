@@ -1,9 +1,9 @@
 //! Indirect call, function-pointer address, and shared AAPCS64 call-marshaling helpers for `isa::aarch64`.
 
 use super::enc::{
-    emit_agg_addr_x, enc_adr_x, enc_bl, enc_ldr_x_uoff, enc_str_w_uoff, enc_str_x_sp,
-    enc_str_x_uoff, push_inst, read_vreg, read_vreg_64, read_vreg_into_64, write_vreg_from_64,
-    SCRATCH0, SCRATCH2,
+    emit_agg_addr_x, emit_load_imm_w, enc_add_x_lsl, enc_add_x_reg, enc_adr_x, enc_bl,
+    enc_ldr_x_uoff, enc_str_w_uoff, enc_str_x_sp, enc_str_x_uoff, push_inst, read_vreg,
+    read_vreg_64, read_vreg_into_64, write_vreg_from_64, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 use super::fp::{
     enc_str_d_uoff, enc_str_s_uoff, read_fp_vreg, read_fp_vreg_into, write_fp_vreg_from,
@@ -38,6 +38,60 @@ pub(super) fn emit_fn_addr(
         aux_addr_load_offset: None,
     });
     emit_agg_addr_x(code, SCRATCH0, agg_word_base, dst_slot);
+    push_inst(code, enc_str_x_uoff(SCRATCH2, SCRATCH0, 0));
+}
+
+/// Emits `MirInst::VTableAddr`: `adr x8, #0; nop` (`RelocTarget::VTableAddr`, patched by
+/// `StaticLinker` with `adrp + add` fallback for offsets >= +/-1MB) and stores the 64-bit
+/// vtable pointer into `agg_slots[dst_slot..dst_slot+2]`.
+pub(super) fn emit_vtable_addr(
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<CodeReloc>,
+    agg_word_base: usize,
+    dst_slot: u16,
+    vtable_idx: u32,
+) {
+    let adr_off = code.len();
+    push_inst(code, enc_adr_x(SCRATCH2, 0)); // adr x8, #0
+    push_inst(code, 0xD503_201F); // nop (ADRP+ADD fallback slot)
+    relocs.push(CodeReloc {
+        call_offset: adr_off,
+        target: RelocTarget::VTableAddr { vtable_idx },
+        addr_load_offset: Some(adr_off),
+        aux_addr_load_offset: None,
+    });
+    emit_agg_addr_x(code, SCRATCH0, agg_word_base, dst_slot);
+    push_inst(code, enc_str_x_uoff(SCRATCH2, SCRATCH0, 0));
+}
+
+/// Emits `MirInst::VTableLoadMethod`: loads `r_vt = [vtable_ptr_slot]` (`x9` when non-leaf,
+/// `x17` when leaf to avoid clobbering `LEAF_POOL`), loads `x8 = [r_vt + 24 + method_slot * 8]`
+/// (handling offsets > 32760 via `x16`), computes `add x8, x8, r_vt`, and stores the resolved
+/// function pointer into `agg_slots[dst_fn_slot..dst_fn_slot+2]`.
+pub(super) fn emit_vtable_load_method(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    agg_word_base: usize,
+    dst_fn_slot: u16,
+    vtable_ptr_slot: u16,
+    method_slot: u16,
+) {
+    let vt_reg = if plan.has_calls { 9 } else { SCRATCH1 };
+    emit_agg_addr_x(code, SCRATCH0, agg_word_base, vtable_ptr_slot);
+    push_inst(code, enc_ldr_x_uoff(vt_reg, SCRATCH0, 0));
+
+    let byte_off = 24usize + (method_slot as usize) * 8;
+    let slot8 = byte_off / 8;
+    if slot8 < 4096 {
+        push_inst(code, enc_ldr_x_uoff(SCRATCH2, vt_reg, slot8 as u16));
+    } else {
+        emit_load_imm_w(code, SCRATCH0, byte_off as i32);
+        push_inst(code, enc_add_x_lsl(SCRATCH0, vt_reg, SCRATCH0, 0));
+        push_inst(code, enc_ldr_x_uoff(SCRATCH2, SCRATCH0, 0));
+    }
+
+    push_inst(code, enc_add_x_reg(SCRATCH2, SCRATCH2, vt_reg));
+    emit_agg_addr_x(code, SCRATCH0, agg_word_base, dst_fn_slot);
     push_inst(code, enc_str_x_uoff(SCRATCH2, SCRATCH0, 0));
 }
 

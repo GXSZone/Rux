@@ -13,6 +13,8 @@ mod vtable;
 mod tests;
 #[cfg(test)]
 mod b2_tests;
+#[cfg(test)]
+mod b3_tests;
 
 use crate::core::{OptLevel, TargetTriple};
 use std::collections::HashMap;

@@ -1,6 +1,6 @@
 //! VTable-Base-Relative PIC vtable pool emission for `.rodata`, symbol resolution, and MIR conversion.
 
-use crate::isa::ObjectCode;
+use crate::isa::{ObjectCode, RelocTarget};
 use crate::link::runtime::align_buf;
 use crate::link::LinkVTable;
 use crate::mir::MirVTable;
@@ -68,39 +68,62 @@ pub(super) fn resolve_user_fn(
 }
 
 /// Appends 8-byte-aligned VTable-Base-Relative PIC vtables into `code` (`.rodata`),
-/// appending zero bytes when `vtables` is empty.
+/// appending zero bytes when `vtables` is empty or all vtables are unreachable under O2 GC.
+/// When `enable_icf` is true, identical resolved vtables share a single `.rodata` entry.
 pub(super) fn append_vtable_pool(
     code: &mut Vec<u8>,
     vtables: &[LinkVTable],
     objects: &[ObjectCode],
+    emitted_offsets: &[Option<usize>],
+    enable_icf: bool,
+    prune_dead_vtables: bool,
     symbol_offsets: &mut HashMap<String, usize>,
-) -> Result<Vec<usize>, String> {
+) -> Result<Vec<Option<usize>>, String> {
     if vtables.is_empty() {
         return Ok(Vec::new());
     }
-    let mut offsets = Vec::with_capacity(vtables.len());
-    for vt in vtables {
-        align_buf(code, 8);
-        let vtable_off = code.len();
-        debug_assert_eq!(vtable_off % 8, 0);
 
-        code.extend_from_slice(&vt.concrete_size.to_le_bytes());
-        code.extend_from_slice(&vt.concrete_align.to_le_bytes());
+    let live_vtables: Vec<bool> = if prune_dead_vtables {
+        let mut live = vec![false; vtables.len()];
+        for (obj_idx, obj) in objects.iter().enumerate() {
+            if emitted_offsets.get(obj_idx).copied().flatten().is_none() {
+                continue;
+            }
+            for reloc in &obj.relocs {
+                if let RelocTarget::VTableAddr { vtable_idx } = reloc.target {
+                    if let Some(slot) = live.get_mut(vtable_idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        live
+    } else {
+        vec![true; vtables.len()]
+    };
 
-        let drop_rel: i64 = match &vt.drop_fn {
-            Some(fn_name) => {
-                let drop_off = resolve_user_fn(fn_name, objects, symbol_offsets).ok_or_else(|| {
+    let mut offsets: Vec<Option<usize>> = Vec::with_capacity(vtables.len());
+    let mut dedup: HashMap<(u64, u64, Option<usize>, Vec<usize>), usize> = HashMap::new();
+
+    for (idx, vt) in vtables.iter().enumerate() {
+        if !live_vtables[idx] {
+            offsets.push(None);
+            continue;
+        }
+
+        let drop_off = match &vt.drop_fn {
+            Some(fn_name) => Some(resolve_user_fn(fn_name, objects, symbol_offsets).ok_or_else(
+                || {
                     format!(
                         "Undefined vtable drop function `{}` in vtable `{}`",
                         fn_name, vt.symbol_name
                     )
-                })?;
-                (drop_off as i64) - (vtable_off as i64)
-            }
-            None => 0,
+                },
+            )?),
+            None => None,
         };
-        code.extend_from_slice(&drop_rel.to_le_bytes());
 
+        let mut method_offs = Vec::with_capacity(vt.methods.len());
         for method_name in &vt.methods {
             let method_off = resolve_user_fn(method_name, objects, symbol_offsets).ok_or_else(
                 || {
@@ -110,16 +133,50 @@ pub(super) fn append_vtable_pool(
                     )
                 },
             )?;
+            method_offs.push(method_off);
+        }
+
+        if enable_icf {
+            let key = (vt.concrete_size, vt.concrete_align, drop_off, method_offs.clone());
+            if let Some(&shared_off) = dedup.get(&key) {
+                if !vt.symbol_name.is_empty() {
+                    symbol_offsets
+                        .entry(vt.symbol_name.clone())
+                        .or_insert(shared_off);
+                }
+                offsets.push(Some(shared_off));
+                continue;
+            }
+        }
+
+        align_buf(code, 8);
+        let vtable_off = code.len();
+        debug_assert_eq!(vtable_off % 8, 0);
+
+        code.extend_from_slice(&vt.concrete_size.to_le_bytes());
+        code.extend_from_slice(&vt.concrete_align.to_le_bytes());
+
+        let drop_rel: i64 = match drop_off {
+            Some(off) => (off as i64) - (vtable_off as i64),
+            None => 0,
+        };
+        code.extend_from_slice(&drop_rel.to_le_bytes());
+
+        for &method_off in &method_offs {
             let method_rel = (method_off as i64) - (vtable_off as i64);
             code.extend_from_slice(&method_rel.to_le_bytes());
         }
 
+        if enable_icf {
+            let key = (vt.concrete_size, vt.concrete_align, drop_off, method_offs);
+            dedup.insert(key, vtable_off);
+        }
         if !vt.symbol_name.is_empty() {
             symbol_offsets
                 .entry(vt.symbol_name.clone())
                 .or_insert(vtable_off);
         }
-        offsets.push(vtable_off);
+        offsets.push(Some(vtable_off));
     }
     Ok(offsets)
 }

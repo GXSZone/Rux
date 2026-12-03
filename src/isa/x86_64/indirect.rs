@@ -2,7 +2,7 @@
 
 use super::enc::{
     emit_call_rel32, emit_load_rbp64, emit_rbp_disp, emit_store_rbp64, load_vreg, load_vreg_wide,
-    store_vreg_wide, PhysReg, EAX,
+    store_vreg_wide, PhysReg, EAX, ECX,
 };
 use super::fp::{
     emit_sse_store_rsp, emit_sysv_call_restore_xmms, emit_sysv_call_save_xmms, load_fp_arg_into,
@@ -31,6 +31,48 @@ pub(super) fn emit_fn_addr(
         aux_addr_load_offset: None,
     });
     emit_store_rbp64(code, layout.agg_slot_disp(dst_slot), EAX);
+}
+
+/// Emits `MirInst::VTableAddr`: PC-relative `lea rax, [rip + disp32]` recorded with
+/// `RelocTarget::VTableAddr` and stores the 64-bit address into `agg_slots[dst_slot..dst_slot+2]`.
+pub(super) fn emit_vtable_addr(
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<CodeReloc>,
+    layout: &FrameLayout,
+    dst_slot: u16,
+    vtable_idx: u32,
+) {
+    let lea_off = code.len();
+    code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]); // lea rax, [rip + disp32]
+    relocs.push(CodeReloc {
+        call_offset: lea_off,
+        target: RelocTarget::VTableAddr { vtable_idx },
+        addr_load_offset: Some(lea_off),
+        aux_addr_load_offset: None,
+    });
+    emit_store_rbp64(code, layout.agg_slot_disp(dst_slot), EAX);
+}
+
+/// Emits `MirInst::VTableLoadMethod`: loads `rcx = [vtable_ptr_slot]`, loads the signed
+/// 64-bit VTable-Base-Relative offset `[rcx + 24 + method_slot * 8]` into `rax`, adds `rcx`,
+/// and stores the resolved function pointer into `agg_slots[dst_fn_slot..dst_fn_slot+2]`.
+pub(super) fn emit_vtable_load_method(
+    code: &mut Vec<u8>,
+    layout: &FrameLayout,
+    dst_fn_slot: u16,
+    vtable_ptr_slot: u16,
+    method_slot: u16,
+) {
+    emit_load_rbp64(code, ECX, layout.agg_slot_disp(vtable_ptr_slot));
+    let byte_off = 24u32 + (method_slot as u32) * 8;
+    if byte_off <= 127 {
+        code.extend_from_slice(&[0x48, 0x8B, 0x41, byte_off as u8]); // mov rax, [rcx + disp8]
+    } else {
+        code.extend_from_slice(&[0x48, 0x8B, 0x81]); // mov rax, [rcx + disp32]
+        code.extend_from_slice(&(byte_off as i32).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
+    emit_store_rbp64(code, layout.agg_slot_disp(dst_fn_slot), EAX);
 }
 
 enum CallTarget {
