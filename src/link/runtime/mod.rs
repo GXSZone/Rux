@@ -19,8 +19,7 @@ mod sys_x64;
 pub(in crate::link) mod x86_64;
 
 use crate::core::{AbiKind, IsaKind, TargetTriple};
-use crate::link::rt_std::{synthesize_std_rt, StdRtNeeds};
-use crate::link::{DynImportGroup, HostRuntimeCallbacks, IatPatch};
+use crate::link::{HostRuntimeCallbacks, IatPatch};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,7 +42,6 @@ pub(super) struct RuntimeNeeds {
     fs_read_all: bool,
     cli_args: bool,
     assert_fail: bool,
-    std_rt: StdRtNeeds,
 }
 
 impl RuntimeNeeds {
@@ -80,19 +78,7 @@ impl RuntimeNeeds {
             fs_read_all,
             cli_args,
             assert_fail,
-            std_rt: StdRtNeeds::default(),
         }
-    }
-
-    #[inline]
-    pub(super) const fn with_std_rt(mut self, std_rt: StdRtNeeds) -> Self {
-        self.std_rt = std_rt;
-        self
-    }
-
-    #[inline]
-    pub(super) const fn std_rt_mask(self) -> u8 {
-        self.std_rt.std_rt_mask()
     }
 
     #[inline]
@@ -182,7 +168,6 @@ pub(super) struct SynthesizedRuntime {
     fs_read_all: Option<usize>,
     cli_args: Option<usize>,
     assert_fail: Option<usize>,
-    pub(in crate::link) std_dyn_imports: Vec<DynImportGroup>,
 }
 
 impl SynthesizedRuntime {
@@ -623,11 +608,6 @@ impl SynthesizedRuntime {
             };
             symbol_offsets.insert("__rux_rt_assert_fail".to_string(), off);
             rt.assert_fail = Some(off);
-        }
-
-        if !needs.std_rt.is_empty() {
-            rt.std_dyn_imports =
-                synthesize_std_rt(code, target, kind, needs.std_rt, symbol_offsets)?;
         }
 
         Ok(rt)

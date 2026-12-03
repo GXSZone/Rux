@@ -4,6 +4,14 @@ use crate::link::{HostRuntimeCallbacks, StaticLinker};
 use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats, StdRtOp};
 use std::collections::HashMap;
 
+fn load_imm64(dst: u16, val: u64) -> MirInst {
+    MirInst::LoadImm64 {
+        dst,
+        lo: val as u32,
+        hi: (val >> 32) as u32,
+    }
+}
+
 fn make_fn(name: &str, insts: Vec<MirInst>) -> MirFunction {
     MirFunction {
         name_sym: SymbolId(0),
@@ -65,9 +73,9 @@ fn test_std_rt_links_all_ten_ops_for_all_four_targets() {
     let entry = make_fn(
         "main",
         vec![
-            MirInst::LoadImm64 { dst: 0, imm: 64 },
-            MirInst::LoadImm64 { dst: 1, imm: 32 },
-            MirInst::LoadImm64 { dst: 2, imm: 128 },
+            load_imm64(0, 64),
+            load_imm64(1, 32),
+            load_imm64(2, 128),
             MirInst::StdRt { op: StdRtOp::Alloc, dst: 3, a: 0, b: 1, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::AllocZeroed, dst: 4, a: 0, b: 1, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::Realloc, dst: 5, a: 3, b: 2, c: 1 },
@@ -77,7 +85,7 @@ fn test_std_rt_links_all_ten_ops_for_all_four_targets() {
             MirInst::StdRt { op: StdRtOp::CatchUnwind, dst: 7, a: 0, b: 1, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::UnwindPush, dst: 8, a: 0, b: 1, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::UnwindPop, dst: u16::MAX, a: 8, b: u16::MAX, c: u16::MAX },
-            MirInst::LoadImm64 { dst: 9, imm: 0 },
+            load_imm64(9, 0),
             MirInst::JumpIfZero { cond_reg: 9, target_label: 1 },
             MirInst::StdRt { op: StdRtOp::UnwindRaise, dst: u16::MAX, a: 7, b: u16::MAX, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::PanicAbort, dst: u16::MAX, a: 0, b: 9, c: u16::MAX },
@@ -134,8 +142,8 @@ fn test_host_jit_links_std_rt_with_callbacks_and_no_ext_dyn_imports() {
     let entry = make_fn(
         "main",
         vec![
-            MirInst::LoadImm64 { dst: 0, imm: 16 },
-            MirInst::LoadImm64 { dst: 1, imm: 8 },
+            load_imm64(0, 16),
+            load_imm64(1, 8),
             MirInst::StdRt { op: StdRtOp::Alloc, dst: 2, a: 0, b: 1, c: u16::MAX },
             MirInst::StdRt { op: StdRtOp::Dealloc, dst: u16::MAX, a: 2, b: 0, c: 1 },
             MirInst::LoadImm { dst: 3, imm: 7 },
@@ -158,4 +166,52 @@ fn test_host_jit_links_std_rt_with_callbacks_and_no_ext_dyn_imports() {
     assert!(img.ext_dyn_imports.is_empty());
     assert!(img.symbol_offsets.contains_key(SYM_ALLOC));
     assert!(img.symbol_offsets.contains_key(SYM_DEALLOC));
+}
+
+#[test]
+fn test_std_rt_mask_isolation_for_tls_panic_and_unwind_subsets() {
+    let tls_mod = make_module(vec![make_fn(
+        "main",
+        vec![
+            load_imm64(0, 0),
+            load_imm64(1, 0),
+            MirInst::StdRt { op: StdRtOp::TlsGet, dst: 2, a: 0, b: 1, c: u16::MAX },
+            MirInst::Ret { src: 2 },
+        ],
+    )]);
+    let tls_img =
+        StaticLinker::link_standalone(&tls_mod, TargetTriple::X86_64Windows, OptLevel::O0).unwrap();
+    assert_eq!(tls_img.std_rt_mask, STD_RT_TLS);
+    assert!(tls_img.symbol_offsets.contains_key(SYM_TLS_GET));
+    assert!(!tls_img.symbol_offsets.contains_key(SYM_ALLOC));
+
+    let panic_mod = make_module(vec![make_fn(
+        "main",
+        vec![
+            load_imm64(0, 0),
+            load_imm64(1, 0),
+            MirInst::StdRt { op: StdRtOp::PanicAbort, dst: u16::MAX, a: 0, b: 1, c: u16::MAX },
+            MirInst::LoadImm { dst: 2, imm: 101 },
+            MirInst::Ret { src: 2 },
+        ],
+    )]);
+    let panic_img =
+        StaticLinker::link_standalone(&panic_mod, TargetTriple::X86_64Linux, OptLevel::O2).unwrap();
+    assert_eq!(panic_img.std_rt_mask, STD_RT_PANIC);
+    assert!(panic_img.symbol_offsets.contains_key(SYM_PANIC_ABORT));
+    assert!(!panic_img.symbol_offsets.contains_key(SYM_TLS_GET));
+
+    let uw_mod = make_module(vec![make_fn(
+        "main",
+        vec![
+            load_imm64(0, 0),
+            load_imm64(1, 0),
+            MirInst::StdRt { op: StdRtOp::CatchUnwind, dst: 2, a: 0, b: 1, c: u16::MAX },
+            MirInst::Ret { src: 2 },
+        ],
+    )]);
+    let uw_img =
+        StaticLinker::link_standalone(&uw_mod, TargetTriple::AArch64MacOS, OptLevel::O0).unwrap();
+    assert_eq!(uw_img.std_rt_mask, STD_RT_UNWIND);
+    assert!(uw_img.symbol_offsets.contains_key(SYM_CATCH_UNWIND));
 }

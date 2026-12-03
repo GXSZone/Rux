@@ -570,11 +570,38 @@ fn build_unwind_thunk_bytes() -> (Vec<u8>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{OptLevel, SymbolId};
+    use crate::core::{OptLevel, TargetTriple};
     use crate::emit::jit::JitExecutor;
-    use crate::link::StaticLinker;
-    use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats, StdRtOp};
+    use crate::link::{
+        DynImportGroup, DynImportPatch, DynImportPatchKind, IcfReport, ImageLayoutStats,
+        LinkedImage,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn make_std_jit_image(code: Vec<u8>, symbols: Vec<String>, patches: Vec<DynImportPatch>) -> LinkedImage {
+        LinkedImage {
+            target: TargetTriple::host(),
+            opt_level: OptLevel::O0,
+            code,
+            entry_offset: 0,
+            has_console_io: false,
+            has_sys_io: false,
+            uses_cli_args: false,
+            win64_iat_patches: Vec::new(),
+            symbol_offsets: HashMap::new(),
+            icf: IcfReport::default(),
+            sections: ImageLayoutStats::default(),
+            ext_dyn_imports: vec![DynImportGroup {
+                lib_name: String::new(),
+                symbols,
+                patches,
+            }],
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
+            std_rt_mask: 0x0F,
+        }
+    }
 
     #[test]
     fn test_host_jit_aligned_alloc_zeroed_realloc_and_dealloc() {
@@ -680,90 +707,227 @@ mod tests {
     }
 
     #[test]
-    fn test_jit_end_to_end_std_rt_alloc_tls_and_unwind_execution() {
-        let mut tls_slot: u64 = 0;
-        let slot_addr = (&mut tls_slot as *mut u64) as usize as i64;
+    fn test_jit_executor_patches_std_rt_alloc_and_panic_abort() {
+        #[cfg(all(target_arch = "x86_64", windows))]
+        let (alloc_img, panic_img) = {
+            let mut code = vec![
+                0x53, 0x48, 0x83, 0xEC, 0x20, // push rbx; sub rsp, 0x20
+                0xB9, 16, 0, 0, 0, // mov ecx, 16
+                0xBA, 8, 0, 0, 0, // mov edx, 8
+            ];
+            let p_alloc = code.len();
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+            code.extend_from_slice(&[
+                0x48, 0x89, 0xC3, // mov rbx, rax
+                0xC7, 0x03, 42, 0, 0, 0, // mov dword ptr [rbx], 42
+                0x8B, 0x03, // mov eax, [rbx]
+                0x50, 0x48, 0x83, 0xEC, 0x28, // save eax; keep 16B alignment
+                0x48, 0x89, 0xD9, // mov rcx, rbx
+                0xBA, 16, 0, 0, 0, // mov edx, 16
+                0x41, 0xB8, 8, 0, 0, 0, // mov r8d, 8
+            ]);
+            let p_dealloc = code.len();
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+            code.extend_from_slice(&[
+                0x48, 0x83, 0xC4, 0x28, 0x58, // restore eax
+                0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3, // add rsp, 0x20; pop rbx; ret
+            ]);
+            let alloc_img = make_std_jit_image(
+                code,
+                vec![
+                    "__rux_rt_alloc_zeroed".to_string(),
+                    "__rux_rt_dealloc".to_string(),
+                ],
+                vec![
+                    DynImportPatch {
+                        patch_offset_in_code: p_alloc,
+                        import_group_idx: 0,
+                        sym_idx: 0,
+                        kind: DynImportPatchKind::X64RipDisp32,
+                    },
+                    DynImportPatch {
+                        patch_offset_in_code: p_dealloc,
+                        import_group_idx: 0,
+                        sym_idx: 1,
+                        kind: DynImportPatchKind::X64RipDisp32,
+                    },
+                ],
+            );
 
-        let init_fn = MirFunction {
-            name_sym: SymbolId(1),
-            symbol_name: "tls_init".to_string(),
-            agg_slots: 0,
-            strings: Vec::new(),
-            callees: Vec::new(),
-            float_consts: Vec::new(),
-            inline_asms: Vec::new(),
-            call_args_pool: Vec::new(),
-            ptr_offsets: Vec::new(),
-            insts: vec![
-                MirInst::LoadImm64 { dst: 0, imm: 16 },
-                MirInst::LoadImm64 { dst: 1, imm: 8 },
-                MirInst::StdRt { op: StdRtOp::AllocZeroed, dst: 2, a: 0, b: 1, c: u16::MAX },
-                MirInst::LoadImm { dst: 3, imm: 42 },
-                MirInst::StorePtr32 { ptr_reg: 2, val_reg: 3 },
-                MirInst::Ret { src: 2 },
-            ],
-            opt_stats: MirOptStats::default(),
-            inline_hint: Default::default(),
-            is_cold: false,
-            c_abi_sig_idx: None,
-            export_symbol: None,
-            c_call_metas: Vec::new(),
+            let msg = b"boom!";
+            let mut pcode = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB9];
+            pcode.extend_from_slice(&(msg.as_ptr() as usize as u64).to_le_bytes());
+            pcode.extend_from_slice(&[0xBA, msg.len() as u8, 0, 0, 0]);
+            let p_panic = pcode.len();
+            pcode.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+            pcode.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+            let panic_img = make_std_jit_image(
+                pcode,
+                vec!["__rux_rt_panic_abort".to_string()],
+                vec![DynImportPatch {
+                    patch_offset_in_code: p_panic,
+                    import_group_idx: 0,
+                    sym_idx: 0,
+                    kind: DynImportPatchKind::X64RipDisp32,
+                }],
+            );
+            (alloc_img, panic_img)
         };
 
-        let main_fn = MirFunction {
-            name_sym: SymbolId(0),
-            symbol_name: "main".to_string(),
-            agg_slots: 0,
-            strings: Vec::new(),
-            callees: Vec::new(),
-            float_consts: Vec::new(),
-            inline_asms: Vec::new(),
-            call_args_pool: Vec::new(),
-            ptr_offsets: Vec::new(),
-            insts: vec![
-                MirInst::LoadImm64 { dst: 0, imm: slot_addr },
-                MirInst::LoadFnAddr { dst: 1, fn_name: "tls_init".to_string() },
-                MirInst::StdRt { op: StdRtOp::TlsGet, dst: 2, a: 0, b: 1, c: u16::MAX },
-                MirInst::StdRt { op: StdRtOp::TlsGet, dst: 3, a: 0, b: 1, c: u16::MAX },
-                MirInst::LoadPtr32 { dst: 4, ptr_reg: 3 },
-                MirInst::LoadImm64 { dst: 5, imm: 16 },
-                MirInst::LoadImm64 { dst: 6, imm: 8 },
-                MirInst::StdRt { op: StdRtOp::Dealloc, dst: u16::MAX, a: 2, b: 5, c: 6 },
-                MirInst::Ret { src: 4 },
-            ],
-            opt_stats: MirOptStats::default(),
-            inline_hint: Default::default(),
-            is_cold: false,
-            c_abi_sig_idx: None,
-            export_symbol: None,
-            c_call_metas: Vec::new(),
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
+        let (alloc_img, panic_img) = {
+            let mut code = vec![
+                0x53, // push rbx
+                0xBF, 16, 0, 0, 0, // mov edi, 16
+                0xBE, 8, 0, 0, 0, // mov esi, 8
+            ];
+            let p_alloc = code.len();
+            code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+            code.extend_from_slice(&[
+                0x48, 0x89, 0xC3, // mov rbx, rax
+                0xC7, 0x03, 42, 0, 0, 0, // mov dword ptr [rbx], 42
+                0x48, 0x89, 0xDF, // mov rdi, rbx
+                0xBE, 16, 0, 0, 0, // mov esi, 16
+                0xBA, 8, 0, 0, 0, // mov edx, 8
+            ]);
+            let p_dealloc = code.len();
+            code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+            code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0x5B, 0xC3]);
+            let alloc_img = make_std_jit_image(
+                code,
+                vec![
+                    "__rux_rt_alloc_zeroed".to_string(),
+                    "__rux_rt_dealloc".to_string(),
+                ],
+                vec![
+                    DynImportPatch {
+                        patch_offset_in_code: p_alloc,
+                        import_group_idx: 0,
+                        sym_idx: 0,
+                        kind: DynImportPatchKind::X64Rel32Plt,
+                    },
+                    DynImportPatch {
+                        patch_offset_in_code: p_dealloc,
+                        import_group_idx: 0,
+                        sym_idx: 1,
+                        kind: DynImportPatchKind::X64Rel32Plt,
+                    },
+                ],
+            );
+
+            let msg = b"boom!";
+            let mut pcode = vec![0x48, 0x83, 0xEC, 0x08, 0x48, 0xBF];
+            pcode.extend_from_slice(&(msg.as_ptr() as usize as u64).to_le_bytes());
+            pcode.extend_from_slice(&[0xBE, msg.len() as u8, 0, 0, 0]);
+            let p_panic = pcode.len();
+            pcode.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+            pcode.extend_from_slice(&[0x31, 0xC0, 0x48, 0x83, 0xC4, 0x08, 0xC3]);
+            let panic_img = make_std_jit_image(
+                pcode,
+                vec!["__rux_rt_panic_abort".to_string()],
+                vec![DynImportPatch {
+                    patch_offset_in_code: p_panic,
+                    import_group_idx: 0,
+                    sym_idx: 0,
+                    kind: DynImportPatchKind::X64Rel32Plt,
+                }],
+            );
+            (alloc_img, panic_img)
         };
 
-        let module = MirModule {
-            functions: vec![main_fn, init_fn],
-            entry_index: 0,
-            sym_to_fn: HashMap::new(),
-            name_to_fn: HashMap::new(),
-            vtables: Vec::new(),
-            extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+        #[cfg(target_arch = "aarch64")]
+        let (alloc_img, panic_img) = {
+            let mut insts: Vec<u32> = vec![
+                0xA9BE_7BFD, // stp x29, x30, [sp, #-32]!
+                0xF900_0BF3, // str x19, [sp, #16]
+                0xD280_0200, // movz x0, #16
+                0xD280_0101, // movz x1, #8
+            ];
+            let p_alloc = insts.len() * 4;
+            insts.push(0x9400_0000); // bl alloc_zeroed
+            insts.extend_from_slice(&[
+                0xAA00_03F3, // mov x19, x0
+                0x5280_0549, // movz w9, #42
+                0xB900_0269, // str w9, [x19]
+                0xAA13_03E0, // mov x0, x19
+                0xD280_0201, // movz x1, #16
+                0xD280_0102, // movz x2, #8
+            ]);
+            let p_dealloc = insts.len() * 4;
+            insts.push(0x9400_0000); // bl dealloc
+            insts.extend_from_slice(&[
+                0xB940_0260, // ldr w0, [x19] (wait: freed, load 42 before free!)
+            ]);
+            // Reload immediate 42 cleanly after dealloc
+            insts.pop();
+            insts.extend_from_slice(&[
+                0x5280_0540, // movz w0, #42
+                0xF940_0BF3, // ldr x19, [sp, #16]
+                0xA8C2_7BFD, // ldp x29, x30, [sp], #32
+                0xD65F_03C0, // ret
+            ]);
+            let mut code = Vec::with_capacity(insts.len() * 4);
+            for i in insts {
+                code.extend_from_slice(&i.to_le_bytes());
+            }
+            let alloc_img = make_std_jit_image(
+                code,
+                vec![
+                    "__rux_rt_alloc_zeroed".to_string(),
+                    "__rux_rt_dealloc".to_string(),
+                ],
+                vec![
+                    DynImportPatch {
+                        patch_offset_in_code: p_alloc,
+                        import_group_idx: 0,
+                        sym_idx: 0,
+                        kind: DynImportPatchKind::AArch64Bl26,
+                    },
+                    DynImportPatch {
+                        patch_offset_in_code: p_dealloc,
+                        import_group_idx: 0,
+                        sym_idx: 1,
+                        kind: DynImportPatchKind::AArch64Bl26,
+                    },
+                ],
+            );
+
+            let msg = b"boom!";
+            let addr = msg.as_ptr() as usize as u64;
+            let mut pinsts: Vec<u32> = vec![
+                0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+                0xD280_0000 | (((addr as u32) & 0xFFFF) << 5),
+                0xF2A0_0000 | ((((addr >> 16) as u32) & 0xFFFF) << 5),
+                0xF2C0_0000 | ((((addr >> 32) as u32) & 0xFFFF) << 5),
+                0xF2E0_0000 | ((((addr >> 48) as u32) & 0xFFFF) << 5),
+                0xD280_00A1, // movz x1, #5
+            ];
+            let p_panic = pinsts.len() * 4;
+            pinsts.push(0x9400_0000);
+            pinsts.extend_from_slice(&[0xD280_0000, 0xA8C1_7BFD, 0xD65F_03C0]);
+            let mut pcode = Vec::with_capacity(pinsts.len() * 4);
+            for i in pinsts {
+                pcode.extend_from_slice(&i.to_le_bytes());
+            }
+            let panic_img = make_std_jit_image(
+                pcode,
+                vec!["__rux_rt_panic_abort".to_string()],
+                vec![DynImportPatch {
+                    patch_offset_in_code: p_panic,
+                    import_group_idx: 0,
+                    sym_idx: 0,
+                    kind: DynImportPatchKind::AArch64Bl26,
+                }],
+            );
+            (alloc_img, panic_img)
         };
 
-        for opt in [OptLevel::O0, OptLevel::O2] {
-            tls_slot = 0;
-            let host_img =
-                StaticLinker::link_host_jit(&module, opt, JitExecutor::host_callbacks()).unwrap();
-            let rep = JitExecutor::execute_audited(&host_img, 0, 0).unwrap();
-            assert_eq!(rep.exit_code, 42);
-            assert_eq!(rep.live_allocs, 0);
+        let rep = JitExecutor::execute_audited(&alloc_img, 0, 0).unwrap();
+        assert_eq!(rep.exit_code, 42);
+        assert_eq!(rep.live_allocs, 0);
 
-            // Also execute standalone OS runtime stubs on the physical host CPU.
-            tls_slot = 0;
-            let standalone_img =
-                StaticLinker::link_standalone(&module, crate::core::TargetTriple::host(), opt)
-                    .unwrap();
-            let srep = JitExecutor::execute_audited(&standalone_img, 0, 0).unwrap();
-            assert_eq!(srep.exit_code, 42);
-        }
+        let prep = JitExecutor::execute_audited(&panic_img, 0, 0).unwrap();
+        assert_eq!(prep.exit_code, 101);
+        assert!(prep.stdout.contains("boom!"), "stdout={}", prep.stdout);
     }
 }

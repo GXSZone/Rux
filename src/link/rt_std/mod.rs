@@ -4,12 +4,14 @@
 //! (`std_rt_mask == 0`), preserving zero-bloat `#![no_std]` executables.
 
 mod alloc;
-mod tls_unwind;
+mod tls_panic;
+mod unwind;
 
 #[cfg(test)]
 mod tests;
 
 use crate::core::{IsaKind, TargetTriple};
+use crate::isa::{ObjectCode, RelocTarget};
 use crate::link::runtime::{align_buf, emit_jit_direct_bridge, require_jit_fn, RuntimeKind};
 use crate::link::runtime::aarch64::A64Stub;
 use crate::link::runtime::x86_64::X64Stub;
@@ -47,6 +49,22 @@ pub(in crate::link) struct StdRtNeeds {
 }
 
 impl StdRtNeeds {
+    #[inline]
+    pub(in crate::link) const fn empty() -> Self {
+        Self {
+            alloc: false,
+            alloc_zeroed: false,
+            realloc: false,
+            dealloc: false,
+            tls_get: false,
+            panic_abort: false,
+            catch_unwind: false,
+            unwind_push: false,
+            unwind_pop: false,
+            unwind_raise: false,
+        }
+    }
+
     /// Records `name` if it is one of the 10 Wave C2 `__rux_rt_*` symbols.
     #[inline]
     pub(in crate::link) fn record_symbol(&mut self, name: &str) -> bool {
@@ -88,6 +106,25 @@ impl StdRtNeeds {
     pub(in crate::link) const fn is_empty(self) -> bool {
         self.std_rt_mask() == 0
     }
+}
+
+/// Scans active (non-folded) objects to collect Wave C2 `__rux_rt_*` runtime needs.
+pub(in crate::link) fn scan_std_rt_needs(
+    objects: &[ObjectCode],
+    emitted_offsets: &[Option<usize>],
+) -> StdRtNeeds {
+    let mut needs = StdRtNeeds::empty();
+    for (idx, obj) in objects.iter().enumerate() {
+        if emitted_offsets[idx].is_none() {
+            continue;
+        }
+        for reloc in &obj.relocs {
+            if let RelocTarget::UserFn(name) = &reloc.target {
+                needs.record_symbol(name);
+            }
+        }
+    }
+    needs
 }
 
 /// Returns `true` when `name` is synthesized by Wave C2 `rt_std`.
@@ -192,11 +229,6 @@ impl X64RtStub {
     #[inline]
     pub(super) fn buf_len(&self) -> usize {
         self.inner.buf_len()
-    }
-
-    #[inline]
-    pub(super) fn inner_patch_inst(&mut self, pos: usize, inst: u32) {
-        self.inner.patch_inst(pos, inst);
     }
 
     #[inline]
@@ -412,12 +444,12 @@ pub(in crate::link) fn synthesize_std_rt(
             }
 
             if needs.tls_get {
-                let off = tls_unwind::emit_tls_get(code, target, &mut collector);
+                let off = tls_panic::emit_tls_get(code, target, &mut collector);
                 symbol_offsets.insert(SYM_TLS_GET.to_string(), off);
             }
 
             let panic_off = if eff_panic {
-                let off = tls_unwind::emit_panic_abort(code, target, &mut collector);
+                let off = tls_panic::emit_panic_abort(code, target, &mut collector);
                 if needs.panic_abort {
                     symbol_offsets.insert(SYM_PANIC_ABORT.to_string(), off);
                 }
@@ -427,7 +459,7 @@ pub(in crate::link) fn synthesize_std_rt(
             };
 
             if needs.catch_unwind || needs.unwind_push || needs.unwind_pop || needs.unwind_raise {
-                tls_unwind::emit_unwind_suite(
+                unwind::emit_unwind_suite(
                     code,
                     target,
                     needs,
@@ -517,4 +549,16 @@ pub(in crate::link) fn merge_dyn_import_groups(
             dst_groups[g_idx].patches.push(p);
         }
     }
+}
+
+#[inline]
+pub(super) const fn a64_stp_pre(rt1: u32, rt2: u32, rn: u32, imm7_signed: i32) -> u32 {
+    let imm7 = ((imm7_signed / 8) as u32) & 0x7F;
+    0xA980_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
+
+#[inline]
+pub(super) const fn a64_ldp_post(rt1: u32, rt2: u32, rn: u32, imm7_signed: i32) -> u32 {
+    let imm7 = ((imm7_signed / 8) as u32) & 0x7F;
+    0xA8C0_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
 }

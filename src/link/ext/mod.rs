@@ -514,6 +514,7 @@ pub(in crate::link) fn link_objects_with_ext(
 
     // Synthesize native runtime stubs if needed.
     let needs = scan_needs(objects, &emitted_offsets);
+    let std_needs = crate::link::rt_std::scan_std_rt_needs(objects, &emitted_offsets);
     let mut win64_iat_patches = Vec::new();
     let rt_start = code.len();
     let rt = SynthesizedRuntime::synthesize(
@@ -522,6 +523,13 @@ pub(in crate::link) fn link_objects_with_ext(
         rt_kind,
         needs,
         &mut win64_iat_patches,
+        &mut symbol_offsets,
+    )?;
+    let std_dyn_imports = crate::link::rt_std::synthesize_std_rt(
+        &mut code,
+        target,
+        rt_kind,
+        std_needs,
         &mut symbol_offsets,
     )?;
     let runtime_stub_bytes = code.len().saturating_sub(rt_start);
@@ -835,8 +843,8 @@ pub(in crate::link) fn link_objects_with_ext(
         &ext_objects,
         &ext_sec_placed,
     )?;
-    let std_rt_mask = needs.std_rt_mask();
-    crate::link::rt_std::merge_dyn_import_groups(&mut dyn_groups, rt.std_dyn_imports);
+    let std_rt_mask = std_needs.std_rt_mask();
+    crate::link::rt_std::merge_dyn_import_groups(&mut dyn_groups, std_dyn_imports);
 
     // Build ExportSymbol list for cdylib / dylib / proc-macro emission.
     let mut exports = Vec::with_capacity(opts.exports.len());

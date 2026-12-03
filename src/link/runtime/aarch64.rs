@@ -680,12 +680,12 @@ const fn a64_mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
-pub(super) const fn a64_strb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+pub(in crate::link) const fn a64_strb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
     0x3900_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
-pub(super) const fn a64_ldrb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
+pub(in crate::link) const fn a64_ldrb_uoff(rt: u32, rn: u32, imm12: u32) -> u32 {
     0x3940_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
 }
 

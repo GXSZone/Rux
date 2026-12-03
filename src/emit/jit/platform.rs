@@ -93,6 +93,7 @@ mod imp {
         entry_offset: usize,
         arg0: i32,
         arg1: i32,
+        invoke_fn: unsafe fn(unsafe extern "C" fn(i32, i32) -> i32, i32, i32) -> i32,
     ) -> Result<(i32, Duration), String> {
         // SAFETY: Strictly follows VirtualAlloc(RW) -> copy -> VirtualProtect(RX) -> FlushInstructionCache -> call -> VirtualFree.
         unsafe {
@@ -121,7 +122,7 @@ mod imp {
             let entry_fn: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(entry_addr);
 
             let start = Instant::now();
-            let ret = super::std_rt::call_with_panic_trap(entry_fn, arg0, arg1);
+            let ret = invoke_fn(entry_fn, arg0, arg1);
             let elapsed = start.elapsed();
 
             Ok((ret, elapsed))
@@ -232,6 +233,7 @@ mod imp {
         entry_offset: usize,
         arg0: i32,
         arg1: i32,
+        invoke_fn: unsafe fn(unsafe extern "C" fn(i32, i32) -> i32, i32, i32) -> i32,
     ) -> Result<(i32, Duration), String> {
         // SAFETY: Strictly follows POSIX mmap(RW) -> copy -> mprotect(RX) -> icache invalidate -> call -> munmap.
         unsafe {
@@ -267,7 +269,7 @@ mod imp {
             let entry_fn: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(entry_addr);
 
             let start = Instant::now();
-            let ret = super::std_rt::call_with_panic_trap(entry_fn, arg0, arg1);
+            let ret = invoke_fn(entry_fn, arg0, arg1);
             let elapsed = start.elapsed();
 
             Ok((ret, elapsed))
@@ -294,6 +296,7 @@ pub(super) fn run_machine_code(
     entry_offset: usize,
     arg0: i32,
     arg1: i32,
+    invoke_fn: unsafe fn(unsafe extern "C" fn(i32, i32) -> i32, i32, i32) -> i32,
 ) -> Result<(i32, std::time::Duration), String> {
-    imp::run_machine_code(code, alloc_size, entry_offset, arg0, arg1)
+    imp::run_machine_code(code, alloc_size, entry_offset, arg0, arg1, invoke_fn)
 }

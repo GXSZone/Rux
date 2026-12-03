@@ -1,7 +1,7 @@
 //! Host `extern "C"` runtime callbacks, thread-local stdout/arena/CLI state, and callback table builder.
 
-use super::{platform, std_rt};
-use crate::link::HostRuntimeCallbacks;
+use super::platform;
+use crate::link::{HostRuntimeCallbacks, StdHostCallbacks};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::fmt::{Display, Write as _};
@@ -37,13 +37,11 @@ pub(super) fn prepare_tls_for_run(cli_args: &[String]) {
         v.clear();
         v.extend(cli_args.iter().cloned());
     });
-    std_rt::prepare_std_tls_for_run();
 }
 
 /// Samples live heap allocations and assertion failures, clears arenas, and drains captured stdout.
 pub(super) fn drain_tls_after_run() -> (usize, Option<u32>, String) {
-    let std_live = std_rt::drain_std_tls_after_run();
-    let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len()) + std_live;
+    let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len());
     let assertion_failed = JIT_ASSERT_FAILED.with(|flag| flag.replace(None));
     JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
     JIT_CLI_ARGS.with(|args| args.borrow_mut().clear());
@@ -391,7 +389,7 @@ pub fn host_jit_print_str_ptr() -> u64 {
 }
 
 /// Assembles the table of host `extern "C"` runtime callbacks for `StaticLinker::link_host_jit`.
-pub(super) fn build_host_callbacks() -> HostRuntimeCallbacks {
+pub(super) fn build_host_callbacks(std_cb: StdHostCallbacks) -> HostRuntimeCallbacks {
     let p_i32: extern "C" fn(i32, i32) = host_jit_print_i32;
     let p_str: extern "C" fn(*const u8, usize) = host_jit_print_str;
     let fs_w: extern "C" fn(*const u8, *const u8, i32) -> i32 = host_jit_fs_write;
@@ -425,7 +423,7 @@ pub(super) fn build_host_callbacks() -> HostRuntimeCallbacks {
         print_f64_fn: p_f64 as usize,
         print_i64_fn: p_i64 as usize,
         print_u64_fn: p_u64 as usize,
-        std_cb: std_rt::build_std_host_callbacks(),
+        std_cb,
     }
 }
 
@@ -485,7 +483,7 @@ mod tests {
         host_jit_test_fail(77);
         assert_eq!(JIT_ASSERT_FAILED.with(|f| f.replace(None)), Some(77));
 
-        let cb = build_host_callbacks();
+        let cb = build_host_callbacks(StdHostCallbacks::default());
         assert_ne!(cb.fs_read_all_fn, 0);
         assert_ne!(cb.cli_argc_fn, 0);
         assert_ne!(cb.cli_arg_at_fn, 0);

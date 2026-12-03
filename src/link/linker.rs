@@ -13,7 +13,7 @@ use crate::link::ext::{
     has_ext_features, link_objects_with_ext, ExtExportSpec, ExtLinkOptions, PoolStrEntry,
 };
 use crate::link::icf::{fold_and_layout_objects, fold_and_layout_objects_with_vtables};
-use crate::link::rt_std::StdRtNeeds;
+use crate::link::rt_std::{scan_std_rt_needs, synthesize_std_rt};
 use crate::link::runtime::{RuntimeKind, RuntimeNeeds, SynthesizedRuntime};
 use crate::link::vtable::{append_vtable_pool, link_vtables_from_mir, resolve_user_fn};
 use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkVTable, LinkedImage};
@@ -319,6 +319,7 @@ impl StaticLinker {
 
         // Scan active (non-folded) objects to determine exact runtime subroutine requirements.
         let needs = Self::scan_runtime_needs(objects, &emitted_offsets);
+        let std_needs = scan_std_rt_needs(objects, &emitted_offsets);
         let mut win64_iat_patches = Vec::new();
         let rt_start = code.len();
         let rt = SynthesizedRuntime::synthesize(
@@ -329,6 +330,8 @@ impl StaticLinker {
             &mut win64_iat_patches,
             &mut symbol_offsets,
         )?;
+        let std_dyn_imports =
+            synthesize_std_rt(&mut code, target, rt_kind, std_needs, &mut symbol_offsets)?;
         let runtime_stub_bytes = code.len().saturating_sub(rt_start);
 
         // Append suffix-merged, deduplicated NUL-terminated string pool, 8B-aligned float pool, and PIC vtables.
@@ -672,11 +675,11 @@ impl StaticLinker {
                 rodata_bytes,
                 function_spans,
             },
-            ext_dyn_imports: rt.std_dyn_imports,
+            ext_dyn_imports: std_dyn_imports,
             rw_data: Vec::new(),
             bss_size: 0,
             exports: Vec::new(),
-            std_rt_mask: needs.std_rt_mask(),
+            std_rt_mask: std_needs.std_rt_mask(),
         })
     }
 
@@ -699,7 +702,6 @@ impl StaticLinker {
         let mut fs_read_all = false;
         let mut cli_args = false;
         let mut assert_fail = false;
-        let mut std_rt = StdRtNeeds::default();
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() {
@@ -707,9 +709,6 @@ impl StaticLinker {
             }
             for reloc in &obj.relocs {
                 match &reloc.target {
-                    RelocTarget::UserFn(name) => {
-                        std_rt.record_symbol(name);
-                    }
                     RelocTarget::RuntimePrintInt
                     | RelocTarget::RuntimePrintIntLn
                     | RelocTarget::RuntimePrintStr { .. }
@@ -737,7 +736,8 @@ impl StaticLinker {
                             (false, true) => print_u64_ln = true,
                         }
                     }
-                    RelocTarget::UserFnAddr { .. }
+                    RelocTarget::UserFn(_)
+                    | RelocTarget::UserFnAddr { .. }
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::VTableAddr { .. }
@@ -762,7 +762,6 @@ impl StaticLinker {
         )
         .with_float_prints(print_f32, print_f32_ln, print_f64, print_f64_ln)
         .with_int64_prints(print_i64, print_i64_ln, print_u64, print_u64_ln)
-        .with_std_rt(std_rt)
     }
 
     #[inline]

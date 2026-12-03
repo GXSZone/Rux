@@ -5,7 +5,7 @@
 //! - `[ptr - 16]`: `user_size: usize`
 //! - `[ptr - 8]`:  `raw_ptr: *mut u8`
 
-use super::{A64RtStub, DynImportCollector, X64RtStub};
+use super::{a64_ldp_post, a64_stp_pre, A64RtStub, DynImportCollector, X64RtStub};
 use crate::core::TargetTriple;
 use crate::link::runtime::aarch64::{
     a64_add_imm_x, a64_add_reg_x, a64_cmp_imm_x, a64_cmp_reg_x, a64_ldr_x_sp, a64_mov_x,
@@ -45,18 +45,6 @@ const fn a64_strb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
 #[inline]
 const fn a64_bic_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8A20_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
-}
-
-#[inline]
-const fn a64_stp_pre(rt1: u32, rt2: u32, rn: u32, imm7_signed: i32) -> u32 {
-    let imm7 = ((imm7_signed / 8) as u32) & 0x7F;
-    0xA980_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
-}
-
-#[inline]
-const fn a64_ldp_post(rt1: u32, rt2: u32, rn: u32, imm7_signed: i32) -> u32 {
-    let imm7 = ((imm7_signed / 8) as u32) & 0x7F;
-    0xA8C0_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
 }
 
 pub(super) fn emit_alloc(

@@ -57,7 +57,7 @@ impl JitExecutor {
     /// Returns the complete table of host `extern "C"` runtime callbacks for `StaticLinker::link_host_jit`.
     #[inline]
     pub fn host_callbacks() -> HostRuntimeCallbacks {
-        callbacks::build_host_callbacks()
+        callbacks::build_host_callbacks(std_rt::build_std_host_callbacks())
     }
 
     #[inline]
@@ -118,15 +118,18 @@ impl JitExecutor {
         }
 
         callbacks::prepare_tls_for_run(cli_args);
+        std_rt::prepare_std_tls_for_run();
 
         let mut prepared = match dyn_sym::prepare_jit_image(image) {
             Ok(p) => p,
             Err(e) => {
+                let _ = std_rt::drain_std_tls_after_run();
                 let _ = callbacks::drain_tls_after_run();
                 return Err(e);
             }
         };
         if let Err(e) = prepared.validate_rw_region() {
+            let _ = std_rt::drain_std_tls_after_run();
             let _ = callbacks::drain_tls_after_run();
             return Err(e);
         }
@@ -139,9 +142,12 @@ impl JitExecutor {
             image.entry_offset,
             arg0,
             arg1,
+            std_rt::call_with_panic_trap,
         );
         drop(prepared);
-        let (live_allocs, assertion_failed, captured) = callbacks::drain_tls_after_run();
+        let std_live = std_rt::drain_std_tls_after_run();
+        let (vec_live, assertion_failed, captured) = callbacks::drain_tls_after_run();
+        let live_allocs = vec_live + std_live;
         let (mut exit_code, elapsed) = run_res?;
         if assertion_failed.is_some() {
             exit_code = 101;
