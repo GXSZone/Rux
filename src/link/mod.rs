@@ -4,6 +4,7 @@
 //! Centralizes all inter-procedural relocations, read-only byte-slice pools, and OS syscall/IAT stubs
 //! so that all four `emit` backends consume a fully relocated `LinkedImage`.
 
+pub mod ext;
 mod icf;
 pub mod linker;
 mod runtime;
