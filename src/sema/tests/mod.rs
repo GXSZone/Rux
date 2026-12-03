@@ -8,6 +8,7 @@ use crate::core::{BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
 use crate::sema::{SemaAnalyzer, SemaReport};
 
 mod a1_float;
+mod b1_traits;
 mod legacy;
 mod m2b;
 mod tests;

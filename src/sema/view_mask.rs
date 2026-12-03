@@ -5,7 +5,7 @@
 //! so callers holding `&mut obj.field_a` can safely invoke `&self` or `&mut self` methods
 //! whose transitive field footprint is disjoint from `field_a`.
 
-use super::diagnostic::{DiagnosticLabel, SemaDiagnostic};
+use super::diagnostic::SemaDiagnostic;
 use crate::core::hash::fnv1a_64;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, FunctionSignature, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId};
@@ -872,44 +872,8 @@ fn scan_expr_for_self(
     }
 }
 
-/// Verifies that every `impl Trait for Struct` block implements all required methods declared by `Trait` (`E0046`).
+/// Verifies trait impl completeness (`E0046`), coherence (`E0117`/`E0210`/`E0119`),
+/// `Drop`/`Copy` exclusions (`E0184`), and module-level bounds/projections (`E0275`/`E0277`).
 pub(super) fn verify_trait_impls(table: &AstTable) -> Vec<SemaDiagnostic> {
-    let mut diags = Vec::new();
-    for imp in &table.trait_impls {
-        let Some(tdef) = table.traits.iter().find(|t| t.name == imp.trait_name) else {
-            continue;
-        };
-        let missing: Vec<&str> = tdef
-            .required_methods
-            .iter()
-            .filter(|&&req| !imp.implemented_methods.contains(&req))
-            .map(|&req| table.symbols.resolve(req))
-            .collect();
-        if !missing.is_empty() {
-            let tname = table.symbols.resolve(imp.trait_name);
-            let sname = table.symbols.resolve(imp.struct_name);
-            diags.push(SemaDiagnostic {
-                code: "E0046",
-                message: format!(
-                    "Not all trait items implemented in `impl {} for {}`, missing: `{}`",
-                    tname,
-                    sname,
-                    missing.join("`, `")
-                ),
-                span: imp.span,
-                labels: vec![DiagnosticLabel {
-                    span: tdef.name_span,
-                    message: format!("trait `{}` requires `{}`", tname, missing.join("`, `")),
-                }],
-                help: Some(format!(
-                    "implement missing method(s) `{}` inside `impl {} for {}`",
-                    missing.join("`, `"),
-                    tname,
-                    sname
-                )),
-                fix: None,
-            });
-        }
-    }
-    diags
+    super::trait_sys::verify_trait_impls(table)
 }

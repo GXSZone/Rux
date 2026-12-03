@@ -1,10 +1,12 @@
 //! Type compatibility, Copy/Drop queries, dynamic bitsets, builtin call type
 //! inference, and borrow-query trait abstraction for `rux::sema::types`.
 //!
-//! Boundary invariant: depends solely on `super::super::diagnostic` and `crate::core`
+//! Boundary invariant: depends solely on `super::super::{diagnostic, trait_sys}` and `crate::core`
 //! (never imports `super::super::borrow`).
 
 use super::super::diagnostic::SemaReport;
+use super::super::trait_sys::projection::normalize_type;
+use super::super::trait_sys::{strip_trait_path, struct_has_cold_drop_impl, ParamEnv};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
@@ -120,6 +122,18 @@ pub(super) fn infer_concrete_ty(
 }
 
 pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
+    if let Some(ap) = table.cold.find_assoc_proj_by_type(ty) {
+        if let Some(resolved) = ap.resolved_ty {
+            return describe_type(table, resolved);
+        }
+        let base = describe_type(table, ap.self_ty);
+        let assoc = table.symbols.resolve(ap.assoc_name);
+        return if let Some(tr) = ap.trait_name {
+            format!("<{} as {}>::{}", base, table.symbols.resolve(tr), assoc)
+        } else {
+            format!("{}::{}", base, assoc)
+        };
+    }
     let stripped = ty.strip_ref();
     if stripped != ty {
         let pfx = match ty.borrow_kind() {
@@ -167,9 +181,13 @@ pub(in crate::sema) fn struct_has_drop_impl(table: &AstTable, struct_idx: usize)
         return true;
     }
     if let Some(sdef) = table.structs.get(struct_idx) {
-        return table.trait_impls.iter().any(|imp| {
-            imp.struct_name == sdef.name && table.symbols.resolve(imp.trait_name) == "Drop"
-        });
+        if table.trait_impls.iter().any(|imp| {
+            imp.struct_name == sdef.name
+                && strip_trait_path(table.symbols.resolve(imp.trait_name)) == "Drop"
+        }) {
+            return true;
+        }
+        return struct_has_cold_drop_impl(table, struct_idx);
     }
     false
 }
@@ -192,6 +210,16 @@ pub(in crate::sema) fn is_type_copy(table: &AstTable, ty: TypeId) -> bool {
 
 fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     if depth > 16 {
+        return false;
+    }
+    if ty.is_assoc_proj() {
+        let norm = normalize_type(table, &ParamEnv::empty(), ty);
+        if norm != ty {
+            return is_type_copy_depth(table, norm, depth + 1);
+        }
+        return false;
+    }
+    if ty.is_impl_trait() || ty.is_self_type() {
         return false;
     }
     if let Some(bk) = ty.borrow_kind() {

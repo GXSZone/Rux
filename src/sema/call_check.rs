@@ -14,12 +14,13 @@ use super::ownership::{
     apply_call_arg_ownership, check_mut_origins, consume_collection_value_arg,
     extract_store_root_sym, is_builtin_callee, verify_call_target, MutOriginOp,
 };
+use super::trait_sys::verify_call_trait_bounds;
 use super::types::{
-    check_type_op, is_atomic_builtin_callee, CallTypeCheckKind, TypeCheckOp,
+    check_type_op, is_atomic_builtin_callee, CallTypeCheckKind, SemaBorrowEnv, TypeCheckOp,
 };
 use super::view_mask::ViewMaskIndex;
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeKind};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
 pub(super) type StmtCheckerFn = fn(
     &AstTable,
@@ -392,6 +393,7 @@ pub(super) fn check_call_expr(
                 }
                 let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
                 check_type_op(table, checker, op, report);
+                verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
                 return;
             } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
                 for (off, &item) in call_args[1..].iter().enumerate() {
@@ -401,6 +403,7 @@ pub(super) fn check_call_expr(
                 check_mut_receiver_path(table, view_masks, first_arg, cname, sp, in_loop, cb, checker, report, 0);
                 let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
                 check_type_op(table, checker, op, report);
+                verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
                 return;
             }
         }
@@ -413,6 +416,55 @@ pub(super) fn check_call_expr(
     }
     let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
     check_type_op(table, checker, op, report);
+    if !builtin {
+        verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
+    }
+}
+
+fn verify_callee_trait_bounds(
+    table: &AstTable,
+    callee: SymbolId,
+    call_args: &[ExprId],
+    sp: Span,
+    checker: &BorrowChecker,
+    report: &mut SemaReport,
+) {
+    let Some(fn_idx) = table.functions.iter().position(|f| f.name == callee) else {
+        return;
+    };
+    if !table.cold.fn_has_trait_bounds(fn_idx) {
+        return;
+    }
+    let arg_tys: Vec<Option<TypeId>> = call_args
+        .iter()
+        .map(|&arg| effective_call_arg_ty(table, checker, arg))
+        .collect();
+    verify_call_trait_bounds(table, fn_idx, &arg_tys, sp, report);
+}
+
+fn effective_call_arg_ty(
+    table: &AstTable,
+    env: &dyn SemaBorrowEnv,
+    expr_id: ExprId,
+) -> Option<TypeId> {
+    let base_ty = env.infer_expr_ty(table, expr_id)?;
+    if base_ty.is_raw_ptr() || base_ty.is_explicit_ref() {
+        return Some(base_ty);
+    }
+    match table.pod.expr_node(expr_id).map(|(v, _)| v) {
+        Some(ExprView::Borrow { kind, .. }) | Some(ExprView::BorrowField { kind, .. }) => {
+            Some(TypeId::ref_of_elem(base_ty, kind))
+        }
+        Some(ExprView::Var(sym)) => {
+            if env.is_ref_var(sym) {
+                if let Some(rk) = env.ref_kind(sym) {
+                    return Some(TypeId::ref_of_elem(base_ty, rk));
+                }
+            }
+            Some(base_ty)
+        }
+        _ => Some(base_ty),
+    }
 }
 
 pub(super) fn check_mut_receiver_path(

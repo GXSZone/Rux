@@ -1,8 +1,8 @@
-//! # DP3 `sema` — Causal Polonius NLL Split-Borrow, Typo Suggestion, and Exhaustive Pattern Engine
+//! # DP3 `sema` — Causal Polonius NLL Split-Borrow, Typo Suggestion, Trait Solver, and Exhaustive Pattern Engine
 //!
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax` and `mir`,
 //! operating purely on immutable `&AstTable`).
-//! Submodule DAG: `diagnostic` -> `types` -> `borrow` -> `ownership` -> `call_check` -> `expr_check` -> `mod`.
+//! Submodule DAG: `diagnostic -> trait_sys -> types -> {borrow, view_mask} -> ownership -> call_check -> expr_check -> mod`.
 
 pub mod borrow;
 mod call_check;
@@ -10,6 +10,7 @@ pub mod diagnostic;
 mod expr_check;
 mod ownership;
 pub mod pattern;
+pub mod trait_sys;
 mod types;
 pub mod view_mask;
 
