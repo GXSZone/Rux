@@ -2,6 +2,8 @@
 //! methods for [super::super::super::fn_ctx::FnLowerer].
 
 mod scope;
+mod smart_drop;
+mod std_drop;
 
 use crate::core::cold_meta::CaptureMode;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
@@ -411,6 +413,7 @@ impl<'a> FnLowerer<'a> {
             if let Some(fslot) = entry.flag_slot {
                 emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 0);
             }
+            self.emit_unwind_pop_entry(entry);
         }
         if let Some(pty) = self.enum_payload_tys.get(&sym).copied() {
             let zr = self.alloc_reg();
@@ -448,6 +451,7 @@ impl<'a> FnLowerer<'a> {
             if let Some(fslot) = entry.flag_slot {
                 emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 0);
             }
+            self.emit_unwind_pop_entry(entry);
         }
         let root_has_direct_drop = self
             .agg_vars
@@ -533,6 +537,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn emit_drop_entry(&mut self, entry: DropEntry) {
+        self.emit_unwind_pop_entry(entry);
         if let Some(fslot) = entry.flag_slot {
             let r = self.alloc_reg();
             self.insts.push(MirInst::StackLoad {
@@ -861,6 +866,14 @@ impl<'a> FnLowerer<'a> {
                 machine_idx,
             } => {
                 self.emit_drop_async_state(base_slot, machine_idx, depth);
+            }
+            DropResource::StdSmartPtr {
+                base_slot,
+                kind,
+                inner_ty,
+                ..
+            } => {
+                self.emit_std_smart_ptr_drop(base_slot, kind, inner_ty);
             }
         }
     }

@@ -442,6 +442,8 @@ pub(super) fn check_call_expr(
     }
     let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
     check_type_op(table, checker, op, report);
+    let std_arg_tys: Vec<_> = call_args.iter().map(|&a| effective_call_arg_ty(table, checker, a)).collect();
+    super::trait_sys::verify_std_closure_call_bounds(table, cname, &std_arg_tys, sp, &mut report.diagnostics);
     if !builtin {
         verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
     }

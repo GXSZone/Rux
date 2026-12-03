@@ -391,7 +391,7 @@ impl<'a> FnLowerer<'a> {
             }
             return Some(0);
         }
-        if cname == "Vec::with_capacity" {
+        if matches!(cname, "Vec::with_capacity" | "String::with_capacity") {
             for &arg in exprs {
                 let _ = (self.eval_expr_cb)(self, arg);
             }

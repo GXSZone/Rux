@@ -11,6 +11,7 @@ mod indirect;
 mod lvalue;
 mod match_expr;
 mod sret;
+pub(super) mod std_rt;
 mod stmt;
 
 use crate::core::pod_ast::{AstTable, FunctionDef, StmtView};
@@ -48,6 +49,37 @@ pub(super) fn compile_fn<'a>(
         allow_byte_slice_handle,
         vtable_base_offset,
         c_abi_ctx,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_fn_with_unwind<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    module_prefix: Option<&'a str>,
+    func: &FunctionDef,
+    concrete_ty: TypeId,
+    opt: OptLevel,
+    allow_byte_slice_handle: bool,
+    vtable_base_offset: u32,
+    c_abi_ctx: Option<&'a mut c_abi::CAbiLowerCtx>,
+    catch_unwind_reachable: bool,
+    extra_fns: Option<&mut Vec<MirFunction>>,
+) -> MirFunction {
+    FnLowerer::compile(
+        table,
+        all_modules,
+        module_prefix,
+        func,
+        concrete_ty,
+        opt,
+        allow_byte_slice_handle,
+        vtable_base_offset,
+        c_abi_ctx,
+        catch_unwind_reachable,
+        extra_fns,
     )
 }
 
@@ -63,6 +95,8 @@ impl<'a> FnLowerer<'a> {
         allow_byte_slice_handle: bool,
         vtable_base_offset: u32,
         c_abi_ctx: Option<&'a mut c_abi::CAbiLowerCtx>,
+        catch_unwind_reachable: bool,
+        extra_fns_out: Option<&mut Vec<MirFunction>>,
     ) -> MirFunction {
         let base_name = table.symbols.resolve(func.name);
         let is_main_fn = module_prefix.is_none() && base_name == "main";
@@ -174,6 +208,8 @@ impl<'a> FnLowerer<'a> {
             stmt_temp_drop_frames: vec![Vec::new()],
             inline_ret_stack: Vec::new(),
             async_ctx: None,
+            catch_unwind_reachable,
+            extra_fns: Vec::new(),
             vtable_base_offset,
             c_abi_target,
             c_abi_imports,
@@ -273,6 +309,23 @@ impl<'a> FnLowerer<'a> {
             .map(|i| table.cold.fn_attrs(i).inline_hint)
             .unwrap_or_default();
         let is_cold = fn_idx.is_some_and(|i| table.cold.fn_attrs(i).is_cold);
+
+        if let Some(out) = extra_fns_out {
+            for mut ef in low.extra_fns {
+                if opt == OptLevel::O2 {
+                    let (opt_insts, opt_stats) = MirOptimizer::optimize_with_pools(
+                        &ef.insts,
+                        &mut ef.float_consts,
+                        &mut ef.inline_asms,
+                        &mut ef.call_args_pool,
+                        &ef.ptr_offsets,
+                    );
+                    ef.insts = opt_insts;
+                    ef.opt_stats = opt_stats;
+                }
+                out.push(ef);
+            }
+        }
 
         MirFunction {
             name_sym: func.name,

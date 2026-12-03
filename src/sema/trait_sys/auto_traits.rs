@@ -447,6 +447,67 @@ fn eval_marker_step(
         };
     }
 
+    let std_kind = match kind {
+        AutoTraitKind::Sized => super::std_traits::StdMarkerKind::Sized,
+        AutoTraitKind::Copy => super::std_traits::StdMarkerKind::Copy,
+        AutoTraitKind::Clone => super::std_traits::StdMarkerKind::Clone,
+        AutoTraitKind::Send => super::std_traits::StdMarkerKind::Send,
+        AutoTraitKind::Sync => super::std_traits::StdMarkerKind::Sync,
+    };
+    if let Some(decision) = super::std_traits::eval_std_marker_trait(table, std_kind, ty) {
+        return match decision {
+            super::std_traits::StdMarkerDecision::Satisfied => AutoTraitOutcome::Satisfied,
+            super::std_traits::StdMarkerDecision::Unsatisfied(reason) => {
+                AutoTraitOutcome::Unsatisfied(reason)
+            }
+            super::std_traits::StdMarkerDecision::CheckSame(inner_ty) => {
+                eval_marker_inner(table, impls, env, kind, inner_ty, depth + 1, visited)
+            }
+            super::std_traits::StdMarkerDecision::CheckSend(inner_ty) => eval_marker_inner(
+                table,
+                impls,
+                env,
+                AutoTraitKind::Send,
+                inner_ty,
+                depth + 1,
+                visited,
+            ),
+            super::std_traits::StdMarkerDecision::CheckSync(inner_ty) => eval_marker_inner(
+                table,
+                impls,
+                env,
+                AutoTraitKind::Sync,
+                inner_ty,
+                depth + 1,
+                visited,
+            ),
+            super::std_traits::StdMarkerDecision::CheckSendAndSync(inner_ty) => {
+                let s = eval_marker_inner(
+                    table,
+                    impls,
+                    env,
+                    AutoTraitKind::Send,
+                    inner_ty,
+                    depth + 1,
+                    visited,
+                );
+                if s != AutoTraitOutcome::Satisfied {
+                    s
+                } else {
+                    eval_marker_inner(
+                        table,
+                        impls,
+                        env,
+                        AutoTraitKind::Sync,
+                        inner_ty,
+                        depth + 1,
+                        visited,
+                    )
+                }
+            }
+        };
+    }
+
     match ty.classify() {
         TypeKind::RawPtr { .. } => match kind {
             AutoTraitKind::Sized | AutoTraitKind::Copy | AutoTraitKind::Clone => {

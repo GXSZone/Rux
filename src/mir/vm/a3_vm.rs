@@ -10,7 +10,7 @@ use crate::core::cold_meta::AsmDir;
 use crate::core::BinaryOp;
 use crate::mir::{
     AtomicOrdering, AtomicRmwOp, BitIntrinsicKind, MirAsmSpec, MirAtomicOp, MirInst,
-    MirIntrinsicOp, StdRtOp,
+    MirIntrinsicOp,
 };
 use std::fmt::Write as _;
 use std::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
@@ -342,13 +342,6 @@ pub(super) fn exec_wave_a3_inst(
         MirInst::AtomicOp(aop) => exec_atomic_op(aop, rf, vm_stack, heap, frame_base, stack_cap),
         MirInst::Intrinsic(iop) => {
             exec_intrinsic_op(iop, rf, vm_stack, heap, frame_base, stack_cap);
-        }
-        MirInst::StdRt { op, dst, .. } => {
-            if matches!(op, StdRtOp::PanicAbort | StdRtOp::UnwindRaise) {
-                heap.record_assertion_failed(0);
-            } else if let Some(d) = op.dst_vreg(dst) {
-                rf.set_gp64(d, 0);
-            }
         }
         MirInst::InlineAsm { spec_idx } => {
             if let Some(spec) = inline_asms.get(spec_idx as usize) {

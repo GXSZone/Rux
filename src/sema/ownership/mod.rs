@@ -287,6 +287,7 @@ pub(in crate::sema) fn verify_call_target(
 ) {
     let cname = table.symbols.resolve(callee);
     if is_builtin_callee(cname)
+        || (super::trait_sys::is_std_rt_enabled(table) && super::trait_sys::is_std_builtin_callee(cname))
         || table.functions.iter().any(|f| f.name == callee)
         || table.cold.pools().ext.view().extern_fns.iter().any(|ef| ef.local_name == callee)
         || callee_matches_imports(table, callee, cname)

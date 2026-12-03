@@ -110,8 +110,26 @@ impl<'a> FnLowerer<'a> {
                     s
                 };
                 emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 1);
-                self.drop_tracker
-                    .register_at_depth(target_depth, sym, res, span, Some(fslot));
+                let tok_slot = self.emit_unwind_push_for_drop(res);
+                self.drop_tracker.register_at_depth_with_unwind(
+                    target_depth,
+                    sym,
+                    res,
+                    span,
+                    Some(fslot),
+                    tok_slot,
+                );
+            }
+            DropResource::StdSmartPtr { .. } => {
+                let tok_slot = self.emit_unwind_push_for_drop(res);
+                self.drop_tracker.register_at_depth_with_unwind(
+                    target_depth,
+                    sym,
+                    res,
+                    2,
+                    None,
+                    tok_slot,
+                );
             }
             DropResource::PageBuffer { .. } | DropResource::VecWithDrop { .. } => {
                 self.drop_tracker
@@ -142,8 +160,15 @@ impl<'a> FnLowerer<'a> {
                     s
                 };
                 emit_set_drop_flag(&mut self.insts, &mut self.next_reg, fslot, 1);
-                self.drop_tracker
-                    .register_at_depth(target_depth, sym, res, span, Some(fslot));
+                let tok_slot = self.emit_unwind_push_for_drop(res);
+                self.drop_tracker.register_at_depth_with_unwind(
+                    target_depth,
+                    sym,
+                    res,
+                    span,
+                    Some(fslot),
+                    tok_slot,
+                );
             }
             DropResource::ArrayElems {
                 len,
@@ -323,6 +348,9 @@ impl<'a> FnLowerer<'a> {
                         struct_idx: sidx,
                     });
                 }
+            }
+            if let Some(sp_res) = self.std_smart_ptr_drop_resource(base_slot, sidx) {
+                return Some(sp_res);
             }
             let has_droppable_field = sdef.fields.iter().enumerate().any(|(fi, f)| {
                 !self.struct_field_skips_drop(sidx, fi, f.ty)
