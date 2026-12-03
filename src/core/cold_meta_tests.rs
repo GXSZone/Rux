@@ -621,3 +621,107 @@ fn test_cold_meta_b3_dyn_trait_vtable_and_dyn_call_pools() {
     assert!(cold.reclaim() > 0);
     assert_eq!(cold.heap_bytes(), 0);
 }
+
+#[test]
+fn test_b4_async_machine_cold_pool_and_updates() {
+    let mut cold = AstColdMeta::new();
+    assert_eq!(cold.heap_bytes(), 0);
+    assert!(cold.pools().async_machines.is_empty());
+
+    let sp = Span::new(10, 42);
+    let (m_idx, sm_ty) = cold.push_async_machine(AsyncMachineMeta {
+        machine_idx: 99,
+        fn_idx: Some(0),
+        state_struct_idx: None,
+        state_struct_name: SymbolId(100),
+        poll_fn_name: SymbolId(101),
+        poll_fn_idx: None,
+        output_ty: TypeId::I32,
+        suspend_count: 2,
+        is_move: true,
+        is_send: false,
+        suspend_vars: Vec::new(),
+        span: sp,
+    });
+    assert_eq!(m_idx, 0);
+    assert_eq!(sm_ty, TypeId::future_sm(0));
+    assert_eq!(cold.async_machine_meta(0).map(|m| m.machine_idx), Some(0));
+    assert_eq!(cold.pools().async_machines.len(), 1);
+
+    assert!(cold.update_entry(ColdEntryUpdate::AsyncMachineResolved {
+        machine_idx: 0,
+        state_struct_idx: Some(3),
+        poll_fn_idx: Some(7),
+        is_send: true,
+        suspend_vars: vec![AsyncSuspendVarSpec {
+            name: SymbolId(200),
+            ty: TypeId::I64,
+            def_stage: 0,
+            last_use_stage: 1,
+            slot_offset: 8,
+            field_idx: 1,
+            span: sp,
+        }],
+    }));
+    let updated = cold.async_machine_meta(0).unwrap();
+    assert_eq!(updated.state_struct_idx, Some(3));
+    assert_eq!(updated.poll_fn_idx, Some(7));
+    assert!(updated.is_send);
+    assert_eq!(updated.suspend_vars.len(), 1);
+    assert_eq!(updated.suspend_vars[0].slot_offset, 8);
+    cold.pools_mut().async_machines[0].suspend_count = 3;
+    assert_eq!(cold.async_machine_meta(0).unwrap().suspend_count, 3);
+
+    let mut stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut stream);
+    assert!(!stream.is_empty());
+    assert!(cold.reclaim() > 0);
+    assert_eq!(cold.heap_bytes(), 0);
+}
+
+#[test]
+fn test_b4_async_fn_signature_flag_and_hash() {
+    use crate::core::pod_ast::{AstTable, FunctionDef};
+
+    let mut table = AstTable::default();
+    let f_name = table.symbols.intern("async_fetch");
+    let sm_name = table.symbols.intern("__AsyncState_0");
+    let poll_name = table.symbols.intern("__AsyncState_0::poll");
+    let sp = Span::new(0, 20);
+    table.functions.push(FunctionDef {
+        name: f_name,
+        name_span: sp,
+        params: Vec::new(),
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: 0,
+        stmt_len: 0,
+        span: sp,
+    });
+    let sync_sig = table.signature("m", Some(&table.functions[0]));
+    assert!(!sync_sig.is_async());
+    let sync_ih = table.interface_hash();
+
+    table.cold.push_async_machine(AsyncMachineMeta {
+        machine_idx: 0,
+        fn_idx: Some(0),
+        state_struct_idx: None,
+        state_struct_name: sm_name,
+        poll_fn_name: poll_name,
+        poll_fn_idx: None,
+        output_ty: TypeId::I32,
+        suspend_count: 1,
+        is_move: false,
+        is_send: true,
+        suspend_vars: Vec::new(),
+        span: sp,
+    });
+    let async_sig = table.signature("m", Some(&table.functions[0]));
+    assert!(async_sig.is_async());
+    assert_ne!(async_sig.semantic_hash, sync_sig.semantic_hash);
+    assert_ne!(table.interface_hash(), sync_ih);
+}

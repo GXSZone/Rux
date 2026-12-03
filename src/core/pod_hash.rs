@@ -560,6 +560,24 @@ impl AstTable {
                     }
                     stack.push(HashWork::Expr(receiver));
                 }
+                ExprView::AsyncBlock {
+                    machine_idx,
+                    env_init,
+                    is_move,
+                } => {
+                    out.push(36);
+                    out.push(u8::from(is_move));
+                    out.extend_from_slice(&machine_idx.to_le_bytes());
+                    stack.push(HashWork::Expr(env_init));
+                }
+                ExprView::Await {
+                    future_expr,
+                    suspend_id,
+                } => {
+                    out.push(37);
+                    out.extend_from_slice(&suspend_id.to_le_bytes());
+                    stack.push(HashWork::Expr(future_expr));
+                }
                 ExprView::TupleLit {
                     list_start,
                     list_len,
@@ -764,6 +782,14 @@ impl AstTable {
                 .fn_trait_bounds(i)
                 .is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty())
         });
+        let is_async = fn_idx.is_some_and(|i| {
+            let idx = i as u32;
+            self.cold
+                .pools()
+                .async_machines
+                .iter()
+                .any(|m| m.fn_idx == Some(idx))
+        });
         let fn_flags = u16::from(attrs.is_test)
             | (u16::from(attrs.is_cfg_test) << 1)
             | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 }
@@ -775,6 +801,11 @@ impl AstTable {
             | if is_cold { FunctionSignature::FN_FLAG_COLD } else { 0 }
             | if is_intrinsic || is_lang {
                 FunctionSignature::FN_FLAG_LANG_OR_INTRINSIC
+            } else {
+                0
+            }
+            | if is_async {
+                FunctionSignature::FN_FLAG_ASYNC
             } else {
                 0
             }
@@ -829,6 +860,15 @@ impl AstTable {
                     out.extend_from_slice(&(bounds.generic_params.len() as u32).to_le_bytes());
                     out.extend_from_slice(&(bounds.where_clauses.len() as u32).to_le_bytes());
                 }
+            }
+            if self
+                .cold
+                .pools()
+                .async_machines
+                .iter()
+                .any(|m| m.fn_idx == Some(fn_idx as u32))
+            {
+                out.push(b'A');
             }
         }
         match func.receiver_struct {

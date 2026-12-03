@@ -1077,4 +1077,21 @@ fn test_b2_closure_tuple_fn_ptr_call_pod_roundtrip() {
     sig.set_vtable_thunk(true);
     assert!(sig.is_vtable_thunk());
     assert!(!sig.with_vtable_thunk(false).is_vtable_thunk());
+    assert!(!sig.is_async());
+    sig.set_async(true);
+    assert!(sig.is_async());
+    assert!(!sig.with_async(false).is_async());
+
+    let ab = ExprView::AsyncBlock { machine_idx: 4, env_init: e0, is_move: true };
+    let aw = ExprView::Await { future_expr: e1, suspend_id: 7 };
+    let ab_pod = PodExpr::encode(ab);
+    let aw_pod = PodExpr::encode(aw);
+    assert_eq!((ab_pod.tag, ab_pod.sub, ab_pod.a, ab_pod.b, ab_pod.decode()), (36, 1, 4, e0.0, ab));
+    assert_eq!((aw_pod.tag, aw_pod.aux, aw_pod.a, aw_pod.decode()), (37, 7, e1.0, aw));
+    let ab_id = pool.push_expr(ab, Span::new(51, 60));
+    let aw_id = pool.push_expr(aw, Span::new(61, 70));
+    let snap2 = pool.encode_ruxast_snapshot();
+    assert!(validate_ruxast_bytes(&snap2).is_ok());
+    assert_eq!(read_mapped_expr(&snap2, ab_id).map(|(v, _)| v), Some(ab));
+    assert_eq!(read_mapped_expr(&snap2, aw_id).map(|(v, _)| v), Some(aw));
 }

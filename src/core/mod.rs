@@ -281,6 +281,18 @@ impl TypeId {
         TypeId(Self::INTERNED_TAG | type_arena::intern_dyn_trait(dyn_spec_idx))
     }
 
+    /// Interns a `core::pin::Pin<P>` transparent wrapper around pointer type `inner_ptr_ty` (`kind = 14`).
+    #[inline]
+    pub fn pin_ty(inner_ptr_ty: TypeId) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_pin(inner_ptr_ty.0))
+    }
+
+    /// Interns an anonymous `async fn` / `async {}` stackless state machine (`kind = 15`).
+    #[inline]
+    pub fn future_sm(machine_idx: u32) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_future_sm(machine_idx))
+    }
+
     /// Returns the cold metadata signature index when `self` is `FnPtr` (`kind = 8`).
     #[inline]
     pub fn fn_ptr_idx(self) -> Option<u32> {
@@ -384,6 +396,36 @@ impl TypeId {
         false
     }
 
+    /// Returns the wrapped pointer `TypeId` when `self` is `Pin<P>` (`kind = 14`).
+    #[inline]
+    pub fn pin_inner_ty(self) -> Option<TypeId> {
+        match self.lookup_interned() {
+            Some((14, inner_ptr_ty, _)) => Some(TypeId(inner_ptr_ty)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is `Pin<P>` (`kind = 14`).
+    #[inline]
+    pub fn is_pin(self) -> bool {
+        self.pin_inner_ty().is_some()
+    }
+
+    /// Returns the cold metadata state-machine index when `self` is `FutureStateMachine` (`kind = 15`).
+    #[inline]
+    pub fn future_sm_idx(self) -> Option<u32> {
+        match self.lookup_interned() {
+            Some((15, machine_idx, _)) => Some(machine_idx),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an `async` stackless state machine (`FutureStateMachine`).
+    #[inline]
+    pub fn is_future_sm(self) -> bool {
+        self.future_sm_idx().is_some()
+    }
+
     /// Returns `true` if `self` is the placeholder `Self` type (`TypeId::SELF_TYPE`).
     #[inline(always)]
     pub const fn is_self_type(self) -> bool {
@@ -403,6 +445,9 @@ impl TypeId {
     /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` return `false` until normalized.
     #[inline]
     pub fn is_copy_default(self) -> bool {
+        if let Some(inner) = self.pin_inner_ty() {
+            return inner.is_copy_default();
+        }
         if let Some(bk) = self.borrow_kind() {
             return bk == BorrowKind::Shared;
         }
@@ -416,6 +461,7 @@ impl TypeId {
             || self.is_tuple()
             || self.is_closure_ty()
             || self.is_dyn_trait()
+            || self.is_future_sm()
         {
             return false;
         }
@@ -439,6 +485,9 @@ impl TypeId {
     /// Unnormalized `AssocProj`, `ImplTrait`, `DynTrait`, and `Self` return `false`.
     #[inline]
     pub fn is_sized_default(self) -> bool {
+        if let Some(inner) = self.pin_inner_ty() {
+            return inner.is_sized_default();
+        }
         if self.is_assoc_proj()
             || self.is_impl_trait()
             || self.is_self_type()
@@ -543,6 +592,8 @@ impl TypeId {
             11 => TypeKind::Primitive("ClosureTy"),
             12 => TypeKind::Primitive("DynTrait"),
             13 => TypeKind::Primitive("ImplTrait"),
+            14 => TypeKind::Primitive("Pin"),
+            15 => TypeKind::Primitive("FutureStateMachine"),
             _ => TypeKind::Primitive("Custom"),
         }
     }
@@ -754,6 +805,22 @@ mod type_arena {
         intern(RawEntry {
             kind: 13,
             first: bound_idx,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_pin(inner_ptr_ty: u32) -> u32 {
+        intern(RawEntry {
+            kind: 14,
+            first: inner_ptr_ty,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_future_sm(machine_idx: u32) -> u32 {
+        intern(RawEntry {
+            kind: 15,
+            first: machine_idx,
             second: 0,
         })
     }

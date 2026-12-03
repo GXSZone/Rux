@@ -298,6 +298,10 @@ where
 /// - Fat pointers (`STR` / `BYTES` / `&dyn` / `&mut dyn` / `*const dyn` / `*mut dyn`): `(16, 8)`
 /// - Rux heap descriptors (`STRING` / `VEC` / `MAP`): `(16, 8)` (4-slot descriptor)
 pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
+    // `Pin<P>` is `#[repr(transparent)]`, delegating layout directly to `P`.
+    if let Some(inner) = ty.pin_inner_ty() {
+        return primitive_size_align(inner);
+    }
     // Check dynamic trait fat pointers before thin references/raw pointers so
     // `&dyn`/`&mut dyn`/`*const dyn`/`*mut dyn` resolve to 16 bytes `[data_ptr, vtable_ptr]`.
     if ty.is_dyn_fat_ptr() {
@@ -332,6 +336,9 @@ pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
 
 /// Resolves any `TypeId` (including nested arrays and user composites) via `query`.
 pub fn resolve_type_size_align(ty: TypeId, query: &dyn TypeLayoutQuery) -> Option<(u32, u32)> {
+    if let Some(inner) = ty.pin_inner_ty() {
+        return resolve_type_size_align(inner, query);
+    }
     if let Some(pair) = primitive_size_align(ty) {
         return Some(pair);
     }

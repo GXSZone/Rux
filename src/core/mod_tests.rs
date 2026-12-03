@@ -373,3 +373,48 @@ fn test_b3_dyn_trait_type_interning_and_fat_ptr_predicates() {
     assert!(ptr_const_dyn.is_copy_default());
     assert!(ptr_mut_dyn.is_copy_default());
 }
+
+#[test]
+fn test_b4_pin_and_future_state_machine_type_interning() {
+    let sm0 = TypeId::future_sm(0);
+    let sm0_dup = TypeId::future_sm(0);
+    let sm1 = TypeId::future_sm(1);
+    assert_eq!(sm0, sm0_dup);
+    assert_ne!(sm0, sm1);
+    assert!(sm0.is_future_sm());
+    assert!(!sm0.is_pin());
+    assert_eq!(sm0.future_sm_idx(), Some(0));
+    assert_eq!(sm1.future_sm_idx(), Some(1));
+    assert_eq!(sm0.pin_inner_ty(), None);
+    assert_eq!(sm0.classify(), TypeKind::Primitive("FutureStateMachine"));
+    assert_eq!(sm0.default_size_align(), None);
+    assert!(!sm0.is_copy_default());
+    assert!(sm0.is_sized_default());
+
+    let mut_sm_ref = TypeId::ref_of_elem(sm0, BorrowKind::Mutable);
+    let pin_mut_sm = TypeId::pin_ty(mut_sm_ref);
+    let pin_mut_sm_dup = TypeId::pin_ty(mut_sm_ref);
+    assert_eq!(pin_mut_sm, pin_mut_sm_dup);
+    assert!(pin_mut_sm.is_pin());
+    assert!(!pin_mut_sm.is_future_sm());
+    assert_eq!(pin_mut_sm.pin_inner_ty(), Some(mut_sm_ref));
+    assert_eq!(pin_mut_sm.future_sm_idx(), None);
+    assert_eq!(pin_mut_sm.classify(), TypeKind::Primitive("Pin"));
+    assert_eq!(pin_mut_sm.default_size_align(), Some((8, 8)));
+    assert!(!pin_mut_sm.is_copy_default());
+    assert!(pin_mut_sm.is_sized_default());
+
+    let shared_sm_ref = TypeId::ref_of_elem(sm0, BorrowKind::Shared);
+    let pin_shared_sm = TypeId::pin_ty(shared_sm_ref);
+    assert!(pin_shared_sm.is_copy_default());
+    assert_eq!(pin_shared_sm.default_size_align(), Some((8, 8)));
+
+    let dyn_fut = TypeId::dyn_trait(0);
+    let mut_dyn_fut = TypeId::ref_of_elem(dyn_fut, BorrowKind::Mutable);
+    let pin_dyn_fut = TypeId::pin_ty(mut_dyn_fut);
+    assert!(pin_dyn_fut.is_pin());
+    assert_eq!(pin_dyn_fut.pin_inner_ty(), Some(mut_dyn_fut));
+    assert_eq!(pin_dyn_fut.default_size_align(), Some((16, 8)));
+    assert!(!pin_dyn_fut.is_copy_default());
+    assert!(pin_dyn_fut.is_sized_default());
+}

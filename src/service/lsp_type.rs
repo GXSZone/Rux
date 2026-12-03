@@ -156,6 +156,11 @@ pub(super) fn infer_expr_type(
             .dyn_calls
             .get(dyn_call_idx as usize)
             .map_or(TypeId::UNKNOWN, |dc| dc.return_ty),
+        ExprView::AsyncBlock { machine_idx, .. } => TypeId::future_sm(machine_idx),
+        ExprView::Await { future_expr, .. } => infer_expr_type(ast, future_expr, sym_types)
+            .future_sm_idx()
+            .and_then(|idx| ast.cold.async_machine_meta(idx))
+            .map_or(TypeId::UNKNOWN, |am| am.output_ty),
         ExprView::Tombstone | ExprView::InlineAsm(_) => TypeId::UNKNOWN,
     }
 }

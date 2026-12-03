@@ -7,11 +7,12 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 pub use crate::core::cold_meta::{
-    AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec, CaptureMode,
-    ClosureCaptureSpec, ClosureFnKind, ClosureMeta, DynCallMeta, DynTraitSpec, FnPtrSig,
-    FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
-    InlineHint, LangItem, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta,
-    UnionDef, VTableMeta, WherePredicateSpec,
+    AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec,
+    AsyncMachineMeta, AsyncSuspendVarSpec, CaptureMode, ClosureCaptureSpec, ClosureFnKind,
+    ClosureMeta, DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind,
+    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, InlineHint, LangItem, TraitBoundSpec,
+    TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta,
+    WherePredicateSpec,
 };
 pub use crate::core::pod_pool::{validate_ruxast_bytes, AstTable, PodPool};
 pub(in crate::core) use crate::core::pod_pool::{read_mapped_expr, read_mapped_stmt};
@@ -187,6 +188,15 @@ pub enum ExprView {
         list_start: u32,
         arg_count: u16,
     },
+    AsyncBlock {
+        machine_idx: u32,
+        env_init: ExprId,
+        is_move: bool,
+    },
+    Await {
+        future_expr: ExprId,
+        suspend_id: u16,
+    },
     TupleLit {
         list_start: u32,
         list_len: u16,
@@ -259,6 +269,22 @@ impl PodExpr {
                 a: dyn_call_idx,
                 b: receiver.0,
                 c: list_start,
+            },
+            ExprView::AsyncBlock { machine_idx, env_init, is_move } => Self {
+                tag: 36,
+                sub: is_move as u8,
+                aux: 0,
+                a: machine_idx,
+                b: env_init.0,
+                c: 0,
+            },
+            ExprView::Await { future_expr, suspend_id } => Self {
+                tag: 37,
+                sub: 0,
+                aux: suspend_id,
+                a: future_expr.0,
+                b: 0,
+                c: 0,
             },
             ExprView::TupleLit { list_start, list_len } => Self {
                 tag: 38,
@@ -398,6 +424,15 @@ impl PodExpr {
                 receiver: ExprId(self.b),
                 list_start: self.c,
                 arg_count: self.aux,
+            },
+            36 => ExprView::AsyncBlock {
+                machine_idx: self.a,
+                env_init: ExprId(self.b),
+                is_move: self.sub != 0,
+            },
+            37 => ExprView::Await {
+                future_expr: ExprId(self.a),
+                suspend_id: self.aux,
             },
             38 => ExprView::TupleLit {
                 list_start: self.a,
@@ -914,6 +949,30 @@ impl FunctionSignature {
             self._reserved |= Self::FN_FLAG_VTABLE_THUNK;
         } else {
             self._reserved &= !Self::FN_FLAG_VTABLE_THUNK;
+        }
+        self
+    }
+
+    #[inline(always)]
+    pub const fn is_async(self) -> bool {
+        (self._reserved & Self::FN_FLAG_ASYNC) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_async(&mut self, enabled: bool) {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_ASYNC;
+        } else {
+            self._reserved &= !Self::FN_FLAG_ASYNC;
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_async(mut self, enabled: bool) -> Self {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_ASYNC;
+        } else {
+            self._reserved &= !Self::FN_FLAG_ASYNC;
         }
         self
     }

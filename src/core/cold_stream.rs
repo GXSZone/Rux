@@ -4,10 +4,10 @@
 //! its fields encapsulated while avoiding oversized source files.
 
 use crate::core::cold_meta::{
-    AssocProjMeta, AssocTypeSpec, AstColdMeta, ClosureMeta, ColdStreamKind, CrateAttrQuery,
-    DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec,
-    ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig,
-    TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
+    AssocProjMeta, AssocTypeSpec, AstColdMeta, AsyncMachineMeta, ClosureMeta, ColdStreamKind,
+    CrateAttrQuery, DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind,
+    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec, TraitDefExt,
+    TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
 };
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
@@ -112,6 +112,21 @@ impl AstColdMeta {
             .expect("DynCall cold pool exceeded u32 index space");
         self.dyn_calls.push(meta);
         idx
+    }
+
+    /// Appends an async state-machine descriptor and returns `(machine_idx, TypeId::future_sm(machine_idx))`.
+    pub fn push_async_machine(&mut self, mut meta: AsyncMachineMeta) -> (u32, TypeId) {
+        let idx = u32::try_from(self.async_machines.len())
+            .expect("AsyncMachine cold pool exceeded u32 index space");
+        meta.machine_idx = idx;
+        self.async_machines.push(meta);
+        (idx, TypeId::future_sm(idx))
+    }
+
+    /// Resolves an async state-machine descriptor by `machine_idx`.
+    #[inline]
+    pub fn async_machine_meta(&self, machine_idx: u32) -> Option<&AsyncMachineMeta> {
+        self.async_machines.get(machine_idx as usize)
     }
 
     /// Encodes a cold metadata or interface stream within `crate::core`.
@@ -533,6 +548,11 @@ impl AstColdMeta {
         !self.dyn_traits.is_empty() || !self.vtable_specs.is_empty() || !self.dyn_calls.is_empty()
     }
 
+    #[inline]
+    fn has_b4_cold_meta(&self) -> bool {
+        !self.async_machines.is_empty()
+    }
+
     fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
         Self::push_u32(out, flags.len() as u32);
         for &f in flags {
@@ -557,7 +577,8 @@ impl AstColdMeta {
             && self.fn_is_intrinsic.is_empty()
             && !self.has_trait_cold_meta()
             && !self.has_b2_cold_meta()
-            && !self.has_b3_cold_meta())
+            && !self.has_b3_cold_meta()
+            && !self.has_b4_cold_meta())
     }
 
     fn append_lang_items_bytes(&self, out: &mut Vec<u8>) {
@@ -638,6 +659,37 @@ impl AstColdMeta {
         }
     }
 
+    fn append_b4_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_b4_cold_meta() {
+            return;
+        }
+        out.push(b'4');
+        Self::push_u32(out, self.async_machines.len() as u32);
+        for am in &self.async_machines {
+            Self::push_u32(out, am.machine_idx);
+            Self::push_opt_u32(out, am.fn_idx);
+            Self::push_opt_u32(
+                out,
+                am.state_struct_idx.and_then(|v| u32::try_from(v).ok()),
+            );
+            Self::push_u32(out, am.state_struct_name.0);
+            Self::push_u32(out, am.poll_fn_name.0);
+            Self::push_opt_u32(out, am.poll_fn_idx);
+            Self::push_u32(out, am.output_ty.0);
+            Self::push_u32(out, am.suspend_count as u32);
+            out.push(u8::from(am.is_move) | (u8::from(am.is_send) << 1));
+            Self::push_u32(out, am.suspend_vars.len() as u32);
+            for sv in &am.suspend_vars {
+                Self::push_u32(out, sv.name.0);
+                Self::push_u32(out, sv.ty.0);
+                Self::push_u32(out, sv.def_stage as u32);
+                Self::push_u32(out, sv.last_use_stage as u32);
+                Self::push_u32(out, sv.slot_offset);
+                Self::push_u32(out, sv.field_idx);
+            }
+        }
+    }
+
     /// Appends canonical cold metadata bytes into a semantic hash stream.
     fn append_semantic_stream(&self, out: &mut Vec<u8>) {
         if !self.has_any_cold_meta() {
@@ -675,5 +727,6 @@ impl AstColdMeta {
         }
         self.append_b2_stream(out);
         self.append_b3_stream(out);
+        self.append_b4_stream(out);
     }
 }

@@ -395,6 +395,35 @@ pub struct DynCallMeta {
     pub span: Span,
 }
 
+/// Single variable live across `.await` points inside an [`AsyncMachineMeta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncSuspendVarSpec {
+    pub name: SymbolId,
+    pub ty: TypeId,
+    pub def_stage: u16,
+    pub last_use_stage: u16,
+    pub slot_offset: u32,
+    pub field_idx: u32,
+    pub span: Span,
+}
+
+/// Cold-side descriptor for an `async fn` / `async {}` stackless state machine (`kind = 15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncMachineMeta {
+    pub machine_idx: u32,
+    pub fn_idx: Option<u32>,
+    pub state_struct_idx: Option<usize>,
+    pub state_struct_name: SymbolId,
+    pub poll_fn_name: SymbolId,
+    pub poll_fn_idx: Option<u32>,
+    pub output_ty: TypeId,
+    pub suspend_count: u16,
+    pub is_move: bool,
+    pub is_send: bool,
+    pub suspend_vars: Vec<AsyncSuspendVarSpec>,
+    pub span: Span,
+}
+
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
 
@@ -498,6 +527,13 @@ pub enum ColdEntryUpdate {
         method_slot: u16,
         return_ty: TypeId,
     },
+    AsyncMachineResolved {
+        machine_idx: u32,
+        state_struct_idx: Option<usize>,
+        poll_fn_idx: Option<u32>,
+        is_send: bool,
+        suspend_vars: Vec<AsyncSuspendVarSpec>,
+    },
 }
 
 /// Unified read-only slice view over cold metadata pools.
@@ -517,6 +553,7 @@ pub struct ColdPools<'a> {
     pub dyn_traits: &'a [DynTraitSpec],
     pub vtable_specs: &'a [VTableMeta],
     pub dyn_calls: &'a [DynCallMeta],
+    pub async_machines: &'a [AsyncMachineMeta],
 }
 
 /// Unified mutable slice view over resolvable cold metadata pools.
@@ -531,6 +568,7 @@ pub struct ColdPoolsMut<'a> {
     pub dyn_traits: &'a mut [DynTraitSpec],
     pub vtable_specs: &'a mut [VTableMeta],
     pub dyn_calls: &'a mut [DynCallMeta],
+    pub async_machines: &'a mut [AsyncMachineMeta],
 }
 
 /// Stream encoding target within `crate::core`.
@@ -596,6 +634,8 @@ pub struct AstColdMeta {
     vtable_specs: Vec<VTableMeta>,
     /// On-demand dynamic dispatch call-site metadata indexed by `ExprView::DynCall::dyn_call_idx`.
     dyn_calls: Vec<DynCallMeta>,
+    /// Stackless `async` state machine descriptors indexed by `TypeId::future_sm_idx()`.
+    async_machines: Vec<AsyncMachineMeta>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -630,6 +670,7 @@ impl AstColdMeta {
             dyn_traits: &self.dyn_traits,
             vtable_specs: &self.vtable_specs,
             dyn_calls: &self.dyn_calls,
+            async_machines: &self.async_machines,
         }
     }
 
@@ -646,6 +687,7 @@ impl AstColdMeta {
             dyn_traits: &mut self.dyn_traits,
             vtable_specs: &mut self.vtable_specs,
             dyn_calls: &mut self.dyn_calls,
+            async_machines: &mut self.async_machines,
         }
     }
 
@@ -929,6 +971,22 @@ impl AstColdMeta {
                 entry.return_ty = return_ty;
                 true
             }
+            ColdEntryUpdate::AsyncMachineResolved {
+                machine_idx,
+                state_struct_idx,
+                poll_fn_idx,
+                is_send,
+                suspend_vars,
+            } => {
+                let Some(entry) = self.async_machines.get_mut(machine_idx as usize) else {
+                    return false;
+                };
+                entry.state_struct_idx = state_struct_idx;
+                entry.poll_fn_idx = poll_fn_idx;
+                entry.is_send = is_send;
+                entry.suspend_vars = suspend_vars;
+                true
+            }
         }
     }
 
@@ -998,6 +1056,7 @@ impl AstColdMeta {
             + self.dyn_traits.capacity() * std::mem::size_of::<DynTraitSpec>()
             + self.vtable_specs.capacity() * std::mem::size_of::<VTableMeta>()
             + self.dyn_calls.capacity() * std::mem::size_of::<DynCallMeta>()
+            + self.async_machines.capacity() * std::mem::size_of::<AsyncMachineMeta>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.

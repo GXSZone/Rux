@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::BorrowKind;
 
 fn f(ty: TypeId) -> FieldLayoutInput {
     FieldLayoutInput::from_primitive(ty).expect("primitive type should have known layout")
@@ -400,4 +401,34 @@ fn test_overflow_guards() {
     assert!(LayoutEngine::compute_struct_layout(ReprSpec::c(), &huge, LayoutOptions::default()).is_err());
     assert!(LayoutEngine::align_up(u32::MAX, 8).is_err());
     assert!(LayoutEngine::align_up(16, 3).is_err());
+}
+
+#[test]
+fn test_b4_pin_transparent_layout_delegation() {
+    let sm0 = TypeId::future_sm(0);
+    let mut_ref_sm = TypeId::ref_of_elem(sm0, BorrowKind::Mutable);
+    let pin_thin = TypeId::pin_ty(mut_ref_sm);
+    assert_eq!(primitive_size_align(pin_thin), Some((8, 8)));
+
+    let dyn_fut = TypeId::dyn_trait(0);
+    let mut_ref_dyn = TypeId::ref_of_elem(dyn_fut, BorrowKind::Mutable);
+    let pin_fat = TypeId::pin_ty(mut_ref_dyn);
+    assert_eq!(primitive_size_align(pin_fat), Some((16, 8)));
+
+    let raw_const_dyn = TypeId::raw_ptr_of(dyn_fut, false);
+    assert_eq!(primitive_size_align(TypeId::pin_ty(raw_const_dyn)), Some((16, 8)));
+
+    let query = |ty: TypeId| {
+        if ty == TypeId::struct_type(7) {
+            Some((24, 8))
+        } else {
+            None
+        }
+    };
+    assert_eq!(resolve_type_size_align(pin_thin, &query), Some((8, 8)));
+    assert_eq!(resolve_type_size_align(pin_fat, &query), Some((16, 8)));
+    assert_eq!(
+        resolve_type_size_align(TypeId::pin_ty(TypeId::struct_type(7)), &query),
+        Some((24, 8))
+    );
 }

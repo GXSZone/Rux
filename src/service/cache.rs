@@ -815,6 +815,8 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
         ExprView::Closure { closure_idx, env_init, is_move } => (33, is_move as u8, 0, closure_idx, env_init.0, 0),
         ExprView::DynCoerce { expr, vtable_spec_idx, is_mut } => (34, is_mut as u8, 0, expr.0, vtable_spec_idx, 0),
         ExprView::DynCall { dyn_call_idx, receiver, list_start, arg_count } => (35, 0, arg_count, dyn_call_idx, receiver.0, list_start),
+        ExprView::AsyncBlock { machine_idx, env_init, is_move } => (36, is_move as u8, 0, machine_idx, env_init.0, 0),
+        ExprView::Await { future_expr, suspend_id } => (37, 0, suspend_id, future_expr.0, 0, 0),
         ExprView::TupleLit { list_start, list_len } => (38, 0, list_len, list_start, 0, 0),
         ExprView::FnPtrCall { fn_expr, list_start, arg_count } => (39, 0, arg_count, fn_expr.0, list_start, 0),
     };
