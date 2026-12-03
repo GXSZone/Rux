@@ -425,6 +425,15 @@ pub(super) fn load_vreg(
 }
 
 #[inline]
+fn emit_zero_ext32_to_64(code: &mut Vec<u8>, reg: PhysReg) {
+    if reg.ext {
+        code.push(0x45);
+    }
+    code.push(0x89);
+    code.push(0xC0 | (reg.hw << 3) | reg.hw);
+}
+
+#[inline]
 pub(super) fn store_vreg(
     code: &mut Vec<u8>,
     plan: &RegAllocPlan,
@@ -434,9 +443,24 @@ pub(super) fn store_vreg(
     src_phys: PhysReg,
 ) {
     match plan.loc_of(dst_vreg) {
-        RegLocation::Phys(idx) => emit_mov_rr32(code, pool[idx as usize], src_phys),
+        RegLocation::Phys(idx) => {
+            let dst = pool[idx as usize];
+            if dst.hw == src_phys.hw && dst.ext == src_phys.ext {
+                if plan.is_wide_vreg(dst_vreg) {
+                    emit_zero_ext32_to_64(code, dst);
+                }
+            } else {
+                emit_mov_rr32(code, dst, src_phys);
+            }
+        }
         RegLocation::Spill(slot) => {
-            emit_store_rbp(code, spill_disp(cs_bytes, slot, plan.has_64bit_vreg), src_phys);
+            let disp = spill_disp(cs_bytes, slot, plan.has_64bit_vreg);
+            if plan.is_wide_vreg(dst_vreg) {
+                emit_zero_ext32_to_64(code, src_phys);
+                emit_store_rbp64(code, disp, src_phys);
+            } else {
+                emit_store_rbp(code, disp, src_phys);
+            }
         }
     }
 }

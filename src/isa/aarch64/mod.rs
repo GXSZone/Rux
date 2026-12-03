@@ -393,11 +393,15 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 RegLocation::Phys(idx) => emit_load_imm_w(&mut code, phys_of(pool, idx), imm),
                 RegLocation::Spill(s) => {
                     emit_load_imm_w(&mut code, SCRATCH0, imm);
-                    emit_str_sp_word(
-                        &mut code,
-                        SCRATCH0,
-                        spill_word_offset(&plan, spill_word_base, s),
-                    );
+                    if plan.is_wide_vreg(dst) {
+                        emit_str_sp_x(&mut code, SCRATCH0, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(
+                            &mut code,
+                            SCRATCH0,
+                            spill_word_offset(&plan, spill_word_base, s),
+                        );
+                    }
                 }
             },
 
@@ -411,11 +415,19 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                             push_inst(&mut code, enc_movz_w(phys_of(pool, idx), 0, 0));
                         }
                         RegLocation::Spill(s) => {
-                            emit_str_sp_word(
-                                &mut code,
-                                31,
-                                spill_word_offset(&plan, spill_word_base, s),
-                            );
+                            if plan.is_wide_vreg(dst) {
+                                emit_str_sp_x(
+                                    &mut code,
+                                    31,
+                                    spill_slot8_offset(spill_word_base, s),
+                                );
+                            } else {
+                                emit_str_sp_word(
+                                    &mut code,
+                                    31,
+                                    spill_word_offset(&plan, spill_word_base, s),
+                                );
+                            }
                         }
                     }
                 }
@@ -427,11 +439,19 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                         }
                         RegLocation::Spill(s) => {
                             emit_ldr_sp_word(&mut code, SCRATCH2, word_idx);
-                            emit_str_sp_word(
-                                &mut code,
-                                SCRATCH2,
-                                spill_word_offset(&plan, spill_word_base, s),
-                            );
+                            if plan.is_wide_vreg(dst) {
+                                emit_str_sp_x(
+                                    &mut code,
+                                    SCRATCH2,
+                                    spill_slot8_offset(spill_word_base, s),
+                                );
+                            } else {
+                                emit_str_sp_word(
+                                    &mut code,
+                                    SCRATCH2,
+                                    spill_word_offset(&plan, spill_word_base, s),
+                                );
+                            }
                         }
                     }
                 }
@@ -524,11 +544,15 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }
 
                 if let Some(s) = spill_slot {
-                    emit_str_sp_word(
-                        &mut code,
-                        rd,
-                        spill_word_offset(&plan, spill_word_base, s),
-                    );
+                    if plan.is_wide_vreg(dst) {
+                        emit_str_sp_x(&mut code, rd, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(
+                            &mut code,
+                            rd,
+                            spill_word_offset(&plan, spill_word_base, s),
+                        );
+                    }
                 }
             }
 
@@ -564,11 +588,15 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }
 
                 if let Some(s) = spill_slot {
-                    emit_str_sp_word(
-                        &mut code,
-                        rd,
-                        spill_word_offset(&plan, spill_word_base, s),
-                    );
+                    if plan.is_wide_vreg(dst) {
+                        emit_str_sp_x(&mut code, rd, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(
+                            &mut code,
+                            rd,
+                            spill_word_offset(&plan, spill_word_base, s),
+                        );
+                    }
                 }
             }
 

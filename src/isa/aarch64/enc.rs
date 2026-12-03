@@ -799,12 +799,19 @@ pub(super) fn write_vreg_from(
     match plan.loc_of(dst_vreg) {
         RegLocation::Phys(idx) => {
             let pr = phys_of(pool, idx);
-            if pr != src_phys {
+            if pr != src_phys || plan.is_wide_vreg(dst_vreg) {
                 push_inst(code, enc_mov_w(pr, src_phys));
             }
         }
         RegLocation::Spill(s) => {
-            emit_str_sp_word(code, src_phys, spill_word_offset(plan, spill_word_base, s));
+            if plan.is_wide_vreg(dst_vreg) {
+                if src_phys != 31 {
+                    push_inst(code, enc_mov_w(src_phys, src_phys));
+                }
+                emit_str_sp_x(code, src_phys, spill_slot8_offset(spill_word_base, s));
+            } else {
+                emit_str_sp_word(code, src_phys, spill_word_offset(plan, spill_word_base, s));
+            }
         }
     }
 }

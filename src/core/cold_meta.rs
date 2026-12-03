@@ -311,6 +311,33 @@ impl AstColdMeta {
         }
     }
 
+    fn append_u64_pool(out: &mut Vec<u8>, vals: &[u64]) {
+        out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn append_repr_pool(out: &mut Vec<u8>, reprs: &[ReprSpec]) {
+        out.extend_from_slice(&(reprs.len() as u32).to_le_bytes());
+        for &repr in reprs {
+            Self::append_repr_bytes(out, repr);
+        }
+    }
+
+    fn append_union_bytes(out: &mut Vec<u8>, u: &UnionDef) {
+        out.extend_from_slice(&u.name.0.to_le_bytes());
+        out.extend_from_slice(&u.size_bytes.to_le_bytes());
+        out.extend_from_slice(&u.align_bytes.to_le_bytes());
+        Self::append_repr_bytes(out, u.repr);
+        out.extend_from_slice(&(u.fields.len() as u32).to_le_bytes());
+        for f in &u.fields {
+            out.extend_from_slice(&f.name.0.to_le_bytes());
+            out.extend_from_slice(&f.ty.0.to_le_bytes());
+            out.extend_from_slice(&f.offset_bytes.to_le_bytes());
+        }
+    }
+
     /// Appends canonical cold metadata bytes into a semantic hash stream.
     pub(super) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
         if self.float_consts.is_empty()
@@ -325,38 +352,17 @@ impl AstColdMeta {
             return;
         }
         out.push(b'M');
-        out.extend_from_slice(&(self.float_consts.len() as u32).to_le_bytes());
-        for &bits in &self.float_consts {
-            out.extend_from_slice(&bits.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.attr_blobs.len() as u32).to_le_bytes());
-        for &blob in &self.attr_blobs {
-            out.extend_from_slice(&blob.to_le_bytes());
-        }
+        Self::append_u64_pool(out, &self.float_consts);
+        Self::append_u64_pool(out, &self.attr_blobs);
         out.extend_from_slice(&(self.cold_spans.len() as u32).to_le_bytes());
         for &sp in &self.cold_spans {
             out.extend_from_slice(&sp.to_le_bytes());
         }
-        out.extend_from_slice(&(self.struct_reprs.len() as u32).to_le_bytes());
-        for &repr in &self.struct_reprs {
-            Self::append_repr_bytes(out, repr);
-        }
-        out.extend_from_slice(&(self.enum_reprs.len() as u32).to_le_bytes());
-        for &repr in &self.enum_reprs {
-            Self::append_repr_bytes(out, repr);
-        }
+        Self::append_repr_pool(out, &self.struct_reprs);
+        Self::append_repr_pool(out, &self.enum_reprs);
         out.extend_from_slice(&(self.unions.len() as u32).to_le_bytes());
         for u in &self.unions {
-            out.extend_from_slice(&u.name.0.to_le_bytes());
-            out.extend_from_slice(&u.size_bytes.to_le_bytes());
-            out.extend_from_slice(&u.align_bytes.to_le_bytes());
-            Self::append_repr_bytes(out, u.repr);
-            out.extend_from_slice(&(u.fields.len() as u32).to_le_bytes());
-            for f in &u.fields {
-                out.extend_from_slice(&f.name.0.to_le_bytes());
-                out.extend_from_slice(&f.ty.0.to_le_bytes());
-                out.extend_from_slice(&f.offset_bytes.to_le_bytes());
-            }
+            Self::append_union_bytes(out, u);
         }
         out.extend_from_slice(&(self.fn_is_unsafe.len() as u32).to_le_bytes());
         for &u in &self.fn_is_unsafe {

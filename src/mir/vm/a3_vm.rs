@@ -43,6 +43,18 @@ fn to_store_ordering(ord: AtomicOrdering) -> Ordering {
 }
 
 #[inline]
+fn emit_vm_fence(ord: Ordering, compiler_only: bool) {
+    if ord == Ordering::Relaxed {
+        return;
+    }
+    if compiler_only {
+        compiler_fence(ord);
+    } else {
+        fence(ord);
+    }
+}
+
+#[inline]
 fn width_mask(width_bytes: u8) -> u64 {
     match width_bytes {
         1 => 0xFF,
@@ -302,7 +314,7 @@ fn exec_atomic_op(
             ordering,
         } => {
             let val = read_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes);
-            fence(to_load_ordering(ordering));
+            emit_vm_fence(to_load_ordering(ordering), false);
             write_atomic_result(rf, dst, width_bytes, val);
         }
         MirAtomicOp::Store {
@@ -311,7 +323,7 @@ fn exec_atomic_op(
             width_bytes,
             ordering,
         } => {
-            fence(to_store_ordering(ordering));
+            emit_vm_fence(to_store_ordering(ordering), false);
             let val = rf.read_u64(val_reg) & width_mask(width_bytes);
             write_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes, val);
         }
@@ -322,11 +334,11 @@ fn exec_atomic_op(
             width_bytes,
             ordering,
         } => {
-            fence(to_std_ordering(ordering));
+            emit_vm_fence(to_std_ordering(ordering), false);
             let old = read_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes);
             let val = rf.read_u64(val_reg) & width_mask(width_bytes);
             write_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes, val);
-            fence(to_std_ordering(ordering));
+            emit_vm_fence(to_std_ordering(ordering), false);
             write_atomic_result(rf, dst, width_bytes, old);
         }
         MirAtomicOp::Cas {
@@ -344,11 +356,11 @@ fn exec_atomic_op(
             let exp = rf.read_u64(expected_reg) & mask;
             if (old & mask) == exp {
                 let new_v = rf.read_u64(new_reg) & mask;
-                fence(to_std_ordering(success_ord));
+                emit_vm_fence(to_std_ordering(success_ord), false);
                 write_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes, new_v);
                 rf.set_gp32(dst_ok, 1);
             } else {
-                fence(to_load_ordering(failure_ord));
+                emit_vm_fence(to_load_ordering(failure_ord), false);
                 rf.set_gp32(dst_ok, 0);
             }
             write_atomic_result(rf, dst_old, width_bytes, old);
@@ -361,7 +373,7 @@ fn exec_atomic_op(
             width_bytes,
             ordering,
         } => {
-            fence(to_std_ordering(ordering));
+            emit_vm_fence(to_std_ordering(ordering), false);
             let mask = width_mask(width_bytes);
             let old = read_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes) & mask;
             let rhs = rf.read_u64(val_reg) & mask;
@@ -373,18 +385,14 @@ fn exec_atomic_op(
                 AtomicRmwOp::Xor => old ^ rhs,
             } & mask;
             write_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes, next);
-            fence(to_std_ordering(ordering));
+            emit_vm_fence(to_std_ordering(ordering), false);
             write_atomic_result(rf, dst_old, width_bytes, old);
         }
         MirAtomicOp::Fence {
             ordering,
             compiler_only,
         } => {
-            if compiler_only {
-                compiler_fence(to_std_ordering(ordering));
-            } else {
-                fence(to_std_ordering(ordering));
-            }
+            emit_vm_fence(to_std_ordering(ordering), compiler_only);
         }
     }
 }
@@ -445,15 +453,8 @@ fn write_asm_dst(spec: &MirAsmSpec, rf: &mut VmRegFile, tok: &str, val: u64) {
 
 fn exec_inline_asm(spec: &MirAsmSpec, rf: &mut VmRegFile) {
     for raw_line in spec.template.split(['\n', ';']) {
-        let no_comment = raw_line
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if no_comment.is_empty() {
+        let no_comment = raw_line.split("//").next().unwrap_or("").trim();
+        if no_comment.is_empty() || no_comment.starts_with('#') {
             continue;
         }
         let mut parts = no_comment.splitn(2, char::is_whitespace);

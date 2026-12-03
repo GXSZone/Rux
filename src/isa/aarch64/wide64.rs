@@ -838,7 +838,7 @@ pub(super) fn emit_stack_load64(
             push_inst(code, enc_csel_w(SCRATCH1, SCRATCH1, 31, 0xA));
         }
         emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
-        push_inst(code, enc_add_x_lsl(SCRATCH0, SCRATCH0, SCRATCH1, 3));
+        push_inst(code, enc_add_x_lsl(SCRATCH0, SCRATCH0, SCRATCH1, 2));
         push_inst(code, enc_ldr_x_uoff(rd, SCRATCH0, 0));
     } else {
         emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
@@ -876,7 +876,7 @@ pub(super) fn emit_stack_store64(
             push_inst(code, enc_csel_w(SCRATCH1, SCRATCH1, 31, 0xA));
         }
         emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
-        push_inst(code, enc_add_x_lsl(SCRATCH0, SCRATCH0, SCRATCH1, 3));
+        push_inst(code, enc_add_x_lsl(SCRATCH0, SCRATCH0, SCRATCH1, 2));
         let rs = read_vreg_64(code, plan, pool, spill_word_base, src, SCRATCH2);
         push_inst(code, enc_str_x_uoff(rs, SCRATCH0, 0));
     } else {

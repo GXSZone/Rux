@@ -870,9 +870,9 @@ pub(super) fn emit_stack_load64(
             code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
         }
         if (-128..=127).contains(&disp) {
-            code.extend_from_slice(&[0x48, 0x8B, 0x44, 0xCD, disp as i8 as u8]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x44, 0x8D, disp as i8 as u8]);
         } else {
-            code.extend_from_slice(&[0x48, 0x8B, 0x84, 0xCD]); // mov rax, [rbp + rcx*8 + disp32]
+            code.extend_from_slice(&[0x48, 0x8B, 0x84, 0x8D]); // mov rax, [rbp + rcx*4 + disp32]
             code.extend_from_slice(&disp.to_le_bytes());
         }
         store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
@@ -913,9 +913,9 @@ pub(super) fn emit_stack_store64(
         }
         load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
         if (-128..=127).contains(&disp) {
-            code.extend_from_slice(&[0x48, 0x89, 0x44, 0xCD, disp as i8 as u8]);
+            code.extend_from_slice(&[0x48, 0x89, 0x44, 0x8D, disp as i8 as u8]);
         } else {
-            code.extend_from_slice(&[0x48, 0x89, 0x84, 0xCD]); // mov [rbp + rcx*8 + disp32], rax
+            code.extend_from_slice(&[0x48, 0x89, 0x84, 0x8D]); // mov [rbp + rcx*4 + disp32], rax
             code.extend_from_slice(&disp.to_le_bytes());
         }
     } else {

@@ -342,9 +342,10 @@ pub(super) fn emit_inline_asm(
         read_vreg_into_64(code, plan, pool, spill_word_base, in_ops[0].0, in_ops[0].1);
     } else if in_ops.len() > 1 {
         let frame = ((in_ops.len() * 8) + 15) & !15;
+        let shifted_spill_base = spill_word_base + frame / 4;
         emit_sp_sub(code, frame);
         for (i, &(vreg, _)) in in_ops.iter().enumerate() {
-            read_vreg_into_64(code, plan, pool, spill_word_base, vreg, SCRATCH0);
+            read_vreg_into_64(code, plan, pool, shifted_spill_base, vreg, SCRATCH0);
             push_inst(code, enc_str_x_sp(SCRATCH0, i as u16));
         }
         for (i, &(_, dst_hw)) in in_ops.iter().enumerate() {
@@ -384,13 +385,14 @@ pub(super) fn emit_inline_asm(
         }
     } else if out_ops.len() > 1 {
         let frame = ((out_ops.len() * 8) + 15) & !15;
+        let shifted_spill_base = spill_word_base + frame / 4;
         emit_sp_sub(code, frame);
         for (i, &(_, src_hw)) in out_ops.iter().enumerate() {
             push_inst(code, enc_str_x_sp(src_hw, i as u16));
         }
         for (i, &(vreg, _)) in out_ops.iter().enumerate() {
             push_inst(code, enc_ldr_x_sp(SCRATCH0, i as u16));
-            write_vreg_from_64(code, plan, pool, spill_word_base, vreg, SCRATCH0);
+            write_vreg_from_64(code, plan, pool, shifted_spill_base, vreg, SCRATCH0);
         }
         emit_sp_add(code, frame);
     }

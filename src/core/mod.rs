@@ -124,12 +124,21 @@ impl TypeId {
     }
 
     #[inline]
-    pub fn atomic_info(self) -> Option<(TypeId, u8)> {
+    fn lookup_interned(self) -> Option<(u8, u32, u32)> {
         if (self.0 & Self::INTERNED_TAG) != 0 {
             let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            if let Some((7, inner, _)) = type_arena::lookup(idx) {
-                return Some((Self::raw_ptr_of(TypeId(inner), true), 8));
-            }
+            type_arena::lookup(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn atomic_info(self) -> Option<(TypeId, u8)> {
+        if let Some((7, inner, _)) = self.lookup_interned() {
+            return Some((Self::raw_ptr_of(TypeId(inner), true), 8));
+        }
+        if (self.0 & Self::INTERNED_TAG) != 0 {
             return None;
         }
         match self {
@@ -223,34 +232,22 @@ impl TypeId {
 
     #[inline]
     pub fn is_raw_ptr(self) -> bool {
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            return matches!(type_arena::lookup(idx), Some((5 | 6, _, _)));
-        }
-        false
+        matches!(self.lookup_interned(), Some((5 | 6, _, _)))
     }
 
     #[inline]
     #[cfg(test)]
     pub fn is_mut_raw_ptr(self) -> bool {
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            return matches!(type_arena::lookup(idx), Some((6, _, _)));
-        }
-        false
+        matches!(self.lookup_interned(), Some((6, _, _)))
     }
 
     #[inline]
     pub fn strip_one_raw_ptr(self) -> Option<(TypeId, bool)> {
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            return match type_arena::lookup(idx) {
-                Some((5, inner, _)) => Some((TypeId(inner), false)),
-                Some((6, inner, _)) => Some((TypeId(inner), true)),
-                _ => None,
-            };
+        match self.lookup_interned() {
+            Some((5, inner, _)) => Some((TypeId(inner), false)),
+            Some((6, inner, _)) => Some((TypeId(inner), true)),
+            _ => None,
         }
-        None
     }
 
     #[inline]
@@ -261,11 +258,10 @@ impl TypeId {
 
     #[inline]
     pub fn borrow_kind(self) -> Option<BorrowKind> {
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            return match type_arena::lookup(idx) {
-                Some((3, _, _)) => Some(BorrowKind::Shared),
-                Some((4, _, _)) => Some(BorrowKind::Mutable),
+        if let Some((kind, _, _)) = self.lookup_interned() {
+            return match kind {
+                3 => Some(BorrowKind::Shared),
+                4 => Some(BorrowKind::Mutable),
                 _ => None,
             };
         }
@@ -278,9 +274,8 @@ impl TypeId {
 
     #[inline]
     pub fn is_explicit_ref(self) -> bool {
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            return matches!(type_arena::lookup(idx), Some((3 | 4, _, _)));
+        if let Some((kind, _, _)) = self.lookup_interned() {
+            return matches!(kind, 3 | 4);
         }
         matches!(self, Self::REF_I32 | Self::MUT_REF_I32)
     }
@@ -290,11 +285,8 @@ impl TypeId {
         if self == Self::REF_I32 || self == Self::MUT_REF_I32 {
             return Self::I32;
         }
-        if (self.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (self.0 & !Self::INTERNED_TAG) as usize;
-            if let Some((3 | 4, inner, _)) = type_arena::lookup(idx) {
-                return TypeId(inner);
-            }
+        if let Some((3 | 4, inner, _)) = self.lookup_interned() {
+            return TypeId(inner);
         }
         self
     }
@@ -303,39 +295,71 @@ impl TypeId {
     pub fn strip_ref(self) -> TypeId {
         let mut cur = self;
         for _ in 0..16 {
-            if (cur.0 & Self::INTERNED_TAG) != 0 {
-                let idx = (cur.0 & !Self::INTERNED_TAG) as usize;
-                if let Some((3 | 4, inner, _)) = type_arena::lookup(idx) {
-                    cur = TypeId(inner);
-                    continue;
-                }
+            if let Some((3 | 4, inner, _)) = cur.lookup_interned() {
+                cur = TypeId(inner);
+                continue;
             }
             break;
         }
         cur
     }
 
-    #[inline]
-    pub fn classify(self) -> TypeKind {
-        let target = self.strip_ref();
-        if (target.0 & Self::INTERNED_TAG) != 0 {
-            let idx = (target.0 & !Self::INTERNED_TAG) as usize;
-            return match type_arena::lookup(idx) {
-                Some((0, elem, _)) => TypeKind::Vec(TypeId(elem)),
-                Some((1, k, v)) => TypeKind::Map(TypeId(k), TypeId(v)),
-                Some((2, elem, len)) => TypeKind::Array(TypeId(elem), len as usize),
-                Some((5, inner, _)) => TypeKind::RawPtr {
-                    inner: TypeId(inner),
-                    mutable: false,
-                },
-                Some((6, inner, _)) => TypeKind::RawPtr {
-                    inner: TypeId(inner),
-                    mutable: true,
-                },
-                Some((7, _, _)) => TypeKind::Primitive("AtomicPtr"),
-                _ => TypeKind::Primitive("Custom"),
-            };
+    fn classify_interned(kind: u8, first: u32, second: u32) -> TypeKind {
+        match kind {
+            0 => TypeKind::Vec(TypeId(first)),
+            1 => TypeKind::Map(TypeId(first), TypeId(second)),
+            2 => TypeKind::Array(TypeId(first), second as usize),
+            5 => TypeKind::RawPtr {
+                inner: TypeId(first),
+                mutable: false,
+            },
+            6 => TypeKind::RawPtr {
+                inner: TypeId(first),
+                mutable: true,
+            },
+            7 => TypeKind::Primitive("AtomicPtr"),
+            _ => TypeKind::Primitive("Custom"),
         }
+    }
+
+    fn classify_primitive(id: u32) -> &'static str {
+        match id {
+            0 => "?",
+            1 => "()",
+            2 => "i32",
+            3 => "i64",
+            4 => "bool",
+            5 => "&i32",
+            6 => "&mut i32",
+            7 => "T",
+            8 => "&str",
+            9 => "&[u8]",
+            10 => "char",
+            11 => "String",
+            12 => "u8",
+            13 => "u16",
+            14 => "u32",
+            15 => "u64",
+            16 => "usize",
+            17 => "isize",
+            18 => "f32",
+            19 => "f64",
+            20 => "i8",
+            21 => "i16",
+            22 => "!",
+            23 => "AtomicBool",
+            24 => "AtomicI32",
+            25 => "AtomicU32",
+            26 => "AtomicI64",
+            27 => "AtomicU64",
+            28 => "AtomicIsize",
+            29 => "AtomicUsize",
+            30 => "Ordering",
+            _ => "Custom",
+        }
+    }
+
+    fn classify_non_interned(target: TypeId) -> TypeKind {
         if target.0 >= Self::MAP_BASE && target.0 < Self::MAP_END {
             let encoded = target.0 - Self::MAP_BASE;
             TypeKind::Map(
@@ -355,42 +379,17 @@ impl TypeId {
         } else if target.0 >= Self::STRUCT_BASE && target.0 < Self::ARRAY_I32_BASE {
             TypeKind::Struct((target.0 - Self::STRUCT_BASE) as usize)
         } else {
-            let label = match target.0 {
-                0 => "?",
-                1 => "()",
-                2 => "i32",
-                3 => "i64",
-                4 => "bool",
-                5 => "&i32",
-                6 => "&mut i32",
-                7 => "T",
-                8 => "&str",
-                9 => "&[u8]",
-                10 => "char",
-                11 => "String",
-                12 => "u8",
-                13 => "u16",
-                14 => "u32",
-                15 => "u64",
-                16 => "usize",
-                17 => "isize",
-                18 => "f32",
-                19 => "f64",
-                20 => "i8",
-                21 => "i16",
-                22 => "!",
-                23 => "AtomicBool",
-                24 => "AtomicI32",
-                25 => "AtomicU32",
-                26 => "AtomicI64",
-                27 => "AtomicU64",
-                28 => "AtomicIsize",
-                29 => "AtomicUsize",
-                30 => "Ordering",
-                _ => "Custom",
-            };
-            TypeKind::Primitive(label)
+            TypeKind::Primitive(Self::classify_primitive(target.0))
         }
+    }
+
+    #[inline]
+    pub fn classify(self) -> TypeKind {
+        let target = self.strip_ref();
+        if let Some((kind, first, second)) = target.lookup_interned() {
+            return Self::classify_interned(kind, first, second);
+        }
+        Self::classify_non_interned(target)
     }
 }
 

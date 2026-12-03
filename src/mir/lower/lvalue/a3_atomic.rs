@@ -78,12 +78,13 @@ impl<'a> FnLowerer<'a> {
                 return Some(0);
             };
             if inner_ty.is_raw_ptr() {
-                let tmp_ptr = self.alloc_agg(2);
-                let _ = self.lower_raw_ptr_into_slot(val_expr, tmp_ptr);
-                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
-                    dst_ptr_slot: dest_slot,
-                    src_ptr_slot: tmp_ptr,
-                }));
+                let vr = self.lower_atomic_val_arg(val_expr, inner_ty);
+                self.insts.push(MirInst::StackStore64 {
+                    base_slot: dest_slot,
+                    index_reg: 0,
+                    has_index: false,
+                    src: vr,
+                });
             } else if width_bytes == 8 {
                 let vr = self.coerce_reg_for_64(val_expr, inner_ty);
                 self.insts.push(MirInst::StackStore64 {

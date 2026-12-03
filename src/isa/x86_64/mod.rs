@@ -382,11 +382,13 @@ fn emit_object_with_plan(
             MirInst::LoadImm { dst, imm } => match plan.loc_of(dst) {
                 RegLocation::Phys(idx) => emit_mov_reg_imm32(&mut code, pool[idx as usize], imm),
                 RegLocation::Spill(slot) => {
-                    emit_store_rbp_imm32(
-                        &mut code,
-                        spill_disp(cs_bytes, slot, plan.has_64bit_vreg),
-                        imm,
-                    );
+                    let disp = spill_disp(cs_bytes, slot, plan.has_64bit_vreg);
+                    if plan.is_wide_vreg(dst) {
+                        emit_mov_reg_imm32(&mut code, EAX, imm);
+                        emit_store_rbp64(&mut code, disp, EAX);
+                    } else {
+                        emit_store_rbp_imm32(&mut code, disp, imm);
+                    }
                 }
             },
 
@@ -529,11 +531,12 @@ fn emit_object_with_plan(
                         }
                         RegLocation::Spill(slot) => {
                             emit_load_rbp(&mut code, EAX, disp);
-                            emit_store_rbp(
-                                &mut code,
-                                spill_disp(cs_bytes, slot, plan.has_64bit_vreg),
-                                EAX,
-                            );
+                            let sdisp = spill_disp(cs_bytes, slot, plan.has_64bit_vreg);
+                            if plan.is_wide_vreg(dst) {
+                                emit_store_rbp64(&mut code, sdisp, EAX);
+                            } else {
+                                emit_store_rbp(&mut code, sdisp, EAX);
+                            }
                         }
                     }
                 }

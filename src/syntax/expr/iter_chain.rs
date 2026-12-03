@@ -172,6 +172,9 @@ impl<'a> PodParser<'a> {
             self.scoped_scalars.remove(&sym);
         } else {
             self.scoped_scalars.insert(sym);
+            if ty != TypeId::UNKNOWN {
+                self.scalar_var_types.insert(sym, ty);
+            }
         }
         saved
     }

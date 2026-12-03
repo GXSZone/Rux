@@ -1329,6 +1329,22 @@ pub(super) fn parse_atomic_callee(cname: &str) -> Option<(Option<TypeId>, &str)>
         }
     }
     if had_atomic_ns {
+        if let Some(ty_name) = rest.strip_prefix("new::") {
+            let explicit = match ty_name {
+                "AtomicBool" => Some(TypeId::ATOMIC_BOOL),
+                "AtomicI32" => Some(TypeId::ATOMIC_I32),
+                "AtomicU32" => Some(TypeId::ATOMIC_U32),
+                "AtomicI64" => Some(TypeId::ATOMIC_I64),
+                "AtomicU64" => Some(TypeId::ATOMIC_U64),
+                "AtomicIsize" => Some(TypeId::ATOMIC_ISIZE),
+                "AtomicUsize" => Some(TypeId::ATOMIC_USIZE),
+                "AtomicPtr" => Some(TypeId::atomic_ptr_of(TypeId::UNKNOWN)),
+                _ => None,
+            };
+            if explicit.is_some() {
+                return Some((explicit, "new"));
+            }
+        }
         let implied = match rest {
             "new_bool" => Some(TypeId::ATOMIC_BOOL),
             "new_i32" => Some(TypeId::ATOMIC_I32),
