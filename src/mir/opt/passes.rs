@@ -5,8 +5,58 @@ use crate::core::BinaryOp;
 use super::float_fold::{
     float_op_dst, float_op_gp_dst, remap_float_op_vregs, rewrite_float_op_gp_uses,
 };
-use crate::mir::{MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{MirAtomicOp, MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
+
+/// Returns `([def0, def1], [use0, use1])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
+pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16>; 2]) {
+    match inst {
+        MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
+            ([Some(dst), None], [None, None])
+        }
+        MirInst::BinOp64 { dst, lhs, rhs, .. } => ([Some(dst), None], [Some(lhs), Some(rhs)]),
+        MirInst::IntCvt { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
+        MirInst::StackLoad64 {
+            dst,
+            index_reg,
+            has_index,
+            ..
+        } => (
+            [Some(dst), None],
+            [if has_index { Some(index_reg) } else { None }, None],
+        ),
+        MirInst::StackStore64 {
+            index_reg,
+            has_index,
+            src,
+            ..
+        } => (
+            [None, None],
+            [Some(src), if has_index { Some(index_reg) } else { None }],
+        ),
+        MirInst::PrintInt64 { src, .. } => ([None, None], [Some(src), None]),
+        MirInst::AtomicOp(aop) => match aop {
+            MirAtomicOp::Load { dst, .. } => ([Some(dst), None], [None, None]),
+            MirAtomicOp::Store { val_reg, .. } => ([None, None], [Some(val_reg), None]),
+            MirAtomicOp::Swap { dst, val_reg, .. }
+            | MirAtomicOp::Rmw {
+                dst_old: dst,
+                val_reg,
+                ..
+            } => ([Some(dst), None], [Some(val_reg), None]),
+            MirAtomicOp::Cas {
+                dst_old,
+                dst_ok,
+                expected_reg,
+                new_reg,
+                ..
+            } => ([Some(dst_old), Some(dst_ok)], [Some(expected_reg), Some(new_reg)]),
+            MirAtomicOp::Fence { .. } => ([None, None], [None, None]),
+        },
+        MirInst::InlineAsm { .. } => ([None, None], [None, None]),
+        _ => ([None, None], [None, None]),
+    }
+}
 
 /// Threads jumps directly through trivial boolean join labels (`Label(L); JumpIfZero(r, L_false)`
 /// or `Label(L); Jump(L_next)`), collapsing short-circuit `&&`/`||` and inlined predicate diamonds.
@@ -522,6 +572,36 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                 }
                 out.push(MirInst::FloatOp(rewritten));
             }
+            MirInst::LoadImm64 { dst, .. }
+            | MirInst::LoadParam64 { dst, .. }
+            | MirInst::BinOp64 { dst, .. }
+            | MirInst::IntCvt { dst, .. }
+            | MirInst::StackLoad64 { dst, .. } => {
+                kill_reg(dst, &mut expr_map, &mut alias);
+                out.push(inst);
+            }
+            MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. } => out.push(inst),
+            MirInst::AtomicOp(aop) => {
+                match aop {
+                    crate::mir::MirAtomicOp::Load { dst, .. }
+                    | crate::mir::MirAtomicOp::Swap { dst, .. }
+                    | crate::mir::MirAtomicOp::Rmw { dst_old: dst, .. } => {
+                        kill_reg(dst, &mut expr_map, &mut alias);
+                    }
+                    crate::mir::MirAtomicOp::Cas { dst_old, dst_ok, .. } => {
+                        kill_reg(dst_old, &mut expr_map, &mut alias);
+                        kill_reg(dst_ok, &mut expr_map, &mut alias);
+                    }
+                    crate::mir::MirAtomicOp::Store { .. }
+                    | crate::mir::MirAtomicOp::Fence { .. } => {}
+                }
+                out.push(inst);
+            }
+            MirInst::InlineAsm { .. } => {
+                expr_map.clear();
+                alias.clear();
+                out.push(inst);
+            }
         }
     }
     out
@@ -794,6 +874,49 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
             },
             MirInst::Ret { src } => MirInst::Ret { src: map_v(src) },
             MirInst::FloatOp(fop) => MirInst::FloatOp(remap_float_op_vregs(fop, &mut map_v)),
+            MirInst::LoadImm64 { dst, lo, hi } => MirInst::LoadImm64 { dst: map_v(dst), lo, hi },
+            MirInst::LoadParam64 { dst, param_idx } => MirInst::LoadParam64 { dst: map_v(dst), param_idx },
+            MirInst::BinOp64 { op, dst, lhs, rhs } => {
+                let l = map_v(lhs);
+                let r = map_v(rhs);
+                MirInst::BinOp64 { op, dst: map_v(dst), lhs: l, rhs: r }
+            }
+            MirInst::IntCvt { dst, src, src_bits, dst_bits, signed } => {
+                let s = map_v(src);
+                MirInst::IntCvt { dst: map_v(dst), src: s, src_bits, dst_bits, signed }
+            }
+            MirInst::StackLoad64 { dst, base_slot, index_reg, has_index } => {
+                let ir = if has_index { map_v(index_reg) } else { 0 };
+                MirInst::StackLoad64 { dst: map_v(dst), base_slot, index_reg: ir, has_index }
+            }
+            MirInst::StackStore64 { base_slot, index_reg, has_index, src } => {
+                let s = map_v(src);
+                let ir = if has_index { map_v(index_reg) } else { 0 };
+                MirInst::StackStore64 { base_slot, index_reg: ir, has_index, src: s }
+            }
+            MirInst::PrintInt64 { src, signed, newline } => {
+                MirInst::PrintInt64 { src: map_v(src), signed, newline }
+            }
+            MirInst::AtomicOp(mut aop) => {
+                match &mut aop {
+                    crate::mir::MirAtomicOp::Load { dst, .. } => *dst = map_v(*dst),
+                    crate::mir::MirAtomicOp::Store { val_reg, .. } => *val_reg = map_v(*val_reg),
+                    crate::mir::MirAtomicOp::Swap { dst, val_reg, .. }
+                    | crate::mir::MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
+                        *val_reg = map_v(*val_reg);
+                        *dst = map_v(*dst);
+                    }
+                    crate::mir::MirAtomicOp::Cas { dst_old, dst_ok, expected_reg, new_reg, .. } => {
+                        *expected_reg = map_v(*expected_reg);
+                        *new_reg = map_v(*new_reg);
+                        *dst_old = map_v(*dst_old);
+                        *dst_ok = map_v(*dst_ok);
+                    }
+                    crate::mir::MirAtomicOp::Fence { .. } => {}
+                }
+                MirInst::AtomicOp(aop)
+            }
+            MirInst::InlineAsm { spec_idx } => MirInst::InlineAsm { spec_idx },
         };
         out.push(mapped);
     }
@@ -817,6 +940,7 @@ mod tests {
             strings,
             callees: Vec::new(),
             float_consts: Vec::new(),
+            inline_asms: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };

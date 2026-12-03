@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::core::SymbolId;
 use crate::mir::{FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirOptStats};
 
@@ -11,6 +11,7 @@ fn make_fp_fn(name: &str, insts: Vec<MirInst>, float_consts: Vec<u64>) -> MirFun
         callees: Vec::new(),
         float_consts,
         insts,
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     }
 }
@@ -642,6 +643,7 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
             }),
             MirInst::Ret { src: 6 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -750,6 +752,7 @@ fn test_a64_load_store_float_from_ptr_in_verifier_vm() {
             }),
             MirInst::Ret { src: 8 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 

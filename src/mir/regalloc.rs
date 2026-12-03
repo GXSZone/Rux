@@ -3,8 +3,10 @@
 //! Parameterized solely by `(IsaKind, has_calls)` with loop back-edge live-range extension.
 
 use crate::core::IsaKind;
-use crate::mir::{FloatCvtKind, MirFloatOp, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
-use std::collections::HashMap;
+use crate::mir::{
+    FloatCvtKind, MirAtomicOp, MirFloatOp, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegLocation {
@@ -20,6 +22,12 @@ pub struct LiveInterval {
 }
 
 /// Register allocation output shared across `mir::regalloc` and `isa::{x86_64, aarch64}`.
+///
+/// GP spill stride contract (Wave A3):
+/// - When `!has_64bit_vreg`, backends continue using the compact 4-byte GP spill slot stride
+///   (zero frame bloat on pure 32-bit functions).
+/// - When `has_64bit_vreg` is `true`, backends MUST switch to an 8-byte unified hardware GP spill
+///   slot stride so every 64-bit VReg remains naturally 8-byte aligned across spills/reloads.
 ///
 /// FP pool index convention:
 /// - `x86_64` leaf (`!has_calls`): `0..12` -> `xmm4..xmm15` (`xmm0..xmm3` reserved for ABI/scratch)
@@ -42,6 +50,10 @@ pub struct RegAllocPlan {
     pub fp_spill_slots: usize,
     /// Maps each floating-point VReg to its width (`false` = `f32`, `true` = `f64`).
     pub fp_vregs: HashMap<u16, bool>,
+    /// Set of 64-bit scalar GP VRegs (`i64`/`u64`/`isize`/`usize` and 64-bit atomics).
+    pub wide_vregs: HashSet<u16>,
+    /// `true` if the function uses any 64-bit GP VReg; mandates 8-byte aligned GP spill slots.
+    pub has_64bit_vreg: bool,
 }
 
 impl RegAllocPlan {
@@ -66,6 +78,12 @@ impl RegAllocPlan {
     pub fn vreg_float_kind(&self, vreg: u16) -> Option<bool> {
         self.fp_vregs.get(&vreg).copied()
     }
+
+    /// Returns `true` if `vreg` carries a 64-bit integer/pointer-width scalar value.
+    #[inline]
+    pub fn is_wide_vreg(&self, vreg: u16) -> bool {
+        self.wide_vregs.contains(&vreg)
+    }
 }
 
 pub struct LinearScanRegAlloc;
@@ -89,6 +107,7 @@ impl LinearScanRegAlloc {
                             | MirVecOp::Free { .. }
                     )
                     | MirInst::PrintInt { .. }
+                    | MirInst::PrintInt64 { .. }
                     | MirInst::PrintStr { .. }
                     | MirInst::FloatOp(MirFloatOp::Print { .. })
             )
@@ -107,6 +126,8 @@ impl LinearScanRegAlloc {
         };
 
         let fp_vregs = Self::collect_fp_vregs(mir);
+        let wide_vregs = Self::collect_wide_vregs(mir);
+        let has_64bit_vreg = !wide_vregs.is_empty();
         let (gp_intervals, fp_intervals) = Self::live_intervals(mir, &fp_vregs);
 
         let (locations, used_pool_indices, spill_slots, phys_assigned_count, spilled_count) =
@@ -125,6 +146,8 @@ impl LinearScanRegAlloc {
             used_fp_pool_indices,
             fp_spill_slots,
             fp_vregs,
+            wide_vregs,
+            has_64bit_vreg,
         }
     }
 
@@ -238,6 +261,115 @@ impl LinearScanRegAlloc {
             }
         }
         fp_vregs
+    }
+
+    fn collect_wide_vregs(mir: &[MirInst]) -> HashSet<u16> {
+        let mut wide = HashSet::new();
+        for &inst in mir {
+            match inst {
+                MirInst::LoadImm64 { dst, .. }
+                | MirInst::LoadParam64 { dst, .. }
+                | MirInst::StackLoad64 { dst, .. } => {
+                    wide.insert(dst);
+                }
+                MirInst::StackStore64 { src, .. } | MirInst::PrintInt64 { src, .. } => {
+                    wide.insert(src);
+                }
+                MirInst::BinOp64 { op, dst, lhs, rhs } => {
+                    wide.insert(lhs);
+                    wide.insert(rhs);
+                    if !matches!(
+                        op,
+                        crate::core::BinaryOp::Eq
+                            | crate::core::BinaryOp::Ne
+                            | crate::core::BinaryOp::Lt
+                            | crate::core::BinaryOp::Le
+                            | crate::core::BinaryOp::Gt
+                            | crate::core::BinaryOp::Ge
+                            | crate::core::BinaryOp::ULt
+                            | crate::core::BinaryOp::ULe
+                            | crate::core::BinaryOp::UGt
+                            | crate::core::BinaryOp::UGe
+                    ) {
+                        wide.insert(dst);
+                    }
+                }
+                MirInst::IntCvt {
+                    dst,
+                    src,
+                    src_bits,
+                    dst_bits,
+                    ..
+                } => {
+                    if src_bits == 64 {
+                        wide.insert(src);
+                    }
+                    if dst_bits == 64 {
+                        wide.insert(dst);
+                    }
+                }
+                MirInst::AtomicOp(aop) => match aop {
+                    MirAtomicOp::Load {
+                        dst,
+                        width_bytes: 8,
+                        ..
+                    } => {
+                        wide.insert(dst);
+                    }
+                    MirAtomicOp::Store {
+                        val_reg,
+                        width_bytes: 8,
+                        ..
+                    } => {
+                        wide.insert(val_reg);
+                    }
+                    MirAtomicOp::Swap {
+                        dst,
+                        val_reg,
+                        width_bytes: 8,
+                        ..
+                    }
+                    | MirAtomicOp::Rmw {
+                        dst_old: dst,
+                        val_reg,
+                        width_bytes: 8,
+                        ..
+                    } => {
+                        wide.insert(dst);
+                        wide.insert(val_reg);
+                    }
+                    MirAtomicOp::Cas {
+                        dst_old,
+                        expected_reg,
+                        new_reg,
+                        width_bytes: 8,
+                        ..
+                    } => {
+                        wide.insert(dst_old);
+                        wide.insert(expected_reg);
+                        wide.insert(new_reg);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if !wide.is_empty() {
+            loop {
+                let mut changed = false;
+                for &inst in mir {
+                    if let MirInst::MoveReg { dst, src } = inst {
+                        if wide.contains(&src) && wide.insert(dst) {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        wide
     }
 
     fn scan_pool(
@@ -567,6 +699,70 @@ impl LinearScanRegAlloc {
                         touch(src, i);
                     }
                 },
+                MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
+                    touch(dst, i);
+                }
+                MirInst::BinOp64 { dst, lhs, rhs, .. } => {
+                    touch(lhs, i);
+                    touch(rhs, i);
+                    touch(dst, i);
+                }
+                MirInst::IntCvt { dst, src, .. } => {
+                    touch(src, i);
+                    touch(dst, i);
+                }
+                MirInst::StackLoad64 {
+                    dst,
+                    index_reg,
+                    has_index,
+                    ..
+                } => {
+                    if has_index {
+                        touch(index_reg, i);
+                    }
+                    touch(dst, i);
+                }
+                MirInst::StackStore64 {
+                    index_reg,
+                    has_index,
+                    src,
+                    ..
+                } => {
+                    if has_index {
+                        touch(index_reg, i);
+                    }
+                    touch(src, i);
+                }
+                MirInst::PrintInt64 { src, .. } => {
+                    touch(src, i);
+                }
+                MirInst::AtomicOp(aop) => match aop {
+                    MirAtomicOp::Load { dst, .. } => touch(dst, i),
+                    MirAtomicOp::Store { val_reg, .. } => touch(val_reg, i),
+                    MirAtomicOp::Swap { dst, val_reg, .. }
+                    | MirAtomicOp::Rmw {
+                        dst_old: dst,
+                        val_reg,
+                        ..
+                    } => {
+                        touch(val_reg, i);
+                        touch(dst, i);
+                    }
+                    MirAtomicOp::Cas {
+                        dst_old,
+                        dst_ok,
+                        expected_reg,
+                        new_reg,
+                        ..
+                    } => {
+                        touch(expected_reg, i);
+                        touch(new_reg, i);
+                        touch(dst_old, i);
+                        touch(dst_ok, i);
+                    }
+                    MirAtomicOp::Fence { .. } => {}
+                },
+                MirInst::InlineAsm { .. } => {}
             }
         }
 
@@ -718,5 +914,80 @@ mod tests {
         assert!(a64_call.has_calls);
         assert!(a64_call.used_fp_pool_indices.len() <= 8);
         assert!(a64_call.fp_spill_slots > 0);
+    }
+
+    #[test]
+    fn test_a3_wide_vreg_tracking_and_zero_bloat_on_32bit_programs() {
+        let pure_32 = vec![
+            MirInst::LoadImm { dst: 0, imm: 10 },
+            MirInst::LoadImm { dst: 1, imm: 20 },
+            MirInst::BinOp {
+                op: crate::core::BinaryOp::Add,
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            MirInst::Ret { src: 2 },
+        ];
+        let plan_32 = LinearScanRegAlloc::allocate(&pure_32, IsaKind::X86_64);
+        assert!(!plan_32.has_64bit_vreg);
+        assert!(plan_32.wide_vregs.is_empty());
+        assert!(!plan_32.is_wide_vreg(2));
+
+        let mixed_64 = vec![
+            MirInst::LoadImm { dst: 0, imm: 1 },
+            MirInst::LoadImm64 { dst: 1, lo: 42, hi: 1 },
+            MirInst::LoadParam64 { dst: 2, param_idx: 0 },
+            MirInst::BinOp64 {
+                op: crate::core::BinaryOp::Add,
+                dst: 3,
+                lhs: 1,
+                rhs: 2,
+            },
+            MirInst::BinOp64 {
+                op: crate::core::BinaryOp::Lt,
+                dst: 4,
+                lhs: 3,
+                rhs: 1,
+            },
+            MirInst::IntCvt {
+                dst: 5,
+                src: 0,
+                src_bits: 32,
+                dst_bits: 64,
+                signed: true,
+            },
+            MirInst::AtomicOp(MirAtomicOp::Cas {
+                dst_old: 6,
+                dst_ok: 7,
+                ptr_slot: 0,
+                expected_reg: 3,
+                new_reg: 5,
+                width_bytes: 8,
+                success_ord: crate::mir::AtomicOrdering::SeqCst,
+                failure_ord: crate::mir::AtomicOrdering::Acquire,
+            }),
+            MirInst::AtomicOp(MirAtomicOp::Load {
+                dst: 8,
+                ptr_slot: 2,
+                width_bytes: 4,
+                ordering: crate::mir::AtomicOrdering::Acquire,
+            }),
+            MirInst::PrintInt64 {
+                src: 6,
+                signed: true,
+                newline: true,
+            },
+            MirInst::Ret { src: 7 },
+        ];
+        let plan_64 = LinearScanRegAlloc::allocate(&mixed_64, IsaKind::AArch64);
+        assert!(plan_64.has_64bit_vreg);
+        assert!(plan_64.has_calls);
+        for wide_r in [1u16, 2, 3, 5, 6] {
+            assert!(plan_64.is_wide_vreg(wide_r), "vreg {} should be wide", wide_r);
+        }
+        for narrow_r in [0u16, 4, 7, 8] {
+            assert!(!plan_64.is_wide_vreg(narrow_r), "vreg {} should be narrow", narrow_r);
+        }
     }
 }

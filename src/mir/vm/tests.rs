@@ -1,4 +1,4 @@
-    use super::*;
+﻿    use super::*;
     use crate::core::SymbolId;
     use crate::mir::MirOptStats;
 
@@ -11,6 +11,7 @@
             callees: Vec::new(),
             float_consts: Vec::new(),
             insts,
+            inline_asms: Vec::new(),
             opt_stats: MirOptStats::default(),
         };
         let mut name_to_fn = HashMap::new();

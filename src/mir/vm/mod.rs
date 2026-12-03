@@ -7,7 +7,9 @@ mod float_vm;
 mod ptr_vm;
 
 use crate::core::BinaryOp;
-use crate::mir::{MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{
+    MirAtomicOp, MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+};
 use float_vm::{float_max_vreg, VmRegFile};
 use ptr_vm::{
     exec_byte_ptr_op, is_stack_ptr_tag, stack_ptr_abs_bytes, stack_read_byte, stack_write_byte,
@@ -914,6 +916,35 @@ impl MirVm {
                 | MirInst::JumpIfZero { cond_reg: src, .. } => m.max(src as usize),
                 MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => m,
                 MirInst::FloatOp(fop) => m.max(float_max_vreg(fop)),
+                MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
+                    m.max(dst as usize)
+                }
+                MirInst::BinOp64 { dst, lhs, rhs, .. } => {
+                    m.max(dst as usize).max(lhs as usize).max(rhs as usize)
+                }
+                MirInst::IntCvt { dst, src, .. } => m.max(dst as usize).max(src as usize),
+                MirInst::StackLoad64 { dst, index_reg, .. } => {
+                    m.max(dst as usize).max(index_reg as usize)
+                }
+                MirInst::StackStore64 { index_reg, src, .. } => {
+                    m.max(index_reg as usize).max(src as usize)
+                }
+                MirInst::PrintInt64 { src, .. } => m.max(src as usize),
+                MirInst::AtomicOp(aop) => match aop {
+                    MirAtomicOp::Load { dst, .. } => m.max(dst as usize),
+                    MirAtomicOp::Store { val_reg, .. } => m.max(val_reg as usize),
+                    MirAtomicOp::Swap { dst, val_reg, .. }
+                    | MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
+                        m.max(dst as usize).max(val_reg as usize)
+                    }
+                    MirAtomicOp::Cas { dst_old, dst_ok, expected_reg, new_reg, .. } => m
+                        .max(dst_old as usize)
+                        .max(dst_ok as usize)
+                        .max(expected_reg as usize)
+                        .max(new_reg as usize),
+                    MirAtomicOp::Fence { .. } => m,
+                },
+                MirInst::InlineAsm { .. } => m,
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
@@ -1275,6 +1306,17 @@ impl MirVm {
                 MirInst::FloatOp(fop) => {
                     let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];
                     rf.exec_float_op(fop, &mf.float_consts, args, frame_slice, stdout);
+                }
+                MirInst::LoadImm64 { .. }
+                | MirInst::BinOp64 { .. }
+                | MirInst::IntCvt { .. }
+                | MirInst::LoadParam64 { .. }
+                | MirInst::StackLoad64 { .. }
+                | MirInst::StackStore64 { .. }
+                | MirInst::PrintInt64 { .. }
+                | MirInst::AtomicOp(_)
+                | MirInst::InlineAsm { .. } => {
+                    unreachable!("Wave A3 MirVm execution is not wired in T0");
                 }
             }
             pc += 1;

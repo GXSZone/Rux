@@ -810,3 +810,60 @@ fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
     assert_eq!(table.format_type(TypeId::raw_ptr_of(u_ty, true)), "*mut Bits");
     assert_eq!(table.format_type(TypeId::raw_ptr_of(u_ty, false)), "*const Bits");
 }
+
+#[test]
+fn test_a3_inline_asm_pod_16b_roundtrip_and_semantic_hash() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+    assert_eq!(std::mem::size_of::<PodStmt>(), 16);
+
+    let mut table = AstTable::default();
+    let x_sym = table.symbols.intern("x");
+    let out_sym = table.symbols.intern("y");
+    let x_expr = table.pod.push_expr(ExprView::Var(x_sym), Span::new(0, 1));
+    let asm_idx = table.cold.push_inline_asm(crate::core::cold_meta::InlineAsmSpec {
+        template: "add {0}, 1".to_string(),
+        operands: vec![crate::core::cold_meta::AsmOperand {
+            dir: crate::core::cold_meta::AsmDir::InOut,
+            fixed_reg: None,
+            expr: x_expr,
+            out_target: Some(out_sym),
+        }],
+        options: crate::core::cold_meta::AsmOptions {
+            nomem: true,
+            nostack: true,
+            preserves_flags: false,
+            readonly: false,
+            pure: false,
+        },
+    });
+    let asm_expr = table
+        .pod
+        .push_expr(ExprView::InlineAsm(asm_idx), Span::new(2, 20));
+    assert_eq!(
+        table.pod.expr_node(asm_expr).map(|(v, _)| v),
+        Some(ExprView::InlineAsm(asm_idx))
+    );
+
+    let (st_idx, st_len) = table
+        .pod
+        .push_stmts(&[(StmtView::Expr(asm_expr), Span::new(2, 20))]);
+    let fn_sym = table.symbols.intern("asm_fn");
+    table.functions.push(FunctionDef {
+        name: fn_sym,
+        name_span: Span::new(0, 6),
+        params: vec![],
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: st_idx,
+        stmt_len: st_len,
+        span: Span::new(0, 22),
+    });
+    let sig1 = table.signature("m", Some(&table.functions[0]));
+    table.cold.inline_asms[asm_idx as usize].options.pure = true;
+    let sig2 = table.signature("m", Some(&table.functions[0]));
+    assert_ne!(sig1.semantic_hash, sig2.semantic_hash);
+}

@@ -335,7 +335,7 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
             .find_union_index(union_name)
             .map(|i| TypeId::union_type(i as u32))
             .unwrap_or(TypeId::UNIT),
-        ExprView::Tombstone => TypeId::UNKNOWN,
+        ExprView::Tombstone | ExprView::InlineAsm(_) => TypeId::UNKNOWN,
     }
 }
 

@@ -460,6 +460,46 @@ impl AstTable {
                     self.write_sym_bytes(out, field);
                     stack.push(HashWork::Expr(value));
                 }
+                ExprView::InlineAsm(asm_idx) => {
+                    out.push(27);
+                    if let Some(spec) = self.cold.inline_asm(asm_idx) {
+                        out.push(1);
+                        let tmpl = spec.template.as_bytes();
+                        out.extend_from_slice(&(tmpl.len() as u32).to_le_bytes());
+                        out.extend_from_slice(tmpl);
+                        out.push(u8::from(spec.options.nomem));
+                        out.push(u8::from(spec.options.nostack));
+                        out.push(u8::from(spec.options.preserves_flags));
+                        out.push(u8::from(spec.options.readonly));
+                        out.push(u8::from(spec.options.pure));
+                        out.extend_from_slice(&(spec.operands.len() as u32).to_le_bytes());
+                        for op in &spec.operands {
+                            out.push(op.dir.as_u8());
+                            match &op.fixed_reg {
+                                Some(reg) => {
+                                    out.push(1);
+                                    let rb = reg.as_bytes();
+                                    out.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+                                    out.extend_from_slice(rb);
+                                }
+                                None => out.push(0),
+                            }
+                            match op.out_target {
+                                Some(sym) => {
+                                    out.push(1);
+                                    self.write_sym_bytes(out, sym);
+                                }
+                                None => out.push(0),
+                            }
+                        }
+                        for op in spec.operands.iter().rev() {
+                            stack.push(HashWork::Expr(op.expr));
+                        }
+                    } else {
+                        out.push(0);
+                        out.extend_from_slice(&asm_idx.to_le_bytes());
+                    }
+                }
             }
         }
     }

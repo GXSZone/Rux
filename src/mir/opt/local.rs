@@ -263,13 +263,12 @@ impl MirOptimizer {
                     slot_consts.clear();
                     out.push(MirInst::Jump(l));
                 }
-                MirInst::LoadParam { dst, param_idx } => {
+                MirInst::LoadParam { dst, .. }
+                | MirInst::LoadByteSlice { dst, .. }
+                | MirInst::LoadImm64 { dst, .. }
+                | MirInst::LoadParam64 { dst, .. } => {
                     invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                    out.push(MirInst::LoadParam { dst, param_idx });
-                }
-                MirInst::LoadByteSlice { dst, str_idx } => {
-                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                    out.push(MirInst::LoadByteSlice { dst, str_idx });
+                    out.push(inst);
                 }
                 MirInst::SliceLen { dst, src } => {
                     let s = resolve(src, &copies);
@@ -834,6 +833,18 @@ impl MirOptimizer {
                     }
                     out.push(MirInst::FloatOp(rewritten));
                 }
+                MirInst::BinOp64 { .. } | MirInst::IntCvt { .. } | MirInst::StackLoad64 { .. }
+                | MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. }
+                | MirInst::AtomicOp(_) | MirInst::InlineAsm { .. } => {
+                    if matches!(inst, MirInst::InlineAsm { .. }) { consts.clear(); copies.clear(); }
+                    if matches!(inst, MirInst::StackStore64 { .. } | MirInst::AtomicOp(_) | MirInst::InlineAsm { .. }) {
+                        slot_regs.clear(); slot_consts.clear();
+                    }
+                    for d in super::passes::wave_a3_defs_uses(inst).0.into_iter().flatten() {
+                        invalidate(d, &mut consts, &mut copies, &mut slot_regs);
+                    }
+                    out.push(inst);
+                }
             }
         }
         out
@@ -1070,6 +1081,11 @@ impl MirOptimizer {
                     }
                     MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
                     MirInst::Ret { src } => im.insert(src),
+                    other => {
+                        let (defs, uses) = super::passes::wave_a3_defs_uses(other);
+                        for d in defs.into_iter().flatten() { im.remove(d); }
+                        for u in uses.into_iter().flatten() { im.insert(u); }
+                    }
                 }
 
                 if om != live_out[i] || im != live_in[i] {
@@ -1125,6 +1141,7 @@ mod tests {
             strings,
             callees: Vec::new(),
             float_consts: Vec::new(),
+            inline_asms: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };

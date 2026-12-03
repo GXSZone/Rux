@@ -1,4 +1,4 @@
-use crate::core::cold_meta::UnionDef;
+﻿use crate::core::cold_meta::UnionDef;
 use crate::core::layout::{ReprKind, ReprSpec};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, ExprView, FunctionDef, StmtView, StructDef,
@@ -1268,6 +1268,7 @@ fn test_a2_mir_opt_and_regalloc_preserves_ptr_float_byte_ops() {
             callees: Vec::new(),
             float_consts: fconsts.clone(),
             insts,
+            inline_asms: Vec::new(),
             opt_stats: Default::default(),
         }],
         entry_index: 0,

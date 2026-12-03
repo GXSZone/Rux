@@ -34,6 +34,7 @@ pub enum RelocTarget {
     RuntimeAssertFail,
     FloatConst { bits: u64, is_f64: bool },
     RuntimePrintFloat { is_f64: bool, newline: bool },
+    RuntimePrintInt64 { signed: bool, newline: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

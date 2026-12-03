@@ -261,6 +261,25 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
             MirInst::Label(l) | MirInst::Jump(l) => max_l = max_l.max(l),
             MirInst::PrintStr { .. } => {}
             MirInst::FloatOp(fop) => max_r = max_r.max(float_op_max_vreg(fop)),
+            MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => max_r = max_r.max(dst),
+            MirInst::BinOp64 { dst, lhs, rhs, .. } => max_r = max_r.max(dst).max(lhs).max(rhs),
+            MirInst::IntCvt { dst, src, .. } => max_r = max_r.max(dst).max(src),
+            MirInst::StackLoad64 { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+            MirInst::StackStore64 { index_reg, src, .. } => max_r = max_r.max(index_reg).max(src),
+            MirInst::PrintInt64 { src, .. } => max_r = max_r.max(src),
+            MirInst::AtomicOp(aop) => match aop {
+                crate::mir::MirAtomicOp::Load { dst, .. } => max_r = max_r.max(dst),
+                crate::mir::MirAtomicOp::Store { val_reg, .. } => max_r = max_r.max(val_reg),
+                crate::mir::MirAtomicOp::Swap { dst, val_reg, .. }
+                | crate::mir::MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
+                    max_r = max_r.max(dst).max(val_reg);
+                }
+                crate::mir::MirAtomicOp::Cas { dst_old, dst_ok, expected_reg, new_reg, .. } => {
+                    max_r = max_r.max(dst_old).max(dst_ok).max(expected_reg).max(new_reg);
+                }
+                crate::mir::MirAtomicOp::Fence { .. } => {}
+            },
+            MirInst::InlineAsm { .. } => {}
         }
     }
     (max_r, max_l)

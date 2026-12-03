@@ -61,6 +61,10 @@ enum CanonicalTarget {
         is_f64: bool,
         newline: bool,
     },
+    RuntimePrintInt64 {
+        signed: bool,
+        newline: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +292,12 @@ fn canonicalize_relocs(
                     newline: *newline,
                 }
             }
+            RelocTarget::RuntimePrintInt64 { signed, newline } => {
+                CanonicalTarget::RuntimePrintInt64 {
+                    signed: *signed,
+                    newline: *newline,
+                }
+            }
         };
         out.push(CanonicalReloc {
             call_offset: reloc.call_offset,
@@ -387,6 +397,9 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
             }
             CanonicalTarget::RuntimePrintFloat { is_f64, newline } => {
                 mix(&[20, u8::from(*is_f64), u8::from(*newline)]);
+            }
+            CanonicalTarget::RuntimePrintInt64 { signed, newline } => {
+                mix(&[21, u8::from(*signed), u8::from(*newline)]);
             }
         }
     }

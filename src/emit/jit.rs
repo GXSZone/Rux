@@ -410,6 +410,8 @@ impl JitExecutor {
             test_fail_fn: t_fail as usize,
             print_f32_fn: p_f32 as usize,
             print_f64_fn: p_f64 as usize,
+            print_i64_fn: 0,
+            print_u64_fn: 0,
         }
     }
 

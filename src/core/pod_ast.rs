@@ -7,7 +7,7 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 use crate::core::cold_meta::AstColdMeta;
-pub use crate::core::cold_meta::UnionDef;
+pub use crate::core::cold_meta::{AsmDir, AsmOperand, AsmOptions, InlineAsmSpec, UnionDef};
 pub use crate::core::StructFieldDef;
 use crate::core::{
     BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, SymbolInterner, TypeId, TypeKind,
@@ -171,6 +171,7 @@ pub enum ExprView {
     SizeOf(TypeId),
     AlignOf(TypeId),
     UnionInit { union_name: SymbolId, field: SymbolId, value: ExprId },
+    InlineAsm(u32),
 }
 
 impl PodExpr {
@@ -345,6 +346,9 @@ impl PodExpr {
             ExprView::UnionInit { union_name, field, value } => Self {
                 tag: 31, sub: 0, aux: 0, a: union_name.0, b: field.0, c: value.0,
             },
+            ExprView::InlineAsm(asm_idx) => Self {
+                tag: 27, sub: 0, aux: 0, a: asm_idx, b: 0, c: 0,
+            },
         }
     }
 
@@ -436,6 +440,7 @@ impl PodExpr {
             },
             25 => ExprView::UnsafeBlock(ExprId(self.a)),
             26 => ExprView::RawAddrOf { is_mut: self.sub != 0, target: ExprId(self.a) },
+            27 => ExprView::InlineAsm(self.a),
             28 => {
                 if self.sub == 0 { ExprView::SizeOf(TypeId(self.a)) } else { ExprView::AlignOf(TypeId(self.a)) }
             }

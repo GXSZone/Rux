@@ -187,6 +187,35 @@ fn visit_inst_vregs(
             _ => {}
         },
         MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
+        MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => on_def(dst),
+        MirInst::BinOp64 { dst, lhs, rhs, .. } => { on_read(lhs); on_read(rhs); on_def(dst); }
+        MirInst::IntCvt { dst, src, .. } => { on_read(src); on_def(dst); }
+        MirInst::StackLoad64 { dst, index_reg, has_index, .. } => {
+            if has_index { on_read(index_reg); }
+            on_def(dst);
+        }
+        MirInst::StackStore64 { index_reg, has_index, src, .. } => {
+            if has_index { on_read(index_reg); }
+            on_read(src);
+        }
+        MirInst::PrintInt64 { src, .. } => on_read(src),
+        MirInst::AtomicOp(aop) => match aop {
+            crate::mir::MirAtomicOp::Load { dst, .. } => on_def(dst),
+            crate::mir::MirAtomicOp::Store { val_reg, .. } => on_read(val_reg),
+            crate::mir::MirAtomicOp::Swap { dst, val_reg, .. }
+            | crate::mir::MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
+                on_read(val_reg);
+                on_def(dst);
+            }
+            crate::mir::MirAtomicOp::Cas { dst_old, dst_ok, expected_reg, new_reg, .. } => {
+                on_read(expected_reg);
+                on_read(new_reg);
+                on_def(dst_old);
+                on_def(dst_ok);
+            }
+            crate::mir::MirAtomicOp::Fence { .. } => {}
+        },
+        MirInst::InlineAsm { .. } => {}
     }
 }
 
@@ -266,6 +295,7 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
         used_fp_pool_indices: Vec::new(),
         fp_spill_slots,
         fp_vregs,
+        ..Default::default()
     }
 }
 
@@ -1312,6 +1342,17 @@ fn emit_object_with_plan(
                 &mf.float_consts,
                 fop,
             ),
+            MirInst::LoadImm64 { .. }
+            | MirInst::BinOp64 { .. }
+            | MirInst::IntCvt { .. }
+            | MirInst::LoadParam64 { .. }
+            | MirInst::StackLoad64 { .. }
+            | MirInst::StackStore64 { .. }
+            | MirInst::PrintInt64 { .. }
+            | MirInst::AtomicOp(_)
+            | MirInst::InlineAsm { .. } => {
+                unreachable!("Wave A3 x86_64 lowering is not wired in T0");
+            }
         }
         pc += 1;
     }

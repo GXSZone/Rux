@@ -1,5 +1,6 @@
 ﻿//! Three-address MIR instruction set and function/module container types.
 
+use crate::core::cold_meta::{AsmDir, AsmOptions};
 use crate::core::{BinaryOp, SymbolId};
 use std::collections::HashMap;
 
@@ -329,6 +330,88 @@ pub enum MirFloatOp {
     },
 }
 
+/// Memory ordering constraint for native `core::sync::atomic` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+/// Read-modify-write arithmetic/bitwise opcode for `MirAtomicOp::Rmw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicRmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// Native hardware atomic operations lowered from `core::sync::atomic` intrinsics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirAtomicOp {
+    Load {
+        dst: u16,
+        ptr_slot: u16,
+        width_bytes: u8,
+        ordering: AtomicOrdering,
+    },
+    Store {
+        ptr_slot: u16,
+        val_reg: u16,
+        width_bytes: u8,
+        ordering: AtomicOrdering,
+    },
+    Swap {
+        dst: u16,
+        ptr_slot: u16,
+        val_reg: u16,
+        width_bytes: u8,
+        ordering: AtomicOrdering,
+    },
+    Cas {
+        dst_old: u16,
+        dst_ok: u16,
+        ptr_slot: u16,
+        expected_reg: u16,
+        new_reg: u16,
+        width_bytes: u8,
+        success_ord: AtomicOrdering,
+        failure_ord: AtomicOrdering,
+    },
+    Rmw {
+        op: AtomicRmwOp,
+        dst_old: u16,
+        ptr_slot: u16,
+        val_reg: u16,
+        width_bytes: u8,
+        ordering: AtomicOrdering,
+    },
+    Fence {
+        ordering: AtomicOrdering,
+        compiler_only: bool,
+    },
+}
+
+/// Single lowered operand binding for `MirInst::InlineAsm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirAsmOperand {
+    pub dir: AsmDir,
+    pub fixed_reg: Option<String>,
+    pub vreg: u16,
+}
+
+/// Out-of-line inline assembly descriptor stored on `MirFunction::inline_asms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirAsmSpec {
+    pub template: String,
+    pub operands: Vec<MirAsmOperand>,
+    pub options: AsmOptions,
+}
+
 pub const MAX_CALL_ARGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +477,49 @@ pub enum MirInst {
     },
     VecOp(MirVecOp),
     FloatOp(MirFloatOp),
+    LoadImm64 {
+        dst: u16,
+        lo: u32,
+        hi: u32,
+    },
+    BinOp64 {
+        op: BinaryOp,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    IntCvt {
+        dst: u16,
+        src: u16,
+        src_bits: u8,
+        dst_bits: u8,
+        signed: bool,
+    },
+    LoadParam64 {
+        dst: u16,
+        param_idx: u8,
+    },
+    StackLoad64 {
+        dst: u16,
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+    },
+    StackStore64 {
+        base_slot: u16,
+        index_reg: u16,
+        has_index: bool,
+        src: u16,
+    },
+    PrintInt64 {
+        src: u16,
+        signed: bool,
+        newline: bool,
+    },
+    AtomicOp(MirAtomicOp),
+    InlineAsm {
+        spec_idx: u32,
+    },
     PrintInt {
         src: u16,
         newline: bool,
@@ -421,6 +547,7 @@ pub struct MirFunction {
     pub strings: Vec<String>,
     pub callees: Vec<String>,
     pub float_consts: Vec<u64>,
+    pub inline_asms: Vec<MirAsmSpec>,
     pub insts: Vec<MirInst>,
     pub opt_stats: MirOptStats,
 }
@@ -445,6 +572,9 @@ mod tests {
         assert_copy::<FloatCvtKind>();
         assert_copy::<MirFloatOp>();
         assert_copy::<MirPtrOp>();
+        assert_copy::<AtomicOrdering>();
+        assert_copy::<AtomicRmwOp>();
+        assert_copy::<MirAtomicOp>();
         assert_copy::<MirInst>();
 
         let ptr_ops = [
@@ -520,6 +650,68 @@ mod tests {
         });
         let copied = inst;
         assert_eq!(inst, copied);
+
+        let a3_insts = [
+            MirInst::LoadImm64 { dst: 1, lo: 2, hi: 3 },
+            MirInst::BinOp64 {
+                op: BinaryOp::Add,
+                dst: 4,
+                lhs: 1,
+                rhs: 1,
+            },
+            MirInst::IntCvt {
+                dst: 5,
+                src: 4,
+                src_bits: 64,
+                dst_bits: 32,
+                signed: true,
+            },
+            MirInst::LoadParam64 { dst: 6, param_idx: 0 },
+            MirInst::StackLoad64 {
+                dst: 7,
+                base_slot: 0,
+                index_reg: 5,
+                has_index: true,
+            },
+            MirInst::StackStore64 {
+                base_slot: 0,
+                index_reg: 5,
+                has_index: false,
+                src: 7,
+            },
+            MirInst::PrintInt64 {
+                src: 7,
+                signed: false,
+                newline: true,
+            },
+            MirInst::AtomicOp(MirAtomicOp::Cas {
+                dst_old: 8,
+                dst_ok: 9,
+                ptr_slot: 2,
+                expected_reg: 6,
+                new_reg: 7,
+                width_bytes: 8,
+                success_ord: AtomicOrdering::AcqRel,
+                failure_ord: AtomicOrdering::Acquire,
+            }),
+            MirInst::AtomicOp(MirAtomicOp::Rmw {
+                op: AtomicRmwOp::Xor,
+                dst_old: 10,
+                ptr_slot: 2,
+                val_reg: 7,
+                width_bytes: 8,
+                ordering: AtomicOrdering::SeqCst,
+            }),
+            MirInst::AtomicOp(MirAtomicOp::Fence {
+                ordering: AtomicOrdering::SeqCst,
+                compiler_only: false,
+            }),
+            MirInst::InlineAsm { spec_idx: 0 },
+        ];
+        for inst in a3_insts {
+            let copied = inst;
+            assert_eq!(inst, copied);
+        }
     }
 }
 

@@ -11,6 +11,7 @@ fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
         callees: Vec::new(),
         insts,
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     }
 }
@@ -66,6 +67,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
             MirInst::Ret { src: 3 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -129,6 +131,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
             MirInst::Ret { src: 0 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -202,6 +205,7 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
             MirInst::Ret { src: 3 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -286,6 +290,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
             MirInst::Ret { src: 3 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -324,6 +329,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
             MirInst::Ret { src: 4 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -366,6 +372,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
             MirInst::Ret { src: 1 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     assert!(!build_spill_only_plan(&leaf_static.insts).has_calls);
@@ -407,6 +414,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
             MirInst::Ret { src: 0 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let obj_io = emit_object(&io_static, AbiKind::Win64, true);
@@ -452,6 +460,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
             MirInst::Ret { src: 0 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -509,6 +518,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
             MirInst::Ret { src: 2 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -618,6 +628,7 @@ fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
             },
             MirInst::Ret { src: 17 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -792,6 +803,7 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
             },
             MirInst::Ret { src: 11 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 

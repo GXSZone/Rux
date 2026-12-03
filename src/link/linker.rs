@@ -465,6 +465,12 @@ impl StaticLinker {
                             rt.print_float(*is_f64, *newline)?,
                         )?;
                     }
+
+                    RelocTarget::RuntimePrintInt64 { .. } => {
+                        return Err(
+                            "RuntimePrintInt64 stub synthesis is not wired in T0".to_string()
+                        );
+                    }
                 }
             }
         }
@@ -534,7 +540,8 @@ impl StaticLinker {
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::ImageBaseAddr
-                    | RelocTarget::FloatConst { .. } => {}
+                    | RelocTarget::FloatConst { .. }
+                    | RelocTarget::RuntimePrintInt64 { .. } => {}
                 }
             }
         }

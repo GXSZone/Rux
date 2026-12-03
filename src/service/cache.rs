@@ -483,6 +483,11 @@ fn encode_reloc_target(buf: &mut Vec<u8>, target: &RelocTarget) {
             buf.push(u8::from(*is_f64));
             buf.push(u8::from(*newline));
         }
+        RelocTarget::RuntimePrintInt64 { signed, newline } => {
+            buf.push(19);
+            buf.push(u8::from(*signed));
+            buf.push(u8::from(*newline));
+        }
     }
 }
 
@@ -518,6 +523,10 @@ fn decode_reloc_target(cur: &mut ByteCursor<'_>) -> Result<RelocTarget, String> 
         }),
         18 => Ok(RelocTarget::RuntimePrintFloat {
             is_f64: cur.read_u8()? != 0,
+            newline: cur.read_u8()? != 0,
+        }),
+        19 => Ok(RelocTarget::RuntimePrintInt64 {
+            signed: cur.read_u8()? != 0,
             newline: cur.read_u8()? != 0,
         }),
         _ => Err(format!("Unknown RelocTarget tag {}", tag)),
@@ -614,6 +623,11 @@ pub fn encode_object_bundle(entry_fn_offset: usize, objects: &[ObjectCode]) -> V
             buf.extend_from_slice(&vreg.to_le_bytes());
             buf.push(u8::from(is_f64));
         }
+        buf.push(u8::from(obj.regalloc.has_64bit_vreg));
+        buf.extend_from_slice(&(obj.regalloc.wide_vregs.len() as u32).to_le_bytes());
+        for &vreg in &obj.regalloc.wide_vregs {
+            buf.extend_from_slice(&vreg.to_le_bytes());
+        }
     }
     buf
 }
@@ -668,6 +682,12 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
             let is_f64 = cur.read_u8()? != 0;
             fp_vregs.insert(vreg, is_f64);
         }
+        let has_64bit_vreg = cur.read_u8()? != 0;
+        let wide_count = cur.read_u32()? as usize;
+        let mut wide_vregs = std::collections::HashSet::with_capacity(wide_count);
+        for _ in 0..wide_count {
+            wide_vregs.insert(cur.read_u16()?);
+        }
 
         objects.push(ObjectCode {
             symbol_name,
@@ -685,6 +705,8 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 used_fp_pool_indices,
                 fp_spill_slots,
                 fp_vregs,
+                wide_vregs,
+                has_64bit_vreg,
             },
         });
     }
@@ -771,6 +793,7 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             field,
             value,
         } => (31, 0, 0, union_name.0, field.0, value.0),
+        ExprView::InlineAsm(asm_idx) => (27, 0, 0, asm_idx, 0, 0),
     };
     buf.push(tag);
     buf.push(sub);

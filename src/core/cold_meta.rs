@@ -5,7 +5,55 @@
 //! heap allocation (`Vec::new()`).
 
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
-use crate::core::{Span, StructFieldDef, SymbolId, SymbolInterner};
+use crate::core::{ExprId, Span, StructFieldDef, SymbolId, SymbolInterner};
+
+/// Operand direction qualifier for `core::arch::asm!` inline assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmDir {
+    In,
+    Out,
+    InOut,
+    LateOut,
+}
+
+impl AsmDir {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::In => 0,
+            Self::Out => 1,
+            Self::InOut => 2,
+            Self::LateOut => 3,
+        }
+    }
+}
+
+/// Behavioral option flags parsed from `options(...)` in `core::arch::asm!`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AsmOptions {
+    pub nomem: bool,
+    pub nostack: bool,
+    pub preserves_flags: bool,
+    pub readonly: bool,
+    pub pure: bool,
+}
+
+/// Single operand descriptor in an `InlineAsmSpec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsmOperand {
+    pub dir: AsmDir,
+    pub fixed_reg: Option<String>,
+    pub expr: ExprId,
+    pub out_target: Option<SymbolId>,
+}
+
+/// Out-of-line inline assembly descriptor stored in `AstColdMeta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAsmSpec {
+    pub template: String,
+    pub operands: Vec<AsmOperand>,
+    pub options: AsmOptions,
+}
 
 /// Union declaration descriptor stored in cold metadata (`AstColdMeta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +87,8 @@ pub struct AstColdMeta {
     pub unions: Vec<UnionDef>,
     /// Per-function `unsafe` qualifiers indexed by `fn_idx`.
     pub fn_is_unsafe: Vec<bool>,
+    /// Out-of-line `core::arch::asm!` descriptors indexed by `ExprView::InlineAsm(idx)`.
+    pub inline_asms: Vec<InlineAsmSpec>,
 }
 
 impl AstColdMeta {
@@ -53,6 +103,7 @@ impl AstColdMeta {
             enum_reprs: Vec::new(),
             unions: Vec::new(),
             fn_is_unsafe: Vec::new(),
+            inline_asms: Vec::new(),
         }
     }
 
@@ -197,6 +248,52 @@ impl AstColdMeta {
         self.float_consts.get(pool_idx as usize).copied()
     }
 
+    /// Appends an out-of-line `InlineAsmSpec` and returns its pool index for `ExprView::InlineAsm`.
+    pub fn push_inline_asm(&mut self, spec: InlineAsmSpec) -> u32 {
+        let idx = u32::try_from(self.inline_asms.len())
+            .expect("InlineAsm pool exceeded u32 index space");
+        self.inline_asms.push(spec);
+        idx
+    }
+
+    /// Resolves an out-of-line `InlineAsmSpec` by pool index.
+    #[inline]
+    pub fn inline_asm(&self, asm_idx: u32) -> Option<&InlineAsmSpec> {
+        self.inline_asms.get(asm_idx as usize)
+    }
+
+    pub(super) fn append_inline_asm_bytes(out: &mut Vec<u8>, spec: &InlineAsmSpec) {
+        let tmpl = spec.template.as_bytes();
+        out.extend_from_slice(&(tmpl.len() as u32).to_le_bytes());
+        out.extend_from_slice(tmpl);
+        out.push(u8::from(spec.options.nomem));
+        out.push(u8::from(spec.options.nostack));
+        out.push(u8::from(spec.options.preserves_flags));
+        out.push(u8::from(spec.options.readonly));
+        out.push(u8::from(spec.options.pure));
+        out.extend_from_slice(&(spec.operands.len() as u32).to_le_bytes());
+        for op in &spec.operands {
+            out.push(op.dir.as_u8());
+            match &op.fixed_reg {
+                Some(reg) => {
+                    out.push(1);
+                    let rb = reg.as_bytes();
+                    out.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+                    out.extend_from_slice(rb);
+                }
+                None => out.push(0),
+            }
+            out.extend_from_slice(&op.expr.0.to_le_bytes());
+            match op.out_target {
+                Some(sym) => {
+                    out.push(1);
+                    out.extend_from_slice(&sym.0.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+    }
+
     /// Appends canonical cold metadata bytes into a semantic hash stream.
     pub(super) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
         if self.float_consts.is_empty()
@@ -206,6 +303,7 @@ impl AstColdMeta {
             && self.enum_reprs.is_empty()
             && self.unions.is_empty()
             && self.fn_is_unsafe.is_empty()
+            && self.inline_asms.is_empty()
         {
             return;
         }
@@ -247,6 +345,10 @@ impl AstColdMeta {
         for &u in &self.fn_is_unsafe {
             out.push(u8::from(u));
         }
+        out.extend_from_slice(&(self.inline_asms.len() as u32).to_le_bytes());
+        for spec in &self.inline_asms {
+            Self::append_inline_asm_bytes(out, spec);
+        }
     }
 
     /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
@@ -260,6 +362,7 @@ impl AstColdMeta {
             + self.enum_reprs.capacity() * std::mem::size_of::<ReprSpec>()
             + self.unions.capacity() * std::mem::size_of::<UnionDef>()
             + self.fn_is_unsafe.capacity() * std::mem::size_of::<bool>()
+            + self.inline_asms.capacity() * std::mem::size_of::<InlineAsmSpec>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.
@@ -280,6 +383,8 @@ impl AstColdMeta {
         self.unions.shrink_to_fit();
         self.fn_is_unsafe.clear();
         self.fn_is_unsafe.shrink_to_fit();
+        self.inline_asms.clear();
+        self.inline_asms.shrink_to_fit();
         let after = self.heap_bytes();
         before.saturating_sub(after)
     }
@@ -366,6 +471,41 @@ mod tests {
         let mut stream = Vec::new();
         cold.append_semantic_stream(&mut stream);
         assert!(!stream.is_empty());
+
+        assert!(cold.reclaim() > 0);
+        assert_eq!(cold.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn test_cold_meta_a3_inline_asm_pool_and_semantic_hash() {
+        let mut cold = AstColdMeta::new();
+        assert_eq!(cold.heap_bytes(), 0);
+        assert!(cold.inline_asm(0).is_none());
+
+        let idx = cold.push_inline_asm(InlineAsmSpec {
+            template: "nop".to_string(),
+            operands: vec![AsmOperand {
+                dir: AsmDir::In,
+                fixed_reg: Some("rax".to_string()),
+                expr: ExprId(10),
+                out_target: None,
+            }],
+            options: AsmOptions {
+                nomem: true,
+                nostack: true,
+                preserves_flags: false,
+                readonly: false,
+                pure: false,
+            },
+        });
+        assert_eq!(idx, 0);
+        let resolved = cold.inline_asm(0).expect("inline asm spec must exist");
+        assert_eq!(resolved.template, "nop");
+        assert_eq!(resolved.operands.len(), 1);
+
+        let mut s1 = Vec::new();
+        cold.append_semantic_stream(&mut s1);
+        assert!(!s1.is_empty());
 
         assert!(cold.reclaim() > 0);
         assert_eq!(cold.heap_bytes(), 0);

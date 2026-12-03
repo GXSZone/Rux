@@ -199,7 +199,8 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         ExprView::If { .. }
         | ExprView::Match { .. }
         | ExprView::Try(_)
-        | ExprView::Block { .. } => true,
+        | ExprView::Block { .. }
+        | ExprView::InlineAsm(_) => true,
     }
 }
 

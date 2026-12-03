@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::core::SymbolId;
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::link::Win64Import;
@@ -211,6 +211,7 @@ fn test_image_layout_stats_and_active_win64_imports() {
                 MirInst::Ret { src: 0 },
             ],
             float_consts: Vec::new(),
+            inline_asms: Vec::new(),
             opt_stats: MirOptStats::default(),
         }],
         entry_index: 0,
@@ -287,6 +288,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
             MirInst::Ret { src: 1 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let main_fn = MirFunction {
@@ -420,6 +422,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
             MirInst::Ret { src: 14 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -558,6 +561,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
             MirInst::Ret { src: 1 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -585,6 +589,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
             MirInst::Ret { src: 1 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let assert_mod = MirModule {
@@ -630,6 +635,7 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
             MirInst::Ret { src: 0 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let mut name_to_fn = HashMap::new();
@@ -729,6 +735,7 @@ fn test_float_rodata_8b_aligned_dedup_icf_and_zero_bloat_for_int_only() {
             MirInst::Ret { src: 0 },
         ],
         float_consts: vec![],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let mut name_to_fn = HashMap::new();
@@ -892,6 +899,7 @@ fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
             }),
             MirInst::Ret { src: 0 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let mut name_to_fn = HashMap::new();

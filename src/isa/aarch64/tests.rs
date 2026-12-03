@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::core::SymbolId;
 use crate::mir::MirOptStats;
 
@@ -11,6 +11,7 @@ fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
         callees: Vec::new(),
         insts,
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     }
 }
@@ -170,6 +171,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
             MirInst::Ret { src: 13 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -309,6 +311,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
             MirInst::Ret { src: 16 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -363,6 +366,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
             MirInst::Ret { src: 4 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -412,6 +416,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
             MirInst::Ret { src: 2 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -495,6 +500,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
             MirInst::Ret { src: 9 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -667,6 +673,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
             MirInst::Ret { src: 21 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -732,6 +739,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
             MirInst::Ret { src: 22 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -776,6 +784,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
             MirInst::Ret { src: 18 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -812,6 +821,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
             MirInst::Ret { src: 1 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     assert!(!build_o0_plan(&leaf_static.insts).has_calls);
@@ -876,6 +886,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
             MirInst::Ret { src: 11 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -992,6 +1003,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
             MirInst::Ret { src: 2 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -1046,6 +1058,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
             MirInst::Ret { src: 4 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -1118,6 +1131,7 @@ fn test_aarch64_m2b_unsigned_ops_and_branch_fusion_in_verifier_vm() {
             MirInst::Ret { src: 13 },
         ],
         float_consts: Vec::new(),
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -1301,6 +1315,7 @@ fn test_aarch64_byte_ptr_ops_and_stack_direction_in_verifier_vm() {
             MirInst::BinOp { op: BinaryOp::Add, dst: 16, lhs: 16, rhs: 15 },
             MirInst::Ret { src: 16 },
         ],
+        inline_asms: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 

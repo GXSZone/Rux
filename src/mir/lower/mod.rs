@@ -228,6 +228,7 @@ impl<'a> FnLowerer<'a> {
             strings: low.strings,
             callees: low.callees,
             float_consts: low.float_consts,
+            inline_asms: Vec::new(),
             insts,
             opt_stats,
         }
