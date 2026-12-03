@@ -912,6 +912,8 @@ impl<'a> FnLowerer<'a> {
                         }
                         self.emit_drops_from_excluding(0, moved_ret_sym);
                         self.insts.push(MirInst::Jump(inline_target.exit_label));
+                    } else if self.async_ctx.is_some() {
+                        last = self.emit_async_ready_return(e, false);
                     } else if let Some((ety, eslots)) =
                         if self.is_main_fn { self.infer_expr_agg_info(e) } else { None }
                     {

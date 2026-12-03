@@ -64,6 +64,7 @@ impl<'a> FnLowerer<'a> {
                 bound_params.push(InlineBoundParam::Scalar(zr, None));
                 continue;
             };
+            let arg_eid = self.unwrap_pin_expr(arg_eid);
             let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
             let param_borrow = callee_fn_idx.and_then(|idx| callee_table.param_borrow(idx, i));
             let is_fat = pty.is_dyn_fat_ptr();

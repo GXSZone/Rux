@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::mir::b2_meta::{
-    find_closure_meta, find_dyn_call_meta, find_tuple_type_by_elems, find_vtable_meta,
-    fn_ptr_sig_for_ty,
+    find_async_machine_meta, find_closure_meta, find_dyn_call_meta, find_tuple_type_by_elems,
+    find_vtable_meta, fn_ptr_sig_for_ty, resolve_async_state_struct,
 };
 use crate::mir::sret_scan::ret_ty_uses_agg_sret;
 
@@ -228,4 +228,281 @@ impl<'a> FnLowerer<'a> {
         let (_, ret_ty) = self.infer_dyn_call_sig(dyn_call_idx)?;
         Some(ret_ty)
     }
+
+    pub(in crate::mir) fn infer_async_block_agg_info(
+        &self,
+        machine_idx: u32,
+    ) -> Option<(TypeId, u16)> {
+        let sm_ty = TypeId::future_sm(machine_idx);
+        Some((sm_ty, self.agg_type_slots(sm_ty)))
+    }
+
+    pub(in crate::mir) fn resolve_poll_enum_discr(
+        &self,
+        ctable: &AstTable,
+        poll_ty: TypeId,
+    ) -> (i32, i32, Option<TypeId>) {
+        let poll_ty = resolve_mir_type(ctable, poll_ty);
+        if let TypeKind::Enum(eidx) = poll_ty.classify() {
+            if let Some(edef) = ctable.enums.get(eidx) {
+                let ready = edef
+                    .variants
+                    .iter()
+                    .find(|v| ctable.symbols.resolve(v.name) == "Ready");
+                let pending = edef
+                    .variants
+                    .iter()
+                    .find(|v| ctable.symbols.resolve(v.name) == "Pending");
+                let ready_disc = ready.map(|v| v.discriminant).unwrap_or(0);
+                let pending_disc = pending.map(|v| v.discriminant).unwrap_or(1);
+                let out_ty = ready
+                    .and_then(|v| v.payload_types.first().copied())
+                    .map(|t| resolve_mir_type(ctable, t));
+                return (ready_disc, pending_disc, out_ty);
+            }
+        }
+        (0, 1, None)
+    }
+
+    pub(in crate::mir) fn resolve_future_poll_callee<'b>(
+        &'b self,
+        fut_ty: TypeId,
+    ) -> Option<(&'b AstTable, Option<&'b str>, &'b FunctionDef)> {
+        let fut_ty = self.resolve_mir_ty(fut_ty).strip_ref();
+        if let Some(midx) = fut_ty.future_sm_idx() {
+            let (ctable, meta) = find_async_machine_meta(self.table, self.all_modules, midx)?;
+            let pname = ctable.symbols.resolve(meta.poll_fn_name);
+            if std::ptr::eq(ctable, self.table) {
+                if let Some(found) = self.resolve_ast_callee(meta.poll_fn_name) {
+                    return Some(found);
+                }
+            }
+            if let Some(pidx) = meta.poll_fn_idx {
+                if let Some(f) = ctable.functions.get(pidx as usize) {
+                    let pfx = self.all_modules.iter().find_map(|(m, mt)| {
+                        std::ptr::eq(mt, ctable).then_some(m.as_str())
+                    });
+                    return Some((ctable, pfx, f));
+                }
+            }
+            if let Some(f) = ctable
+                .functions
+                .iter()
+                .find(|f| ctable.symbols.resolve(f.name) == pname)
+            {
+                let pfx = self.all_modules.iter().find_map(|(m, mt)| {
+                    std::ptr::eq(mt, ctable).then_some(m.as_str())
+                });
+                return Some((ctable, pfx, f));
+            }
+            if let Some(f) = self
+                .table
+                .functions
+                .iter()
+                .find(|f| self.table.symbols.resolve(f.name) == pname)
+            {
+                return Some((self.table, self.module_prefix, f));
+            }
+            return None;
+        }
+        let type_name = match fut_ty.classify() {
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|s| self.table.symbols.resolve(s.name).to_string())?,
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|e| self.table.symbols.resolve(e.name).to_string())?,
+            _ => return None,
+        };
+        let cands = [
+            format!("{}::poll", type_name),
+            format!("<{} as Future>::poll", type_name),
+            format!("<{} as core::future::Future>::poll", type_name),
+        ];
+        for cand in &cands {
+            if let Some(f) = self
+                .table
+                .functions
+                .iter()
+                .find(|f| self.table.symbols.resolve(f.name) == cand)
+            {
+                return Some((self.table, self.module_prefix, f));
+            }
+            for (mname, mtable) in self.all_modules {
+                if let Some(f) = mtable
+                    .functions
+                    .iter()
+                    .find(|f| mtable.symbols.resolve(f.name) == cand)
+                {
+                    let pfx = if mname == "__entry__" {
+                        None
+                    } else {
+                        Some(mname.as_str())
+                    };
+                    return Some((mtable, pfx, f));
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn infer_await_output_ty_for_future(&self, fut_ty: TypeId) -> Option<TypeId> {
+        if fut_ty == TypeId::UNKNOWN {
+            return None;
+        }
+        let fut_ty = self.resolve_mir_ty(fut_ty).strip_ref();
+        if let Some(midx) = fut_ty.future_sm_idx() {
+            if let Some((ctable, meta)) =
+                find_async_machine_meta(self.table, self.all_modules, midx)
+            {
+                return Some(resolve_mir_type(ctable, meta.output_ty));
+            }
+        }
+        if fut_ty.is_dyn_fat_ptr() {
+            if let Some(didx) = fut_ty.strip_ref().dyn_trait_idx() {
+                if let Some(spec) = self.table.cold.pools().dyn_traits.get(didx as usize) {
+                    if let Some(ab) = spec
+                        .assoc_bindings
+                        .iter()
+                        .find(|b| self.table.symbols.resolve(b.name) == "Output")
+                    {
+                        return Some(self.resolve_mir_ty(ab.ty));
+                    }
+                }
+            }
+            for vt in self.table.cold.pools().vtable_specs {
+                if vt.dyn_ty == fut_ty || vt.dyn_ty.strip_ref() == fut_ty.strip_ref() {
+                    if let Some(&m0) = vt.method_fn_names.first() {
+                        if let Some((ctable, _, poll_fn)) = self.resolve_ast_callee(m0) {
+                            let ret_ty = fn_effective_return_ty(ctable, poll_fn);
+                            let (_, _, out_opt) = self.resolve_poll_enum_discr(ctable, ret_ty);
+                            return Some(out_opt.unwrap_or(TypeId::UNIT));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((ctable, _, poll_fn)) = self.resolve_future_poll_callee(fut_ty) {
+            let ret_ty = fn_effective_return_ty(ctable, poll_fn);
+            let (_, _, out_opt) = self.resolve_poll_enum_discr(ctable, ret_ty);
+            return Some(out_opt.unwrap_or(TypeId::UNIT));
+        }
+        None
+    }
+
+    pub(in crate::mir) fn infer_await_agg_info_for_future(
+        &self,
+        fut_ty: TypeId,
+    ) -> Option<(TypeId, u16)> {
+        let out_ty = self.resolve_mir_ty(self.infer_await_output_ty_for_future(fut_ty)?);
+        if self.is_agg_ty(out_ty) {
+            Some((out_ty, self.agg_type_slots(out_ty)))
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::mir) fn is_pin_passthrough_callee(cname: &str) -> bool {
+        crate::mir::b2_meta::is_pin_passthrough_callee_name(cname)
+    }
+
+    pub(in crate::mir) fn async_state_struct_for_ty<'b>(
+        &'b self,
+        machine_idx: u32,
+    ) -> Option<(&'b AstTable, usize, &'b StructDef)> {
+        resolve_async_state_struct(self.table, self.all_modules, machine_idx)
+    }
+
+    pub(in crate::mir) fn is_pin_pointer_field_access(
+        &self,
+        base_ty: TypeId,
+        field: SymbolId,
+    ) -> bool {
+        crate::mir::b2_meta::is_pin_pointer_field_for_ty(
+            self.table,
+            self.resolve_mir_ty(base_ty),
+            field,
+        )
+    }
+
+    pub(in crate::mir) fn infer_callee_or_pin_agg(
+        &self,
+        callee: SymbolId,
+        cname: &str,
+        list_start: u32,
+        arg_count: u16,
+        pin_infer: &mut dyn FnMut(ExprId) -> Option<(TypeId, u16)>,
+    ) -> Option<(TypeId, u16)> {
+        if Self::is_pin_passthrough_callee(cname) {
+            return self
+                .table
+                .pod
+                .expr_list(list_start, arg_count)
+                .first()
+                .and_then(|&a| pin_infer(a));
+        }
+        let (ctable, _, func) = self.resolve_ast_callee(callee)?;
+        let eff_ret = fn_effective_return_ty(ctable, func);
+        self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
+            if fn_uses_str_sret(ctable, self.all_modules, func) {
+                Some((TypeId::STR, 4))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(in crate::mir) fn infer_callee_or_pin_scalar(
+        &self,
+        callee: SymbolId,
+        cname: &str,
+        list_start: u32,
+        pin_infer: &mut dyn FnMut(ExprId) -> Option<TypeId>,
+    ) -> Option<TypeId> {
+        if Self::is_pin_passthrough_callee(cname) {
+            return self
+                .table
+                .pod
+                .expr_list(list_start, 1)
+                .first()
+                .and_then(|&a| pin_infer(a));
+        }
+        let (ctable, _, f) = self.resolve_ast_callee(callee)?;
+        Some(fn_effective_return_ty(ctable, f))
+    }
+
+    pub(in crate::mir) fn emit_jump_if_eq_imm(&mut self, reg: u16, imm: i32, target_label: u16) {
+        let imm_r = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: imm_r, imm });
+        let eq_r = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: crate::core::BinaryOp::Eq,
+            dst: eq_r,
+            lhs: reg,
+            rhs: imm_r,
+        });
+        let skip_lbl = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: eq_r,
+            target_label: skip_lbl,
+        });
+        self.insts.push(MirInst::Jump(target_label));
+        self.insts.push(MirInst::Label(skip_lbl));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::mir) struct AsyncLowerState {
+    pub(in crate::mir) machine_idx: u32,
+    pub(in crate::mir) self_ptr_slot: u16,
+    pub(in crate::mir) cx_ptr_slot: Option<u16>,
+    pub(in crate::mir) state_struct_idx: usize,
+    pub(in crate::mir) out_ty: TypeId,
+    pub(in crate::mir) ready_disc: i32,
+    pub(in crate::mir) pending_disc: i32,
+    pub(in crate::mir) resume_labels: Vec<u16>,
 }

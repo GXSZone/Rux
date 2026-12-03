@@ -1,6 +1,7 @@
 //! Per-function AST-to-MIR lowering pass (FnLowerer and MirLowerer).
 
 mod agg;
+mod async_sm;
 mod builtin;
 mod drop_emit;
 mod expr;
@@ -155,6 +156,7 @@ impl<'a> FnLowerer<'a> {
             active_drop_slots: HashSet::new(),
             stmt_temp_drop_frames: vec![Vec::new()],
             inline_ret_stack: Vec::new(),
+            async_ctx: None,
             vtable_base_offset,
             next_reg: 0,
             reg_floor: 0,
@@ -166,53 +168,56 @@ impl<'a> FnLowerer<'a> {
             eval_agg_cb: Self::lower_agg_into_slots,
             eval_stmts_cb: Self::lower_stmts_inner,
             eval_stmts_tracked_cb: Self::lower_stmts_inner_tracked,
+            store_mut_ptr_cb: Self::emit_store_mut_ptr,
             emit_drop_cb: Self::emit_drop_resource,
             inline_drop_cb: Self::lower_inline_with_bound_params,
         };
 
         low.drop_tracker.push_frame();
-        low.bind_fn_params_on_entry(func);
-        low.emit_sret_entry_load(func);
-        let tail_expr_opt = if low.sret_target.is_some() && func.stmt_len > 0 {
-            match table
-                .pod
-                .stmt_node(StmtId(func.stmt_start + func.stmt_len as u32 - 1))
-            {
-                Some((StmtView::Expr(tail_e), _)) => Some(tail_e),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let ret_reg = if let Some(tail_e) = tail_expr_opt {
-            let _ = low.lower_stmts_inner(
-                func.stmt_start as usize,
-                (func.stmt_len as usize).saturating_sub(1),
-                false,
-            );
-            let mut r = 0u16;
-            if !matches!(low.insts.last(), Some(MirInst::Ret { .. })) {
-                if let Some(sret_r) = low.emit_sret_return_expr(tail_e, true) {
-                    r = sret_r;
+        if low.try_compile_async_poll_fn(func).is_none() {
+            low.bind_fn_params_on_entry(func);
+            low.emit_sret_entry_load(func);
+            let tail_expr_opt = if low.sret_target.is_some() && func.stmt_len > 0 {
+                match table
+                    .pod
+                    .stmt_node(StmtId(func.stmt_start + func.stmt_len as u32 - 1))
+                {
+                    Some((StmtView::Expr(tail_e), _)) => Some(tail_e),
+                    _ => None,
                 }
-            }
-            r
-        } else {
-            low.lower_stmts_inner(func.stmt_start as usize, func.stmt_len as usize, false)
-        };
-        low.flush_top_stmt_temp_drops();
-        low.pop_drops();
-        if !matches!(low.insts.last(), Some(MirInst::Ret { .. })) {
-            if tail_expr_opt.is_none() {
-                low.emit_sret_fallback_zero();
-            }
-            low.emit_mut_ref_param_writebacks();
-            if resolve_mir_type(table, func.return_ty) == TypeId::UNIT {
-                let z = low.alloc_reg();
-                low.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
-                low.insts.push(MirInst::Ret { src: z });
             } else {
-                low.insts.push(MirInst::Ret { src: ret_reg });
+                None
+            };
+            let ret_reg = if let Some(tail_e) = tail_expr_opt {
+                let _ = low.lower_stmts_inner(
+                    func.stmt_start as usize,
+                    (func.stmt_len as usize).saturating_sub(1),
+                    false,
+                );
+                let mut r = 0u16;
+                if !matches!(low.insts.last(), Some(MirInst::Ret { .. })) {
+                    if let Some(sret_r) = low.emit_sret_return_expr(tail_e, true) {
+                        r = sret_r;
+                    }
+                }
+                r
+            } else {
+                low.lower_stmts_inner(func.stmt_start as usize, func.stmt_len as usize, false)
+            };
+            low.flush_top_stmt_temp_drops();
+            low.pop_drops();
+            if !matches!(low.insts.last(), Some(MirInst::Ret { .. })) {
+                if tail_expr_opt.is_none() {
+                    low.emit_sret_fallback_zero();
+                }
+                low.emit_mut_ref_param_writebacks();
+                if resolve_mir_type(table, func.return_ty) == TypeId::UNIT {
+                    let z = low.alloc_reg();
+                    low.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
+                    low.insts.push(MirInst::Ret { src: z });
+                } else {
+                    low.insts.push(MirInst::Ret { src: ret_reg });
+                }
             }
         }
 

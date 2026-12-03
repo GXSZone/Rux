@@ -317,6 +317,15 @@ impl<'a> FnLowerer<'a> {
                 self.lower_expr(t)
             }
             ExprView::FieldAccess { base, field } => {
+                if self.table.symbols.resolve(field) == "pointer" {
+                    let bty = self
+                        .infer_expr_agg_info(base)
+                        .map(|(t, _)| t)
+                        .or_else(|| self.infer_expr_scalar_ty(base, 0));
+                    if bty.is_some_and(|t| self.is_pin_pointer_field_access(t, field)) {
+                        return self.lower_expr(base);
+                    }
+                }
                 if let Some(d) = self.lower_indirect_scalar_field(base, field) {
                     return d;
                 }
@@ -829,50 +838,60 @@ impl<'a> FnLowerer<'a> {
                 }
                 if self.inline_ret_stack.len() < 8 {
                     if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
-                        let eff_ret = fn_effective_return_ty(ctable, f);
-                        let inline_agg_ret = if eff_ret == TypeId::MUT_REF_I32 {
-                            Some((TypeId::MUT_REF_I32, 2))
-                        } else {
-                            self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
-                                if fn_uses_str_sret(ctable, self.all_modules, f) {
-                                    Some((TypeId::STR, 4))
-                                } else {
-                                    None
-                                }
-                            })
-                        };
-                        if let Some((ret_ty, ret_slots)) = inline_agg_ret {
-                            let tmp = self.alloc_agg(ret_slots);
-                            let r = self.lower_inline_fn_call(
-                                ctable,
-                                cprefix,
-                                f,
-                                &exprs,
-                                Some((tmp, ret_ty)),
-                            );
-                            self.push_stmt_temp_drop(tmp, ret_ty, None);
-                            return r;
+                        if !self.is_async_poll_fn_def(ctable, f) {
+                            let eff_ret = fn_effective_return_ty(ctable, f);
+                            let inline_agg_ret = if eff_ret == TypeId::MUT_REF_I32 {
+                                Some((TypeId::MUT_REF_I32, 2))
+                            } else {
+                                self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
+                                    if fn_uses_str_sret(ctable, self.all_modules, f) {
+                                        Some((TypeId::STR, 4))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if let Some((ret_ty, ret_slots)) = inline_agg_ret {
+                                let tmp = self.alloc_agg(ret_slots);
+                                let r = self.lower_inline_fn_call(
+                                    ctable,
+                                    cprefix,
+                                    f,
+                                    &exprs,
+                                    Some((tmp, ret_ty)),
+                                );
+                                self.push_stmt_temp_drop(tmp, ret_ty, None);
+                                return r;
+                            }
+                            let needs_agg_inline = f.receiver_struct.is_some()
+                                || f.params.iter().any(|&(_, raw_pty)| {
+                                    let pty = resolve_mir_type(ctable, raw_pty);
+                                    self.map_callee_agg_type(ctable, pty).is_some()
+                                        || self.is_agg_ty(pty)
+                                        || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                                })
+                                || call_exprs_pass_agg(
+                                    self.table,
+                                    self.all_modules,
+                                    &self.agg_vars,
+                                    &exprs,
+                                )
+                                || exprs
+                                    .iter()
+                                    .any(|&eid| self.infer_expr_agg_info(eid).is_some());
+                            if needs_agg_inline {
+                                return self.lower_inline_fn_call(ctable, cprefix, f, &exprs, None);
+                            }
                         }
-                        let needs_agg_inline = f.receiver_struct.is_some()
-                            || f.params.iter().any(|&(_, raw_pty)| {
-                                let pty = resolve_mir_type(ctable, raw_pty);
-                                self.map_callee_agg_type(ctable, pty).is_some()
-                                    || self.is_agg_ty(pty)
-                                    || pty.borrow_kind() == Some(BorrowKind::Mutable)
-                            })
-                            || call_exprs_pass_agg(
-                                self.table,
-                                self.all_modules,
-                                &self.agg_vars,
-                                &exprs,
-                            )
-                            || exprs
-                                .iter()
-                                .any(|&eid| self.infer_expr_agg_info(eid).is_some());
-                        if needs_agg_inline {
-                            return self.lower_inline_fn_call(ctable, cprefix, f, &exprs, None);
-                        }
+                    } else if Self::is_pin_passthrough_callee(callee_name) && !exprs.is_empty() {
+                        return self.lower_expr(exprs[0]);
                     }
+                }
+                if self.resolve_ast_callee(callee).is_none()
+                    && Self::is_pin_passthrough_callee(callee_name)
+                    && !exprs.is_empty()
+                {
+                    return self.lower_expr(exprs[0]);
                 }
                 return self.lower_noninline_call(callee_name, callee, &exprs, None);
             }
@@ -1040,6 +1059,23 @@ impl<'a> FnLowerer<'a> {
                 self.push_stmt_temp_drop(tmp, cty, Some(expr_id));
                 r
             }
+            ExprView::AsyncBlock {
+                machine_idx,
+                env_init,
+                ..
+            } => {
+                let (sm_ty, slots) = self
+                    .infer_async_block_agg_info(machine_idx)
+                    .unwrap_or((TypeId::future_sm(machine_idx), 1));
+                let tmp = self.alloc_agg(slots.max(1));
+                let r = self.lower_async_block_into_slots(machine_idx, env_init, tmp, sm_ty);
+                self.push_stmt_temp_drop(tmp, sm_ty, Some(expr_id));
+                r
+            }
+            ExprView::Await {
+                future_expr,
+                suspend_id,
+            } => self.lower_await_expr(future_expr, suspend_id, None),
             _ => 0,
         }
     }

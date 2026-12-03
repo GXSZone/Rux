@@ -691,6 +691,7 @@ impl<'a> FnLowerer<'a> {
         call_writebacks: &mut Vec<ElemBorrowOrigin>,
         scalar_mut_writebacks: &mut Vec<(SymbolId, u16, Option<PtrOrigin>, TypeId)>,
     ) -> CallArgEntry {
+        let arg_eid = self.unwrap_pin_expr(arg_eid);
         let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
         let mut scalar_param_ty: Option<TypeId> = None;
 

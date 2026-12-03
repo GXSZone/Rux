@@ -14,6 +14,7 @@ impl<'a> FnLowerer<'a> {
             | ExprView::ArrayLit { .. }
             | ExprView::TupleLit { .. }
             | ExprView::Closure { .. }
+            | ExprView::AsyncBlock { .. }
             | ExprView::FnPtrCall { .. }
             | ExprView::DynCall { .. }
             | ExprView::Try(_) => true,
@@ -282,6 +283,7 @@ impl<'a> FnLowerer<'a> {
             || val_ty.is_tuple()
             || val_ty.is_fn_ptr()
             || val_ty.is_closure_ty()
+            || val_ty.is_future_sm()
         {
             Some(val_ty)
         } else {
@@ -397,6 +399,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }));
         }
+        if bare.is_future_sm() {
+            return Some(false);
+        }
         None
     }
 
@@ -422,6 +427,14 @@ impl<'a> FnLowerer<'a> {
                             .iter()
                             .any(|c| self.agg_contains_str_like(c.ty, depth + 1))
                     });
+            return Some(has_str);
+        }
+        if let Some(midx) = ty.future_sm_idx() {
+            let has_str = self.async_state_struct_for_ty(midx).is_some_and(|(_, _, sdef)| {
+                sdef.fields
+                    .iter()
+                    .any(|f| self.agg_contains_str_like(f.ty, depth + 1))
+            });
             return Some(has_str);
         }
         None
@@ -465,5 +478,30 @@ impl<'a> FnLowerer<'a> {
             TypeKind::Array(elem, _) => self.agg_contains_str_like(elem, depth + 1),
             _ => false,
         }
+    }
+
+    pub(in crate::mir) fn unwrap_pin_expr(&self, mut eid: ExprId) -> ExprId {
+        for _ in 0..16 {
+            let syn = crate::mir::b2_meta::unwrap_pin_syntax_expr(self.table, eid);
+            if syn != eid {
+                eid = syn;
+                continue;
+            }
+            if let Some((ExprView::FieldAccess { base, field }, _)) = self.table.pod.expr_node(eid)
+            {
+                if self.table.symbols.resolve(field) == "pointer" {
+                    let bty = self
+                        .infer_expr_agg_info(base)
+                        .map(|(t, _)| t)
+                        .or_else(|| self.infer_expr_scalar_ty(base, 0));
+                    if bty.is_some_and(|t| self.is_pin_pointer_field_access(t, field)) {
+                        eid = base;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        eid
     }
 }

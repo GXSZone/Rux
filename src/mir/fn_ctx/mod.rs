@@ -6,6 +6,7 @@ pub(in crate::mir) mod a3_meta;
 mod infer;
 mod infer_agg;
 mod infer_b2;
+pub(in crate::mir) use infer_b2::AsyncLowerState;
 
 use crate::core::cold_meta::UnionDef;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};
@@ -151,6 +152,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) active_drop_slots: HashSet<(u16, usize)>,
     pub(in crate::mir) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
     pub(in crate::mir) inline_ret_stack: Vec<InlineRetTarget>,
+    pub(in crate::mir) async_ctx: Option<infer_b2::AsyncLowerState>,
     pub(in crate::mir) vtable_base_offset: u32,
     pub(in crate::mir) next_reg: u16,
     pub(in crate::mir) reg_floor: u16,
@@ -163,6 +165,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) eval_stmts_cb: fn(&mut FnLowerer<'a>, usize, usize, bool) -> u16,
     pub(in crate::mir) eval_stmts_tracked_cb:
         fn(&mut FnLowerer<'a>, usize, usize, Option<&mut HashMap<SymbolId, SavedSymBinding>>) -> u16,
+    pub(in crate::mir) store_mut_ptr_cb: fn(&mut FnLowerer<'a>, ExprId, u16),
     pub(in crate::mir) emit_drop_cb: fn(&mut FnLowerer<'a>, DropResource, usize),
     pub(in crate::mir) inline_drop_cb: fn(
         &mut FnLowerer<'a>,

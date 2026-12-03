@@ -5,9 +5,13 @@ use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, resolve_agg_root_and_rel_offset};
 use crate::mir::agg_help::resolve_tuple_layout;
-use crate::mir::b2_meta::{closure_capture_is_borrowed, resolve_closure_env_struct};
+use crate::mir::b2_meta::{
+    closure_capture_is_borrowed, find_async_machine_by_struct_idx, find_async_machine_meta,
+    is_async_internal_field_name, resolve_async_state_struct, resolve_closure_env_struct,
+};
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::MirInst;
 use std::collections::HashSet;
 
 impl<'a> FnLowerer<'a> {
@@ -182,6 +186,14 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
             }
+            DropResource::AsyncState { machine_idx, .. } => {
+                let span = self
+                    .async_state_struct_for_ty(machine_idx)
+                    .map(|(_, _, s)| s.total_slots.max(1) as u16)
+                    .unwrap_or(2);
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, res, span, None);
+            }
         }
     }
 
@@ -250,6 +262,9 @@ impl<'a> FnLowerer<'a> {
             }
             return None;
         }
+        if let Some(midx) = ty.future_sm_idx() {
+            return self.async_state_drop_resource(base_slot, midx, depth);
+        }
         if let TypeKind::Vec(elem_ty) = ty.classify() {
             if elem_ty == TypeId::U8 {
                 return Some(DropResource::PageBuffer {
@@ -296,6 +311,9 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         if let TypeKind::Struct(sidx) = ty.classify() {
+            if let Some(midx) = self.find_async_machine_by_struct(sidx) {
+                return self.async_state_drop_resource(base_slot, midx, depth);
+            }
             let sdef = self.table.structs.get(sidx)?;
             if self.struct_has_direct_drop(sidx) {
                 if let Some((_, _, drop_fn)) = self.resolve_drop_fn_for_struct(sidx) {
@@ -598,5 +616,154 @@ impl<'a> FnLowerer<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Computes a state-aware `DropResource::AsyncState` for a `FutureStateMachine` or
+    /// its `__AsyncState_N` struct, returning `None` when no fields/futures need drop.
+    pub(in crate::mir::lower) fn async_state_drop_resource(
+        &self,
+        base_slot: u16,
+        machine_idx: u32,
+        depth: usize,
+    ) -> Option<DropResource> {
+        if depth >= 16 {
+            return None;
+        }
+        let (ctable, meta) = find_async_machine_meta(self.table, self.all_modules, machine_idx)?;
+        let (st_table, st_idx, sdef) =
+            resolve_async_state_struct(self.table, self.all_modules, machine_idx)?;
+        let has_capture_drop = sdef.fields.iter().enumerate().any(|(fi, f)| {
+            let fname = ctable.symbols.resolve(f.name);
+            fi > 0
+                && !is_async_internal_field_name(fname)
+                && !f.ty.is_explicit_ref()
+                && st_table.struct_field_borrow(st_idx, fi).is_none()
+                && self.drop_resource_for_ty_depth(0, f.ty, depth + 1).is_some()
+        });
+        let has_subfut_drop = sdef.fields.iter().any(|f| {
+            let fname = ctable.symbols.resolve(f.name);
+            fname.starts_with("__await_fut_")
+                && !f.ty.is_explicit_ref()
+                && self.drop_resource_for_ty_depth(0, f.ty, depth + 1).is_some()
+        });
+        let has_live_drop = meta.suspend_vars.iter().any(|sv| {
+            !sv.ty.is_explicit_ref()
+                && self
+                    .drop_resource_for_ty_depth(0, sv.ty, depth + 1)
+                    .is_some()
+        });
+        if has_capture_drop || has_subfut_drop || has_live_drop {
+            Some(DropResource::AsyncState {
+                base_slot,
+                machine_idx,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::mir::lower) fn find_async_machine_by_struct(
+        &self,
+        struct_idx: usize,
+    ) -> Option<u32> {
+        find_async_machine_by_struct_idx(self.table, struct_idx)
+    }
+
+    /// Emits state-machine-safe drop logic branched by `self.__state`.
+    pub(in crate::mir::lower) fn emit_drop_async_state(
+        &mut self,
+        base_slot: u16,
+        machine_idx: u32,
+        depth: usize,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let Some((ctable, meta)) =
+            find_async_machine_meta(self.table, self.all_modules, machine_idx)
+        else {
+            return;
+        };
+        let meta = meta.clone();
+        let Some((st_table, st_idx, sdef)) =
+            resolve_async_state_struct(self.table, self.all_modules, machine_idx)
+        else {
+            return;
+        };
+        let fields = sdef.fields.clone();
+
+        let state_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: state_r,
+            base_slot,
+            index_reg: 0,
+            has_index: false,
+        });
+        let done_lbl = self.alloc_label();
+        let state0_lbl = self.alloc_label();
+        self.emit_jump_if_eq_imm(state_r, 0, state0_lbl);
+
+        let mut stage_lbls = Vec::with_capacity(meta.suspend_count as usize);
+        for s in 0..meta.suspend_count {
+            let lbl = self.alloc_label();
+            self.emit_jump_if_eq_imm(state_r, (s as i32) + 1, lbl);
+            stage_lbls.push(lbl);
+        }
+        self.insts.push(MirInst::Jump(done_lbl));
+
+        // State 0: drop initial owned captures (sub-futures & staged vars are uninitialized).
+        self.insts.push(MirInst::Label(state0_lbl));
+        for (fi, f) in fields.iter().enumerate().rev() {
+            let fname = ctable.symbols.resolve(f.name);
+            if fi == 0
+                || is_async_internal_field_name(fname)
+                || st_table.struct_field_borrow(st_idx, fi).is_some()
+            {
+                continue;
+            }
+            let fty = self.resolve_mir_ty(f.ty);
+            if fty.is_explicit_ref() {
+                continue;
+            }
+            let fslot = base_slot + (f.offset_bytes / 4) as u16;
+            if let Some(res) = self.drop_resource_for_ty_depth(fslot, fty, depth + 1) {
+                self.emit_drop_resource(res, depth + 1);
+            }
+        }
+        self.insts.push(MirInst::Jump(done_lbl));
+
+        // Suspended at `await #s` (`__state == s + 1`): drop active sub-future + live vars across `s`.
+        for (s_idx, &lbl) in stage_lbls.iter().enumerate() {
+            let sid = s_idx as u16;
+            self.insts.push(MirInst::Label(lbl));
+            let fut_name = format!("__await_fut_{}", sid);
+            if let Some(ff) = fields
+                .iter()
+                .find(|f| ctable.symbols.resolve(f.name) == fut_name)
+            {
+                let fty = self.resolve_mir_ty(ff.ty);
+                if !fty.is_explicit_ref() {
+                    let fslot = base_slot + (ff.offset_bytes / 4) as u16;
+                    if let Some(res) = self.drop_resource_for_ty_depth(fslot, fty, depth + 1) {
+                        self.emit_drop_resource(res, depth + 1);
+                    }
+                }
+            }
+            for sv in meta.suspend_vars.iter().rev() {
+                if sv.def_stage <= sid && sid < sv.last_use_stage {
+                    let sv_ty = self.resolve_mir_ty(sv.ty);
+                    if !sv_ty.is_explicit_ref() {
+                        let vslot = base_slot + (sv.slot_offset / 4) as u16;
+                        if let Some(res) = self.drop_resource_for_ty_depth(vslot, sv_ty, depth + 1)
+                        {
+                            self.emit_drop_resource(res, depth + 1);
+                        }
+                    }
+                }
+            }
+            self.insts.push(MirInst::Jump(done_lbl));
+        }
+
+        self.insts.push(MirInst::Label(done_lbl));
     }
 }

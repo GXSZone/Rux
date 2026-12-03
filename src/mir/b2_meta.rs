@@ -1,10 +1,12 @@
 //! Tuple layout computation, closure environment resolution, and function-pointer
 //! metadata helpers for MIR lowering (`crate::core` only).
 
-use crate::core::cold_meta::{CaptureMode, ClosureMeta, DynCallMeta, FnPtrSig, VTableMeta};
+use crate::core::cold_meta::{
+    AsyncMachineMeta, CaptureMode, ClosureMeta, DynCallMeta, FnPtrSig, VTableMeta,
+};
 use crate::core::layout::{FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprSpec};
-use crate::core::pod_ast::{AstTable, MatchArm, StructDef};
-use crate::core::{BorrowKind, SymbolId, TypeId};
+use crate::core::pod_ast::{AstTable, ExprView, MatchArm, StructDef};
+use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 
 const TYPE_INTERNED_TAG: u32 = 0x8000_0000;
 
@@ -268,7 +270,81 @@ pub(in crate::mir) fn closure_capture_is_borrowed(
         .is_some_and(|c| c.mode != CaptureMode::ByMove)
 }
 
-/// Resolves `(size_bytes, align_bytes)` for Wave B2 types (`Tuple`, `FnPtr`, `ClosureTy`).
+/// Resolves an `AsyncMachineMeta` by `machine_idx` across the current table or module list.
+pub(in crate::mir) fn find_async_machine_meta<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    machine_idx: u32,
+) -> Option<(&'a AstTable, &'a AsyncMachineMeta)> {
+    table
+        .cold
+        .async_machine_meta(machine_idx)
+        .map(|m| (table, m))
+        .or_else(|| {
+            all_modules
+                .iter()
+                .find_map(|(_, mt)| mt.cold.async_machine_meta(machine_idx).map(|m| (mt, m)))
+        })
+}
+
+/// Resolves the `__AsyncState_N` struct definition for `machine_idx`, if one exists.
+pub(in crate::mir) fn resolve_async_state_struct<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    machine_idx: u32,
+) -> Option<(&'a AstTable, usize, &'a StructDef)> {
+    let (ctable, meta) = find_async_machine_meta(table, all_modules, machine_idx)?;
+    if let Some(sidx) = meta.state_struct_idx {
+        if let Some(sdef) = ctable.structs.get(sidx) {
+            return Some((ctable, sidx, sdef));
+        }
+    }
+    if meta.state_struct_name != SymbolId::NONE {
+        if let Some((sidx, sdef)) = ctable
+            .structs
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == meta.state_struct_name)
+        {
+            return Some((ctable, sidx, sdef));
+        }
+        let target_name = ctable.symbols.resolve(meta.state_struct_name);
+        if let Some((sidx, sdef)) = table
+            .structs
+            .iter()
+            .enumerate()
+            .find(|(_, s)| table.symbols.resolve(s.name) == target_name)
+        {
+            return Some((table, sidx, sdef));
+        }
+    }
+    None
+}
+
+/// Returns the `machine_idx` whose `__AsyncState_N` struct matches `struct_idx`, if any.
+pub(in crate::mir) fn find_async_machine_by_struct_idx(
+    table: &AstTable,
+    struct_idx: usize,
+) -> Option<u32> {
+    let machines = table.cold.pools().async_machines;
+    if machines.is_empty() {
+        return None;
+    }
+    let sname = table
+        .structs
+        .get(struct_idx)
+        .map(|s| table.symbols.resolve(s.name));
+    for meta in machines {
+        if meta.state_struct_idx == Some(struct_idx)
+            || sname.is_some_and(|n| table.symbols.resolve(meta.state_struct_name) == n)
+        {
+            return Some(meta.machine_idx);
+        }
+    }
+    None
+}
+
+/// Resolves `(size_bytes, align_bytes)` for Wave B2/B4 types (`Tuple`, `FnPtr`, `ClosureTy`, `FutureStateMachine`).
 pub(in crate::mir) fn b2_type_layout_with<F>(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
@@ -299,10 +375,17 @@ where
                 .unwrap_or((0, 1)),
         );
     }
+    if let Some(midx) = ty.future_sm_idx() {
+        return Some(
+            resolve_async_state_struct(table, all_modules, midx)
+                .map(|(_, _, sdef)| (sdef.size_bytes, sdef.align_bytes.max(1)))
+                .unwrap_or((4, 4)),
+        );
+    }
     None
 }
 
-/// Resolves MIR stack slot count for Wave B2 types (`FnPtr`, `Tuple`, `ClosureTy`).
+/// Resolves MIR stack slot count for Wave B2/B4 types (`FnPtr`, `Tuple`, `ClosureTy`, `FutureStateMachine`).
 pub(in crate::mir) fn b2_type_slots_with<F>(
     table: &AstTable,
     ty: TypeId,
@@ -325,6 +408,13 @@ where
     if let Some(cidx) = bare.closure_idx() {
         return Some(
             resolve_closure_env_struct(table, &[], cidx)
+                .map(|(_, _, s)| s.total_slots.max(1) as u16)
+                .unwrap_or(2),
+        );
+    }
+    if let Some(midx) = bare.future_sm_idx() {
+        return Some(
+            resolve_async_state_struct(table, &[], midx)
                 .map(|(_, _, s)| s.total_slots.max(1) as u16)
                 .unwrap_or(2),
         );
@@ -464,4 +554,81 @@ pub(in crate::mir) fn resolve_arm_discriminant(
         .resolve(arm.variant_name)
         .parse::<i32>()
         .unwrap_or(0)
+}
+
+pub(in crate::mir) fn is_pin_passthrough_callee_name(cname: &str) -> bool {
+    let method = if let Some(rest) = cname
+        .strip_prefix("core::pin::Pin::")
+        .or_else(|| cname.strip_prefix("std::pin::Pin::"))
+        .or_else(|| cname.strip_prefix("Pin::"))
+    {
+        rest
+    } else {
+        return false;
+    };
+    matches!(
+        method,
+        "new_unchecked"
+            | "new"
+            | "get_unchecked_mut"
+            | "into_inner_unchecked"
+            | "into_inner"
+            | "as_mut"
+            | "as_ref"
+            | "get_ref"
+    )
+}
+
+pub(in crate::mir) fn is_pin_pointer_field_for_ty(
+    table: &AstTable,
+    resolved_base_ty: TypeId,
+    field: SymbolId,
+) -> bool {
+    if table.symbols.resolve(field) != "pointer" {
+        return false;
+    }
+    let bare = resolved_base_ty.strip_ref();
+    match bare.classify() {
+        TypeKind::Struct(sidx) => table
+            .structs
+            .get(sidx)
+            .is_none_or(|s| !s.fields.iter().any(|f| f.name == field)),
+        TypeKind::Union(uidx) => table
+            .cold
+            .union_def(uidx)
+            .is_none_or(|u| !u.fields.iter().any(|f| f.name == field)),
+        _ => !bare.is_tuple() && !bare.is_closure_ty() && !bare.is_future_sm(),
+    }
+}
+
+pub(in crate::mir) fn is_async_internal_field_name(name: &str) -> bool {
+    name == "__state" || name.starts_with("__await_fut_") || name.starts_with("__live_slot_")
+}
+
+pub(in crate::mir) fn unwrap_pin_syntax_expr(table: &AstTable, mut eid: ExprId) -> ExprId {
+    for _ in 0..16 {
+        let Some((view, _)) = table.pod.expr_node(eid) else {
+            break;
+        };
+        match view {
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } if arg_count >= 1
+                && is_pin_passthrough_callee_name(table.symbols.resolve(callee)) =>
+            {
+                eid = table.pod.expr_list(list_start, arg_count)[0];
+            }
+            ExprView::StructInit {
+                struct_name,
+                list_start,
+                list_len: 1,
+            } if table.symbols.resolve(struct_name) == "Pin" => {
+                eid = table.pod.expr_list(list_start, 1)[0];
+            }
+            _ => break,
+        }
+    }
+    eid
 }

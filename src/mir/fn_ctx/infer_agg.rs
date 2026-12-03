@@ -61,7 +61,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::FieldAccess { base, field } => {
-                let (base_ty, _) = self.infer_expr_agg_info_masked(base, masked, depth + 1)?;
+                let (base_ty, base_slots) = self.infer_expr_agg_info_masked(base, masked, depth + 1)?;
+                if self.is_pin_pointer_field_access(base_ty, field) {
+                    return Some((base_ty, base_slots));
+                }
                 let deref_base = if base_ty.is_raw_ptr() {
                     base_ty
                         .strip_one_raw_ptr()
@@ -354,14 +357,8 @@ impl<'a> FnLowerer<'a> {
                 ) {
                     return Some(res);
                 }
-                let (ctable, _, func) = self.resolve_ast_callee(callee)?;
-                let eff_ret = fn_effective_return_ty(ctable, func);
-                self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
-                    if fn_uses_str_sret(ctable, self.all_modules, func) {
-                        Some((TypeId::STR, 4))
-                    } else {
-                        None
-                    }
+                self.infer_callee_or_pin_agg(callee, cname, list_start, arg_count, &mut |a| {
+                    self.infer_expr_agg_info_masked(a, masked, depth + 1)
                 })
             }
             ExprView::If {
@@ -549,6 +546,10 @@ impl<'a> FnLowerer<'a> {
                 self.infer_tuple_lit_agg_info_with(&elem_tys)
             }
             ExprView::Closure { closure_idx, .. } => self.infer_closure_agg_info(closure_idx),
+            ExprView::AsyncBlock { machine_idx, .. } => self.infer_async_block_agg_info(machine_idx),
+            ExprView::Await { future_expr, .. } => {
+                self.infer_await_agg_info_for_future(self.infer_any_expr_ty(future_expr, 0))
+            }
             ExprView::FnPtrCall { fn_expr, .. } => {
                 let cands = self.fn_ptr_callee_cands(fn_expr);
                 self.infer_fn_ptr_call_agg_info_from_cands(fn_expr, &cands)
@@ -805,6 +806,9 @@ impl<'a> FnLowerer<'a> {
                 let raw_bty = self
                     .infer_expr_scalar_ty(base, depth + 1)
                     .or_else(|| self.infer_expr_agg_info(base).map(|(t, _)| t))?;
+                if self.is_pin_pointer_field_access(raw_bty, field) {
+                    return Some(raw_bty);
+                }
                 let bty = if raw_bty.is_raw_ptr() {
                     raw_bty
                         .strip_one_raw_ptr()
@@ -897,8 +901,9 @@ impl<'a> FnLowerer<'a> {
                                 _ => {}
                             }
                         }
-                        self.resolve_ast_callee(callee)
-                            .map(|(ctable, _, f)| fn_effective_return_ty(ctable, f))
+                        self.infer_callee_or_pin_scalar(callee, cname, list_start, &mut |a| {
+                            self.infer_expr_scalar_ty(a, depth + 1)
+                        })
                     }
                 }
             }
@@ -974,6 +979,9 @@ impl<'a> FnLowerer<'a> {
                 self.infer_fn_ptr_call_scalar_ty_from_cands(fn_expr, &cands)
             }
             ExprView::DynCall { dyn_call_idx, .. } => self.infer_dyn_call_scalar_ty(dyn_call_idx),
+            ExprView::Await { future_expr, .. } => {
+                self.infer_await_output_ty_for_future(self.infer_any_expr_ty(future_expr, 0))
+            }
             _ => None,
         }
     }

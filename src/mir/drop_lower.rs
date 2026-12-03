@@ -53,6 +53,10 @@ pub(super) enum DropResource {
         base_slot: u16,
         tuple_idx: u32,
     },
+    AsyncState {
+        base_slot: u16,
+        machine_idx: u32,
+    },
 }
 
 impl DropResource {
@@ -67,7 +71,8 @@ impl DropResource {
             | DropResource::OptionPayload { tag_slot: base_slot, .. }
             | DropResource::EnumVariants { tag_slot: base_slot, .. }
             | DropResource::ArrayElems { base_slot, .. }
-            | DropResource::TupleElems { base_slot, .. } => base_slot,
+            | DropResource::TupleElems { base_slot, .. }
+            | DropResource::AsyncState { base_slot, .. } => base_slot,
         }
     }
 }
@@ -353,6 +358,15 @@ fn ty_contains_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
                 .any(|c| ty_contains_mut_ref(table, c.ty, depth + 1))
         });
     }
+    if let Some(midx) = ty.future_sm_idx() {
+        return super::b2_meta::resolve_async_state_struct(table, &[], midx).is_some_and(
+            |(ct, _, sdef)| {
+                sdef.fields
+                    .iter()
+                    .any(|f| ty_contains_mut_ref(ct, f.ty, depth + 1))
+            },
+        );
+    }
     match ty.classify() {
         TypeKind::Vec(e) | TypeKind::Array(e, _) => ty_contains_mut_ref(table, e, depth + 1),
         TypeKind::Map(_, v) => ty_contains_mut_ref(table, v, depth + 1),
@@ -443,7 +457,7 @@ fn scan_expr_mut_capture(
                 );
             }
         }
-        ExprView::Closure { env_init, .. } => {
+        ExprView::Closure { env_init, .. } | ExprView::AsyncBlock { env_init, .. } => {
             scan_expr_mut_capture(
                 table,
                 env_init,
@@ -608,7 +622,7 @@ fn scan_expr_mut_capture(
                 depth + 1,
             );
         }
-        ExprView::UnsafeBlock(inner) => {
+        ExprView::UnsafeBlock(inner) | ExprView::Await { future_expr: inner, .. } => {
             scan_expr_mut_capture(
                 table,
                 inner,
@@ -1057,7 +1071,8 @@ pub(super) fn collect_escaping_mut_params(
     );
     let mut out = HashSet::new();
     let fn_idx = table.functions.iter().position(|f| std::ptr::eq(f, func));
-    for (i, &(psym, pty)) in func.params.iter().enumerate() {
+    for (i, &(psym, raw_pty)) in func.params.iter().enumerate() {
+        let pty = crate::mir::agg_help::resolve_mir_type(table, raw_pty);
         let pbor = fn_idx.and_then(|idx| table.param_borrow(idx, i));
         let is_mut = pbor == Some(BorrowKind::Mutable)
             || pty.borrow_kind() == Some(BorrowKind::Mutable)

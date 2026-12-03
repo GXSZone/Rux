@@ -166,7 +166,9 @@ fn scan_expr_has_dyn_str_source(
                 )
             })
         }
-        ExprView::Closure { env_init, .. } | ExprView::DynCoerce { expr: env_init, .. } => {
+        ExprView::Closure { env_init, .. }
+        | ExprView::DynCoerce { expr: env_init, .. }
+        | ExprView::AsyncBlock { env_init, .. } => {
             scan_expr_has_dyn_str_source(
                 table,
                 all_modules,
@@ -269,6 +271,7 @@ fn scan_expr_has_dyn_str_source(
         ExprView::FieldAccess { base, .. }
         | ExprView::Deref(base)
         | ExprView::SliceLen(base)
+        | ExprView::Await { future_expr: base, .. }
         | ExprView::Try(base) => scan_expr_has_dyn_str_source(
             table,
             all_modules,
@@ -479,6 +482,15 @@ pub(in crate::mir) fn ty_contains_str_like(table: &AstTable, ty: TypeId, depth: 
                 .iter()
                 .any(|c| ty_contains_str_like(table, c.ty, depth + 1))
         });
+    }
+    if let Some(midx) = ty.future_sm_idx() {
+        return super::b2_meta::resolve_async_state_struct(table, &[], midx).is_some_and(
+            |(ct, _, sdef)| {
+                sdef.fields
+                    .iter()
+                    .any(|f| ty_contains_str_like(ct, f.ty, depth + 1))
+            },
+        );
     }
     match ty.classify() {
         TypeKind::Vec(elem) | TypeKind::Array(elem, _) => {
@@ -693,6 +705,8 @@ fn scan_expr_for_reassigned(
         | ExprView::Transmute { expr: value, .. }
         | ExprView::Closure { env_init: value, .. }
         | ExprView::DynCoerce { expr: value, .. }
+        | ExprView::AsyncBlock { env_init: value, .. }
+        | ExprView::Await { future_expr: value, .. }
         | ExprView::Deref(value) => {
             scan_expr_for_reassigned(table, value, out, depth + 1);
         }

@@ -25,6 +25,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         expr_id: ExprId,
     ) -> Option<ElemBorrowOrigin> {
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let orig = self.resolve_elem_borrow_inner(expr_id)?;
         if orig.hops.is_empty() {
             None
@@ -34,6 +35,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn resolve_elem_borrow_inner(&mut self, expr_id: ExprId) -> Option<ElemBorrowOrigin> {
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let view = self.table.pod.expr_node(expr_id).map(|(v, _)| v)?;
         match view {
             ExprView::Var(sym) => {
@@ -242,6 +244,7 @@ impl<'a> FnLowerer<'a> {
         if expr_id == ExprId::NONE || depth >= 16 {
             return None;
         }
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Var(sym) => {
@@ -384,6 +387,7 @@ impl<'a> FnLowerer<'a> {
         if expr_id == ExprId::NONE || depth >= 16 {
             return None;
         }
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
             ExprView::If {
@@ -426,15 +430,22 @@ impl<'a> FnLowerer<'a> {
                     }
                     return None;
                 }
-                self.resolve_ast_callee(callee).and_then(|(ctable, _, f)| {
+                if let Some((ctable, _, f)) = self.resolve_ast_callee(callee) {
                     let eff_ret = fn_effective_return_ty(ctable, f);
                     let mapped = self
                         .map_callee_agg_type(ctable, eff_ret)
                         .map(|(t, _)| t)
                         .unwrap_or(eff_ret);
-                    (mapped.borrow_kind() == Some(BorrowKind::Mutable))
-                        .then(|| strip_mut_ref_target(mapped))
-                })
+                    return (mapped.borrow_kind() == Some(BorrowKind::Mutable))
+                        .then(|| strip_mut_ref_target(mapped));
+                }
+                if Self::is_pin_passthrough_callee(self.table.symbols.resolve(callee))
+                    && arg_count >= 1
+                {
+                    let first = self.table.pod.expr_list(list_start, arg_count)[0];
+                    return self.expr_yields_mut_ptr(first, depth + 1);
+                }
+                None
             }
             ExprView::Borrow {
                 kind: BorrowKind::Mutable,
@@ -468,6 +479,13 @@ impl<'a> FnLowerer<'a> {
                 let inner_target = self.expr_yields_mut_ptr(inner, depth + 1)?;
                 (inner_target.borrow_kind() == Some(BorrowKind::Mutable))
                     .then(|| strip_mut_ref_target(inner_target))
+            }
+            ExprView::FieldAccess { base, field }
+                if self
+                    .place_ty_only(base, 0)
+                    .is_some_and(|(bty, _)| self.is_pin_pointer_field_access(bty, field)) =>
+            {
+                self.expr_yields_mut_ptr(base, depth + 1)
             }
             ExprView::FieldAccess { .. }
             | ExprView::ArrayIndex { .. }
@@ -518,6 +536,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn resolve_place_loc(&mut self, expr_id: ExprId) -> Option<PlaceLoc> {
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let view = self.table.pod.expr_node(expr_id).map(|(v, _)| v)?;
         match view {
             ExprView::Var(sym) => {
@@ -623,8 +642,25 @@ impl<'a> FnLowerer<'a> {
                 let last_arg = *self.table.pod.expr_list(list_start, arg_count).last()?;
                 self.resolve_place_loc(last_arg)
             }
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } if self.resolve_ast_callee(callee).is_none()
+                && Self::is_pin_passthrough_callee(self.table.symbols.resolve(callee))
+                && arg_count >= 1 =>
+            {
+                let first_arg = self.table.pod.expr_list(list_start, arg_count)[0];
+                self.resolve_place_loc(first_arg)
+            }
             ExprView::FieldAccess { base, field } => {
                 let loc = self.resolve_place_loc(base)?;
+                let bty = match loc {
+                    PlaceLoc::StackSlot(_, t) | PlaceLoc::IndirectPtr(_, t) => t,
+                };
+                if self.is_pin_pointer_field_access(bty, field) {
+                    return Some(loc);
+                }
                 self.advance_place_field(loc, field)
             }
             ExprView::ArrayIndex { base, index } => {
@@ -791,6 +827,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn resolve_indirect_target(&mut self, expr_id: ExprId) -> Option<(u16, TypeId)> {
+        let expr_id = self.unwrap_pin_expr(expr_id);
         if !self.expr_touches_mut_ptr(expr_id) {
             return None;
         }
@@ -801,6 +838,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn emit_store_mut_ptr(&mut self, expr_id: ExprId, dst_ptr_slot: u16) {
+        let expr_id = self.unwrap_pin_expr(expr_id);
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return;
         };
@@ -814,7 +852,8 @@ impl<'a> FnLowerer<'a> {
                 list_start,
                 arg_count,
             } => {
-                if self.table.symbols.resolve(callee) == "__elem_borrow" && arg_count >= 1 {
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "__elem_borrow" && arg_count >= 1 {
                     let last = *self.table.pod.expr_list(list_start, arg_count).last().unwrap();
                     self.emit_store_mut_ptr(last, dst_ptr_slot);
                 } else {

@@ -333,6 +333,13 @@ impl<'a> FnLowerer<'a> {
             }
             return;
         }
+        if let Some(midx) = ty.future_sm_idx() {
+            let done_r = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: done_r, imm: -1 });
+            self.insts.push(MirInst::StackStore { base_slot, index_reg: 0, has_index: false, src: done_r });
+            let _ = midx;
+            return;
+        }
         if let TypeKind::Struct(sidx) = ty.classify() {
             let fields: Vec<(u16, TypeId)> = self
                 .table
@@ -848,6 +855,12 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
+            }
+            DropResource::AsyncState {
+                base_slot,
+                machine_idx,
+            } => {
+                self.emit_drop_async_state(base_slot, machine_idx, depth);
             }
         }
     }

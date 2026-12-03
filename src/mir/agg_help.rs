@@ -43,6 +43,9 @@ fn resolve_mir_type_cold(
     if ty == TypeId::SELF_TYPE {
         return self_ty.map_or(ty, |st| resolve_mir_type_cold(table, st, None, depth + 1));
     }
+    if let Some(inner) = ty.pin_inner_ty() {
+        return resolve_mir_type_cold(table, inner, self_ty, depth + 1);
+    }
     if (ty.0 & TYPE_INTERNED_TAG) == 0 {
         return ty;
     }
@@ -279,6 +282,10 @@ pub(in crate::mir) fn resolve_composite_field_layout(
         super::b2_meta::resolve_closure_env_struct(table, all_modules, cidx)
             .map(|(_, sidx, _)| TypeId::struct_type(sidx as u32))
             .unwrap_or(bare)
+    } else if let Some(midx) = bare.future_sm_idx() {
+        super::b2_meta::resolve_async_state_struct(table, all_modules, midx)
+            .map(|(_, sidx, _)| TypeId::struct_type(sidx as u32))
+            .unwrap_or(bare)
     } else {
         bare
     };
@@ -386,7 +393,18 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                 };
             }
         }
-        _ => {}
+        _ => {
+            if fname == "pointer"
+                && (bare.is_explicit_ref() || bare.is_raw_ptr() || bare.is_dyn_fat_ptr())
+            {
+                return CompositeFieldLayout {
+                    slot_index: 0,
+                    offset_bytes: 0,
+                    ty: bare,
+                    is_packed_or_union: false,
+                };
+            }
+        }
     }
     CompositeFieldLayout {
         slot_index: 0,
@@ -412,6 +430,7 @@ pub(in crate::mir) fn resolve_nested_agg_slot(
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
     expr_id: ExprId,
 ) -> Option<(u16, TypeId)> {
+    let expr_id = super::b2_meta::unwrap_pin_syntax_expr(table, expr_id);
     match table.pod.expr_node(expr_id).map(|(v, _)| v)? {
         ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => agg_vars.get(&sym).copied(),
         ExprView::BorrowField { base, field, .. } => {
@@ -422,6 +441,9 @@ pub(in crate::mir) fn resolve_nested_agg_slot(
         ExprView::Deref(inner) => resolve_nested_agg_slot(table, all_modules, agg_vars, inner),
         ExprView::FieldAccess { base, field } => {
             let (bslot, sty) = resolve_nested_agg_slot(table, all_modules, agg_vars, base)?;
+            if super::b2_meta::is_pin_pointer_field_for_ty(table, resolve_mir_type(table, sty), field) {
+                return Some((bslot, sty));
+            }
             let (fslot, fty) = resolve_struct_field_layout(table, all_modules, sty, field);
             Some((bslot + fslot, fty))
         }
@@ -756,6 +778,18 @@ pub(in crate::mir) fn map_callee_agg_type(
     if let Some(slots) = super::b2_meta::b2_type_slots_with(ctable, cty, &mut |t, ety, d| {
         resolve_type_layout_mir_depth(t, &[], ety, d)
     }) {
+        if let Some(midx) = cty.future_sm_idx() {
+            if let Some((_, _, cdef)) = super::b2_meta::resolve_async_state_struct(ctable, &[], midx) {
+                let cname = ctable.symbols.resolve(cdef.name);
+                if let Some(local_idx) = local_table
+                    .structs
+                    .iter()
+                    .position(|s| local_table.symbols.resolve(s.name) == cname)
+                {
+                    return Some((TypeId::struct_type(local_idx as u32), slots));
+                }
+            }
+        }
         return Some((cty, slots));
     }
     match cty.classify() {
@@ -876,7 +910,7 @@ pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
         return true;
     }
     let bare = ty.strip_ref();
-    if is_str_like_ty(ty) || bare.is_tuple() || bare.is_fn_ptr() || bare.is_closure_ty() {
+    if is_str_like_ty(ty) || bare.is_tuple() || bare.is_fn_ptr() || bare.is_closure_ty() || bare.is_future_sm() {
         return true;
     }
     match ty.classify() {

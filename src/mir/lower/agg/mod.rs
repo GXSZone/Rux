@@ -60,6 +60,8 @@ impl<'a> FnLowerer<'a> {
                     | ExprView::ArrayLit { .. }
                     | ExprView::TupleLit { .. }
                     | ExprView::Closure { .. }
+                    | ExprView::AsyncBlock { .. }
+                    | ExprView::Await { .. }
                     | ExprView::DynCoerce { .. }
                     | ExprView::DynCall { .. }
                     | ExprView::EnumInit { .. }
@@ -126,6 +128,15 @@ impl<'a> FnLowerer<'a> {
                 env_init,
                 ..
             } => self.lower_closure_into_slots(closure_idx, env_init, dest_base, dest_ty),
+            ExprView::AsyncBlock {
+                machine_idx,
+                env_init,
+                ..
+            } => self.lower_async_block_into_slots(machine_idx, env_init, dest_base, dest_ty),
+            ExprView::Await {
+                future_expr,
+                suspend_id,
+            } => self.lower_await_expr(future_expr, suspend_id, Some((dest_base, dest_ty))),
             ExprView::FnPtrCall {
                 fn_expr,
                 list_start,
@@ -205,6 +216,13 @@ impl<'a> FnLowerer<'a> {
                 list_len,
             } => {
                 let sdef_entry = self.find_struct_by_name(struct_name);
+                if sdef_entry.is_none() {
+                    if let Some(r) = self.try_lower_pin_struct_init(
+                        struct_name, list_start, list_len, dest_base, dest_ty,
+                    ) {
+                        return r;
+                    }
+                }
                 let sidx_opt = sdef_entry.as_ref().map(|&(idx, _)| idx);
                 let sdef_opt = sdef_entry.map(|(_, d)| d);
                 let dest_sdef_entry = match dest_ty.classify() {
@@ -733,6 +751,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::FieldAccess { base, field } => {
+                if let Some(r) = self.try_lower_pin_field_agg(base, field, dest_base, dest_ty) {
+                    return r;
+                }
                 if let Some((ptr_slot, sty)) = self.resolve_raw_deref_base_ptr(base) {
                     let layout =
                         resolve_composite_field_layout(self.table, self.all_modules, sty, field);
@@ -987,8 +1008,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some(res) = self.try_lower_collection_agg_call(cname, &exprs, dest_base, dest_ty) {
                     return res;
                 }
-                if self.inline_ret_stack.len() < 8 {
-                    if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
+                if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
+                    if self.inline_ret_stack.len() < 8 && !self.is_async_poll_fn_def(ctable, func)
+                    {
                         return self.lower_inline_fn_call(
                             ctable,
                             cprefix,
@@ -997,8 +1019,6 @@ impl<'a> FnLowerer<'a> {
                             Some((dest_base, dest_ty)),
                         );
                     }
-                }
-                if let Some((ctable, _, func)) = self.resolve_ast_callee(callee) {
                     if fn_uses_agg_sret(ctable, self.all_modules, func).is_some() {
                         return self.lower_noninline_call(
                             cname,
@@ -1022,6 +1042,8 @@ impl<'a> FnLowerer<'a> {
                         });
                         return sreg;
                     }
+                } else if Self::is_pin_passthrough_callee(cname) && !exprs.is_empty() {
+                    return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
                 }
                 0
             }
