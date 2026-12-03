@@ -386,6 +386,7 @@ impl SemaAnalyzer {
                                 .and_then(|s| s.fields.iter().find(|f| f.name == field))
                                 .map(|f| f.ty),
                             TypeKind::Union(uidx) => table
+                                .cold
                                 .union_def(uidx)
                                 .and_then(|u| u.fields.iter().find(|f| f.name == field))
                                 .map(|f| f.ty),

@@ -72,7 +72,7 @@ impl<'a> FnLowerer<'a> {
                     .map(|t| t.strip_ref())
                     .filter(|t| t.is_float())
                     .map(|t| {
-                        let is_f64 = t.is_f64();
+                        let is_f64 = t == TypeId::F64;
                         (self.alloc_agg(if is_f64 { 2 } else { 1 }), is_f64)
                     })
             })

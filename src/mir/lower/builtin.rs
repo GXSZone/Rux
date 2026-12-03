@@ -404,7 +404,7 @@ impl<'a> FnLowerer<'a> {
         {
             self.insts.push(MirInst::FloatOp(MirFloatOp::Print {
                 src: vr,
-                is_f64: ft.is_f64(),
+                is_f64: ft == TypeId::F64,
                 newline,
             }));
             return vr;

@@ -106,6 +106,7 @@ impl TypeId {
     }
 
     #[inline(always)]
+    #[cfg(test)]
     pub const fn is_f64(self) -> bool {
         self.0 == 19
     }
@@ -186,6 +187,7 @@ impl TypeId {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn is_mut_raw_ptr(self) -> bool {
         if (self.0 & Self::INTERNED_TAG) != 0 {
             let idx = (self.0 & !Self::INTERNED_TAG) as usize;
@@ -208,6 +210,7 @@ impl TypeId {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn is_pointer_like(self) -> bool {
         self.is_explicit_ref() || self.is_raw_ptr()
     }
@@ -565,6 +568,7 @@ impl TargetTriple {
         }
     }
 
+    #[cfg(test)]
     pub const fn default_ext(self) -> &'static str {
         match self {
             Self::X86_64Windows => ".exe",

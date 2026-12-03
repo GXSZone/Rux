@@ -6,7 +6,7 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     fn_uses_agg_sret, is_str_like_ty, resolve_composite_field_layout, resolve_nested_agg_slot,
-    resolve_struct_field_layout, ty_byte_width_and_signed,
+    resolve_struct_field_layout, subword_array_elem_bytes, ty_byte_width_and_signed,
 };
 use crate::mir::drop_lower::DropScopeTracker;
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
@@ -400,6 +400,20 @@ impl<'a> FnLowerer<'a> {
                 let elem_is_agg = self.is_agg_ty(elem_ty) || stride > 1;
                 let items = self.table.pod.expr_list(list_start, list_len).to_vec();
                 let mut last_r = 0u16;
+                if let Some((w, _)) = subword_array_elem_bytes(elem_ty) {
+                    for (i, eid) in items.into_iter().enumerate() {
+                        let vr = (self.eval_expr_cb)(self, eid);
+                        self.emit_stack_store_bytes_exact(
+                            dest_base,
+                            (i as u32) * (w as u32),
+                            vr,
+                            elem_ty,
+                            true,
+                        );
+                        last_r = vr;
+                    }
+                    return last_r;
+                }
                 for (i, eid) in items.into_iter().enumerate() {
                     let elem_dest = dest_base.saturating_add((i as u16).saturating_mul(stride));
                     if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {

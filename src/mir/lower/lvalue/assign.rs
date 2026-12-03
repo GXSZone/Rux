@@ -5,7 +5,7 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     resolve_agg_path_with_ancestors, resolve_composite_field_layout, resolve_nested_agg_slot,
-    strip_mut_ref_target,
+    strip_mut_ref_target, subword_array_elem_bytes,
 };
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin};
@@ -494,6 +494,36 @@ impl<'a> FnLowerer<'a> {
         if let Some((ExprView::SliceIndex { base, index }, _)) =
             self.table.pod.expr_node(target_expr)
         {
+            if let Some((bty, _)) = self.infer_expr_agg_info(base) {
+                if let TypeKind::Array(elem_ty, _) = bty.classify() {
+                    if let Some((w, _)) = subword_array_elem_bytes(elem_ty) {
+                        let base_p = self.alloc_agg(2);
+                        if self.lower_lvalue_addr_into_slot(base, base_p).is_some() {
+                            let ir = (self.eval_expr_cb)(self, index);
+                            let elem_p = self.alloc_agg(2);
+                            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                                dst_ptr_slot: elem_p,
+                                src_ptr_slot: base_p,
+                                static_bytes: 0,
+                                index_reg: ir,
+                                elem_bytes: w as u32,
+                                has_index: true,
+                            }));
+                            let vr = (self.eval_expr_cb)(self, value);
+                            self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+                                ptr_slot: elem_p,
+                                byte_offset: 0,
+                                src: vr,
+                                width_bytes: w,
+                            }));
+                            if let Some(root_sym) = self.root_var_sym_with_borrow(base) {
+                                self.emit_elem_borrow_writeback_for_sym(root_sym);
+                            }
+                            return vr;
+                        }
+                    }
+                }
+            }
             if let Some((arr_slot, arr_ty)) =
                 resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, base)
             {
@@ -711,6 +741,26 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             last
+        } else if let Some((w, _)) = subword_array_elem_bytes(elem_ty) {
+            let base_p = self.alloc_agg(2);
+            self.emit_addr_of_slot(base_p, arr_slot);
+            let elem_p = self.alloc_agg(2);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                dst_ptr_slot: elem_p,
+                src_ptr_slot: base_p,
+                static_bytes: 0,
+                index_reg,
+                elem_bytes: w as u32,
+                has_index: true,
+            }));
+            let vr = (self.eval_expr_cb)(self, value);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+                ptr_slot: elem_p,
+                byte_offset: 0,
+                src: vr,
+                width_bytes: w,
+            }));
+            vr
         } else {
             let vr = (self.eval_expr_cb)(self, value);
             self.insts.push(MirInst::StackStore {

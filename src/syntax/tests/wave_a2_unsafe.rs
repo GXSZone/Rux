@@ -100,7 +100,7 @@ struct PackedTwo {
         .enumerate()
         .find(|(_, s)| table.symbols.resolve(s.name) == "MixedC")
         .expect("MixedC");
-    assert_eq!(table.struct_repr(mixed.0), ReprSpec::c());
+    assert_eq!(table.cold.struct_repr(mixed.0), ReprSpec::of(ReprKind::C));
     assert_eq!(mixed.1.fields[0].offset_bytes, 0);
     assert_eq!(mixed.1.fields[1].offset_bytes, 4);
     assert_eq!(mixed.1.fields[2].offset_bytes, 8);
@@ -116,7 +116,7 @@ struct PackedTwo {
         .find(|(_, s)| table.symbols.resolve(s.name) == "PackedC")
         .expect("PackedC");
     assert_eq!(
-        table.struct_repr(packed.0),
+        table.cold.struct_repr(packed.0),
         ReprSpec {
             kind: ReprKind::C,
             packed: Some(1),
@@ -140,7 +140,7 @@ struct PackedTwo {
         .find(|(_, s)| table.symbols.resolve(s.name) == "AlignedC")
         .expect("AlignedC");
     assert_eq!(
-        table.struct_repr(aligned.0),
+        table.cold.struct_repr(aligned.0),
         ReprSpec {
             kind: ReprKind::C,
             packed: None,
@@ -159,7 +159,10 @@ struct PackedTwo {
         .enumerate()
         .find(|(_, s)| table.symbols.resolve(s.name) == "TransparentWrap")
         .expect("TransparentWrap");
-    assert_eq!(table.struct_repr(trans.0), ReprSpec::transparent());
+    assert_eq!(
+        table.cold.struct_repr(trans.0),
+        ReprSpec::of(ReprKind::Transparent)
+    );
     assert_eq!(trans.1.size_bytes, 8);
     assert_eq!(trans.1.align_bytes, 8);
     assert_eq!(trans.1.fields[1].offset_bytes, 0);
@@ -179,7 +182,7 @@ struct PackedTwo {
         .iter()
         .position(|e| table.symbols.resolve(e.name) == "SmallTag")
         .expect("SmallTag");
-    assert_eq!(table.enum_repr(eidx).int_repr, Some(ReprInt::U8));
+    assert_eq!(table.cold.enum_repr(eidx).int_repr, Some(ReprInt::U8));
     assert_eq!(table.enums[eidx].total_slots, 1);
 
     let bad_conflict = "#[repr(packed, align(4))] struct Bad { x: u8 }";
@@ -217,17 +220,17 @@ fn make_union() -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("union decl and init must parse");
-    assert!(table.union_def(1).is_some());
-    assert!(table.union_def(2).is_none());
+    assert!(table.cold.union_def(1).is_some());
+    assert!(table.cold.union_def(2).is_none());
 
-    let u0 = table.union_def(0).expect("IntOrFloat");
+    let u0 = table.cold.union_def(0).expect("IntOrFloat");
     assert_eq!(u0.size_bytes, 4);
     assert_eq!(u0.align_bytes, 4);
     assert_eq!(u0.total_slots, 1);
-    assert_eq!(u0.repr, ReprSpec::c());
+    assert_eq!(u0.repr, ReprSpec::of(ReprKind::C));
     assert!(u0.fields.iter().all(|f| f.offset_bytes == 0 && f.slot_index == 0));
 
-    let u1 = table.union_def(1).expect("BigUnion");
+    let u1 = table.cold.union_def(1).expect("BigUnion");
     assert_eq!(u1.size_bytes, 8);
     assert_eq!(u1.align_bytes, 8);
     assert_eq!(u1.total_slots, 2);
@@ -287,9 +290,9 @@ fn safe_driver() -> usize {
 "#;
     let table = PodParser::parse_module(src).expect("unsafe fn, blocks, raw ptrs, size_of must parse");
 
-    assert!(table.fn_is_unsafe(0));
-    assert!(table.fn_is_unsafe(1));
-    assert!(!table.fn_is_unsafe(2));
+    assert!(table.cold.fn_is_unsafe(0));
+    assert!(table.cold.fn_is_unsafe(1));
+    assert!(!table.cold.fn_is_unsafe(2));
     assert_eq!(
         table.functions[0].params[0].1.classify(),
         TypeKind::RawPtr {
@@ -473,7 +476,7 @@ fn run() -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("macros with unsafe, raw ptrs and union must expand");
-    assert!(table.union_def(0).is_some());
-    assert!(table.union_def(1).is_none());
+    assert!(table.cold.union_def(0).is_some());
+    assert!(table.cold.union_def(1).is_none());
     assert_eq!(table.functions.len(), 1);
 }

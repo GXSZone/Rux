@@ -331,7 +331,8 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
         }
         ExprView::SizeOf(_) | ExprView::AlignOf(_) => TypeId::USIZE,
         ExprView::UnionInit { union_name, .. } => ast
-            .find_union_by_name(union_name)
+            .cold
+            .find_union_index(union_name)
             .map(|i| TypeId::union_type(i as u32))
             .unwrap_or(TypeId::UNIT),
         ExprView::Tombstone => TypeId::UNKNOWN,

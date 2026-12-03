@@ -95,6 +95,7 @@ pub(super) fn describe_type(table: &AstTable, ty: TypeId) -> String {
             .map(|e| table.symbols.resolve(e.name).to_string())
             .unwrap_or_else(|| format!("enum#{}", eidx)),
         TypeKind::Union(uidx) => table
+            .cold
             .union_def(uidx)
             .map(|u| table.symbols.resolve(u.name).to_string())
             .unwrap_or_else(|| format!("union#{}", uidx)),
@@ -261,7 +262,8 @@ fn infer_expr_type_depth(
         }
         ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
         ExprView::UnionInit { union_name, .. } => table
-            .find_union_by_name(union_name)
+            .cold
+            .find_union_index(union_name)
             .map(|uidx| TypeId::union_type(uidx as u32)),
         ExprView::Cast { ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
@@ -988,6 +990,7 @@ fn lookup_composite_field_ty(table: &AstTable, bty: TypeId, field: SymbolId) -> 
             .find(|f| f.name == field)
             .map(|f| f.ty),
         TypeKind::Union(uidx) => table
+            .cold
             .union_def(uidx)?
             .fields
             .iter()

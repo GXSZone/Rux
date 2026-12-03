@@ -1151,6 +1151,7 @@ impl<'a> FnLowerer<'a> {
             TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
             TypeKind::Union(uidx) => self
                 .table
+                .cold
                 .union_def(uidx)
                 .map(|u| {
                     u.fields

@@ -8,7 +8,7 @@ use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult
 use super::diagnostic::SemaReport;
 use super::type_info::{describe_type, is_type_copy};
 use crate::core::layout::{
-    primitive_size_align, FieldLayoutInput, LayoutEngine, ReprKind,
+    primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprTarget,
 };
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -101,7 +101,7 @@ pub(super) fn fnv1a_64_str(s: &str) -> u64 {
 pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport) {
     for (sidx, sdef) in table.structs.iter().enumerate() {
         let repr = table.cold.struct_repr(sidx);
-        if let Err(msg) = repr.validate_struct() {
+        if let Err(msg) = repr.validate_for(ReprTarget::Struct) {
             report.push_simple("E0517", msg, sdef.span);
             continue;
         }
@@ -114,7 +114,9 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
                     FieldLayoutInput::new(f.ty, sz, al)
                 })
                 .collect();
-            if let Err(msg) = LayoutEngine::compute_struct_layout(repr, &inputs) {
+            if let Err(msg) =
+                LayoutEngine::compute_struct_layout(repr, &inputs, LayoutOptions::default())
+            {
                 report.push_simple("E0690", msg, sdef.span);
             }
         }
@@ -122,7 +124,7 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
 
     for (eidx, edef) in table.enums.iter().enumerate() {
         let repr = table.cold.enum_repr(eidx);
-        if let Err(msg) = repr.validate_enum() {
+        if let Err(msg) = repr.validate_for(ReprTarget::Enum) {
             report.push_simple("E0517", msg, edef.span);
             continue;
         }
@@ -142,7 +144,9 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
                         FieldLayoutInput::new(ty, sz, al)
                     })
                     .collect();
-                if let Err(msg) = LayoutEngine::compute_struct_layout(repr, &inputs) {
+                if let Err(msg) =
+                LayoutEngine::compute_struct_layout(repr, &inputs, LayoutOptions::default())
+            {
                     report.push_simple("E0690", msg, edef.span);
                 }
             }
@@ -150,9 +154,9 @@ pub(super) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport
     }
 
     let mut uidx = 0usize;
-    while let Some(udef) = table.union_def(uidx) {
+    while let Some(udef) = table.cold.union_def(uidx) {
         uidx += 1;
-        if let Err(msg) = udef.repr.validate_union() {
+        if let Err(msg) = udef.repr.validate_for(ReprTarget::Union) {
             report.push_simple("E0517", msg, udef.span);
         }
         if udef.fields.is_empty() {
@@ -212,14 +216,17 @@ pub(super) fn resolve_layout_for_sema(
                     let (sz, al) = resolve_layout_for_sema(table, f.ty, depth + 1)?;
                     inputs.push(FieldLayoutInput::new(f.ty, sz, al));
                 }
-                let layout =
-                    LayoutEngine::compute_struct_layout(table.cold.struct_repr(sidx), &inputs)
-                        .ok()?;
+                let layout = LayoutEngine::compute_struct_layout(
+                    table.cold.struct_repr(sidx),
+                    &inputs,
+                    LayoutOptions::default(),
+                )
+                .ok()?;
                 Some((layout.size_bytes, layout.align_bytes))
             }
         }
         TypeKind::Union(uidx) => {
-            let udef = table.union_def(uidx)?;
+            let udef = table.cold.union_def(uidx)?;
             Some((udef.size_bytes, udef.align_bytes.max(1)))
         }
         TypeKind::Enum(eidx) => {
@@ -304,7 +311,7 @@ pub(super) fn check_raw_deref_assign(
         }
     }
     if let Some(pty) = root_ptr_ty {
-        if !pty.is_mut_raw_ptr() {
+        if !matches!(pty.strip_one_raw_ptr(), Some((_, true))) {
             report.push_simple(
                 "E0594",
                 format!(
@@ -384,7 +391,7 @@ pub(super) fn check_union_init(
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(uidx) = table.find_union_by_name(union_name) else {
+    let Some(uidx) = table.cold.find_union_index(union_name) else {
         report.push_simple(
             "E0422",
             format!(
@@ -395,7 +402,7 @@ pub(super) fn check_union_init(
         );
         return;
     };
-    let Some(udef) = table.union_def(uidx) else {
+    let Some(udef) = table.cold.union_def(uidx) else {
         return;
     };
     let Some(fdef) = udef.fields.iter().find(|f| f.name == field) else {
@@ -511,7 +518,7 @@ pub(super) fn check_unsafe_and_ptr_call(
         if ptr_op == "write" {
             if let Some(&ptr_arg) = args.first() {
                 if let Some(pty) = infer_ty(table, checker, ptr_arg) {
-                    if pty.is_raw_ptr() && !pty.is_mut_raw_ptr() {
+                    if matches!(pty.strip_one_raw_ptr(), Some((_, false))) {
                         report.push_simple(
                             "E0594",
                             format!(
@@ -654,7 +661,7 @@ pub(super) fn check_raw_ptr_cast(
         return;
     }
     // `dst_is_ptr` is true and `src_ty` is not a raw pointer.
-    let dst_mut = target_ty.is_mut_raw_ptr();
+    let dst_mut = matches!(target_ty.strip_one_raw_ptr(), Some((_, true)));
     if let Some(bk) = src_ty.borrow_kind() {
         let src_stripped = src_ty.strip_one_ref();
         let dst_inner = target_ty

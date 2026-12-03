@@ -4,7 +4,7 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `types`, `state`,
 //! `generics`, and `lexer` (zero cyclic imports).
 
-use crate::core::layout::{FieldLayoutInput, ReprSpec};
+use crate::core::layout::{FieldLayoutInput, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StmtView,
     StructFieldDef, TraitDef, TraitImplDef,
@@ -729,8 +729,8 @@ impl<'a> PodParser<'a> {
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
         }
-        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
-        if let Err(msg) = repr.validate_struct() {
+        let repr = repr_opt.unwrap_or_else(|| ReprSpec::of(ReprKind::Rust));
+        if let Err(msg) = repr.validate_for(ReprTarget::Struct) {
             self.errors.push(ParseError {
                 message: msg,
                 span: kw.span,
@@ -788,8 +788,8 @@ impl<'a> PodParser<'a> {
         let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
-        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
-        if let Err(msg) = repr.validate_union() {
+        let repr = repr_opt.unwrap_or_else(|| ReprSpec::of(ReprKind::Rust));
+        if let Err(msg) = repr.validate_for(ReprTarget::Union) {
             self.errors.push(ParseError {
                 message: msg,
                 span: kw.span,
@@ -989,8 +989,8 @@ impl<'a> PodParser<'a> {
         if !self.mod_stack.is_empty() {
             self.mod_local_enums.insert(raw_name, eidx);
         }
-        let repr = repr_opt.unwrap_or_else(ReprSpec::rust);
-        if let Err(msg) = repr.validate_enum() {
+        let repr = repr_opt.unwrap_or_else(|| ReprSpec::of(ReprKind::Rust));
+        if let Err(msg) = repr.validate_for(ReprTarget::Enum) {
             self.errors.push(ParseError {
                 message: msg,
                 span: kw.span,
@@ -1041,8 +1041,8 @@ impl<'a> PodParser<'a> {
         }
         let rb = self.expect(TokenKind::RBrace, "`}`");
         let mut total_slots = 1 + max_payload_slots;
-        if repr != ReprSpec::rust() {
-            self.table.set_enum_repr(eidx, repr);
+        if repr != ReprSpec::of(ReprKind::Rust) {
+            self.table.cold.set_enum_repr(eidx, repr);
             total_slots = self.compute_enum_total_slots(repr, &variants, total_slots);
         }
         self.table.enums.push(EnumDef {
@@ -1294,7 +1294,7 @@ impl<'a> PodParser<'a> {
             span: Span::new(start_pos, blk_span.end),
         });
         if is_unsafe {
-            self.table.set_fn_unsafe(fn_idx, true);
+            self.table.cold.set_fn_unsafe(fn_idx, true);
         }
         self.table.set_fn_attrs(
             fn_idx,

@@ -172,7 +172,7 @@ impl<'a> FnLowerer<'a> {
 
     #[inline(always)]
     pub(in crate::mir) fn scalar_slot_count(&self, ty: TypeId) -> u16 {
-        if ty.strip_ref().is_f64() {
+        if ty.strip_ref() == TypeId::F64 {
             2
         } else {
             1
@@ -195,7 +195,7 @@ impl<'a> FnLowerer<'a> {
                 base_slot,
                 index_reg,
                 has_index,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
         } else {
             self.insts.push(MirInst::StackLoad {
@@ -224,7 +224,7 @@ impl<'a> FnLowerer<'a> {
                 index_reg,
                 has_index,
                 src,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
         } else {
             self.insts.push(MirInst::StackStore {
@@ -265,7 +265,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 ptr_slot,
                 byte_offset: offset_bytes,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
             return dst;
         }
@@ -316,7 +316,7 @@ impl<'a> FnLowerer<'a> {
                 ptr_slot,
                 byte_offset: offset_bytes,
                 src,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
             return;
         }
@@ -347,7 +347,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 ptr_slot,
                 byte_offset,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
         } else {
             let (width_bytes, signed) = ty_byte_width_and_signed(bare).unwrap_or((4, true));
@@ -375,7 +375,7 @@ impl<'a> FnLowerer<'a> {
                 ptr_slot,
                 byte_offset,
                 src,
-                is_f64: bare.is_f64(),
+                is_f64: bare == TypeId::F64,
             }));
         } else {
             let (width_bytes, _) = ty_byte_width_and_signed(bare).unwrap_or((4, true));
@@ -452,6 +452,43 @@ impl<'a> FnLowerer<'a> {
         for orig in self.elem_borrow_origins.values() {
             for hop in &orig.hops {
                 floor = floor.max(hop.index_reg.saturating_add(1));
+            }
+        }
+        // Keep GP and FP virtual register IDs strictly disjoint across the function.
+        for &inst in &self.insts {
+            match inst {
+                MirInst::FloatOp(fop) => match fop {
+                    MirFloatOp::LoadConst { dst, .. }
+                    | MirFloatOp::LoadParam { dst, .. }
+                    | MirFloatOp::StackLoad { dst, .. } => {
+                        floor = floor.max(dst.saturating_add(1));
+                    }
+                    MirFloatOp::Neg { dst, src, .. } => {
+                        floor = floor.max(dst.saturating_add(1)).max(src.saturating_add(1));
+                    }
+                    MirFloatOp::Bin { dst, lhs, rhs, .. } => {
+                        floor = floor
+                            .max(dst.saturating_add(1))
+                            .max(lhs.saturating_add(1))
+                            .max(rhs.saturating_add(1));
+                    }
+                    MirFloatOp::Cmp { lhs, rhs, .. } => {
+                        floor = floor.max(lhs.saturating_add(1)).max(rhs.saturating_add(1));
+                    }
+                    MirFloatOp::StackStore { src, .. } | MirFloatOp::Print { src, .. } => {
+                        floor = floor.max(src.saturating_add(1));
+                    }
+                    MirFloatOp::Cvt { dst, src, .. } => {
+                        floor = floor.max(dst.saturating_add(1)).max(src.saturating_add(1));
+                    }
+                },
+                MirInst::PtrOp(
+                    MirPtrOp::LoadFloatFromPtr { dst: r, .. }
+                    | MirPtrOp::StoreFloatToPtr { src: r, .. },
+                ) => {
+                    floor = floor.max(r.saturating_add(1));
+                }
+                _ => {}
             }
         }
         if floor < self.next_reg {
@@ -533,13 +570,13 @@ impl<'a> FnLowerer<'a> {
 
     pub(in crate::mir) fn find_union_by_name(&self, name: SymbolId) -> Option<(usize, &'a UnionDef)> {
         if let Some(idx) = self.table.cold.find_union_index(name) {
-            if let Some(d) = self.table.union_def(idx) {
+            if let Some(d) = self.table.cold.union_def(idx) {
                 return Some((idx, d));
             }
         }
         let nstr = self.table.symbols.resolve(name);
         let mut uidx = 0usize;
-        while let Some(d) = self.table.union_def(uidx) {
+        while let Some(d) = self.table.cold.union_def(uidx) {
             if d.name == name || self.table.symbols.resolve(d.name) == nstr {
                 return Some((uidx, d));
             }

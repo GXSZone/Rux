@@ -1,7 +1,7 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
 use crate::core::cold_meta::UnionDef;
-use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
+use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::generics::{ClosureBinding, GenericFnTemplate, GenericTemplate};
@@ -352,17 +352,17 @@ impl<'a> PodParser<'a> {
     }
 
     pub(super) fn lookup_union(&self, sym: SymbolId) -> Option<(usize, &UnionDef)> {
-        let idx = self.table.find_union_by_name(sym)?;
-        self.table.union_def(idx).map(|d| (idx, d))
+        let idx = self.table.cold.find_union_index(sym)?;
+        self.table.cold.union_def(idx).map(|d| (idx, d))
     }
 
     pub(super) fn lookup_union_by_name(&self, name: &str) -> Option<(usize, &UnionDef)> {
         if let Some(&idx) = self.mod_local_unions.get(name) {
-            return self.table.union_def(idx).map(|d| (idx, d));
+            return self.table.cold.union_def(idx).map(|d| (idx, d));
         }
         if let Some(aliased) = self.use_aliases.get(name) {
             if let Some(found) = (0..)
-                .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+                .map_while(|i| self.table.cold.union_def(i).map(|d| (i, d)))
                 .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
             {
                 return Some(found);
@@ -371,14 +371,14 @@ impl<'a> PodParser<'a> {
         if !self.mod_stack.is_empty() {
             let qual = self.qualify_in_mod(name);
             if let Some(found) = (0..)
-                .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+                .map_while(|i| self.table.cold.union_def(i).map(|d| (i, d)))
                 .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
             {
                 return Some(found);
             }
         }
         (0..)
-            .map_while(|i| self.table.union_def(i).map(|d| (i, d)))
+            .map_while(|i| self.table.cold.union_def(i).map(|d| (i, d)))
             .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
     }
 
@@ -545,7 +545,7 @@ impl<'a> PodParser<'a> {
 
     fn parse_repr_attr_args(&mut self, attr_span: Span) -> Option<ReprSpec> {
         self.expect(TokenKind::LParen, "`(`");
-        let mut spec = ReprSpec::rust();
+        let mut spec = ReprSpec::of(ReprKind::Rust);
         let mut saw_any = false;
         while !self.is_eof() && self.peek().kind != TokenKind::RParen {
             if self.peek().kind == TokenKind::Comma {
@@ -555,7 +555,7 @@ impl<'a> PodParser<'a> {
             let (item_tok, item_idx) = self.advance_idx();
             let item_lex = self.lex_at(item_idx).to_string();
             saw_any = true;
-            let mut part = ReprSpec::rust();
+            let mut part = ReprSpec::of(ReprKind::Rust);
             match item_lex.as_str() {
                 "C" => part.kind = ReprKind::C,
                 "Rust" => part.kind = ReprKind::Rust,
@@ -623,7 +623,7 @@ impl<'a> PodParser<'a> {
             });
             return None;
         }
-        if let Err(msg) = spec.validate() {
+        if let Err(msg) = spec.validate_for(ReprTarget::Generic) {
             self.errors.push(ParseError {
                 message: msg,
                 span: attr_span,

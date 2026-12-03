@@ -4,14 +4,41 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use super::super::agg_help::{
     call_exprs_pass_agg, fn_effective_return_ty, fn_uses_str_sret, is_str_like_ty,
-    resolve_composite_field_layout, resolve_nested_agg_slot,
+    resolve_composite_field_layout, resolve_nested_agg_slot, subword_array_elem_bytes,
 };
 use super::super::drop_lower::DropScopeTracker;
 use super::super::fn_ctx::{strip_ptr_callee_prefix, FnLowerer, PtrOrigin};
-use super::super::ir::{FloatBinOp, FloatCmpOp, MirFloatOp, MirInst, MirVecOp};
+use super::super::ir::{FloatBinOp, FloatCmpOp, MirFloatOp, MirInst, MirPtrOp, MirVecOp};
 use std::collections::HashMap;
 
 impl<'a> FnLowerer<'a> {
+    fn emit_subword_array_load_from_ptr(
+        &mut self,
+        base_p: u16,
+        index_reg: u16,
+        width_bytes: u8,
+        signed: bool,
+    ) -> u16 {
+        let elem_p = self.alloc_agg(2);
+        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+            dst_ptr_slot: elem_p,
+            src_ptr_slot: base_p,
+            static_bytes: 0,
+            index_reg,
+            elem_bytes: width_bytes as u32,
+            has_index: true,
+        }));
+        let d = self.alloc_reg();
+        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
+            dst: d,
+            ptr_slot: elem_p,
+            byte_offset: 0,
+            width_bytes,
+            signed,
+        }));
+        d
+    }
+
     pub(super) fn lower_expr(&mut self, expr_id: ExprId) -> u16 {
         let Some((expr, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
@@ -35,7 +62,7 @@ impl<'a> FnLowerer<'a> {
                     let src = self.lower_expr(inner);
                     let dst = self.alloc_reg();
                     self.insts.push(MirInst::FloatOp(MirFloatOp::Neg {
-                        is_f64: ft.is_f64(),
+                        is_f64: ft == TypeId::F64,
                         dst,
                         src,
                     }));
@@ -99,6 +126,16 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::SliceIndex { base, index } => {
                 let ir = self.lower_expr(index);
+                if let Some((bty, _)) = self.infer_expr_agg_info(base) {
+                    if let TypeKind::Array(elem, _) = bty.classify() {
+                        if let Some((w, signed)) = subword_array_elem_bytes(elem) {
+                            let base_p = self.alloc_agg(2);
+                            if self.lower_lvalue_addr_into_slot(base, base_p).is_some() {
+                                return self.emit_subword_array_load_from_ptr(base_p, ir, w, signed);
+                            }
+                        }
+                    }
+                }
                 if let Some((bslot, bty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
                     if let TypeKind::Vec(elem) = bty.classify() {
                         if elem.strip_ref().is_float() {
@@ -129,6 +166,11 @@ impl<'a> FnLowerer<'a> {
                         return d;
                     }
                     if let TypeKind::Array(elem, _) = bty.classify() {
+                        if let Some((w, signed)) = subword_array_elem_bytes(elem) {
+                            let base_p = self.alloc_agg(2);
+                            self.emit_addr_of_slot(base_p, bslot);
+                            return self.emit_subword_array_load_from_ptr(base_p, ir, w, signed);
+                        }
                         if elem.strip_ref().is_float() {
                             let stride = self.vec_elem_stride(elem);
                             let slot_off = self.compute_stack_array_slot_off(ir, stride);
@@ -378,6 +420,10 @@ impl<'a> FnLowerer<'a> {
                     let stride = self.vec_elem_stride(elem);
                     let slot_off = self.compute_stack_array_slot_off(ir, stride);
                     self.emit_scalar_stack_load(bslot, slot_off, true, elem)
+                } else if let Some((w, signed)) = arr_elem.and_then(subword_array_elem_bytes) {
+                    let base_p = self.alloc_agg(2);
+                    self.emit_addr_of_slot(base_p, bslot);
+                    self.emit_subword_array_load_from_ptr(base_p, ir, w, signed)
                 } else {
                     let d = self.alloc_reg();
                     self.insts.push(MirInst::StackLoad {
@@ -426,7 +472,7 @@ impl<'a> FnLowerer<'a> {
                     .map(|t| t.strip_ref())
                     .filter(|t| t.is_float());
                 if let Some(ft) = float_ty {
-                    let is_f64 = ft.is_f64();
+                    let is_f64 = ft == TypeId::F64;
                     let lr = self.lower_expr(lhs);
                     let rr = self.lower_expr(rhs);
                     let d = self.alloc_reg();
@@ -820,7 +866,7 @@ impl<'a> FnLowerer<'a> {
                     .map(|t| t.strip_ref())
                     .filter(|t| t.is_float());
                 if let Some(ft) = float_res_ty {
-                    let is_f64 = ft.is_f64();
+                    let is_f64 = ft == TypeId::F64;
                     let res_slot = self.alloc_agg(if is_f64 { 2 } else { 1 });
                     let le = self.alloc_label();
                     let ld = self.alloc_label();

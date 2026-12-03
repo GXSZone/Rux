@@ -682,9 +682,15 @@ fn cmd_build(
         })
         .unwrap_or("app");
     let out_path = custom_out.unwrap_or_else(|| {
+        let ext = match target {
+            TargetTriple::X86_64Windows => ".exe",
+            TargetTriple::X86_64Linux => ".x64.elf",
+            TargetTriple::AArch64Linux => ".arm64.elf",
+            TargetTriple::AArch64MacOS => ".arm64.macho",
+        };
         proj.project_root
             .join("target")
-            .join(format!("{}{}", stem, target.default_ext()))
+            .join(format!("{}{}", stem, ext))
             .display()
             .to_string()
     });

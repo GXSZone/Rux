@@ -509,6 +509,7 @@ impl<'a> PodParser<'a> {
             }
             TypeKind::Union(uidx) => self
                 .table
+                .cold
                 .union_def(uidx)
                 .map(|u| self.table.symbols.resolve(u.name).to_string())
                 .unwrap_or_else(|| "i32".to_string()),

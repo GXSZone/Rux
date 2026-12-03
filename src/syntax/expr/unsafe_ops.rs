@@ -122,6 +122,7 @@ impl<'a> PodParser<'a> {
     ) -> ExprId {
         let field_types: Vec<(SymbolId, TypeId)> = self
             .table
+            .cold
             .union_def(uidx)
             .map(|ud| ud.fields.iter().map(|f| (f.name, f.ty)).collect())
             .unwrap_or_default();

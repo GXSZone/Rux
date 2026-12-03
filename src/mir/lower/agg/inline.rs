@@ -346,7 +346,7 @@ impl<'a> FnLowerer<'a> {
     ) -> u16 {
         let eff_ret_ty = fn_effective_return_ty(callee_table, func);
         let float_ret = if dest_agg.is_none() && eff_ret_ty.strip_ref().is_float() {
-            let is_f64 = eff_ret_ty.strip_ref().is_f64();
+            let is_f64 = eff_ret_ty.strip_ref() == TypeId::F64;
             let fslot = self.alloc_agg(if is_f64 { 2 } else { 1 });
             Some((fslot, is_f64))
         } else {
@@ -579,7 +579,6 @@ impl<'a> FnLowerer<'a> {
 
         self.peak_agg = self.peak_agg.max(self.next_agg as usize);
         self.next_agg = agg_watermark;
-        self.next_reg = reg_watermark;
         self.reg_floor = old_floor;
         self.table = old_table;
         self.module_prefix = old_prefix;

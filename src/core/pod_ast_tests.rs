@@ -602,14 +602,14 @@ fn test_float_lit_unary_neg_and_cold_meta_contract() {
     let mut table = AstTable::default();
     assert_eq!(table.cold.heap_bytes(), 0);
 
-    let pos_zero_idx = table.intern_float_const(0.0f64.to_bits());
-    let neg_zero_idx = table.intern_float_const((-0.0f64).to_bits());
+    let pos_zero_idx = table.cold.intern_float(0.0f64.to_bits());
+    let neg_zero_idx = table.cold.intern_float((-0.0f64).to_bits());
     assert_ne!(pos_zero_idx, neg_zero_idx);
-    assert_eq!(table.intern_float_const(0.0f64.to_bits()), pos_zero_idx);
+    assert_eq!(table.cold.intern_float(0.0f64.to_bits()), pos_zero_idx);
 
     let f32_bits = 3.5f32.to_bits() as u64;
-    let f32_idx = table.intern_float_const(f32_bits);
-    assert_eq!(table.float_const_bits(f32_idx), Some(f32_bits));
+    let f32_idx = table.cold.intern_float(f32_bits);
+    assert_eq!(table.cold.float_bits(f32_idx), Some(f32_bits));
 
     let e_f64 = table.pod.push_expr(
         ExprView::FloatLit {
@@ -772,7 +772,7 @@ fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
     let iface_safe = table.interface_hash();
     assert!(!sig_safe.is_unsafe_fn());
 
-    table.set_fn_unsafe(0, true);
+    table.cold.set_fn_unsafe(0, true);
     let sig_unsafe = table.signature("m", Some(&table.functions[0]));
     let iface_unsafe = table.interface_hash();
     assert!(sig_unsafe.is_unsafe_fn());
@@ -792,16 +792,18 @@ fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
         span: Span::new(0, 12),
     });
     let iface_with_struct = table.interface_hash();
-    table.set_struct_repr(0, crate::core::layout::ReprSpec::c());
+    table
+        .cold
+        .set_struct_repr(0, crate::core::layout::ReprSpec::of(crate::core::layout::ReprKind::C));
     assert_ne!(iface_with_struct, table.interface_hash());
-    let u_ty = TypeId::union_type(table.push_union(UnionDef {
+    let u_ty = TypeId::union_type(table.cold.push_union(UnionDef {
         name: u_sym,
         name_span: Span::new(0, 4),
         fields: vec![],
         size_bytes: 4,
         align_bytes: 4,
         total_slots: 1,
-        repr: crate::core::layout::ReprSpec::c(),
+        repr: crate::core::layout::ReprSpec::of(crate::core::layout::ReprKind::C),
         span: Span::new(0, 10),
     }) as u32);
     assert_eq!(table.format_type(u_ty), "Bits");

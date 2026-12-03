@@ -158,7 +158,7 @@ fn test_r7_2_pattern_mut_binding_allows_mutation_and_rejects_immutable() {
         ];
         let (oa_s, oa_c) = table
             .pod
-            .push_match_arms_with_muts(&opt_arms, &[mut_mask_single, 0]);
+            .push_match_arms_with_muts_and_refs(&opt_arms, &[mut_mask_single, 0], &[]);
         let opt_scrut = table.pod.push_expr(ExprView::Var(opt_param), sp);
         let opt_match = table.pod.push_expr(
             ExprView::Match {
@@ -202,7 +202,7 @@ fn test_r7_2_pattern_mut_binding_allows_mutation_and_rejects_immutable() {
         ];
         let (pa_s, pa_c) = table
             .pod
-            .push_match_arms_with_muts(&pair_arms, &[mut_mask_pair, 0]);
+            .push_match_arms_with_muts_and_refs(&pair_arms, &[mut_mask_pair, 0], &[]);
         let pair_scrut = table.pod.push_expr(ExprView::Var(pair_param), sp);
         let pair_match = table.pod.push_expr(
             ExprView::Match {

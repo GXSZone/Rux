@@ -6,7 +6,7 @@
 use crate::core::cold_meta::UnionDef;
 use crate::core::layout::{
     resolve_type_size_align, ComputedLayout, FieldLayoutInput, LayoutEngine, LayoutOptions,
-    ReprSpec,
+    ReprKind, ReprSpec,
 };
 use crate::core::pod_ast::{StructDef, StructFieldDef};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
@@ -31,12 +31,13 @@ impl<'a> PodParser<'a> {
                 .map(|s| (s.size_bytes, s.align_bytes.max(1))),
             TypeKind::Union(uidx) => self
                 .table
+                .cold
                 .union_def(uidx)
                 .map(|u| (u.size_bytes, u.align_bytes.max(1))),
             TypeKind::Enum(eidx) => {
                 let ed = self.table.enums.get(eidx)?;
-                let repr = self.table.enum_repr(eidx);
-                if repr == ReprSpec::rust() {
+                let repr = self.table.cold.enum_repr(eidx);
+                if repr == ReprSpec::of(ReprKind::Rust) {
                     return Some((ed.total_slots * 4, 4));
                 }
                 let variant_inputs: Vec<Vec<FieldLayoutInput>> = ed
@@ -91,7 +92,7 @@ impl<'a> PodParser<'a> {
         match ty.classify() {
             TypeKind::Array(elem, _) => self.contains_sub_word_type(elem, depth + 1),
             TypeKind::Struct(sidx) => {
-                self.table.struct_repr(sidx) != ReprSpec::rust()
+                self.table.cold.struct_repr(sidx) != ReprSpec::of(ReprKind::Rust)
                     || self.table.structs.get(sidx).is_some_and(|s| {
                         s.size_bytes % 4 != 0
                             || s.fields
@@ -100,7 +101,9 @@ impl<'a> PodParser<'a> {
                     })
             }
             TypeKind::Union(_) => true,
-            TypeKind::Enum(eidx) => self.table.enum_repr(eidx) != ReprSpec::rust(),
+            TypeKind::Enum(eidx) => {
+                self.table.cold.enum_repr(eidx) != ReprSpec::of(ReprKind::Rust)
+            }
             _ => false,
         }
     }
@@ -116,7 +119,7 @@ impl<'a> PodParser<'a> {
         parsed_fields: &[ParsedStructField],
         field_borrows: Vec<Option<BorrowKind>>,
     ) {
-        let use_exact = repr != ReprSpec::rust()
+        let use_exact = repr != ReprSpec::of(ReprKind::Rust)
             || parsed_fields.iter().any(|f| {
                 f.borrow.is_none()
                     && (self.contains_sub_word_type(f.ty, 0)
@@ -130,7 +133,7 @@ impl<'a> PodParser<'a> {
                     FieldLayoutInput::new(f.ty, sz, al)
                 })
                 .collect();
-            let layout = match LayoutEngine::compute_struct_layout_with_options(
+            let layout = match LayoutEngine::compute_struct_layout(
                 repr,
                 &inputs,
                 LayoutOptions {
@@ -143,8 +146,8 @@ impl<'a> PodParser<'a> {
                         message: msg,
                         span: full_span,
                     });
-                    LayoutEngine::compute_struct_layout_with_options(
-                        ReprSpec::c(),
+                    LayoutEngine::compute_struct_layout(
+                        ReprSpec::of(ReprKind::C),
                         &inputs,
                         LayoutOptions {
                             preserve_decl_order: true,
@@ -194,8 +197,8 @@ impl<'a> PodParser<'a> {
                     FieldLayoutInput::new(f.ty, slots * 4, 4)
                 })
                 .collect();
-            let layout = LayoutEngine::compute_struct_layout_with_options(
-                ReprSpec::rust(),
+            let layout = LayoutEngine::compute_struct_layout(
+                ReprSpec::of(ReprKind::Rust),
                 &inputs,
                 LayoutOptions {
                     preserve_decl_order: true,
@@ -232,8 +235,8 @@ impl<'a> PodParser<'a> {
             is_copy: eff_is_copy,
             span: full_span,
         });
-        if repr != ReprSpec::rust() {
-            self.table.set_struct_repr(sidx, repr);
+        if repr != ReprSpec::of(ReprKind::Rust) {
+            self.table.cold.set_struct_repr(sidx, repr);
         }
         if field_borrows.iter().any(|b| b.is_some()) {
             self.table.set_struct_field_borrows(sidx, field_borrows);
@@ -264,7 +267,7 @@ impl<'a> PodParser<'a> {
                 is_zst: true,
             }
         });
-        let uidx = self.table.push_union(UnionDef {
+        let uidx = self.table.cold.push_union(UnionDef {
             name,
             name_span,
             fields,

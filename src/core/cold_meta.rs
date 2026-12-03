@@ -58,24 +58,32 @@ impl AstColdMeta {
 
     #[inline]
     pub fn struct_repr(&self, struct_idx: usize) -> ReprSpec {
-        self.struct_reprs.get(struct_idx).copied().unwrap_or_else(ReprSpec::rust)
+        self.struct_reprs
+            .get(struct_idx)
+            .copied()
+            .unwrap_or_else(|| ReprSpec::of(ReprKind::Rust))
     }
 
     pub fn set_struct_repr(&mut self, struct_idx: usize, repr: ReprSpec) {
         if self.struct_reprs.len() <= struct_idx {
-            self.struct_reprs.resize(struct_idx + 1, ReprSpec::rust());
+            self.struct_reprs
+                .resize(struct_idx + 1, ReprSpec::of(ReprKind::Rust));
         }
         self.struct_reprs[struct_idx] = repr;
     }
 
     #[inline]
     pub fn enum_repr(&self, enum_idx: usize) -> ReprSpec {
-        self.enum_reprs.get(enum_idx).copied().unwrap_or_else(ReprSpec::rust)
+        self.enum_reprs
+            .get(enum_idx)
+            .copied()
+            .unwrap_or_else(|| ReprSpec::of(ReprKind::Rust))
     }
 
     pub fn set_enum_repr(&mut self, enum_idx: usize, repr: ReprSpec) {
         if self.enum_reprs.len() <= enum_idx {
-            self.enum_reprs.resize(enum_idx + 1, ReprSpec::rust());
+            self.enum_reprs
+                .resize(enum_idx + 1, ReprSpec::of(ReprKind::Rust));
         }
         self.enum_reprs[enum_idx] = repr;
     }
@@ -91,7 +99,7 @@ impl AstColdMeta {
     }
 
     #[inline]
-    pub fn last_union_span_end(&self) -> Option<u32> {
+    pub(super) fn last_union_span_end(&self) -> Option<u32> {
         self.unions.last().map(|u| u.span.end)
     }
 
@@ -190,7 +198,7 @@ impl AstColdMeta {
     }
 
     /// Appends canonical cold metadata bytes into a semantic hash stream.
-    pub fn append_semantic_stream(&self, out: &mut Vec<u8>) {
+    pub(super) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
         if self.float_consts.is_empty()
             && self.attr_blobs.is_empty()
             && self.cold_spans.is_empty()
@@ -243,7 +251,8 @@ impl AstColdMeta {
 
     /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
     #[inline]
-    pub fn heap_bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
         self.float_consts.capacity() * std::mem::size_of::<u64>()
             + self.attr_blobs.capacity() * std::mem::size_of::<u64>()
             + self.cold_spans.capacity() * std::mem::size_of::<u32>()
@@ -254,7 +263,8 @@ impl AstColdMeta {
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.
-    pub fn reclaim(&mut self) -> usize {
+    #[cfg(test)]
+    fn reclaim(&mut self) -> usize {
         let before = self.heap_bytes();
         self.float_consts.clear();
         self.float_consts.shrink_to_fit();
@@ -322,16 +332,16 @@ mod tests {
     fn test_cold_meta_a2_repr_union_and_unsafe_flags() {
         let mut cold = AstColdMeta::new();
         assert_eq!(cold.heap_bytes(), 0);
-        assert_eq!(cold.struct_repr(0), ReprSpec::rust());
-        assert_eq!(cold.enum_repr(0), ReprSpec::rust());
+        assert_eq!(cold.struct_repr(0), ReprSpec::of(ReprKind::Rust));
+        assert_eq!(cold.enum_repr(0), ReprSpec::of(ReprKind::Rust));
         assert!(!cold.fn_is_unsafe(0));
         assert!(cold.union_def(0).is_none());
 
-        cold.set_struct_repr(1, ReprSpec::c());
-        assert_eq!(cold.struct_repr(0), ReprSpec::rust());
-        assert_eq!(cold.struct_repr(1), ReprSpec::c());
+        cold.set_struct_repr(1, ReprSpec::of(ReprKind::C));
+        assert_eq!(cold.struct_repr(0), ReprSpec::of(ReprKind::Rust));
+        assert_eq!(cold.struct_repr(1), ReprSpec::of(ReprKind::C));
 
-        let mut u8_repr = ReprSpec::rust();
+        let mut u8_repr = ReprSpec::of(ReprKind::Rust);
         u8_repr.int_repr = Some(ReprInt::U8);
         cold.set_enum_repr(0, u8_repr);
         assert_eq!(cold.enum_repr(0), u8_repr);
@@ -343,7 +353,7 @@ mod tests {
             size_bytes: 8,
             align_bytes: 8,
             total_slots: 2,
-            repr: ReprSpec::c(),
+            repr: ReprSpec::of(ReprKind::C),
             span: Span::new(0, 20),
         });
         assert_eq!(u_idx, 0);

@@ -67,23 +67,23 @@ mod tests {\n\
             .iter()
             .position(|f| table.symbols.resolve(f.name) == "prod_only")
             .unwrap();
-        assert!(!table.is_cfg_test_fn(prod_idx));
+        assert!(!table.fn_attrs(prod_idx).is_cfg_test);
 
         let helper_idx = table
             .functions
             .iter()
             .position(|f| table.symbols.resolve(f.name) == "tests::helper")
             .unwrap();
-        assert!(!table.is_test_fn(helper_idx));
-        assert!(table.is_cfg_test_fn(helper_idx));
+        assert!(!table.fn_attrs(helper_idx).is_test);
+        assert!(table.fn_attrs(helper_idx).is_cfg_test);
 
         let test_idx = table
             .functions
             .iter()
             .position(|f| table.symbols.resolve(f.name) == "tests::test_assertions")
             .unwrap();
-        assert!(table.is_test_fn(test_idx));
-        assert!(table.is_cfg_test_fn(test_idx));
+        assert!(table.fn_attrs(test_idx).is_test);
+        assert!(table.fn_attrs(test_idx).is_cfg_test);
 
         assert!(table.constants.iter().any(|c| table.symbols.resolve(c.name) == "tests::BASE" && c.value == 10));
         assert!(table.imports.iter().any(|imp| {

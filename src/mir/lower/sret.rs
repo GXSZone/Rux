@@ -358,7 +358,7 @@ impl<'a> FnLowerer<'a> {
             let r = self.alloc_reg();
             let bare_pty = pty.strip_ref();
             if bare_pty.is_float() {
-                let is_f64 = bare_pty.is_f64();
+                let is_f64 = bare_pty == TypeId::F64;
                 self.insts.push(MirInst::FloatOp(MirFloatOp::LoadParam {
                     dst: r,
                     param_idx: i as u8,

@@ -234,7 +234,7 @@ fn push_simple_fn(
 #[test]
 fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
     use crate::core::cold_meta::UnionDef;
-    use crate::core::layout::ReprSpec;
+    use crate::core::layout::{ReprKind, ReprSpec};
     use crate::core::pod_ast::FunctionSignature;
     use crate::core::BorrowKind;
 
@@ -245,7 +245,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
     let u_sym = bad.symbols.intern("Bits");
     let i_fld = bad.symbols.intern("i");
     let f_fld = bad.symbols.intern("f");
-    bad.push_union(UnionDef {
+    bad.cold.push_union(UnionDef {
         name: u_sym,
         name_span: sp,
         fields: vec![
@@ -255,7 +255,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
         size_bytes: 4,
         align_bytes: 4,
         total_slots: 1,
-        repr: ReprSpec::c(),
+        repr: ReprSpec::of(ReprKind::C),
         span: sp,
     });
     let u_ty = TypeId::union_type(0);
@@ -349,7 +349,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
     let u_sym2 = ok.symbols.intern("Bits");
     let i_fld2 = ok.symbols.intern("i");
     let f_fld2 = ok.symbols.intern("f");
-    ok.push_union(UnionDef {
+    ok.cold.push_union(UnionDef {
         name: u_sym2,
         name_span: sp,
         fields: vec![
@@ -359,7 +359,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
         size_bytes: 4,
         align_bytes: 4,
         total_slots: 1,
-        repr: ReprSpec::c(),
+        repr: ReprSpec::of(ReprKind::C),
         span: sp,
     });
     let z2 = ok.pod.push_expr(ExprView::IntLit(0), sp);
@@ -447,7 +447,7 @@ fn test_a2_unsafe_boundary_e0133_and_nll_preserved_in_unsafe() {
 #[test]
 fn test_a2_raw_ptr_casts_coercion_repr_and_union_copy() {
     use crate::core::cold_meta::UnionDef;
-    use crate::core::layout::ReprSpec;
+    use crate::core::layout::{ReprKind, ReprSpec};
     use crate::core::BorrowKind;
 
     let sp = Span::new(0, 10);
@@ -456,7 +456,7 @@ fn test_a2_raw_ptr_casts_coercion_repr_and_union_copy() {
     // Invalid union with non-Copy `String` field -> E0740.
     let bad_u = t.symbols.intern("BadUnion");
     let s_fld = t.symbols.intern("s");
-    t.push_union(UnionDef {
+    t.cold.push_union(UnionDef {
         name: bad_u,
         name_span: sp,
         fields: vec![StructFieldDef {
@@ -469,7 +469,7 @@ fn test_a2_raw_ptr_casts_coercion_repr_and_union_copy() {
         size_bytes: 16,
         align_bytes: 8,
         total_slots: 4,
-        repr: ReprSpec::c(),
+        repr: ReprSpec::of(ReprKind::C),
         span: sp,
     });
 
@@ -490,7 +490,7 @@ fn test_a2_raw_ptr_casts_coercion_repr_and_union_copy() {
         is_copy: true,
         span: sp,
     });
-    t.cold.set_struct_repr(0, ReprSpec::transparent());
+    t.cold.set_struct_repr(0, ReprSpec::of(ReprKind::Transparent));
 
     let x = t.symbols.intern("x");
     let p_mut = t.symbols.intern("p_mut");

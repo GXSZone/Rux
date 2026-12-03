@@ -67,7 +67,7 @@ impl BorrowChecker {
         }
         let fname = table.symbols.resolve(field);
         if let TypeKind::Union(uidx) = ty.classify() {
-            let Some(udef) = table.union_def(uidx) else {
+            let Some(udef) = table.cold.union_def(uidx) else {
                 return;
             };
             if udef.fields.iter().any(|f| f.name == field) {
@@ -627,6 +627,7 @@ impl BorrowChecker {
                         .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
                         .map(|f| f.ty),
                     TypeKind::Union(uidx) => table
+                        .cold
                         .union_def(uidx)
                         .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
                         .map(|f| f.ty),
@@ -783,6 +784,7 @@ impl BorrowChecker {
                             .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
                             .map(|f| f.ty),
                         TypeKind::Union(uidx) => table
+                            .cold
                             .union_def(uidx)
                             .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
                             .map(|f| f.ty),

@@ -95,6 +95,7 @@ impl<'a> PodParser<'a> {
                 .unwrap_or_else(|| format!("E{}", eidx)),
             TypeKind::Union(uidx) => self
                 .table
+                .cold
                 .union_def(uidx)
                 .map(|ud| {
                     self.table
@@ -185,6 +186,7 @@ impl<'a> PodParser<'a> {
                 .unwrap_or(1),
             TypeKind::Union(uidx) => self
                 .table
+                .cold
                 .union_def(uidx)
                 .map(|d| d.total_slots.max(1))
                 .unwrap_or(1),
@@ -327,6 +329,7 @@ impl<'a> PodParser<'a> {
                         .map(|f| f.ty),
                     TypeKind::Union(uidx) => self
                         .table
+                        .cold
                         .union_def(uidx)?
                         .fields
                         .iter()

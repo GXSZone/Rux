@@ -36,6 +36,11 @@ pub(in crate::mir) fn ty_byte_width_and_signed(ty: TypeId) -> Option<(u8, bool)>
     }
 }
 
+#[inline]
+pub(in crate::mir) fn subword_array_elem_bytes(elem: TypeId) -> Option<(u8, bool)> {
+    ty_byte_width_and_signed(elem).filter(|&(w, _)| w < 4)
+}
+
 fn resolve_type_layout_mir_depth(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
@@ -65,12 +70,12 @@ fn resolve_type_layout_mir_depth(
             let opts = LayoutOptions {
                 preserve_decl_order: repr.kind == ReprKind::C,
             };
-            LayoutEngine::compute_struct_layout_with_options(repr, &inputs, opts)
+            LayoutEngine::compute_struct_layout(repr, &inputs, opts)
                 .ok()
                 .map(|c| (c.size_bytes, c.align_bytes))
         }
         TypeKind::Union(uidx) => {
-            let udef = table.union_def(uidx)?;
+            let udef = table.cold.union_def(uidx)?;
             let mut inputs = Vec::with_capacity(udef.fields.len());
             for f in &udef.fields {
                 let (sz, al) = resolve_type_layout_mir_depth(table, all_modules, f.ty, depth + 1)?;
@@ -139,7 +144,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
     let fname = table.symbols.resolve(field);
     match bare.classify() {
         TypeKind::Union(uidx) => {
-            if let Some(udef) = table.union_def(uidx) {
+            if let Some(udef) = table.cold.union_def(uidx) {
                 if let Some(fd) = udef.fields.iter().find(|f| f.name == field) {
                     return CompositeFieldLayout {
                         slot_index: 0,
@@ -151,7 +156,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
             }
             for (_, mtable) in all_modules {
                 let mut uidx = 0usize;
-                while let Some(udef) = mtable.union_def(uidx) {
+                while let Some(udef) = mtable.cold.union_def(uidx) {
                     uidx += 1;
                     if let Some(fd) = udef
                         .fields
@@ -219,7 +224,11 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                             }
                         }
                         if ok {
-                            LayoutEngine::compute_struct_layout(repr, &inputs)
+                            LayoutEngine::compute_struct_layout(
+                                repr,
+                                &inputs,
+                                LayoutOptions::default(),
+                            )
                                 .ok()
                                 .and_then(|c| c.field_offsets.get(fi).copied())
                                 .unwrap_or_else(|| fd.slot_index.saturating_mul(4))
@@ -571,11 +580,11 @@ pub(super) fn map_callee_agg_type(
         }
         TypeKind::ArrayI32(n) if n > 1 => Some((TypeId::array_i32(n as u32), n as u16)),
         TypeKind::Union(cuidx) => {
-            let cdef = ctable.union_def(cuidx)?;
+            let cdef = ctable.cold.union_def(cuidx)?;
             let cname = ctable.symbols.resolve(cdef.name);
             let mut local_idx = cuidx;
             let mut uidx = 0usize;
-            while let Some(udef) = local_table.union_def(uidx) {
+            while let Some(udef) = local_table.cold.union_def(uidx) {
                 if local_table.symbols.resolve(udef.name) == cname {
                     local_idx = uidx;
                     break;
@@ -595,8 +604,9 @@ pub(super) fn map_callee_agg_type(
                 .map(|(t, _)| t)
                 .unwrap_or(elem);
             if n > 1 || local_elem.strip_ref().is_float() || ty_is_agg(local_table, local_elem) {
-                let slots = (n.max(1) as u16).saturating_mul(elem_stride(local_table, local_elem));
-                Some((TypeId::array_of(local_elem, n as u32), slots))
+                let arr_ty = TypeId::array_of(local_elem, n as u32);
+                let slots = agg_type_slots(local_table, arr_ty);
+                Some((arr_ty, slots))
             } else {
                 None
             }
@@ -703,6 +713,7 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
             .unwrap_or(2),
         TypeKind::Union(uidx) => {
             let def_slots = table
+                .cold
                 .union_def(uidx)
                 .map(|u| u.total_slots.max(1) as u16)
                 .unwrap_or(2);
@@ -712,8 +723,14 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
             def_slots.max(layout_slots)
         }
         TypeKind::ArrayI32(n) => n.max(1) as u16,
-        TypeKind::Array(elem, n) => (n.max(1) as u16).saturating_mul(elem_stride(table, elem)),
-        TypeKind::Primitive(_) if ty.strip_ref().is_f64() => 2,
+        TypeKind::Array(elem, n) => {
+            if let Some((w, _)) = subword_array_elem_bytes(elem) {
+                ((n.max(1) as u32) * (w as u32)).div_ceil(4).max(1) as u16
+            } else {
+                (n.max(1) as u16).saturating_mul(elem_stride(table, elem))
+            }
+        }
+        TypeKind::Primitive(_) if ty.strip_ref() == TypeId::F64 => 2,
         TypeKind::Primitive(_) => 1,
         TypeKind::RawPtr { .. } => 2,
         TypeKind::Vec(_) => 4,
@@ -730,12 +747,12 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
             agg_type_slots(table, elem_ty)
         }
         TypeKind::ArrayI32(n) => (n as u16).max(1),
-        TypeKind::Array(elem, n) => (n as u16).max(1).saturating_mul(elem_stride(table, elem)),
+        TypeKind::Array(_, _) => agg_type_slots(table, elem_ty),
         TypeKind::RawPtr { .. } => 2,
         TypeKind::Vec(_) => 4,
         TypeKind::Map(_, _) => 6,
         TypeKind::Primitive(_) if is_str_like_ty(elem_ty) => 4,
-        TypeKind::Primitive(_) if elem_ty.strip_ref().is_f64() => 2,
+        TypeKind::Primitive(_) if elem_ty.strip_ref() == TypeId::F64 => 2,
         TypeKind::Primitive(_) => 1,
     }
 }

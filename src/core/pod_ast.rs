@@ -917,21 +917,7 @@ impl PodPool {
     }
 
     pub fn push_match_arms(&mut self, arms: &[MatchArm]) -> (u32, u16) {
-        let start = self.match_arms.len() as u32;
-        self.match_arms.extend_from_slice(arms);
-        self.arm_mut_masks.resize(self.match_arms.len(), 0);
-        self.arm_ref_masks.resize(self.match_arms.len(), 0);
-        (start, arms.len().min(u16::MAX as usize) as u16)
-    }
-
-    pub fn push_match_arms_with_muts(&mut self, arms: &[MatchArm], mut_masks: &[u8]) -> (u32, u16) {
-        let start = self.match_arms.len() as u32;
-        self.match_arms.extend_from_slice(arms);
-        for i in 0..arms.len() {
-            self.arm_mut_masks.push(mut_masks.get(i).copied().unwrap_or(0));
-        }
-        self.arm_ref_masks.resize(self.match_arms.len(), 0);
-        (start, arms.len().min(u16::MAX as usize) as u16)
+        self.push_match_arms_with_muts_and_refs(arms, &[], &[])
     }
 
     pub fn push_match_arms_with_muts_and_refs(
@@ -1241,28 +1227,8 @@ pub struct AstTable {
 
 impl AstTable {
     #[inline]
-    pub fn intern_float_const(&mut self, bits: u64) -> u32 {
-        self.cold.intern_float(bits)
-    }
-
-    #[inline]
-    pub fn float_const_bits(&self, pool_idx: u32) -> Option<u64> {
-        self.cold.float_bits(pool_idx)
-    }
-
-    #[inline]
     pub fn fn_attrs(&self, fn_idx: usize) -> FnAttrFlags {
         self.fn_attrs.get(fn_idx).copied().unwrap_or_default()
-    }
-
-    #[inline]
-    pub fn is_test_fn(&self, fn_idx: usize) -> bool {
-        self.fn_attrs(fn_idx).is_test
-    }
-
-    #[inline]
-    pub fn is_cfg_test_fn(&self, fn_idx: usize) -> bool {
-        self.fn_attrs(fn_idx).is_cfg_test
     }
 
     pub fn set_fn_attrs(&mut self, fn_idx: usize, attrs: FnAttrFlags) {
@@ -1289,7 +1255,7 @@ impl AstTable {
     }
 
     #[inline]
-    pub fn param_is_mut(&self, fn_idx: usize, param_idx: usize) -> Option<bool> {
+    pub(super) fn param_is_mut(&self, fn_idx: usize, param_idx: usize) -> Option<bool> {
         self.fn_param_muts
             .get(fn_idx)
             .and_then(|v| v.get(param_idx))
@@ -1347,51 +1313,6 @@ impl AstTable {
         self.struct_field_borrows[struct_idx] = borrows;
     }
 
-    #[inline]
-    pub fn struct_repr(&self, struct_idx: usize) -> crate::core::layout::ReprSpec {
-        self.cold.struct_repr(struct_idx)
-    }
-
-    #[inline]
-    pub fn set_struct_repr(&mut self, struct_idx: usize, repr: crate::core::layout::ReprSpec) {
-        self.cold.set_struct_repr(struct_idx, repr);
-    }
-
-    #[inline]
-    pub fn enum_repr(&self, enum_idx: usize) -> crate::core::layout::ReprSpec {
-        self.cold.enum_repr(enum_idx)
-    }
-
-    #[inline]
-    pub fn set_enum_repr(&mut self, enum_idx: usize, repr: crate::core::layout::ReprSpec) {
-        self.cold.set_enum_repr(enum_idx, repr);
-    }
-
-    #[inline]
-    pub fn fn_is_unsafe(&self, fn_idx: usize) -> bool {
-        self.cold.fn_is_unsafe(fn_idx)
-    }
-
-    #[inline]
-    pub fn set_fn_unsafe(&mut self, fn_idx: usize, is_unsafe: bool) {
-        self.cold.set_fn_unsafe(fn_idx, is_unsafe);
-    }
-
-    #[inline]
-    pub fn union_def(&self, union_idx: usize) -> Option<&UnionDef> {
-        self.cold.union_def(union_idx)
-    }
-
-    #[inline]
-    pub fn push_union(&mut self, def: UnionDef) -> usize {
-        self.cold.push_union(def)
-    }
-
-    #[inline]
-    pub fn find_union_by_name(&self, name: SymbolId) -> Option<usize> {
-        self.cold.find_union_index(name)
-    }
-
     pub fn format_type(&self, ty: TypeId) -> String {
         let stripped = ty.strip_ref();
         if stripped != ty {
@@ -1413,6 +1334,7 @@ impl AstTable {
                 .map(|def| self.symbols.resolve(def.name).to_string())
                 .unwrap_or_else(|| "Enum".to_string()),
             TypeKind::Union(idx) => self
+                .cold
                 .union_def(idx)
                 .map(|def| self.symbols.resolve(def.name).to_string())
                 .unwrap_or_else(|| "Union".to_string()),

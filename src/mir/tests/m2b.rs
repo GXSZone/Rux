@@ -755,7 +755,7 @@ fn test_a2_sizeof_alignof_packed_struct_and_union_o0_and_o2() {
         size_bytes: 4,
         align_bytes: 4,
         total_slots: 1,
-        repr: ReprSpec::c(),
+        repr: ReprSpec::of(ReprKind::C),
         span: sp(),
     });
     let union_ty = TypeId::union_type(union_idx as u32);

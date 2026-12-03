@@ -95,6 +95,14 @@ impl ReprInt {
 }
 
 /// Canonical representation specification attached to structs, unions, and enums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReprTarget {
+    Generic,
+    Struct,
+    Union,
+    Enum,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReprSpec {
     pub kind: ReprKind,
@@ -104,41 +112,37 @@ pub struct ReprSpec {
 }
 
 impl ReprSpec {
-    /// Creates a default `#[repr(Rust)]` specification.
+    /// Creates a `#[repr(...)]` specification with the given representation kind.
     #[inline]
-    pub const fn rust() -> Self {
+    pub const fn of(kind: ReprKind) -> Self {
         Self {
-            kind: ReprKind::Rust,
+            kind,
             packed: None,
             align: None,
             int_repr: None,
         }
     }
 
-    /// Creates a `#[repr(C)]` specification.
+    #[cfg(test)]
     #[inline]
-    pub const fn c() -> Self {
-        Self {
-            kind: ReprKind::C,
-            packed: None,
-            align: None,
-            int_repr: None,
-        }
+    const fn rust() -> Self {
+        Self::of(ReprKind::Rust)
     }
 
-    /// Creates a `#[repr(transparent)]` specification.
+    #[cfg(test)]
     #[inline]
-    pub const fn transparent() -> Self {
-        Self {
-            kind: ReprKind::Transparent,
-            packed: None,
-            align: None,
-            int_repr: None,
-        }
+    const fn c() -> Self {
+        Self::of(ReprKind::C)
     }
 
-    /// Validates attribute combinations independent of the composite kind.
-    pub fn validate(&self) -> Result<(), String> {
+    #[cfg(test)]
+    #[inline]
+    const fn transparent() -> Self {
+        Self::of(ReprKind::Transparent)
+    }
+
+    /// Validates attribute combinations for the specified composite target.
+    pub fn validate_for(&self, target: ReprTarget) -> Result<(), String> {
         if self.packed.is_some() && self.align.is_some() {
             return Err(
                 "conflicting repr attributes: `packed` and `align` cannot be combined".to_string(),
@@ -170,37 +174,30 @@ impl ReprSpec {
                 );
             }
         }
-        Ok(())
-    }
-
-    /// Validates this representation specification for a `struct`.
-    pub fn validate_struct(&self) -> Result<(), String> {
-        self.validate()?;
-        if self.int_repr.is_some() {
-            return Err("integer repr attribute is only valid on enums".to_string());
+        match target {
+            ReprTarget::Generic => Ok(()),
+            ReprTarget::Struct => {
+                if self.int_repr.is_some() {
+                    return Err("integer repr attribute is only valid on enums".to_string());
+                }
+                Ok(())
+            }
+            ReprTarget::Union => {
+                if self.kind == ReprKind::Transparent {
+                    return Err("`#[repr(transparent)]` is not supported on unions".to_string());
+                }
+                if self.int_repr.is_some() {
+                    return Err("integer repr attribute is not supported on unions".to_string());
+                }
+                Ok(())
+            }
+            ReprTarget::Enum => {
+                if self.packed.is_some() {
+                    return Err("`#[repr(packed)]` is not supported on enums".to_string());
+                }
+                Ok(())
+            }
         }
-        Ok(())
-    }
-
-    /// Validates this representation specification for a `union`.
-    pub fn validate_union(&self) -> Result<(), String> {
-        self.validate()?;
-        if self.kind == ReprKind::Transparent {
-            return Err("`#[repr(transparent)]` is not supported on unions".to_string());
-        }
-        if self.int_repr.is_some() {
-            return Err("integer repr attribute is not supported on unions".to_string());
-        }
-        Ok(())
-    }
-
-    /// Validates this representation specification for an `enum`.
-    pub fn validate_enum(&self) -> Result<(), String> {
-        self.validate()?;
-        if self.packed.is_some() {
-            return Err("`#[repr(packed)]` is not supported on enums".to_string());
-        }
-        Ok(())
     }
 
     /// Merges another parsed `ReprSpec` into `self`, rejecting conflicting repr modes.
@@ -236,7 +233,7 @@ impl ReprSpec {
             }
             self.int_repr = Some(ir);
         }
-        self.validate()
+        self.validate_for(ReprTarget::Generic)
     }
 }
 
@@ -267,6 +264,7 @@ impl FieldLayoutInput {
 
     /// Resolves a primitive or built-in type directly into a `FieldLayoutInput`.
     #[inline]
+    #[cfg(test)]
     pub fn from_primitive(ty: TypeId) -> Option<Self> {
         let (size, align) = primitive_size_align(ty)?;
         Some(Self { ty, size, align })
@@ -382,7 +380,8 @@ pub struct UnionDef {
 
 impl UnionDef {
     /// Computes byte-exact layout for this union using `query` to size each field.
-    pub fn compute_layout(&self, query: &dyn TypeLayoutQuery) -> Result<ComputedLayout, String> {
+    #[cfg(test)]
+    fn compute_layout(&self, query: &dyn TypeLayoutQuery) -> Result<ComputedLayout, String> {
         let mut inputs = Vec::with_capacity(self.fields.len());
         for f in &self.fields {
             let (size, align) = resolve_type_size_align(f.ty, query).ok_or_else(|| {
@@ -438,7 +437,7 @@ pub struct LayoutEngine;
 impl LayoutEngine {
     /// Aligns `value` upward to the next multiple of `align` (which must be a power of two).
     #[inline]
-    pub fn align_up(value: u32, align: u32) -> Result<u32, String> {
+    fn align_up(value: u32, align: u32) -> Result<u32, String> {
         if !align.is_power_of_two() {
             return Err(format!(
                 "invalid alignment `{}`: must be a non-zero power of two",
@@ -452,22 +451,13 @@ impl LayoutEngine {
             .ok_or_else(|| format!("layout size overflow while aligning {} to {}", value, align))
     }
 
-    /// Computes byte-exact layout for a `struct` with default `LayoutOptions`.
-    #[inline]
-    pub fn compute_struct_layout(
-        repr: ReprSpec,
-        fields: &[FieldLayoutInput],
-    ) -> Result<ComputedLayout, String> {
-        Self::compute_struct_layout_with_options(repr, fields, LayoutOptions::default())
-    }
-
     /// Computes byte-exact layout for a `struct` using the supplied `LayoutOptions`.
-    pub fn compute_struct_layout_with_options(
+    pub fn compute_struct_layout(
         repr: ReprSpec,
         fields: &[FieldLayoutInput],
         options: LayoutOptions,
     ) -> Result<ComputedLayout, String> {
-        repr.validate_struct()?;
+        repr.validate_for(ReprTarget::Struct)?;
         match repr.kind {
             ReprKind::Transparent => Self::layout_transparent_struct(fields),
             ReprKind::C => Self::layout_sequential_struct(repr, fields),
@@ -483,7 +473,7 @@ impl LayoutEngine {
         repr: ReprSpec,
         fields: &[FieldLayoutInput],
     ) -> Result<ComputedLayout, String> {
-        repr.validate_union()?;
+        repr.validate_for(ReprTarget::Union)?;
         let mut max_size = 0u32;
         let mut max_align = 1u32;
         for f in fields {
@@ -508,7 +498,7 @@ impl LayoutEngine {
         repr: ReprSpec,
         variants: &[&[FieldLayoutInput]],
     ) -> Result<EnumComputedLayout, String> {
-        repr.validate_enum()?;
+        repr.validate_for(ReprTarget::Enum)?;
         if variants.is_empty() {
             if repr.kind != ReprKind::Rust || repr.int_repr.is_some() {
                 return Err("unsupported representation for zero-variant enum".to_string());
@@ -535,14 +525,14 @@ impl LayoutEngine {
         }
 
         let variant_repr = match repr.kind {
-            ReprKind::C => ReprSpec::c(),
-            ReprKind::Rust | ReprKind::Transparent => ReprSpec::rust(),
+            ReprKind::C => ReprSpec::of(ReprKind::C),
+            ReprKind::Rust | ReprKind::Transparent => ReprSpec::of(ReprKind::Rust),
         };
         let mut variant_layouts = Vec::with_capacity(variants.len());
         let mut max_payload_size = 0u32;
         let mut max_payload_align = 1u32;
         for fields in variants {
-            let vl = Self::compute_struct_layout(variant_repr, fields)?;
+            let vl = Self::compute_struct_layout(variant_repr, fields, LayoutOptions::default())?;
             max_payload_size = max_payload_size.max(vl.size_bytes);
             max_payload_align = max_payload_align.max(vl.align_bytes);
             variant_layouts.push(vl);
@@ -809,7 +799,7 @@ mod tests {
             align: Some(8),
             int_repr: None,
         };
-        assert!(packed_and_align.validate().is_err());
+        assert!(packed_and_align.validate_for(ReprTarget::Generic).is_err());
 
         let bad_packed = ReprSpec {
             kind: ReprKind::C,
@@ -817,7 +807,7 @@ mod tests {
             align: None,
             int_repr: None,
         };
-        assert!(bad_packed.validate().is_err());
+        assert!(bad_packed.validate_for(ReprTarget::Generic).is_err());
 
         let zero_align = ReprSpec {
             kind: ReprKind::Rust,
@@ -825,7 +815,7 @@ mod tests {
             align: Some(0),
             int_repr: None,
         };
-        assert!(zero_align.validate().is_err());
+        assert!(zero_align.validate_for(ReprTarget::Generic).is_err());
 
         let trans_align = ReprSpec {
             kind: ReprKind::Transparent,
@@ -833,7 +823,7 @@ mod tests {
             align: Some(4),
             int_repr: None,
         };
-        assert!(trans_align.validate().is_err());
+        assert!(trans_align.validate_for(ReprTarget::Generic).is_err());
 
         let struct_int = ReprSpec {
             kind: ReprKind::Rust,
@@ -841,8 +831,8 @@ mod tests {
             align: None,
             int_repr: Some(ReprInt::U8),
         };
-        assert!(struct_int.validate_struct().is_err());
-        assert!(struct_int.validate_enum().is_ok());
+        assert!(struct_int.validate_for(ReprTarget::Struct).is_err());
+        assert!(struct_int.validate_for(ReprTarget::Enum).is_ok());
 
         let enum_packed = ReprSpec {
             kind: ReprKind::C,
@@ -850,14 +840,19 @@ mod tests {
             align: None,
             int_repr: None,
         };
-        assert!(enum_packed.validate_enum().is_err());
+        assert!(enum_packed.validate_for(ReprTarget::Enum).is_err());
     }
 
     #[test]
     fn test_repr_c_padding_tail_and_align_modifiers_match_rustc() {
         // #[repr(C)] struct S { a: u8, b: i32, c: u8, d: i64 } -> size=24, align=8, off=(0,4,8,16)
         let fields = [f(TypeId::U8), f(TypeId::I32), f(TypeId::U8), f(TypeId::I64)];
-        let layout = LayoutEngine::compute_struct_layout(ReprSpec::c(), &fields).unwrap();
+        let layout = LayoutEngine::compute_struct_layout(
+            ReprSpec::c(),
+            &fields,
+            LayoutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(layout.size_bytes, 24);
         assert_eq!(layout.align_bytes, 8);
         assert_eq!(layout.field_offsets, vec![0, 4, 8, 16]);
@@ -871,8 +866,12 @@ mod tests {
             align: Some(16),
             int_repr: None,
         };
-        let l_align16 =
-            LayoutEngine::compute_struct_layout(align16, &[f(TypeId::U8), f(TypeId::I32)]).unwrap();
+        let l_align16 = LayoutEngine::compute_struct_layout(
+            align16,
+            &[f(TypeId::U8), f(TypeId::I32)],
+            LayoutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(l_align16.size_bytes, 16);
         assert_eq!(l_align16.align_bytes, 16);
         assert_eq!(l_align16.field_offsets, vec![0, 4]);
@@ -888,7 +887,8 @@ mod tests {
             align: None,
             int_repr: None,
         };
-        let l1 = LayoutEngine::compute_struct_layout(p1, &fields).unwrap();
+        let l1 =
+            LayoutEngine::compute_struct_layout(p1, &fields, LayoutOptions::default()).unwrap();
         assert_eq!(l1.size_bytes, 14);
         assert_eq!(l1.align_bytes, 1);
         assert_eq!(l1.field_offsets, vec![0, 1, 5, 6]);
@@ -899,7 +899,8 @@ mod tests {
             align: None,
             int_repr: None,
         };
-        let l2 = LayoutEngine::compute_struct_layout(p2, &fields).unwrap();
+        let l2 =
+            LayoutEngine::compute_struct_layout(p2, &fields, LayoutOptions::default()).unwrap();
         assert_eq!(l2.size_bytes, 16);
         assert_eq!(l2.align_bytes, 2);
         assert_eq!(l2.field_offsets, vec![0, 2, 6, 8]);
@@ -909,7 +910,12 @@ mod tests {
     fn test_repr_rust_reordering_and_original_index_mapping_match_rustc() {
         // struct RustReordered { a: u8, b: i32, c: u8, d: i64 } -> size=16, align=8, off=(12,8,13,0)
         let fields = [f(TypeId::U8), f(TypeId::I32), f(TypeId::U8), f(TypeId::I64)];
-        let layout = LayoutEngine::compute_struct_layout(ReprSpec::rust(), &fields).unwrap();
+        let layout = LayoutEngine::compute_struct_layout(
+            ReprSpec::rust(),
+            &fields,
+            LayoutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(layout.size_bytes, 16);
         assert_eq!(layout.align_bytes, 8);
         assert_eq!(layout.field_offsets, vec![12, 8, 13, 0]);
@@ -922,13 +928,14 @@ mod tests {
             align: None,
             int_repr: None,
         };
-        let l_rp2 = LayoutEngine::compute_struct_layout(rp2, &fields).unwrap();
+        let l_rp2 =
+            LayoutEngine::compute_struct_layout(rp2, &fields, LayoutOptions::default()).unwrap();
         assert_eq!(l_rp2.size_bytes, 14);
         assert_eq!(l_rp2.align_bytes, 2);
         assert_eq!(l_rp2.field_offsets, vec![12, 0, 13, 4]);
 
         // Legacy decl-order compatibility mode preserves declaration order.
-        let l_decl = LayoutEngine::compute_struct_layout_with_options(
+        let l_decl = LayoutEngine::compute_struct_layout(
             ReprSpec::rust(),
             &[f(TypeId::I32), f(TypeId::I64), f(TypeId::I32)],
             LayoutOptions {
@@ -943,16 +950,24 @@ mod tests {
     #[test]
     fn test_repr_transparent_valid_and_invalid() {
         let fields = [f(TypeId::UNIT), f(TypeId::I32), f(TypeId::NEVER)];
-        let layout =
-            LayoutEngine::compute_struct_layout(ReprSpec::transparent(), &fields).unwrap();
+        let layout = LayoutEngine::compute_struct_layout(
+            ReprSpec::transparent(),
+            &fields,
+            LayoutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(layout.size_bytes, 4);
         assert_eq!(layout.align_bytes, 4);
         assert_eq!(layout.field_offsets, vec![0, 0, 0]);
         assert!(!layout.is_zst);
 
         let all_zst = [f(TypeId::UNIT), f(TypeId::NEVER)];
-        let zst_layout =
-            LayoutEngine::compute_struct_layout(ReprSpec::transparent(), &all_zst).unwrap();
+        let zst_layout = LayoutEngine::compute_struct_layout(
+            ReprSpec::transparent(),
+            &all_zst,
+            LayoutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(zst_layout.size_bytes, 0);
         assert_eq!(zst_layout.align_bytes, 1);
         assert!(zst_layout.is_zst);
@@ -960,6 +975,7 @@ mod tests {
         let err = LayoutEngine::compute_struct_layout(
             ReprSpec::transparent(),
             &[f(TypeId::I32), f(TypeId::U8)],
+            LayoutOptions::default(),
         )
         .unwrap_err();
         assert!(err.contains("more than one non-zero-sized field"));
@@ -967,7 +983,9 @@ mod tests {
 
     #[test]
     fn test_zst_structs() {
-        let empty = LayoutEngine::compute_struct_layout(ReprSpec::c(), &[]).unwrap();
+        let empty =
+            LayoutEngine::compute_struct_layout(ReprSpec::c(), &[], LayoutOptions::default())
+                .unwrap();
         assert_eq!(empty.size_bytes, 0);
         assert_eq!(empty.align_bytes, 1);
         assert_eq!(empty.total_slots, 0);
@@ -981,6 +999,7 @@ mod tests {
                 int_repr: None,
             },
             &[],
+            LayoutOptions::default(),
         )
         .unwrap();
         assert_eq!(empty_align16.size_bytes, 0);
@@ -1095,7 +1114,7 @@ mod tests {
             FieldLayoutInput::new(TypeId::UNKNOWN, u32::MAX - 4, 8),
             f(TypeId::I64),
         ];
-        assert!(LayoutEngine::compute_struct_layout(ReprSpec::c(), &huge).is_err());
+        assert!(LayoutEngine::compute_struct_layout(ReprSpec::c(), &huge, LayoutOptions::default()).is_err());
         assert!(LayoutEngine::align_up(u32::MAX, 8).is_err());
         assert!(LayoutEngine::align_up(16, 3).is_err());
     }
