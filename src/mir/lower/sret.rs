@@ -1,6 +1,7 @@
 //! Generalized aggregate `sret` ABI and non-inline call lowering methods
 //! for [`crate::mir::fn_ctx::FnLowerer`].
 
+use crate::core::c_abi::{CAbiArgClass, CAbiSignature};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use super::super::agg_help::{
@@ -210,6 +211,21 @@ impl<'a> FnLowerer<'a> {
                     .position(|f| f.name == func.name && f.stmt_start == func.stmt_start)
             });
         let is_drop_fn = self.table.symbols.resolve(func.name).ends_with("::drop");
+        let c_sig: Option<CAbiSignature> = {
+            let raw = self.table.symbols.resolve(func.name);
+            let sym = match self.module_prefix {
+                Some(pfx) if !raw.contains("::") => format!("{pfx}::{raw}"),
+                _ => raw.to_string(),
+            };
+            self.local_c_fns
+                .iter()
+                .find(|(name, _)| name == &sym)
+                .and_then(|&(_, sidx)| {
+                    self.c_abi_sigs
+                        .as_deref()
+                        .and_then(|sigs| sigs.get(sidx as usize).cloned())
+                })
+        };
         for (i, &(psym, raw_pty)) in func.params.iter().enumerate() {
             let pty = self.resolve_mir_ty(raw_pty);
             if pty != TypeId::UNKNOWN {
@@ -341,23 +357,64 @@ impl<'a> FnLowerer<'a> {
                     continue;
                 }
                 let slots = self.agg_type_slots(eff_pty).max(1);
+                let c_direct_gp = if !is_borrowed && !is_mut_borrow {
+                    c_sig
+                        .as_ref()
+                        .and_then(|s| s.params.get(i).copied())
+                        .and_then(|cls| match cls {
+                            CAbiArgClass::DirectGp { bytes } if bytes <= 8 => Some(bytes),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
                 let base = if i < 255 {
-                    let ptr_slot = self.alloc_agg(2);
-                    let local_base = self.alloc_agg(slots);
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
-                        ptr_slot,
-                        param_idx: i as u8,
-                    }));
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
-                        dst_slot: local_base,
-                        ptr_slot,
-                        slot_count: slots,
-                    }));
-                    if is_mut_borrow {
-                        self.mut_ref_param_writebacks
-                            .push((ptr_slot, local_base, slots));
+                    if let Some(bytes) = c_direct_gp {
+                        let min_slots = if bytes > 4 { 2 } else { 1 };
+                        let local_base = self.alloc_agg(slots.max(min_slots));
+                        let val_reg = self.alloc_reg();
+                        if bytes > 4 {
+                            self.insts.push(MirInst::LoadParam64 {
+                                dst: val_reg,
+                                param_idx: i as u8,
+                            });
+                            self.insts.push(MirInst::StackStore64 {
+                                base_slot: local_base,
+                                index_reg: 0,
+                                has_index: false,
+                                src: val_reg,
+                            });
+                        } else {
+                            self.insts.push(MirInst::LoadParam {
+                                dst: val_reg,
+                                param_idx: i as u8,
+                            });
+                            self.insts.push(MirInst::StackStore {
+                                base_slot: local_base,
+                                index_reg: 0,
+                                has_index: false,
+                                src: val_reg,
+                            });
+                        }
+                        local_base
+                    } else {
+                        let ptr_slot = self.alloc_agg(2);
+                        let local_base = self.alloc_agg(slots);
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                            ptr_slot,
+                            param_idx: i as u8,
+                        }));
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                            dst_slot: local_base,
+                            ptr_slot,
+                            slot_count: slots,
+                        }));
+                        if is_mut_borrow {
+                            self.mut_ref_param_writebacks
+                                .push((ptr_slot, local_base, slots));
+                        }
+                        local_base
                     }
-                    local_base
                 } else {
                     self.alloc_agg(slots)
                 };

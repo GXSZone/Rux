@@ -4,9 +4,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rux::core::ext_meta::CfgEnv;
 use rux::core::hash::fnv1a_64;
 use rux::core::pod_ast::AstTable;
-use rux::core::OptLevel;
+use rux::core::{OptLevel, TargetTriple};
+use rux::link::ext::ExtLinkOptions;
 use rux::mir::{MirLowerer, MirModule};
 use rux::sema::{populate_ast_view_masks, DiagnosticRenderer, SemaAnalyzer, SemaReport};
 use rux::service::RuxCacheFile;
@@ -51,6 +53,37 @@ impl LoadedProject {
 
     pub fn cache_path(&self) -> PathBuf {
         self.project_root.join("target").join(".ruxcache")
+    }
+
+    pub fn has_ext_metadata(&self) -> bool {
+        let has_ext = |t: &AstTable| {
+            let v = t.cold.pools().ext.view();
+            !v.extern_fns.is_empty()
+                || !v.extern_statics.is_empty()
+                || !v.fn_exports.is_empty()
+                || !v.link_libs.is_empty()
+        };
+        has_ext(&self.entry_table) || self.extra_modules.iter().any(|u| has_ext(&u.table))
+    }
+
+    pub fn ext_link_options(&self) -> ExtLinkOptions {
+        let mut opts = ExtLinkOptions::default();
+        let collect = |t: &AstTable, out: &mut ExtLinkOptions| {
+            for lib in t.cold.pools().ext.view().link_libs {
+                if !out
+                    .link_libs
+                    .iter()
+                    .any(|(name, kind)| name == &lib.name && *kind == lib.kind)
+                {
+                    out.link_libs.push((lib.name.clone(), lib.kind));
+                }
+            }
+        };
+        collect(&self.entry_table, &mut opts);
+        for u in &self.extra_modules {
+            collect(&u.table, &mut opts);
+        }
+        opts
     }
 
     pub fn default_entry_ab(&self, explicit: Option<(i32, i32)>) -> (i32, i32) {
@@ -156,11 +189,15 @@ fn resolve_rust_submodule(
     None
 }
 
-fn parse_and_sema_file(path: &Path) -> (AstTable, SemaReport, u64) {
+fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, SemaReport, u64) {
     let disp = path.display().to_string();
     let src = fs::read_to_string(path).unwrap_or_else(|e| die(&format!("Read `{}`: {}", disp, e)));
     let src_hash = fnv1a_64(src.as_bytes());
-    let mut table = PodParser::parse_module(&src).unwrap_or_else(|errs| {
+    let parsed = match cfg_env {
+        Some(env) => PodParser::parse_module_with_cfg(&src, env),
+        None => PodParser::parse_module(&src),
+    };
+    let mut table = parsed.unwrap_or_else(|errs| {
         for err in &errs {
             eprint!(
                 "{}",
@@ -181,11 +218,17 @@ fn parse_and_sema_file(path: &Path) -> (AstTable, SemaReport, u64) {
 }
 
 pub fn load_project(entry_path: &str) -> LoadedProject {
+    load_project_for_target(entry_path, TargetTriple::host())
+}
+
+pub fn load_project_for_target(entry_path: &str, target: TargetTriple) -> LoadedProject {
+    let cross_cfg = (target != TargetTriple::host()).then(|| CfgEnv::new(target));
     let project_root = resolve_project_root(entry_path);
     let root = resolve_entry_rs_path(entry_path);
     let base_dir = root.parent().unwrap_or_else(|| Path::new("."));
     let entry_stem = root.file_stem().and_then(|s| s.to_str());
-    let (entry_table, entry_report, entry_source_hash) = parse_and_sema_file(&root);
+    let (entry_table, entry_report, entry_source_hash) =
+        parse_and_sema_file(&root, cross_cfg.as_ref());
     let entry_rel_path = relative_display_path(&project_root, &root);
 
     let mut visited = HashSet::new();
@@ -205,7 +248,7 @@ pub fn load_project(entry_path: &str) -> LoadedProject {
             continue;
         }
         if let Some(candidate) = resolve_rust_submodule(base_dir, entry_stem, &mod_name) {
-            let (mtable, _, mhash) = parse_and_sema_file(&candidate);
+            let (mtable, _, mhash) = parse_and_sema_file(&candidate, cross_cfg.as_ref());
             for imp in &mtable.imports {
                 let dep = mtable.symbols.resolve(imp.module_name).to_string();
                 if !visited.contains(&dep) {

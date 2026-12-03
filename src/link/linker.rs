@@ -5,7 +5,7 @@
 //! `emit`, or `service`.
 
 use crate::core::{IsaKind, OptLevel, SymbolInterner, TargetTriple};
-use crate::isa::{emit_function_object, ObjectCode, RelocTarget};
+use crate::isa::{emit_function_object_with_c_abi, CAbiEmitContext, ObjectCode, RelocTarget};
 use crate::link::ext::reloc::{
     patch_byte_slice_handle, patch_call_reloc, patch_float_const_reloc, patch_pc_rel_addr,
 };
@@ -28,9 +28,13 @@ impl StaticLinker {
         target: TargetTriple,
         opt: OptLevel,
     ) -> Vec<ObjectCode> {
+        let ctx = CAbiEmitContext {
+            c_abi_sigs: &mir_mod.c_abi_sigs,
+            extern_imports: &mir_mod.extern_imports,
+        };
         let mut objects = Vec::with_capacity(mir_mod.functions.len());
         for mf in &mir_mod.functions {
-            objects.push(emit_function_object(mf, target, opt));
+            objects.push(emit_function_object_with_c_abi(mf, target, opt, ctx));
         }
         objects
     }

@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::project::{
-    die, load_project, relative_display_path, resolve_project_root, try_readonly_cache,
-    LoadedProject,
+    die, load_project, load_project_for_target, relative_display_path, resolve_project_root,
+    try_readonly_cache, LoadedProject,
 };
 use rux::core::hash::fnv1a_64;
 use rux::core::pod_ast::AstTable;
 use rux::core::{OptLevel, TargetTriple};
 use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
 use rux::isa::{ObjectCode, RelocTarget};
+use rux::link::ext::ExtLinkOptions;
 use rux::link::{LinkedImage, StaticLinker};
 use rux::mir::{MirModule, MirVm};
 use rux::service::{
@@ -63,10 +64,16 @@ pub fn cmd_run(path: &str, opt: OptLevel, explicit_ab: Option<(i32, i32)>, no_ca
     let _ro_cache = try_readonly_cache(&proj.cache_path(), no_cache);
     let (arg0, arg1) = proj.default_entry_ab(explicit_ab);
     let mir_mod = proj.lower_mir(opt);
+    let ext_opts = proj.ext_link_options();
     let compile_time = t0.elapsed();
 
-    match StaticLinker::link_host_jit(&mir_mod, opt, JitExecutor::host_callbacks())
-        .and_then(|img| JitExecutor::execute(&img, arg0, arg1))
+    match StaticLinker::link_host_jit_with_ext(
+        &mir_mod,
+        opt,
+        JitExecutor::host_callbacks(),
+        &ext_opts,
+    )
+    .and_then(|img| JitExecutor::execute(&img, arg0, arg1))
     {
         Ok((ret, stdout, exec_time)) => {
             if !stdout.is_empty() {
@@ -156,7 +163,7 @@ fn build_with_cache(
     }
 
     let entry_key_hash = unit_meta.last().unwrap().1;
-    let cached_program = if all_hits {
+    let cached_program = if all_hits && !proj.has_ext_metadata() {
         ro_cache.as_ref().and_then(|cf| {
             let entry = cf.find_entry(entry_key_hash)?;
             if (entry.flags & FLAG_HAS_OBJ) != 0 {
@@ -169,6 +176,7 @@ fn build_with_cache(
         None
     };
 
+    let ext_opts = proj.ext_link_options();
     let (mut image, cache_hits, cache_misses, program_objs, entry_obj_idx) =
         if let Some((entry_off, objs)) = cached_program {
             let img = StaticLinker::link_standalone_objects(&objs, entry_off, target, opt)
@@ -176,7 +184,7 @@ fn build_with_cache(
             (img, total_units, 0usize, objs, entry_off)
         } else {
             let mir_mod = proj.lower_mir(opt);
-            let img = StaticLinker::link_standalone(&mir_mod, target, opt)
+            let img = StaticLinker::link_standalone_with_ext(&mir_mod, target, opt, &ext_opts)
                 .unwrap_or_else(|e| die(&e));
             let objs = if no_cache {
                 Vec::new()
@@ -255,7 +263,7 @@ pub fn cmd_build(
     max_cache: usize,
 ) {
     let t0 = Instant::now();
-    let mut proj = load_project(path);
+    let mut proj = load_project_for_target(path, target);
     let (arg0, arg1) = proj.default_entry_ab(explicit_ab);
     let (image, hits, misses, cache_written) =
         build_with_cache(&proj, opt, target, no_cache, max_cache);
@@ -368,9 +376,15 @@ fn collect_test_files(raw_path: &str) -> (PathBuf, Vec<PathBuf>) {
     (root, files)
 }
 
-fn run_single_test_fn(mir_mod: &mut MirModule, fn_idx: usize, opt: OptLevel) -> Result<(), String> {
+fn run_single_test_fn(
+    mir_mod: &mut MirModule,
+    fn_idx: usize,
+    opt: OptLevel,
+    ext_opts: &ExtLinkOptions,
+) -> Result<(), String> {
     mir_mod.entry_index = fn_idx;
-    let img = StaticLinker::link_host_jit(mir_mod, opt, JitExecutor::host_callbacks())?;
+    let img =
+        StaticLinker::link_host_jit_with_ext(mir_mod, opt, JitExecutor::host_callbacks(), ext_opts)?;
     let rep = JitExecutor::execute_audited(&img, 0, 0)?;
     if let Some(line) = rep.assertion_failed {
         return Err(format!("assertion failed at line {}", line));
@@ -409,6 +423,7 @@ pub fn cmd_test(path: &str, opt: OptLevel, no_cache: bool) {
         if test_names.is_empty() {
             continue;
         }
+        let ext_opts = proj.ext_link_options();
         let mut mir_mod = proj.lower_mir(opt);
         let unit_label = relative_display_path(&project_root, file);
         for tname in test_names {
@@ -418,7 +433,7 @@ pub fn cmd_test(path: &str, opt: OptLevel, no_cache: bool) {
                 failed += 1;
                 continue;
             };
-            match run_single_test_fn(&mut mir_mod, mir_idx, opt) {
+            match run_single_test_fn(&mut mir_mod, mir_idx, opt, &ext_opts) {
                 Ok(()) => {
                     println!("test {} ... ok", full_name);
                     passed += 1;
