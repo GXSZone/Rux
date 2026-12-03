@@ -274,6 +274,13 @@ impl TypeId {
         TypeId(Self::INTERNED_TAG | type_arena::intern_impl_trait(bound_idx))
     }
 
+    /// Interns a dynamic trait object DST type (`dyn Trait + Bounds`) referencing cold
+    /// metadata at `dyn_spec_idx`.
+    #[inline]
+    pub fn dyn_trait(dyn_spec_idx: u32) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_dyn_trait(dyn_spec_idx))
+    }
+
     /// Returns the cold metadata signature index when `self` is `FnPtr` (`kind = 8`).
     #[inline]
     pub fn fn_ptr_idx(self) -> Option<u32> {
@@ -349,6 +356,34 @@ impl TypeId {
         self.impl_trait_idx().is_some()
     }
 
+    /// Returns the cold metadata index when `self` is `DynTrait` (`kind = 12`).
+    #[inline]
+    pub fn dyn_trait_idx(self) -> Option<u32> {
+        match self.lookup_interned() {
+            Some((12, dyn_spec_idx, _)) => Some(dyn_spec_idx),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an unsized dynamic trait object (`DynTrait`).
+    #[inline]
+    pub fn is_dyn_trait(self) -> bool {
+        self.dyn_trait_idx().is_some()
+    }
+
+    /// Returns `true` if `self` is a 16-byte dynamic trait fat pointer (`&dyn`, `&mut dyn`,
+    /// `*const dyn`, or `*mut dyn`).
+    #[inline]
+    pub fn is_dyn_fat_ptr(self) -> bool {
+        if self.is_explicit_ref() {
+            return self.strip_one_ref().is_dyn_trait();
+        }
+        if let Some((inner, _)) = self.strip_one_raw_ptr() {
+            return inner.is_dyn_trait();
+        }
+        false
+    }
+
     /// Returns `true` if `self` is the placeholder `Self` type (`TypeId::SELF_TYPE`).
     #[inline(always)]
     pub const fn is_self_type(self) -> bool {
@@ -380,6 +415,7 @@ impl TypeId {
             || self.is_atomic()
             || self.is_tuple()
             || self.is_closure_ty()
+            || self.is_dyn_trait()
         {
             return false;
         }
@@ -400,10 +436,14 @@ impl TypeId {
 
     /// Conservative default `Sized` predicate for built-in/interned `TypeId`s.
     ///
-    /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` return `false` until resolved.
+    /// Unnormalized `AssocProj`, `ImplTrait`, `DynTrait`, and `Self` return `false`.
     #[inline]
     pub fn is_sized_default(self) -> bool {
-        if self.is_assoc_proj() || self.is_impl_trait() || self.is_self_type() {
+        if self.is_assoc_proj()
+            || self.is_impl_trait()
+            || self.is_self_type()
+            || self.is_dyn_trait()
+        {
             return false;
         }
         !matches!(self, Self::UNKNOWN)
@@ -501,6 +541,7 @@ impl TypeId {
             9 => TypeKind::Primitive("Tuple"),
             10 => TypeKind::Primitive("AssocProj"),
             11 => TypeKind::Primitive("ClosureTy"),
+            12 => TypeKind::Primitive("DynTrait"),
             13 => TypeKind::Primitive("ImplTrait"),
             _ => TypeKind::Primitive("Custom"),
         }
@@ -697,6 +738,14 @@ mod type_arena {
         intern(RawEntry {
             kind: 11,
             first: closure_idx,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_dyn_trait(dyn_spec_idx: u32) -> u32 {
+        intern(RawEntry {
+            kind: 12,
+            first: dyn_spec_idx,
             second: 0,
         })
     }

@@ -570,6 +570,8 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 indirect::emit_fn_addr(&mut code, &mut relocs, agg_word_base, dst_slot, fn_name);
             }
 
+            MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => {}
+
             MirInst::CallIndirect {
                 dst,
                 fn_ptr_slot,

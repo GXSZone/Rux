@@ -8,10 +8,10 @@
 
 pub use crate::core::cold_meta::{
     AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec, CaptureMode,
-    ClosureCaptureSpec, ClosureFnKind, ClosureMeta, FnPtrSig, FnTraitBoundsMeta,
-    GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, InlineHint, LangItem,
-    TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
-    WherePredicateSpec,
+    ClosureCaptureSpec, ClosureFnKind, ClosureMeta, DynCallMeta, DynTraitSpec, FnPtrSig,
+    FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
+    InlineHint, LangItem, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta,
+    UnionDef, VTableMeta, WherePredicateSpec,
 };
 pub use crate::core::pod_pool::{validate_ruxast_bytes, AstTable, PodPool};
 pub(in crate::core) use crate::core::pod_pool::{read_mapped_expr, read_mapped_stmt};
@@ -176,6 +176,17 @@ pub enum ExprView {
         env_init: ExprId,
         is_move: bool,
     },
+    DynCoerce {
+        expr: ExprId,
+        vtable_spec_idx: u32,
+        is_mut: bool,
+    },
+    DynCall {
+        dyn_call_idx: u32,
+        receiver: ExprId,
+        list_start: u32,
+        arg_count: u16,
+    },
     TupleLit {
         list_start: u32,
         list_len: u16,
@@ -232,6 +243,22 @@ impl PodExpr {
                 a: closure_idx,
                 b: env_init.0,
                 c: 0,
+            },
+            ExprView::DynCoerce { expr, vtable_spec_idx, is_mut } => Self {
+                tag: 34,
+                sub: is_mut as u8,
+                aux: 0,
+                a: expr.0,
+                b: vtable_spec_idx,
+                c: 0,
+            },
+            ExprView::DynCall { dyn_call_idx, receiver, list_start, arg_count } => Self {
+                tag: 35,
+                sub: 0,
+                aux: arg_count,
+                a: dyn_call_idx,
+                b: receiver.0,
+                c: list_start,
             },
             ExprView::TupleLit { list_start, list_len } => Self {
                 tag: 38,
@@ -360,6 +387,17 @@ impl PodExpr {
                 closure_idx: self.a,
                 env_init: ExprId(self.b),
                 is_move: self.sub != 0,
+            },
+            34 => ExprView::DynCoerce {
+                expr: ExprId(self.a),
+                vtable_spec_idx: self.b,
+                is_mut: self.sub != 0,
+            },
+            35 => ExprView::DynCall {
+                dyn_call_idx: self.a,
+                receiver: ExprId(self.b),
+                list_start: self.c,
+                arg_count: self.aux,
             },
             38 => ExprView::TupleLit {
                 list_start: self.a,
@@ -852,6 +890,30 @@ impl FunctionSignature {
             self._reserved |= Self::FN_FLAG_HAS_TRAIT_BOUNDS;
         } else {
             self._reserved &= !Self::FN_FLAG_HAS_TRAIT_BOUNDS;
+        }
+        self
+    }
+
+    #[inline(always)]
+    pub const fn is_vtable_thunk(self) -> bool {
+        (self._reserved & Self::FN_FLAG_VTABLE_THUNK) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_vtable_thunk(&mut self, enabled: bool) {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_VTABLE_THUNK;
+        } else {
+            self._reserved &= !Self::FN_FLAG_VTABLE_THUNK;
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_vtable_thunk(mut self, enabled: bool) -> Self {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_VTABLE_THUNK;
+        } else {
+            self._reserved &= !Self::FN_FLAG_VTABLE_THUNK;
         }
         self
     }

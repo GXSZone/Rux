@@ -357,6 +357,44 @@ pub struct ClosureMeta {
     pub span: Span,
 }
 
+/// Cold-side descriptor for `TypeId::dyn_trait(dyn_spec_idx)` (`kind = 12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynTraitSpec {
+    pub trait_name: SymbolId,
+    pub trait_args: Vec<TypeId>,
+    pub assoc_bindings: Vec<AssocBindingSpec>,
+    pub auto_bounds: Vec<SymbolId>,
+    pub lifetime_bound: Option<SymbolId>,
+    pub span: Span,
+}
+
+/// Cold-side vtable specification emitted for `ExprView::DynCoerce`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VTableMeta {
+    pub symbol_name: String,
+    pub concrete_ty: TypeId,
+    pub dyn_ty: TypeId,
+    pub trait_name: SymbolId,
+    pub drop_fn_name: Option<SymbolId>,
+    pub method_fn_names: Vec<SymbolId>,
+    pub concrete_size: u32,
+    pub concrete_align: u32,
+    pub span: Span,
+}
+
+/// Cold-side dynamic dispatch call-site metadata indexed by `ExprView::DynCall::dyn_call_idx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynCallMeta {
+    pub dyn_ty: TypeId,
+    pub trait_name: SymbolId,
+    pub method_name: SymbolId,
+    pub method_slot: u16,
+    pub receiver_borrow: BorrowKind,
+    pub param_types: Vec<TypeId>,
+    pub return_ty: TypeId,
+    pub span: Span,
+}
+
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
 
@@ -448,6 +486,18 @@ pub enum ColdEntryUpdate {
         env_struct_idx: usize,
         is_copy: bool,
     },
+    VTableResolved {
+        vtable_spec_idx: u32,
+        drop_fn_name: Option<SymbolId>,
+        method_fn_names: Vec<SymbolId>,
+        concrete_size: u32,
+        concrete_align: u32,
+    },
+    DynCallResolved {
+        dyn_call_idx: u32,
+        method_slot: u16,
+        return_ty: TypeId,
+    },
 }
 
 /// Unified read-only slice view over cold metadata pools.
@@ -464,6 +514,23 @@ pub struct ColdPools<'a> {
     pub tuples: &'a [TupleMeta],
     pub fn_ptrs: &'a [FnPtrSig],
     pub closures: &'a [ClosureMeta],
+    pub dyn_traits: &'a [DynTraitSpec],
+    pub vtable_specs: &'a [VTableMeta],
+    pub dyn_calls: &'a [DynCallMeta],
+}
+
+/// Unified mutable slice view over resolvable cold metadata pools.
+#[derive(Debug)]
+pub struct ColdPoolsMut<'a> {
+    pub trait_exts: &'a mut [TraitDefExt],
+    pub trait_impl_exts: &'a mut [TraitImplExt],
+    pub assoc_projs: &'a mut [AssocProjMeta],
+    pub impl_trait_bounds: &'a mut [ImplTraitBoundsMeta],
+    pub tuples: &'a mut [TupleMeta],
+    pub closures: &'a mut [ClosureMeta],
+    pub dyn_traits: &'a mut [DynTraitSpec],
+    pub vtable_specs: &'a mut [VTableMeta],
+    pub dyn_calls: &'a mut [DynCallMeta],
 }
 
 /// Stream encoding target within `crate::core`.
@@ -523,6 +590,12 @@ pub struct AstColdMeta {
     fn_ptrs: Vec<FnPtrSig>,
     /// Closure environment and capability descriptors indexed by `closure_idx`.
     closures: Vec<ClosureMeta>,
+    /// Interned dynamic trait object descriptors indexed by `TypeId::dyn_trait_idx()`.
+    dyn_traits: Vec<DynTraitSpec>,
+    /// On-demand vtable metadata populated when `ExprView::DynCoerce` is emitted.
+    vtable_specs: Vec<VTableMeta>,
+    /// On-demand dynamic dispatch call-site metadata indexed by `ExprView::DynCall::dyn_call_idx`.
+    dyn_calls: Vec<DynCallMeta>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -554,6 +627,25 @@ impl AstColdMeta {
             tuples: &self.tuples,
             fn_ptrs: &self.fn_ptrs,
             closures: &self.closures,
+            dyn_traits: &self.dyn_traits,
+            vtable_specs: &self.vtable_specs,
+            dyn_calls: &self.dyn_calls,
+        }
+    }
+
+    /// Returns a unified mutable slice view over resolvable cold metadata pools.
+    #[inline]
+    pub fn pools_mut(&mut self) -> ColdPoolsMut<'_> {
+        ColdPoolsMut {
+            trait_exts: &mut self.trait_exts,
+            trait_impl_exts: &mut self.trait_impl_exts,
+            assoc_projs: &mut self.assoc_projs,
+            impl_trait_bounds: &mut self.impl_trait_bounds,
+            tuples: &mut self.tuples,
+            closures: &mut self.closures,
+            dyn_traits: &mut self.dyn_traits,
+            vtable_specs: &mut self.vtable_specs,
+            dyn_calls: &mut self.dyn_calls,
         }
     }
 
@@ -809,6 +901,34 @@ impl AstColdMeta {
                 entry.is_copy = is_copy;
                 true
             }
+            ColdEntryUpdate::VTableResolved {
+                vtable_spec_idx,
+                drop_fn_name,
+                method_fn_names,
+                concrete_size,
+                concrete_align,
+            } => {
+                let Some(entry) = self.vtable_specs.get_mut(vtable_spec_idx as usize) else {
+                    return false;
+                };
+                entry.drop_fn_name = drop_fn_name;
+                entry.method_fn_names = method_fn_names;
+                entry.concrete_size = concrete_size;
+                entry.concrete_align = concrete_align;
+                true
+            }
+            ColdEntryUpdate::DynCallResolved {
+                dyn_call_idx,
+                method_slot,
+                return_ty,
+            } => {
+                let Some(entry) = self.dyn_calls.get_mut(dyn_call_idx as usize) else {
+                    return false;
+                };
+                entry.method_slot = method_slot;
+                entry.return_ty = return_ty;
+                true
+            }
         }
     }
 
@@ -875,6 +995,9 @@ impl AstColdMeta {
             + self.tuples.capacity() * std::mem::size_of::<TupleMeta>()
             + self.fn_ptrs.capacity() * std::mem::size_of::<FnPtrSig>()
             + self.closures.capacity() * std::mem::size_of::<ClosureMeta>()
+            + self.dyn_traits.capacity() * std::mem::size_of::<DynTraitSpec>()
+            + self.vtable_specs.capacity() * std::mem::size_of::<VTableMeta>()
+            + self.dyn_calls.capacity() * std::mem::size_of::<DynCallMeta>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.

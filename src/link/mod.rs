@@ -7,6 +7,7 @@
 mod icf;
 pub mod linker;
 mod runtime;
+mod vtable;
 
 #[cfg(test)]
 mod tests;
@@ -164,6 +165,20 @@ impl LinkedImage {
         }
         active
     }
+}
+
+/// Static PIC vtable layout specification passed to `StaticLinker`.
+///
+/// Emitted into 8-byte-aligned `.rodata` as:
+/// `[size(u64), align(u64), drop_rel(i64), method_0_rel(i64), ...]`
+/// where every non-zero function offset is signed relative to the vtable base address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkVTable {
+    pub symbol_name: String,
+    pub concrete_size: u64,
+    pub concrete_align: u64,
+    pub drop_fn: Option<String>,
+    pub methods: Vec<String>,
 }
 
 pub use linker::StaticLinker;

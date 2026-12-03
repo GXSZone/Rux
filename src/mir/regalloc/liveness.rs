@@ -205,7 +205,9 @@ impl LinearScanRegAlloc {
                     }
                     touch(dst, i);
                 }
-                MirInst::FnAddr { .. } => {}
+                MirInst::FnAddr { .. }
+                | MirInst::VTableAddr { .. }
+                | MirInst::VTableLoadMethod { .. } => {}
                 MirInst::PtrOp(pop) => match pop {
                     crate::mir::MirPtrOp::AddrOfSlot {
                         index_reg,

@@ -59,7 +59,9 @@ pub(super) fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEnt
                     }
                 }
             }
-            MirInst::FnAddr { .. } => {}
+            MirInst::FnAddr { .. }
+            | MirInst::VTableAddr { .. }
+            | MirInst::VTableLoadMethod { .. } => {}
             MirInst::PtrOp(pop) => match pop {
                 MirPtrOp::AddrOfSlot {
                     index_reg,

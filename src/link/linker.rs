@@ -6,9 +6,10 @@
 
 use crate::core::{IsaKind, OptLevel, SymbolInterner, TargetTriple};
 use crate::isa::{emit_function_object, ObjectCode, RelocTarget};
-use crate::link::icf::fold_and_layout_objects;
+use crate::link::icf::{fold_and_layout_objects, fold_and_layout_objects_with_vtables};
 use crate::link::runtime::{RuntimeKind, RuntimeNeeds, SynthesizedRuntime};
-use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkedImage};
+use crate::link::vtable::{append_vtable_pool, link_vtables_from_mir, resolve_user_fn};
+use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkVTable, LinkedImage};
 use crate::mir::{MirInst, MirModule};
 use std::collections::{BTreeSet, HashMap};
 
@@ -43,7 +44,18 @@ impl StaticLinker {
         opt: OptLevel,
     ) -> Result<LinkedImage, String> {
         // Without MIR metadata, conservatively preserve CLI parsing for standalone object links.
-        Self::link_objects_impl(objects, entry_index, target, opt, RuntimeKind::Standalone, true)
+        Self::link_objects_impl(objects, &[], entry_index, target, opt, RuntimeKind::Standalone, true)
+    }
+
+    /// Links pre-compiled `ObjectCode` units alongside `.rodata` PIC vtables into a `LinkedImage`.
+    pub fn link_standalone_objects_with_vtables(
+        objects: &[ObjectCode],
+        vtables: &[LinkVTable],
+        entry_index: usize,
+        target: TargetTriple,
+        opt: OptLevel,
+    ) -> Result<LinkedImage, String> {
+        Self::link_objects_impl(objects, vtables, entry_index, target, opt, RuntimeKind::Standalone, true)
     }
 
     /// Compiles and links a `MirModule` into a standalone OS-native `LinkedImage`.
@@ -67,8 +79,10 @@ impl StaticLinker {
             .iter()
             .any(|inst| matches!(inst, MirInst::LoadParam { .. }));
         let objects = Self::compile_module_objects(mir_mod, target, opt);
+        let vtables = link_vtables_from_mir(&mir_mod.vtables);
         Self::link_objects_impl(
             &objects,
+            &vtables,
             mir_mod.entry_index,
             target,
             opt,
@@ -105,8 +119,10 @@ impl StaticLinker {
         }
         let target = TargetTriple::host();
         let objects = Self::compile_module_objects(mir_mod, target, opt);
+        let vtables = link_vtables_from_mir(&mir_mod.vtables);
         Self::link_objects_impl(
             &objects,
+            &vtables,
             mir_mod.entry_index,
             target,
             opt,
@@ -141,8 +157,9 @@ impl StaticLinker {
         (layout.code, layout.symbol_offsets, layout.report)
     }
 
-    fn link_objects_impl(
+    pub(super) fn link_objects_impl(
         objects: &[ObjectCode],
+        vtables: &[LinkVTable],
         entry_index: usize,
         target: TargetTriple,
         opt: OptLevel,
@@ -166,7 +183,7 @@ impl StaticLinker {
         };
 
         let gc_entry = (opt == OptLevel::O2).then_some(entry_index);
-        let layout = fold_and_layout_objects(objects, fn_align, opt == OptLevel::O2, gc_entry);
+        let layout = fold_and_layout_objects_with_vtables(objects, vtables, fn_align, opt == OptLevel::O2, gc_entry);
         let mut code = layout.code;
         let emitted_offsets = layout.emitted_offsets;
         let mut symbol_offsets = layout.symbol_offsets;
@@ -192,10 +209,11 @@ impl StaticLinker {
         )?;
         let runtime_stub_bytes = code.len().saturating_sub(rt_start);
 
-        // Append suffix-merged, deduplicated NUL-terminated string pool and 8B-aligned float pool.
+        // Append suffix-merged, deduplicated NUL-terminated string pool, 8B-aligned float pool, and PIC vtables.
         let rodata_start = code.len();
         let fn_strings = Self::append_string_pool(&mut code, objects, &emitted_offsets)?;
         let float_pool = Self::append_float_pool(&mut code, objects, &emitted_offsets);
+        let vtable_offsets = append_vtable_pool(&mut code, vtables, objects, &mut symbol_offsets)?;
         let rodata_bytes = code.len().saturating_sub(rodata_start);
 
         // Apply inter-procedural, runtime, byte-slice handle, and image-base relocations.
@@ -209,7 +227,7 @@ impl StaticLinker {
                 match &reloc.target {
                     RelocTarget::UserFn(callee_name) => {
                         let target_off =
-                            Self::resolve_user_fn(callee_name, objects, &symbol_offsets)
+                            resolve_user_fn(callee_name, objects, &symbol_offsets)
                                 .ok_or_else(|| {
                                     format!(
                                         "Undefined function symbol `{}` referenced in `{}`",
@@ -226,7 +244,7 @@ impl StaticLinker {
 
                     RelocTarget::UserFnAddr { fn_name } => {
                         let target_off =
-                            Self::resolve_user_fn(fn_name, objects, &symbol_offsets)
+                            resolve_user_fn(fn_name, objects, &symbol_offsets)
                                 .ok_or_else(|| {
                                     format!(
                                         "Undefined function address symbol `{}` referenced in `{}`",
@@ -297,6 +315,11 @@ impl StaticLinker {
                         let entry = Self::lookup_str(&fn_strings, fn_idx, *str_idx, &obj.symbol_name)?;
                         let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
                         Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, entry.raw_off)?;
+                    }
+                    RelocTarget::VTableAddr { vtable_idx } => {
+                        let target_off = *vtable_offsets.get(*vtable_idx as usize).ok_or_else(|| format!("Undefined vtable index {} in `{}`", vtable_idx, obj.symbol_name))?;
+                        let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
+                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
                     }
 
                     RelocTarget::ImageBaseAddr => {
@@ -568,6 +591,7 @@ impl StaticLinker {
                     | RelocTarget::UserFnAddr { .. }
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
+                    | RelocTarget::VTableAddr { .. }
                     | RelocTarget::ImageBaseAddr
                     | RelocTarget::FloatConst { .. } => {}
                 }
@@ -776,55 +800,6 @@ impl StaticLinker {
                     str_idx, sym_name
                 )
             })
-    }
-
-    fn resolve_user_fn(
-        callee_name: &str,
-        objects: &[ObjectCode],
-        symbol_offsets: &HashMap<String, usize>,
-    ) -> Option<usize> {
-        // 1. Exact symbol match
-        if let Some(&off) = symbol_offsets.get(callee_name) {
-            return Some(off);
-        }
-
-        // 2. Monomorphized prefix match (`<callee>$mono_*`) in deterministic object order
-        let mono_prefix = format!("{}$mono_", callee_name);
-        for obj in objects {
-            if obj.symbol_name.starts_with(&mono_prefix) {
-                if let Some(&off) = symbol_offsets.get(&obj.symbol_name) {
-                    return Some(off);
-                }
-            }
-        }
-
-        // 3. Module-prefix-stripped fallback (both caller-qualified and definition-qualified)
-        let short_name = callee_name.rsplit("::").next().unwrap_or(callee_name);
-        if let Some(&off) = symbol_offsets.get(short_name) {
-            return Some(off);
-        }
-        let short_mono = format!("{}$mono_", short_name);
-        for obj in objects {
-            if obj.symbol_name.starts_with(&short_mono) {
-                if let Some(&off) = symbol_offsets.get(&obj.symbol_name) {
-                    return Some(off);
-                }
-            }
-        }
-        for obj in objects {
-            let obj_short = obj
-                .symbol_name
-                .rsplit("::")
-                .next()
-                .unwrap_or(obj.symbol_name.as_str());
-            if obj_short == short_name || obj_short.starts_with(&short_mono) {
-                if let Some(&off) = symbol_offsets.get(&obj.symbol_name) {
-                    return Some(off);
-                }
-            }
-        }
-
-        None
     }
 
     fn patch_byte_slice_handle(

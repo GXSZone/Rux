@@ -726,6 +726,18 @@ pub enum MirInst {
         dst_slot: u16,
         fn_idx: u32,
     },
+    /// Loads the 64-bit PIC address of `MirModule::vtables[vtable_idx]` into `agg_slots[dst_slot..dst_slot+2]`.
+    VTableAddr {
+        dst_slot: u16,
+        vtable_idx: u32,
+    },
+    /// Loads a VTable-Base-Relative method address from `*(vtable_ptr + 24 + method_slot * 8) + vtable_ptr`
+    /// into `agg_slots[dst_fn_slot..dst_fn_slot+2]`.
+    VTableLoadMethod {
+        dst_fn_slot: u16,
+        vtable_ptr_slot: u16,
+        method_slot: u16,
+    },
     /// Performs an indirect ABI call via the 64-bit function pointer in `agg_slots[fn_ptr_slot..fn_ptr_slot+2]`.
     CallIndirect {
         dst: u16,
@@ -861,12 +873,23 @@ pub fn call_args_slice_mut(
     }
 }
 
+/// Static VTable-Base-Relative PIC vtable descriptor emitted into `.rodata` by `StaticLinker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirVTable {
+    pub symbol_name: String,
+    pub concrete_size: u64,
+    pub concrete_align: u64,
+    pub drop_fn: Option<String>,
+    pub methods: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
     pub entry_index: usize,
     pub sym_to_fn: HashMap<SymbolId, usize>,
     pub name_to_fn: HashMap<String, usize>,
+    pub vtables: Vec<MirVTable>,
 }
 
 #[cfg(test)]

@@ -189,7 +189,8 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::UnionInit { value: e, .. }
         | ExprView::Cast { expr: e, .. }
         | ExprView::Transmute { expr: e, .. }
-        | ExprView::Closure { env_init: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
+        | ExprView::Closure { env_init: e, .. }
+        | ExprView::DynCoerce { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
         ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
             expr_may_have_side_effect(table, lhs, depth + 1)
                 || expr_may_have_side_effect(table, rhs, depth + 1)
@@ -261,7 +262,8 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::Try(_)
         | ExprView::Block { .. }
         | ExprView::InlineAsm(_)
-        | ExprView::FnPtrCall { .. } => true,
+        | ExprView::FnPtrCall { .. }
+        | ExprView::DynCall { .. } => true,
         ExprView::Int64Lit { .. } => false,
     }
 }

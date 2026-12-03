@@ -133,6 +133,29 @@ pub(super) fn infer_expr_type(
                 .and_then(|idx| ast.cold.fn_ptr_sig(idx))
                 .map_or(TypeId::UNKNOWN, |sig| sig.return_ty)
         }
+        ExprView::DynCoerce {
+            vtable_spec_idx,
+            is_mut,
+            ..
+        } => ast
+            .cold
+            .pools()
+            .vtable_specs
+            .get(vtable_spec_idx as usize)
+            .map_or(TypeId::UNKNOWN, |vt| {
+                let kind = if is_mut {
+                    crate::core::BorrowKind::Mutable
+                } else {
+                    crate::core::BorrowKind::Shared
+                };
+                TypeId::ref_of_elem(vt.dyn_ty, kind)
+            }),
+        ExprView::DynCall { dyn_call_idx, .. } => ast
+            .cold
+            .pools()
+            .dyn_calls
+            .get(dyn_call_idx as usize)
+            .map_or(TypeId::UNKNOWN, |dc| dc.return_ty),
         ExprView::Tombstone | ExprView::InlineAsm(_) => TypeId::UNKNOWN,
     }
 }

@@ -258,7 +258,14 @@ pub(super) fn compute_min_agg_slots(mf: &MirFunction) -> usize {
             MirInst::StackLoad64 { base_slot, .. } | MirInst::StackStore64 { base_slot, .. } => {
                 Some(base_slot as usize + 2)
             }
-            MirInst::FnAddr { dst_slot, .. } => Some(dst_slot as usize + 2),
+            MirInst::FnAddr { dst_slot, .. } | MirInst::VTableAddr { dst_slot, .. } => {
+                Some(dst_slot as usize + 2)
+            }
+            MirInst::VTableLoadMethod {
+                dst_fn_slot,
+                vtable_ptr_slot,
+                ..
+            } => Some((dst_fn_slot as usize + 2).max(vtable_ptr_slot as usize + 2)),
             MirInst::CallIndirect { fn_ptr_slot, .. } => Some(fn_ptr_slot as usize + 2),
             MirInst::AtomicOp(
                 MirAtomicOp::Load { ptr_slot, .. }

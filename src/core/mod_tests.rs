@@ -333,3 +333,43 @@ fn test_b2_fn_ptr_tuple_and_closure_type_interning() {
     assert!(ref_tup.is_copy_default());
     assert!(ptr_clo.is_copy_default());
 }
+
+#[test]
+fn test_b3_dyn_trait_type_interning_and_fat_ptr_predicates() {
+    let dyn0 = TypeId::dyn_trait(0);
+    let dyn0_dup = TypeId::dyn_trait(0);
+    let dyn1 = TypeId::dyn_trait(1);
+    assert_eq!(dyn0, dyn0_dup);
+    assert_ne!(dyn0, dyn1);
+    assert!(dyn0.is_dyn_trait());
+    assert!(!dyn0.is_dyn_fat_ptr());
+    assert_eq!(dyn0.dyn_trait_idx(), Some(0));
+    assert_eq!(dyn1.dyn_trait_idx(), Some(1));
+    assert_eq!(dyn0.classify(), TypeKind::Primitive("DynTrait"));
+    assert!(!dyn0.is_sized_default());
+    assert!(!dyn0.is_copy_default());
+
+    let ref_dyn = TypeId::ref_of_elem(dyn0, BorrowKind::Shared);
+    let mut_ref_dyn = TypeId::ref_of_elem(dyn0, BorrowKind::Mutable);
+    let ptr_const_dyn = TypeId::raw_ptr_of(dyn0, false);
+    let ptr_mut_dyn = TypeId::raw_ptr_of(dyn0, true);
+    let ref_ref_dyn = TypeId::ref_of_elem(ref_dyn, BorrowKind::Shared);
+
+    assert!(ref_dyn.is_dyn_fat_ptr());
+    assert!(mut_ref_dyn.is_dyn_fat_ptr());
+    assert!(ptr_const_dyn.is_dyn_fat_ptr());
+    assert!(ptr_mut_dyn.is_dyn_fat_ptr());
+    assert!(!ref_ref_dyn.is_dyn_fat_ptr());
+    assert!(!TypeId::REF_I32.is_dyn_fat_ptr());
+    assert!(!TypeId::STR.is_dyn_fat_ptr());
+    assert!(!TypeId::BYTES.is_dyn_fat_ptr());
+
+    assert!(ref_dyn.is_sized_default());
+    assert!(mut_ref_dyn.is_sized_default());
+    assert!(ptr_const_dyn.is_sized_default());
+    assert!(ptr_mut_dyn.is_sized_default());
+    assert!(ref_dyn.is_copy_default());
+    assert!(!mut_ref_dyn.is_copy_default());
+    assert!(ptr_const_dyn.is_copy_default());
+    assert!(ptr_mut_dyn.is_copy_default());
+}

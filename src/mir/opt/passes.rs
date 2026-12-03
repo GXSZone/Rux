@@ -271,6 +271,7 @@ pub(super) fn pass_local_cse_into(
             MirInst::FnAddr { dst_slot, fn_idx } => {
                 out.push(MirInst::FnAddr { dst_slot, fn_idx });
             }
+            MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => out.push(inst),
             MirInst::CallIndirect {
                 dst,
                 fn_ptr_slot,
@@ -714,6 +715,7 @@ pub(super) fn pass_canonical_renumber_with_pools(
                 }
             }
             MirInst::FnAddr { dst_slot, fn_idx } => MirInst::FnAddr { dst_slot, fn_idx },
+            MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => inst,
             MirInst::CallIndirect {
                 dst,
                 fn_ptr_slot,

@@ -521,3 +521,103 @@ fn test_cold_meta_b2_tuples_fn_ptrs_closures_and_hrtb() {
     assert!(cold.reclaim() > 0);
     assert_eq!(cold.heap_bytes(), 0);
 }
+
+#[test]
+fn test_cold_meta_b3_dyn_trait_vtable_and_dyn_call_pools() {
+    let mut cold = AstColdMeta::new();
+    assert_eq!(cold.heap_bytes(), 0);
+    assert!(cold.pools().dyn_traits.is_empty());
+    assert!(cold.pools().vtable_specs.is_empty());
+    assert!(cold.pools().dyn_calls.is_empty());
+
+    let sp = Span::new(5, 25);
+    let dt0 = cold.intern_dyn_trait(DynTraitSpec {
+        trait_name: SymbolId(10),
+        trait_args: vec![TypeId::I32],
+        assoc_bindings: vec![AssocBindingSpec {
+            name: SymbolId(11),
+            ty: TypeId::BOOL,
+            span: sp,
+        }],
+        auto_bounds: vec![SymbolId(12)],
+        lifetime_bound: None,
+        span: sp,
+    });
+    let dt0_dup = cold.intern_dyn_trait(DynTraitSpec {
+        trait_name: SymbolId(10),
+        trait_args: vec![TypeId::I32],
+        assoc_bindings: vec![AssocBindingSpec {
+            name: SymbolId(11),
+            ty: TypeId::BOOL,
+            span: sp,
+        }],
+        auto_bounds: vec![SymbolId(12)],
+        lifetime_bound: None,
+        span: sp,
+    });
+    assert_eq!(dt0, dt0_dup);
+    assert!(dt0.is_dyn_trait());
+    assert_eq!(cold.pools().dyn_traits.len(), 1);
+
+    let vt_idx = cold.intern_vtable_spec(VTableMeta {
+        symbol_name: "__vtable_S_for_Tr".to_string(),
+        concrete_ty: TypeId::struct_type(0),
+        dyn_ty: dt0,
+        trait_name: SymbolId(10),
+        drop_fn_name: None,
+        method_fn_names: vec![SymbolId(20)],
+        concrete_size: 8,
+        concrete_align: 4,
+        span: sp,
+    });
+    let vt_dup = cold.intern_vtable_spec(VTableMeta {
+        symbol_name: "__vtable_S_for_Tr".to_string(),
+        concrete_ty: TypeId::struct_type(0),
+        dyn_ty: dt0,
+        trait_name: SymbolId(10),
+        drop_fn_name: None,
+        method_fn_names: vec![],
+        concrete_size: 0,
+        concrete_align: 1,
+        span: sp,
+    });
+    assert_eq!(vt_idx, vt_dup);
+    assert!(cold.update_entry(ColdEntryUpdate::VTableResolved {
+        vtable_spec_idx: vt_idx,
+        drop_fn_name: Some(SymbolId(21)),
+        method_fn_names: vec![SymbolId(20), SymbolId(22)],
+        concrete_size: 16,
+        concrete_align: 8,
+    }));
+    assert_eq!(cold.pools().vtable_specs[vt_idx as usize].concrete_size, 16);
+    assert_eq!(
+        cold.pools().vtable_specs[vt_idx as usize].drop_fn_name,
+        Some(SymbolId(21))
+    );
+
+    let dc_idx = cold.push_dyn_call(DynCallMeta {
+        dyn_ty: dt0,
+        trait_name: SymbolId(10),
+        method_name: SymbolId(30),
+        method_slot: 0,
+        receiver_borrow: BorrowKind::Mutable,
+        param_types: vec![TypeId::I32],
+        return_ty: TypeId::UNKNOWN,
+        span: sp,
+    });
+    assert_eq!(dc_idx, 0);
+    assert!(cold.update_entry(ColdEntryUpdate::DynCallResolved {
+        dyn_call_idx: dc_idx,
+        method_slot: 1,
+        return_ty: TypeId::I64,
+    }));
+    assert_eq!(cold.pools_mut().dyn_calls[0].method_slot, 1);
+    assert_eq!(cold.pools().dyn_calls[0].return_ty, TypeId::I64);
+
+    let mut stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut stream);
+    assert!(!stream.is_empty());
+
+    assert!(cold.reclaim() > 0);
+    assert_eq!(cold.heap_bytes(), 0);
+}

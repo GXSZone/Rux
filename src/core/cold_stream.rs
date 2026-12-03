@@ -5,9 +5,9 @@
 
 use crate::core::cold_meta::{
     AssocProjMeta, AssocTypeSpec, AstColdMeta, ClosureMeta, ColdStreamKind, CrateAttrQuery,
-    FnPtrSig, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta,
-    InlineAsmSpec, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
-    WherePredicateSpec,
+    DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec,
+    ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig,
+    TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
 };
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
@@ -67,6 +67,46 @@ impl AstColdMeta {
     #[inline]
     pub fn closure_meta(&self, closure_idx: u32) -> Option<&ClosureMeta> {
         self.closures.get(closure_idx as usize)
+    }
+
+    /// Interns a `DynTraitSpec` and returns its `TypeId::dyn_trait(dyn_spec_idx)` handle.
+    pub fn intern_dyn_trait(&mut self, spec: DynTraitSpec) -> TypeId {
+        if let Some(pos) = self.dyn_traits.iter().position(|existing| {
+            existing.trait_name == spec.trait_name
+                && existing.trait_args == spec.trait_args
+                && existing.assoc_bindings == spec.assoc_bindings
+                && existing.auto_bounds == spec.auto_bounds
+                && existing.lifetime_bound == spec.lifetime_bound
+        }) {
+            return TypeId::dyn_trait(pos as u32);
+        }
+        let idx = u32::try_from(self.dyn_traits.len())
+            .expect("DynTrait cold pool exceeded u32 index space");
+        self.dyn_traits.push(spec);
+        TypeId::dyn_trait(idx)
+    }
+
+    /// Interns a vtable specification for `(concrete_ty, dyn_ty)` and returns its `vtable_spec_idx`.
+    pub fn intern_vtable_spec(&mut self, meta: VTableMeta) -> u32 {
+        if let Some(pos) = self.vtable_specs.iter().position(|existing| {
+            existing.concrete_ty == meta.concrete_ty
+                && existing.dyn_ty == meta.dyn_ty
+                && existing.trait_name == meta.trait_name
+        }) {
+            return pos as u32;
+        }
+        let idx = u32::try_from(self.vtable_specs.len())
+            .expect("VTableSpec cold pool exceeded u32 index space");
+        self.vtable_specs.push(meta);
+        idx
+    }
+
+    /// Appends a dynamic call-site metadata entry and returns its `dyn_call_idx`.
+    pub fn push_dyn_call(&mut self, meta: DynCallMeta) -> u32 {
+        let idx = u32::try_from(self.dyn_calls.len())
+            .expect("DynCall cold pool exceeded u32 index space");
+        self.dyn_calls.push(meta);
+        idx
     }
 
     /// Encodes a cold metadata or interface stream within `crate::core`.
@@ -483,6 +523,11 @@ impl AstColdMeta {
         !self.tuples.is_empty() || !self.fn_ptrs.is_empty() || !self.closures.is_empty()
     }
 
+    #[inline]
+    fn has_b3_cold_meta(&self) -> bool {
+        !self.dyn_traits.is_empty() || !self.vtable_specs.is_empty() || !self.dyn_calls.is_empty()
+    }
+
     fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
         Self::push_u32(out, flags.len() as u32);
         for &f in flags {
@@ -506,7 +551,8 @@ impl AstColdMeta {
             && self.fn_is_cold.is_empty()
             && self.fn_is_intrinsic.is_empty()
             && !self.has_trait_cold_meta()
-            && !self.has_b2_cold_meta())
+            && !self.has_b2_cold_meta()
+            && !self.has_b3_cold_meta())
     }
 
     fn append_lang_items_bytes(&self, out: &mut Vec<u8>) {
@@ -541,6 +587,50 @@ impl AstColdMeta {
         Self::append_tuple_bytes(out, &self.tuples);
         Self::append_fn_ptr_bytes(out, &self.fn_ptrs);
         Self::append_closure_bytes(out, &self.closures);
+    }
+
+    fn append_b3_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_b3_cold_meta() {
+            return;
+        }
+        out.push(b'3');
+        Self::push_u32(out, self.dyn_traits.len() as u32);
+        for dt in &self.dyn_traits {
+            Self::push_u32(out, dt.trait_name.0);
+            Self::push_u32_iter(out, dt.trait_args.len(), dt.trait_args.iter().map(|t| t.0));
+            Self::push_u32(out, dt.assoc_bindings.len() as u32);
+            for ab in &dt.assoc_bindings {
+                Self::push_u32(out, ab.name.0);
+                Self::push_u32(out, ab.ty.0);
+            }
+            Self::push_u32_iter(out, dt.auto_bounds.len(), dt.auto_bounds.iter().map(|s| s.0));
+            Self::push_opt_u32(out, dt.lifetime_bound.map(|s| s.0));
+        }
+        Self::push_u32(out, self.vtable_specs.len() as u32);
+        for vt in &self.vtable_specs {
+            Self::push_bytes(out, vt.symbol_name.as_bytes());
+            Self::push_u32(out, vt.concrete_ty.0);
+            Self::push_u32(out, vt.dyn_ty.0);
+            Self::push_u32(out, vt.trait_name.0);
+            Self::push_opt_u32(out, vt.drop_fn_name.map(|s| s.0));
+            Self::push_u32_iter(
+                out,
+                vt.method_fn_names.len(),
+                vt.method_fn_names.iter().map(|s| s.0),
+            );
+            Self::push_u32(out, vt.concrete_size);
+            Self::push_u32(out, vt.concrete_align);
+        }
+        Self::push_u32(out, self.dyn_calls.len() as u32);
+        for dc in &self.dyn_calls {
+            Self::push_u32(out, dc.dyn_ty.0);
+            Self::push_u32(out, dc.trait_name.0);
+            Self::push_u32(out, dc.method_name.0);
+            Self::push_u32(out, dc.method_slot as u32);
+            out.push(dc.receiver_borrow as u8);
+            Self::push_u32_iter(out, dc.param_types.len(), dc.param_types.iter().map(|t| t.0));
+            Self::push_u32(out, dc.return_ty.0);
+        }
     }
 
     /// Appends canonical cold metadata bytes into a semantic hash stream.
@@ -579,5 +669,6 @@ impl AstColdMeta {
             Self::append_assoc_projs_bytes(out, &self.assoc_projs);
         }
         self.append_b2_stream(out);
+        self.append_b3_stream(out);
     }
 }

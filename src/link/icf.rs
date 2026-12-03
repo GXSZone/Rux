@@ -6,7 +6,7 @@
 
 use crate::core::hash::fnv1a_64;
 use crate::isa::{ObjectCode, RelocTarget};
-use crate::link::IcfReport;
+use crate::link::{IcfReport, LinkVTable};
 use std::collections::HashMap;
 
 /// Consolidated output of dead-code reachability filtering, ICF folding, and aligned emission.
@@ -38,6 +38,9 @@ enum CanonicalTarget {
     },
     RodataAddr {
         str_bytes: Vec<u8>,
+    },
+    VTableAddr {
+        vtable_idx: u32,
     },
     ImageBaseAddr,
     RuntimeFsWrite {
@@ -85,7 +88,19 @@ pub(super) fn fold_and_layout_objects(
     enable_icf: bool,
     gc_entry_index: Option<usize>,
 ) -> IcfLayoutResult {
-    let reachable = gc_entry_index.map(|entry_idx| compute_reachable_objects(objects, entry_idx));
+    fold_and_layout_objects_with_vtables(objects, &[], align, enable_icf, gc_entry_index)
+}
+
+/// Performs optional entry/vtable-reachability GC, fixed-point exact ICF, and aligned object layout.
+pub(super) fn fold_and_layout_objects_with_vtables(
+    objects: &[ObjectCode],
+    vtables: &[LinkVTable],
+    align: usize,
+    enable_icf: bool,
+    gc_entry_index: Option<usize>,
+) -> IcfLayoutResult {
+    let reachable = gc_entry_index
+        .map(|entry_idx| compute_reachable_objects(objects, vtables, entry_idx));
     let step = align.max(1);
     let mut rep_of: Vec<Option<usize>> = Vec::with_capacity(objects.len());
     let mut raw_code_bytes = 0usize;
@@ -181,7 +196,11 @@ pub(super) fn fold_and_layout_objects(
     }
 }
 
-fn compute_reachable_objects(objects: &[ObjectCode], entry_index: usize) -> Vec<bool> {
+fn compute_reachable_objects(
+    objects: &[ObjectCode],
+    vtables: &[LinkVTable],
+    entry_index: usize,
+) -> Vec<bool> {
     let mut reachable = vec![false; objects.len()];
     if entry_index >= objects.len() {
         return reachable;
@@ -191,11 +210,22 @@ fn compute_reachable_objects(objects: &[ObjectCode], entry_index: usize) -> Vec<
 
     while let Some(cur) = worklist.pop() {
         for reloc in &objects[cur].relocs {
-            let callee_name = match &reloc.target {
-                RelocTarget::UserFn(name) | RelocTarget::UserFnAddr { fn_name: name } => name,
-                _ => continue,
-            };
-            mark_callee_reachable(objects, callee_name, &mut reachable, &mut worklist);
+            match &reloc.target {
+                RelocTarget::UserFn(name) | RelocTarget::UserFnAddr { fn_name: name } => {
+                    mark_callee_reachable(objects, name, &mut reachable, &mut worklist);
+                }
+                RelocTarget::VTableAddr { vtable_idx } => {
+                    if let Some(vt) = vtables.get(*vtable_idx as usize) {
+                        if let Some(drop_fn) = &vt.drop_fn {
+                            mark_callee_reachable(objects, drop_fn, &mut reachable, &mut worklist);
+                        }
+                        for method in &vt.methods {
+                            mark_callee_reachable(objects, method, &mut reachable, &mut worklist);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     reachable
@@ -306,6 +336,9 @@ fn canonicalize_relocs(
                     str_bytes: s.as_bytes().to_vec(),
                 }
             }
+            RelocTarget::VTableAddr { vtable_idx } => CanonicalTarget::VTableAddr {
+                vtable_idx: *vtable_idx,
+            },
             RelocTarget::ImageBaseAddr => CanonicalTarget::ImageBaseAddr,
             RelocTarget::RuntimeFsWrite {
                 path_str,
@@ -427,6 +460,10 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
                 mix(&[16]);
                 mix(&str_bytes.len().to_le_bytes());
                 mix(str_bytes);
+            }
+            CanonicalTarget::VTableAddr { vtable_idx } => {
+                mix(&[25]);
+                mix(&vtable_idx.to_le_bytes());
             }
             CanonicalTarget::ImageBaseAddr => mix(&[9]),
             CanonicalTarget::RuntimeFsWrite {

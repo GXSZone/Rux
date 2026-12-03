@@ -28,6 +28,7 @@ fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i3
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn,
+        vtables: Vec::new(),
     };
     MirVm::execute(&module, args)
 }

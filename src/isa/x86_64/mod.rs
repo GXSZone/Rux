@@ -513,6 +513,8 @@ fn emit_object_with_plan(
                 indirect::emit_fn_addr(&mut code, &mut relocs, &layout, dst_slot, fn_name);
             }
 
+            MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => {}
+
             MirInst::CallIndirect {
                 dst,
                 fn_ptr_slot,

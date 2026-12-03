@@ -496,6 +496,7 @@ fn encode_reloc_target(buf: &mut Vec<u8>, target: &RelocTarget) {
             buf.push(20);
             push_string(buf, fn_name);
         }
+        RelocTarget::VTableAddr { vtable_idx } => { buf.push(21); buf.extend_from_slice(&vtable_idx.to_le_bytes()); }
     }
 }
 
@@ -540,6 +541,7 @@ fn decode_reloc_target(cur: &mut ByteCursor<'_>) -> Result<RelocTarget, String> 
         20 => Ok(RelocTarget::UserFnAddr {
             fn_name: cur.read_string()?,
         }),
+        21 => Ok(RelocTarget::VTableAddr { vtable_idx: cur.read_u32()? }),
         _ => Err(format!("Unknown RelocTarget tag {}", tag)),
     }
 }
@@ -810,20 +812,11 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             pool_idx,
         } => (32, is_unsigned as u8, 0, pool_idx, 0, 0),
         ExprView::Transmute { expr, target_ty } => (29, 0, 0, expr.0, target_ty.0, 0),
-        ExprView::Closure {
-            closure_idx,
-            env_init,
-            is_move,
-        } => (33, is_move as u8, 0, closure_idx, env_init.0, 0),
-        ExprView::TupleLit {
-            list_start,
-            list_len,
-        } => (38, 0, list_len, list_start, 0, 0),
-        ExprView::FnPtrCall {
-            fn_expr,
-            list_start,
-            arg_count,
-        } => (39, 0, arg_count, fn_expr.0, list_start, 0),
+        ExprView::Closure { closure_idx, env_init, is_move } => (33, is_move as u8, 0, closure_idx, env_init.0, 0),
+        ExprView::DynCoerce { expr, vtable_spec_idx, is_mut } => (34, is_mut as u8, 0, expr.0, vtable_spec_idx, 0),
+        ExprView::DynCall { dyn_call_idx, receiver, list_start, arg_count } => (35, 0, arg_count, dyn_call_idx, receiver.0, list_start),
+        ExprView::TupleLit { list_start, list_len } => (38, 0, list_len, list_start, 0, 0),
+        ExprView::FnPtrCall { fn_expr, list_start, arg_count } => (39, 0, arg_count, fn_expr.0, list_start, 0),
     };
     buf.push(tag);
     buf.push(sub);

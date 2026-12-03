@@ -219,7 +219,7 @@ fn test_image_layout_stats_and_active_win64_imports() {
         }],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn: HashMap::new(),
+        name_to_fn: HashMap::new(), vtables: Vec::new(),
     };
 
     let img_no_cli =
@@ -441,7 +441,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
         functions: vec![main_fn, helper],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
 
     for target in [
@@ -582,7 +582,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
         functions: vec![main_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn: name_to_fn.clone(),
+        name_to_fn: name_to_fn.clone(), vtables: Vec::new(),
     };
 
     let assert_fn = MirFunction {
@@ -610,7 +610,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
         functions: vec![assert_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
 
     let cli_args = vec!["prog".to_string(), ":arg1".to_string()];
@@ -661,7 +661,7 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
         functions: vec![pure_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
 
     for target in [
@@ -764,7 +764,7 @@ fn test_float_rodata_8b_aligned_dedup_icf_and_zero_bloat_for_int_only() {
         functions: vec![int_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
     for target in [
         TargetTriple::X86_64Windows,
@@ -931,7 +931,7 @@ fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
         functions: vec![main_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
 
     for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
@@ -1027,7 +1027,7 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
             functions: vec![f],
             entry_index: 0,
             sym_to_fn: HashMap::new(),
-            name_to_fn,
+            name_to_fn, vtables: Vec::new(),
         }
     };
 
@@ -1142,7 +1142,7 @@ fn test_wave_a5_intrinsics_zero_bloat_and_abort_link() {
             functions: vec![mf],
             entry_index: 0,
             sym_to_fn: HashMap::new(),
-            name_to_fn,
+            name_to_fn, vtables: Vec::new(),
         }
     };
 

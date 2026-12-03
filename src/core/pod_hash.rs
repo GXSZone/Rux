@@ -535,6 +535,31 @@ impl AstTable {
                     out.extend_from_slice(&closure_idx.to_le_bytes());
                     stack.push(HashWork::Expr(env_init));
                 }
+                ExprView::DynCoerce {
+                    expr,
+                    vtable_spec_idx,
+                    is_mut,
+                } => {
+                    out.push(34);
+                    out.push(u8::from(is_mut));
+                    out.extend_from_slice(&vtable_spec_idx.to_le_bytes());
+                    stack.push(HashWork::Expr(expr));
+                }
+                ExprView::DynCall {
+                    dyn_call_idx,
+                    receiver,
+                    list_start,
+                    arg_count,
+                } => {
+                    out.push(35);
+                    out.extend_from_slice(&dyn_call_idx.to_le_bytes());
+                    let items = self.pod.expr_list(list_start, arg_count);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                    stack.push(HashWork::Expr(receiver));
+                }
                 ExprView::TupleLit {
                     list_start,
                     list_len,

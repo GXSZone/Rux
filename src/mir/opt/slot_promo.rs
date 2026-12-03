@@ -231,8 +231,16 @@ pub(super) fn pass_promote_loop_scalar_slots(
                     mark_addr(&mut min_addr_slot, base_slot);
                 }
             }
-            MirInst::FnAddr { dst_slot, .. } => {
+            MirInst::FnAddr { dst_slot, .. } | MirInst::VTableAddr { dst_slot, .. } => {
                 mark_range(&mut forbidden, dst_slot, 2);
+            }
+            MirInst::VTableLoadMethod {
+                dst_fn_slot,
+                vtable_ptr_slot,
+                ..
+            } => {
+                mark_range(&mut forbidden, dst_fn_slot, 2);
+                mark_range(&mut forbidden, vtable_ptr_slot, 2);
             }
             MirInst::CallIndirect {
                 fn_ptr_slot,

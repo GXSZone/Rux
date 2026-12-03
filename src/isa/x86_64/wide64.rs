@@ -112,7 +112,9 @@ pub(super) fn visit_inst_vregs(
                 on_def(dst);
             }
         }
-        MirInst::FnAddr { .. } => {}
+        MirInst::FnAddr { .. }
+        | MirInst::VTableAddr { .. }
+        | MirInst::VTableLoadMethod { .. } => {}
         MirInst::PtrOp(pop) => match pop {
             MirPtrOp::AddrOfSlot {
                 index_reg,

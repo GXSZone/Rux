@@ -240,7 +240,9 @@ impl MirVm {
                     }
                     x
                 }
-                MirInst::FnAddr { .. } => m,
+                MirInst::FnAddr { .. }
+                | MirInst::VTableAddr { .. }
+                | MirInst::VTableLoadMethod { .. } => m,
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::AddrOfSlot {
                         index_reg,
@@ -496,6 +498,7 @@ impl MirVm {
                         vm_stack[s + 1] = 0;
                     }
                 }
+                MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => {}
                 MirInst::CallIndirect {
                     dst,
                     fn_ptr_slot,

@@ -295,9 +295,14 @@ where
 /// - `I32` / `U32` / `F32` / `CHAR`: `(4, 4)`
 /// - `I64` / `U64` / `F64` / `ISIZE` / `USIZE`: `(8, 8)`
 /// - Thin references (`&T` / `&mut T`): `(8, 8)`
-/// - Fat pointers (`STR` / `BYTES`): `(16, 8)`
+/// - Fat pointers (`STR` / `BYTES` / `&dyn` / `&mut dyn` / `*const dyn` / `*mut dyn`): `(16, 8)`
 /// - Rux heap descriptors (`STRING` / `VEC` / `MAP`): `(16, 8)` (4-slot descriptor)
 pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
+    // Check dynamic trait fat pointers before thin references/raw pointers so
+    // `&dyn`/`&mut dyn`/`*const dyn`/`*mut dyn` resolve to 16 bytes `[data_ptr, vtable_ptr]`.
+    if ty.is_dyn_fat_ptr() {
+        return Some((16, 8));
+    }
     // Check explicit thin references, raw pointers, and function pointers before `classify()`,
     // because `classify()` strips leading references.
     if ty.is_explicit_ref() || ty.is_raw_ptr() || ty.is_fn_ptr() {

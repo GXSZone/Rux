@@ -300,7 +300,9 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
-                MirInst::FnAddr { .. } => {}
+                MirInst::FnAddr { .. }
+                | MirInst::VTableAddr { .. }
+                | MirInst::VTableLoadMethod { .. } => {}
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::AddrOfSlot { index_reg, .. }
                     | MirPtrOp::OffsetPtr { index_reg, .. }

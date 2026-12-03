@@ -23,6 +23,8 @@ pub enum RelocTarget {
     ByteSliceHandle { str_idx: u16 },
     /// Patches a PC-relative `lea` / `adr` pointing to `strings[str_idx]` in `.rodata`.
     RodataAddr { str_idx: u16 },
+    /// Patches a PC-relative `lea` / `adr` pointing to `vtables[vtable_idx]` in `.rodata`.
+    VTableAddr { vtable_idx: u32 },
     /// Patches a PC-relative `lea` / `adr` pointing to `LinkedImage::code[0]` (`offset == 0`).
     ImageBaseAddr,
     RuntimeFsWrite { path_str: u16, content_str: u16 },

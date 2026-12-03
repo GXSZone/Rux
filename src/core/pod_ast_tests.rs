@@ -1055,32 +1055,26 @@ fn test_b2_closure_tuple_fn_ptr_call_pod_roundtrip() {
     let e0 = pool.push_expr(ExprView::IntLit(1), Span::new(0, 1));
     let e1 = pool.push_expr(ExprView::BoolLit(true), Span::new(3, 7));
     let (ls, ll) = pool.push_expr_list(&[e0, e1]);
-    let tup_id = pool.push_expr(
-        ExprView::TupleLit {
-            list_start: ls,
-            list_len: ll,
-        },
-        Span::new(0, 8),
-    );
-    let clo_id = pool.push_expr(
-        ExprView::Closure {
-            closure_idx: 0,
-            env_init: tup_id,
-            is_move: false,
-        },
-        Span::new(9, 20),
-    );
-    let fpc_id = pool.push_expr(
-        ExprView::FnPtrCall {
-            fn_expr: clo_id,
-            list_start: ls,
-            arg_count: ll,
-        },
-        Span::new(21, 30),
-    );
+    let tup_id = pool.push_expr(ExprView::TupleLit { list_start: ls, list_len: ll }, Span::new(0, 8));
+    let clo_id = pool.push_expr(ExprView::Closure { closure_idx: 0, env_init: tup_id, is_move: false }, Span::new(9, 20));
+    let fpc_id = pool.push_expr(ExprView::FnPtrCall { fn_expr: clo_id, list_start: ls, arg_count: ll }, Span::new(21, 30));
+    let dc_id = pool.push_expr(ExprView::DynCoerce { expr: e0, vtable_spec_idx: 2, is_mut: true }, Span::new(31, 40));
+    let dcall_id = pool.push_expr(ExprView::DynCall { dyn_call_idx: 3, receiver: dc_id, list_start: ls, arg_count: ll }, Span::new(41, 50));
     let snap = pool.encode_ruxast_snapshot();
     assert!(validate_ruxast_bytes(&snap).is_ok());
     assert_eq!(read_mapped_expr(&snap, tup_id).map(|(v, _)| v), Some(ExprView::TupleLit { list_start: ls, list_len: ll }));
     assert_eq!(read_mapped_expr(&snap, clo_id).map(|(v, _)| v), Some(ExprView::Closure { closure_idx: 0, env_init: tup_id, is_move: false }));
     assert_eq!(read_mapped_expr(&snap, fpc_id).map(|(v, _)| v), Some(ExprView::FnPtrCall { fn_expr: clo_id, list_start: ls, arg_count: ll }));
+    assert_eq!(read_mapped_expr(&snap, dc_id).map(|(v, _)| v), Some(ExprView::DynCoerce { expr: e0, vtable_spec_idx: 2, is_mut: true }));
+    assert_eq!(read_mapped_expr(&snap, dcall_id).map(|(v, _)| v), Some(ExprView::DynCall { dyn_call_idx: 3, receiver: dc_id, list_start: ls, arg_count: ll }));
+
+    let dc_pod = PodExpr::encode(ExprView::DynCoerce { expr: ExprId(5), vtable_spec_idx: 9, is_mut: true });
+    assert_eq!((dc_pod.tag, dc_pod.sub, dc_pod.a, dc_pod.b), (34, 1, 5, 9));
+    let dcall_pod = PodExpr::encode(ExprView::DynCall { dyn_call_idx: 4, receiver: ExprId(6), list_start: 12, arg_count: 2 });
+    assert_eq!((dcall_pod.tag, dcall_pod.aux, dcall_pod.a, dcall_pod.b, dcall_pod.c), (35, 2, 4, 6, 12));
+    let mut sig = FunctionSignature { name_hash: 0, semantic_hash: 0, return_ty: 1, param_types: [0; 4], expr_count: 0, stmt_count: 0, span_start: 0, span_end: 0, extra_param_digest: 0, self_read_mask: 0, self_write_mask: 0, param_count: 0, is_generic: 0, _reserved: 0 };
+    assert!(!sig.is_vtable_thunk());
+    sig.set_vtable_thunk(true);
+    assert!(sig.is_vtable_thunk());
+    assert!(!sig.with_vtable_thunk(false).is_vtable_thunk());
 }

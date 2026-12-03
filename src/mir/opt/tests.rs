@@ -29,7 +29,7 @@ fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i3
         functions: vec![mf],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
     MirVm::execute(&module, args)
 }
@@ -960,7 +960,7 @@ fn test_a6_multi_round_inlining_and_cost_model_cap() {
         functions: vec![leaf, mid, main_fn],
         entry_index: 2,
         sym_to_fn: HashMap::new(),
-        name_to_fn,
+        name_to_fn, vtables: Vec::new(),
     };
 
     let expected = MirVm::execute(&module, &[10]);

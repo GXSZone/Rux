@@ -219,9 +219,26 @@ fn test_mir_inst_and_float_op_remain_copy() {
             arg_count: 3,
             ret_flags: CallArgEntry::IS_WIDE64,
         },
+        MirInst::VTableAddr {
+            dst_slot: 6,
+            vtable_idx: 1,
+        },
+        MirInst::VTableLoadMethod {
+            dst_fn_slot: 8,
+            vtable_ptr_slot: 6,
+            method_slot: 2,
+        },
     ];
     for inst in a3_insts {
         let copied = inst;
         assert_eq!(inst, copied);
     }
+    let vt = MirVTable {
+        symbol_name: "__vt".to_string(),
+        concrete_size: 16,
+        concrete_align: 8,
+        drop_fn: None,
+        methods: vec!["Impl::m0".to_string()],
+    };
+    assert_eq!(vt.methods.len(), 1);
 }

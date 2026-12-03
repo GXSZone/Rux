@@ -593,6 +593,14 @@ impl MirOptimizer {
                     invalidate_slot_range(dst_slot, 2, &mut slot_regs, &mut slot_consts);
                     out.push(MirInst::FnAddr { dst_slot, fn_idx });
                 }
+                MirInst::VTableAddr { dst_slot, .. } => {
+                    invalidate_slot_range(dst_slot, 2, &mut slot_regs, &mut slot_consts);
+                    out.push(inst);
+                }
+                MirInst::VTableLoadMethod { dst_fn_slot, .. } => {
+                    invalidate_slot_range(dst_fn_slot, 2, &mut slot_regs, &mut slot_consts);
+                    out.push(inst);
+                }
                 MirInst::CallIndirect {
                     dst,
                     fn_ptr_slot,
@@ -774,61 +782,25 @@ impl MirOptimizer {
                             byte_reg: resolve(byte_reg, &copies),
                         }));
                     }
-                    MirVecOp::Get {
-                        dst,
-                        base_slot,
-                        index_reg,
-                    } => {
+                    MirVecOp::Get { dst, base_slot, index_reg } => {
                         let ir = resolve(index_reg, &copies);
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                        out.push(MirInst::VecOp(MirVecOp::Get {
-                            dst,
-                            base_slot,
-                            index_reg: ir,
-                        }));
+                        out.push(MirInst::VecOp(MirVecOp::Get { dst, base_slot, index_reg: ir }));
                     }
-                    MirVecOp::GetUnchecked {
-                        dst,
-                        base_slot,
-                        index_reg,
-                    } => {
+                    MirVecOp::GetUnchecked { dst, base_slot, index_reg } => {
                         let ir = resolve(index_reg, &copies);
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                        out.push(MirInst::VecOp(MirVecOp::GetUnchecked {
-                            dst,
-                            base_slot,
-                            index_reg: ir,
-                        }));
+                        out.push(MirInst::VecOp(MirVecOp::GetUnchecked { dst, base_slot, index_reg: ir }));
                     }
-                    MirVecOp::GetSlotField {
-                        dst,
-                        base_slot,
-                        index_reg,
-                        stride_slots,
-                        field_offset_slots,
-                    } => {
+                    MirVecOp::GetSlotField { dst, base_slot, index_reg, stride_slots, field_offset_slots } => {
                         let ir = resolve(index_reg, &copies);
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                        out.push(MirInst::VecOp(MirVecOp::GetSlotField {
-                            dst,
-                            base_slot,
-                            index_reg: ir,
-                            stride_slots,
-                            field_offset_slots,
-                        }));
+                        out.push(MirInst::VecOp(MirVecOp::GetSlotField { dst, base_slot, index_reg: ir, stride_slots, field_offset_slots }));
                     }
-                    MirVecOp::GetByte {
-                        dst,
-                        base_slot,
-                        index_reg,
-                    } => {
+                    MirVecOp::GetByte { dst, base_slot, index_reg } => {
                         let ir = resolve(index_reg, &copies);
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
-                        out.push(MirInst::VecOp(MirVecOp::GetByte {
-                            dst,
-                            base_slot,
-                            index_reg: ir,
-                        }));
+                        out.push(MirInst::VecOp(MirVecOp::GetByte { dst, base_slot, index_reg: ir }));
                     }
                     MirVecOp::Set {
                         base_slot,

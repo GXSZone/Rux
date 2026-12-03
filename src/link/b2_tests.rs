@@ -93,6 +93,7 @@ fn build_indirect_gc_module(use_qualified_ref: bool) -> MirModule {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn,
+        vtables: Vec::new(),
     }
 }
 
@@ -163,6 +164,7 @@ fn test_static_linker_user_fn_addr_x64_pc_rel_patch() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(),
+        vtables: Vec::new(),
     };
     let objects = StaticLinker::compile_module_objects(
         &module,
@@ -353,6 +355,7 @@ fn test_static_linker_a64_negative_over_1mb_adrp_add_and_zero_overhead_when_unus
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(),
+        vtables: Vec::new(),
     };
     let img_x64 = StaticLinker::link_standalone(&plain_mod, TargetTriple::X86_64Windows, OptLevel::O2)
         .unwrap();

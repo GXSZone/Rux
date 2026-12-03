@@ -37,6 +37,23 @@ fn test_primitive_size_align_64bit_abi() {
     );
     assert_eq!(primitive_size_align(TypeId::array_i32(3)), Some((12, 4)));
     assert_eq!(primitive_size_align(TypeId::struct_type(0)), None);
+
+    // Wave B3: `dyn Trait` DST is unsized (`None`), while `&dyn`/`&mut dyn`/`*const dyn`/`*mut dyn` are 16B fat pointers.
+    let dyn_ty = TypeId::dyn_trait(0);
+    let ref_dyn = TypeId::ref_of_elem(dyn_ty, crate::core::BorrowKind::Shared);
+    let mut_ref_dyn = TypeId::ref_of_elem(dyn_ty, crate::core::BorrowKind::Mutable);
+    let ptr_const_dyn = TypeId::raw_ptr_of(dyn_ty, false);
+    let ptr_mut_dyn = TypeId::raw_ptr_of(dyn_ty, true);
+    let ref_ref_dyn = TypeId::ref_of_elem(ref_dyn, crate::core::BorrowKind::Shared);
+    assert_eq!(primitive_size_align(dyn_ty), None);
+    assert_eq!(primitive_size_align(ref_dyn), Some((16, 8)));
+    assert_eq!(primitive_size_align(mut_ref_dyn), Some((16, 8)));
+    assert_eq!(primitive_size_align(ptr_const_dyn), Some((16, 8)));
+    assert_eq!(primitive_size_align(ptr_mut_dyn), Some((16, 8)));
+    assert_eq!(primitive_size_align(ref_ref_dyn), Some((8, 8)));
+    // Thin pointers to sized/slice/str targets remain untouched.
+    assert_eq!(primitive_size_align(TypeId::raw_ptr_of(TypeId::I32, false)), Some((8, 8)));
+    assert_eq!(primitive_size_align(TypeId::ref_of_elem(TypeId::array_i32(4), crate::core::BorrowKind::Shared)), Some((8, 8)));
 }
 
 #[test]

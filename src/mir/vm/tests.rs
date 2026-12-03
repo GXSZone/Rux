@@ -24,6 +24,7 @@
             entry_index: 0,
             sym_to_fn: HashMap::new(),
             name_to_fn,
+            vtables: Vec::new(),
         }
     }
 
