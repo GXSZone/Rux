@@ -2,7 +2,7 @@
 
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
-use super::super::agg_help::{
+use crate::mir::agg_help::{
     build_import_aliases, fn_uses_str_sret, is_str_like_ty, resolve_ast_callee,
     resolve_struct_field_layout,
 };
@@ -496,7 +496,7 @@ fn expr_may_be_dyn_str(
 
 /// Fixed-point prescan collecting `&str`/`&[u8]` locals that are reassigned and may receive
 /// dynamic string/subslice values so `StmtView::Let` can promote them on demand to `DynString`.
-pub(super) fn collect_promoted_dyn_str_vars(
+pub(in crate::mir::lower) fn collect_promoted_dyn_str_vars(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     params: &[(SymbolId, TypeId)],
@@ -869,7 +869,7 @@ fn scan_stmts_non_scalar_slice_uses(
 
 /// Identifies `&str`/`&[u8]` locals initialized and reassigned purely from string literals and
 /// only inspected via `.len()` / byte indexing so pure-literal functions emit zero `VecOp`s.
-pub(super) fn collect_pure_lit_slice_vars(
+pub(in crate::mir::lower) fn collect_pure_lit_slice_vars(
     table: &AstTable,
     promoted: &HashSet<SymbolId>,
     stmt_start: usize,

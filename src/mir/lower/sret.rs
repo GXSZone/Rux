@@ -1,5 +1,5 @@
 //! Generalized aggregate `sret` ABI and non-inline call lowering methods
-//! for [`super::super::fn_ctx::FnLowerer`].
+//! for [`crate::mir::fn_ctx::FnLowerer`].
 
 use crate::core::pod_ast::{ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};

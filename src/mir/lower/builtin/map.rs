@@ -1,15 +1,15 @@
-//! HashMap and bucket-iterator MIR lowering methods for [super::super::fn_ctx::FnLowerer].
+//! HashMap and bucket-iterator MIR lowering methods for [crate::mir::fn_ctx::FnLowerer].
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId};
-use super::super::agg_help::{is_str_like_ty, resolve_nested_agg_slot};
-use super::super::drop_lower::DropResource;
-use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{MirInst, MirVecOp};
-use super::super::rt::{map_layout_from_slot_and_ty, MapEmitOp, MapKeyInput, MapLayout};
+use crate::mir::agg_help::{is_str_like_ty, resolve_nested_agg_slot};
+use crate::mir::drop_lower::DropResource;
+use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::{MirInst, MirVecOp};
+use crate::mir::rt::{map_layout_from_slot_and_ty, MapEmitOp, MapKeyInput, MapLayout};
 
 impl<'a> FnLowerer<'a> {
-    pub(super) fn prepare_map_key(
+    pub(in crate::mir::lower) fn prepare_map_key(
         &mut self,
         layout: MapLayout,
         arg_eid: ExprId,
@@ -154,7 +154,7 @@ impl<'a> FnLowerer<'a> {
         (MapKeyInput::ScalarReg((self.eval_expr_cb)(self, arg_eid)), None)
     }
 
-    pub(super) fn prepare_map_val_slot(&mut self, layout: MapLayout, arg_eid: ExprId) -> u16 {
+    pub(in crate::mir::lower) fn prepare_map_val_slot(&mut self, layout: MapLayout, arg_eid: ExprId) -> u16 {
         let is_agg = layout.val_stride > 1 || self.is_agg_ty(layout.val_ty);
         if is_agg {
             if layout.val_ty.borrow_kind() == Some(BorrowKind::Mutable) {
@@ -180,7 +180,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn lower_hashmap_call(
+    pub(in crate::mir::lower) fn lower_hashmap_call(
         &mut self,
         cname: &str,
         exprs: &[ExprId],

@@ -3,12 +3,12 @@
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, TypeId};
-use super::super::agg_help::{is_str_like_ty, ty_byte_width_and_signed};
-use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{
+use crate::mir::agg_help::{is_str_like_ty, ty_byte_width_and_signed};
+use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::{
     FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
 };
-use super::super::rt::RtEmitOp;
+use crate::mir::rt::RtEmitOp;
 
 impl<'a> FnLowerer<'a> {
     #[inline]
@@ -21,7 +21,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     #[inline]
-    pub(super) fn emit_float_const(&mut self, bits: u64, is_f64: bool) -> u16 {
+    pub(in crate::mir::lower) fn emit_float_const(&mut self, bits: u64, is_f64: bool) -> u16 {
         let pool_idx = self.intern_float_bits(bits);
         let dst = self.alloc_reg();
         self.insts.push(MirInst::FloatOp(MirFloatOp::LoadConst {
@@ -447,7 +447,7 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
-    pub(super) fn try_lower_float_call(
+    pub(in crate::mir::lower) fn try_lower_float_call(
         &mut self,
         callee_name: &str,
         args: &[ExprId],
@@ -526,7 +526,7 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    pub(super) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
+    pub(in crate::mir::lower) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
         if self
             .infer_expr_agg_info(expr)
             .is_some_and(|(st, _)| st.is_raw_ptr())
@@ -640,7 +640,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Emits `PrintInt` for `value`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
-    pub(super) fn emit_print_int_for_expr(&mut self, value: ExprId, vr: u16, newline: bool) {
+    pub(in crate::mir::lower) fn emit_print_int_for_expr(&mut self, value: ExprId, vr: u16, newline: bool) {
         if let Some(int64_ty) = self
             .infer_expr_scalar_ty(value, 0)
             .map(|t| t.strip_ref())
@@ -704,7 +704,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Emits `__rux_push_int` for `format!`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
-    pub(super) fn emit_push_int_for_expr(
+    pub(in crate::mir::lower) fn emit_push_int_for_expr(
         &mut self,
         dest_slot: u16,
         val_expr: ExprId,
@@ -870,7 +870,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers M2-B `SysIntrinsic` builtins (`__rux_fs_read*`, `__rux_cli_arg*`, `__rux_assert_fail`).
-    pub(super) fn try_lower_sys_bridge(
+    pub(in crate::mir::lower) fn try_lower_sys_bridge(
         &mut self,
         callee_name: &str,
         args: &[ExprId],

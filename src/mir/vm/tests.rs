@@ -1,6 +1,6 @@
 ﻿    use super::*;
     use crate::core::SymbolId;
-    use crate::mir::MirOptStats;
+    use crate::mir::{MirFunction, MirOptStats};
 
     fn wrap_main(insts: Vec<MirInst>) -> MirModule {
         let mf = MirFunction {

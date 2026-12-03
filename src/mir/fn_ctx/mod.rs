@@ -4,6 +4,7 @@
 
 pub(in crate::mir) mod a3_meta;
 mod infer;
+mod infer_agg;
 
 use crate::core::cold_meta::UnionDef;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};

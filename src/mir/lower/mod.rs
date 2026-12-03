@@ -2,15 +2,12 @@
 
 mod agg;
 mod builtin;
-mod builtin_map;
 mod drop_emit;
 mod expr;
 mod lvalue;
 mod match_expr;
-mod scan_str;
 mod sret;
 mod stmt;
-mod sys_bridge;
 
 use crate::core::pod_ast::{AstTable, FunctionDef, StmtView};
 use crate::core::{OptLevel, StmtId, TypeId, TypeKind};
@@ -22,7 +19,7 @@ use super::drop_lower::{
 use super::fn_ctx::FnLowerer;
 use super::ir::{MirFunction, MirInst};
 use super::opt::{MirOptStats, MirOptimizer};
-use self::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
+use self::agg::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn compile_fn(

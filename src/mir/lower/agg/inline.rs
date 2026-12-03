@@ -13,7 +13,7 @@ use crate::mir::fn_ctx::{
     ElemBorrowOrigin, FnLowerer, InlineBoundParam, InlineRetTarget, PtrOrigin,
 };
 use crate::mir::ir::{MirFloatOp, MirInst};
-use super::super::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
+use super::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
 use std::collections::HashSet;
 
 impl<'a> FnLowerer<'a> {

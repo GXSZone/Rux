@@ -1,22 +1,25 @@
 //! Built-in dynamic String, slice, Vec, and OS intrinsic MIR lowering methods
-//! for [super::super::fn_ctx::FnLowerer].
+//! for [crate::mir::fn_ctx::FnLowerer].
+
+mod map;
+mod sys_bridge;
 
 use crate::core::cold_meta::LangItem;
 use crate::core::pod_ast::ExprView;
 use crate::core::{ExprId, TypeId, TypeKind};
-use super::super::agg_help::{
+use crate::mir::agg_help::{
     is_str_like_ty, resolve_nested_agg_slot, resolve_type_layout_mir,
 };
-use super::super::drop_lower::DropScopeTracker;
-use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{
+use crate::mir::drop_lower::DropScopeTracker;
+use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::{
     BitIntrinsicKind, FloatCvtKind, MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp,
     SysIntrinsic,
 };
-use super::super::rt::{MapEmitOp, RtEmitOp, StrSource};
+use crate::mir::rt::{MapEmitOp, RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
-    pub(super) fn try_lower_sys_intrinsic(
+    pub(in crate::mir::lower) fn try_lower_sys_intrinsic(
         &mut self,
         callee_name: &str,
         args: &[ExprId],
@@ -56,7 +59,7 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
-    pub(super) fn prepare_str_input(&mut self, eid: ExprId) -> (StrSource, Option<u16>) {
+    pub(in crate::mir::lower) fn prepare_str_input(&mut self, eid: ExprId) -> (StrSource, Option<u16>) {
         if let Some((slot, ty)) = self.eval_temp_agg_borrowed_slot(eid) {
             if is_str_like_ty(ty.strip_ref()) {
                 return (StrSource::DynStringSlot(slot), None);
@@ -65,7 +68,7 @@ impl<'a> FnLowerer<'a> {
         (StrSource::SliceHandle((self.eval_expr_cb)(self, eid)), None)
     }
 
-    pub(super) fn free_temp_str(&mut self, tmp: Option<u16>) {
+    pub(in crate::mir::lower) fn free_temp_str(&mut self, tmp: Option<u16>) {
         if let Some(base_slot) = tmp {
             self.insts.push(MirInst::VecOp(MirVecOp::Free {
                 base_slot,
@@ -74,7 +77,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn lower_string_push_str(&mut self, dest_slot: u16, arg_expr: ExprId) {
+    pub(in crate::mir::lower) fn lower_string_push_str(&mut self, dest_slot: u16, arg_expr: ExprId) {
         let view = self.table.pod.expr_node(arg_expr).map(|(v, _)| v);
         let mut temp_to_free: Option<u16> = None;
         let (is_lit, src_id, len_reg) = match view {
@@ -143,7 +146,7 @@ impl<'a> FnLowerer<'a> {
         self.free_temp_str(temp_to_free);
     }
 
-    pub(super) fn try_lower_builtin_call(
+    pub(in crate::mir::lower) fn try_lower_builtin_call(
         &mut self,
         callee_name: &str,
         args: &[ExprId],
@@ -243,14 +246,14 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn lower_subslice_expr(&mut self, base: ExprId, start: ExprId, end: ExprId) -> u16 {
+    pub(in crate::mir::lower) fn lower_subslice_expr(&mut self, base: ExprId, start: ExprId, end: ExprId) -> u16 {
         let br = (self.eval_expr_cb)(self, base);
         let sr = (self.eval_expr_cb)(self, start);
         let er = (self.eval_expr_cb)(self, end);
         self.emit_rt(RtEmitOp::SubslicePack { br, sr, er })
     }
 
-    pub(super) fn resolve_or_eval_vec_slot(&mut self, expr_id: ExprId) -> (u16, Option<(TypeId, u16)>) {
+    pub(in crate::mir::lower) fn resolve_or_eval_vec_slot(&mut self, expr_id: ExprId) -> (u16, Option<(TypeId, u16)>) {
         if let Some((ptr_slot, bare_ty)) = self.resolve_indirect_target(expr_id) {
             let slots = self.agg_type_slots(bare_ty).max(1);
             let shadow = self.alloc_agg(slots);
@@ -278,7 +281,7 @@ impl<'a> FnLowerer<'a> {
         (0, None)
     }
 
-    pub(super) fn lower_print_value(&mut self, value: ExprId, newline: bool) -> u16 {
+    pub(in crate::mir::lower) fn lower_print_value(&mut self, value: ExprId, newline: bool) -> u16 {
         if let Some((ExprView::StrLit(sym) | ExprView::ByteStrLit(sym), _)) =
             self.table.pod.expr_node(value)
         {
@@ -434,7 +437,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn lower_transmute_scalar(&mut self, expr: ExprId, target_ty: TypeId) -> u16 {
+    pub(in crate::mir::lower) fn lower_transmute_scalar(&mut self, expr: ExprId, target_ty: TypeId) -> u16 {
         if target_ty.is_raw_ptr() {
             let ptr_slot = self.alloc_agg(2);
             let _ = self.lower_transmute_agg(expr, ptr_slot, target_ty);
@@ -700,7 +703,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn try_lower_intrinsic_call(
+    pub(in crate::mir::lower) fn try_lower_intrinsic_call(
         &mut self,
         cname: &str,
         args: &[ExprId],
@@ -888,7 +891,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn try_lower_intrinsic_agg(
+    pub(in crate::mir::lower) fn try_lower_intrinsic_agg(
         &mut self,
         cname: &str,
         args: &[ExprId],
