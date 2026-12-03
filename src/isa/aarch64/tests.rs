@@ -1298,73 +1298,22 @@ fn test_aarch64_byte_ptr_ops_and_stack_direction_in_verifier_vm() {
             }), // -1234
             // Take address of agg_slots[0], copy, and offset with static_bytes + negative index.
             // addr + 8 + (-2) * 3 = addr + 2 (points to u16 = 50000).
-            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
-                ptr_slot: 8,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            }),
-            MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
-                dst_ptr_slot: 10,
-                src_ptr_slot: 8,
-            }),
-            MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                spec_idx: 0,
-                index_reg: 5,
-                has_index: true,
-            }),
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot { ptr_slot: 8, base_slot: 0, index_reg: 0, has_index: false }),
+            MirInst::PtrOp(MirPtrOp::CopyPtrSlot { dst_ptr_slot: 10, src_ptr_slot: 8 }),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes { spec_idx: 0, index_reg: 5, has_index: true }),
             // ZST OffsetBytes (elem_bytes == 0) keeps pointer at addr + 2.
-            MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                spec_idx: 1,
-                index_reg: 2,
-                has_index: true,
-            }),
-            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
-                dst: 11,
-                ptr_slot: 12,
-                byte_offset: 0,
-                width_bytes: 2,
-                signed: false,
-            }), // 50000
+            MirInst::PtrOp(MirPtrOp::OffsetBytes { spec_idx: 1, index_reg: 2, has_index: true }),
+            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes { dst: 11, ptr_slot: 12, byte_offset: 0, width_bytes: 2, signed: false }), // 50000
             // Unaligned 4B read at ptr_slot 8 + byte_offset 6 => 0x0102_0304.
-            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
-                dst: 12,
-                ptr_slot: 8,
-                byte_offset: 6,
-                width_bytes: 4,
-                signed: false,
-            }),
+            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes { dst: 12, ptr_slot: 8, byte_offset: 6, width_bytes: 4, signed: false }),
             // StoreToPtrBytes 1/2/8 at agg_slots[4..6] (ptr_slot 8 + 16).
-            MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
-                ptr_slot: 8,
-                byte_offset: 16,
-                src: 6,
-                width_bytes: 8,
-            }),
-            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
-                dst: 13,
-                ptr_slot: 8,
-                byte_offset: 16,
-                width_bytes: 8,
-                signed: false,
-            }),
+            MirInst::PtrOp(MirPtrOp::StoreToPtrBytes { ptr_slot: 8, byte_offset: 16, src: 6, width_bytes: 8 }),
+            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes { dst: 13, ptr_slot: 8, byte_offset: 16, width_bytes: 8, signed: false }),
             // Verify high 32 bits of 8-byte store were zeroed.
-            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
-                dst: 14,
-                ptr_slot: 8,
-                byte_offset: 20,
-                width_bytes: 4,
-                signed: false,
-            }), // 0
+            MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes { dst: 14, ptr_slot: 8, byte_offset: 20, width_bytes: 4, signed: false }), // 0
             // PtrFromInt -> PtrToInt round-trip.
-            MirInst::PtrOp(MirPtrOp::PtrFromInt {
-                dst_ptr_slot: 14,
-                addr_reg: 6,
-            }),
-            MirInst::PtrOp(MirPtrOp::PtrToInt {
-                dst: 15,
-                ptr_slot: 14,
-            }),
+            MirInst::PtrOp(MirPtrOp::PtrFromInt { dst_ptr_slot: 14, addr_reg: 6 }),
+            MirInst::PtrOp(MirPtrOp::PtrToInt { dst: 15, ptr_slot: 14 }),
             // Sum: 250 + (-7) + 50000 + (-1234) + 50000 + 0x0102_0304 + 0x0040_1234 + 0 + 0x0040_1234
             //    = 99009 + 0x0182_276C = 99009 + 25306988 = 25405997.
             MirInst::BinOp { op: BinaryOp::Add, dst: 16, lhs: 7, rhs: 8 },
@@ -1380,18 +1329,8 @@ fn test_aarch64_byte_ptr_ops_and_stack_direction_in_verifier_vm() {
         inline_asms: Vec::new(),
         call_args_pool: Vec::new(),
         ptr_offsets: vec![
-            crate::mir::MirPtrOffsetSpec {
-                dst_ptr_slot: 12,
-                src_ptr_slot: 10,
-                static_bytes: 8,
-                elem_bytes: 3,
-            },
-            crate::mir::MirPtrOffsetSpec {
-                dst_ptr_slot: 12,
-                src_ptr_slot: 12,
-                static_bytes: 0,
-                elem_bytes: 0,
-            },
+            crate::mir::MirPtrOffsetSpec { dst_ptr_slot: 12, src_ptr_slot: 10, static_bytes: 8, elem_bytes: 3 },
+            crate::mir::MirPtrOffsetSpec { dst_ptr_slot: 12, src_ptr_slot: 12, static_bytes: 0, elem_bytes: 0 },
         ],
         opt_stats: MirOptStats::default(),
     };

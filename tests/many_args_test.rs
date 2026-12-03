@@ -20,6 +20,7 @@ use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
 use rux::isa::aarch64::Arm64VerifierVm;
 use rux::link::StaticLinker;
 use rux::mir::{CallArgEntry, MirInst, MirLowerer, MirModule, MirVm};
+use rux::sema::SemaAnalyzer;
 use rux::syntax::PodParser;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -52,6 +53,12 @@ impl Drop for TempDirGuard {
 fn compile_mir_pair(name: &str, rux_src: &str) -> (MirModule, MirModule) {
     let table =
         PodParser::parse_module(rux_src).unwrap_or_else(|e| panic!("{name}: parse error: {e:?}"));
+    let sema = SemaAnalyzer::analyze(&table);
+    assert!(
+        sema.is_ok(),
+        "{name}: unexpected sema diagnostics: {:?}",
+        sema.diagnostics
+    );
     let mir_o0 = MirLowerer::lower_module(&table, OptLevel::O0);
     let mir_o2 = MirLowerer::lower_module(&table, OptLevel::O2);
     (mir_o0, mir_o2)
@@ -418,4 +425,116 @@ fn main() {
 "#;
 
     verify_five_way_and_rustc("mix28", rux_src, rust_src, &[28]);
+}
+
+#[test]
+fn test_20_and_28_args_real_rs_cli_and_mut_sret_five_way_parity() {
+    let full_rs_src = r#"
+fn pick20_mut(
+    r0: &mut i32, r1: &mut i32, depth: i32,
+    a3: i32, a4: i64, a5: f64, a6: i32, a7: i64,
+    a8: f64, a9: i32, a10: i64, a11: f64, a12: i32,
+    a13: i64, a14: f64, a15: i32, a16: i64, a17: f64,
+    a18: i32, a19: i64
+) -> &mut i32 {
+    if depth > 0 {
+        let sub = pick20_mut(
+            r1, r0, depth - 1,
+            a3, a4, a5, a6, a7,
+            a8, a9, a10, a11, a12,
+            a13, a14, a15, a16, a17,
+            a18, a19
+        );
+        *sub = *sub + 1;
+        return sub;
+    }
+    let acc = a3 + a6 + a9 + a12 + a15 + a18
+        + ((a4 + a7 + a10 + a13 + a16 + a19) as i32)
+        + ((a5 + a8 + a11 + a14 + a17) as i32);
+    *r0 = *r0 + acc;
+    println!("base20 acc={}", acc);
+    r0
+}
+
+fn sum28(
+    a0: i32, f0: f64, l0: i64, a1: i32,
+    f1: f64, l1: i64, a2: i32, f2: f64,
+    l2: i64, a3: i32, f3: f64, l3: i64,
+    a4: i32, f4: f64, l4: i64, a5: i32,
+    f5: f64, l5: i64, a6: i32, f6: f64,
+    l6: i64, a7: i32, f7: f64, l7: i64,
+    a8: i32, f8: f64, a9: i32, l8: i64
+) -> i64 {
+    if a0 > 0 {
+        return sum28(
+            a0 - 1, f0 + 0.5, l0 + 1i64, a1,
+            f1, l1, a2, f2,
+            l2, a3, f3, l3,
+            a4, f4, l4, a5,
+            f5, l5, a6, f6,
+            l6, a7, f7, l7,
+            a8, f8, a9, l8
+        ) + 1i64;
+    }
+    let isum = (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9) as i64;
+    let lsum = l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8;
+    let fsum = ((f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8) * 2.0) as i64;
+    println!("base28 isum={} lsum={} fsum={}", isum, lsum, fsum);
+    isum + lsum + fsum
+}
+
+fn main() {
+    let mut x = 10;
+    let mut y = 20;
+    let chosen = pick20_mut(
+        &mut x, &mut y, 10,
+        1, 2i64, 1.0, 2, 3i64,
+        2.0, 3, 4i64, 3.0, 4,
+        5i64, 4.0, 5, 6i64, 5.0,
+        6, 7i64
+    );
+    *chosen = *chosen + 100;
+    let s28 = sum28(
+        4, 0.5, 10i64, 1,
+        1.0, 20i64, 2, 1.5,
+        30i64, 3, 2.0, 40i64,
+        4, 2.5, 50i64, 5,
+        3.0, 60i64, 6, 3.5,
+        70i64, 7, 4.0, 80i64,
+        8, 4.5, 9, -5i64
+    );
+    println!("mut20 x={} y={} s28={}", x, y, s28);
+}
+"#;
+
+    let guard = TempDirGuard::new("full_rs_cli");
+    let rux_file = guard.path.join("many_args_e2e.rs");
+    fs::write(&rux_file, full_rs_src).expect("write real .rs source");
+    let loaded_src = fs::read_to_string(&rux_file).expect("read back .rs source");
+
+    let rustc_src = loaded_src
+        .replace("fn pick20_mut(", "fn pick20_mut<'a>(")
+        .replace("r0: &mut i32, r1: &mut i32", "r0: &'a mut i32, r1: &'a mut i32")
+        .replace(") -> &mut i32 {", ") -> &'a mut i32 {");
+    verify_five_way_and_rustc("real_rs_20_28", &loaded_src, &rustc_src, &[21, 28]);
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_rux"))
+        .args(["run", rux_file.to_str().unwrap(), "--opt"])
+        .output()
+        .expect("invoke rux run --opt");
+    assert!(
+        cli.status.success(),
+        "rux run --opt failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&cli.stderr),
+        String::from_utf8_lossy(&cli.stdout)
+    );
+    let cli_out = String::from_utf8_lossy(&cli.stdout).replace("\r\n", "\n");
+    let cli_body = cli_out
+        .rsplit_once("[Rux JIT")
+        .map(|(head, _)| head)
+        .unwrap_or(&cli_out);
+    assert_eq!(
+        cli_body,
+        "base20 acc=63\nbase28 isum=45 lsum=359 fsum=49\nmut20 x=183 y=20 s28=457\n"
+    );
 }

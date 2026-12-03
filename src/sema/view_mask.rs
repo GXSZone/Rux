@@ -13,8 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Reserved bit in `FunctionSignature._reserved` marking `>16`-field overflow into bit 15.
-pub const VIEW_MASK_OVERFLOW_BIT: u16 = 1 << 3;
-const FN_FLAG_VIEW_MASK_OVERFLOW: u16 = VIEW_MASK_OVERFLOW_BIT;
+pub const VIEW_MASK_OVERFLOW_BIT: u16 = FunctionSignature::FN_FLAG_VIEW_MASK_OVERFLOW;
 
 /// Per-method field read/write footprint.
 ///
@@ -73,7 +72,7 @@ impl FieldAccessFootprint {
         let mut inline_write = sig.self_write_mask;
         // If only `_reserved` overflow bit is set on an otherwise zeroed mask, conservatively
         // treat high fields as both read and written.
-        if (sig._reserved & FN_FLAG_VIEW_MASK_OVERFLOW) != 0
+        if (sig._reserved & FunctionSignature::FN_FLAG_VIEW_MASK_OVERFLOW) != 0
             && !has_high_bit
             && sig.self_read_mask == 0
             && sig.self_write_mask == 0
@@ -398,7 +397,7 @@ impl ViewMaskIndex {
 /// Returns `true` when `sig` carries the reserved overflow bit or bit-15 high-field activity.
 #[inline]
 pub fn signature_has_view_mask_overflow(sig: &FunctionSignature) -> bool {
-    (sig._reserved & FN_FLAG_VIEW_MASK_OVERFLOW) != 0
+    (sig._reserved & FunctionSignature::FN_FLAG_VIEW_MASK_OVERFLOW) != 0
         || (sig.self_write_mask & (1 << 15)) != 0
         || (sig.self_read_mask & (1 << 15)) != 0
 }
@@ -419,7 +418,7 @@ pub fn populate_signature_view_mask(
     if is_wide_struct
         && ((sig.self_read_mask & (1 << 15)) != 0 || (sig.self_write_mask & (1 << 15)) != 0)
     {
-        sig._reserved |= FN_FLAG_VIEW_MASK_OVERFLOW;
+        sig._reserved |= FunctionSignature::FN_FLAG_VIEW_MASK_OVERFLOW;
     }
 }
 
