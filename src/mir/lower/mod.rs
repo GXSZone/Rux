@@ -230,6 +230,15 @@ impl<'a> FnLowerer<'a> {
             ),
         };
 
+        let fn_idx = table
+            .functions
+            .iter()
+            .position(|f| std::ptr::eq(f, func));
+        let inline_hint = fn_idx
+            .map(|i| table.cold.fn_inline_hint(i))
+            .unwrap_or_default();
+        let is_cold = fn_idx.is_some_and(|i| table.cold.fn_is_cold(i));
+
         MirFunction {
             name_sym: func.name,
             symbol_name,
@@ -242,6 +251,8 @@ impl<'a> FnLowerer<'a> {
             ptr_offsets: low.ptr_offsets,
             insts,
             opt_stats,
+            inline_hint,
+            is_cold,
         }
     }
 }

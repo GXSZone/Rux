@@ -393,6 +393,7 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
+                MirInst::Intrinsic(iop) => max_r = max_r.max(iop.max_vreg()),
                 MirInst::PrintStr { .. } => {}
             }
         }
@@ -1119,6 +1120,7 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
+                MirInst::Intrinsic(iop) => iop.visit_vregs(|r, _| touch(r, i)),
             }
         }
 

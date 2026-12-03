@@ -315,7 +315,7 @@ fn infer_expr_type(ast: &AstTable, expr_id: ExprId, sym_types: &HashMap<SymbolId
                 infer_expr_type(ast, tail, sym_types)
             }
         }
-        ExprView::Cast { ty, .. } => ty,
+        ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => ty,
         ExprView::FloatLit { is_f64, .. } => {
             if is_f64 {
                 TypeId::F64

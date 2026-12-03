@@ -15,6 +15,7 @@
             call_args_pool: Vec::new(),
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(), is_cold: false,
         };
         let mut name_to_fn = HashMap::new();
         name_to_fn.insert("main".to_string(), 0);

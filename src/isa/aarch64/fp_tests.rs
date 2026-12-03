@@ -15,6 +15,7 @@ fn make_fp_fn(name: &str, insts: Vec<MirInst>, float_consts: Vec<u64>) -> MirFun
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     }
 }
 
@@ -661,6 +662,7 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let mut caller_plan = build_o0_plan(&caller.insts);
@@ -772,6 +774,7 @@ fn test_a64_load_store_float_from_ptr_in_verifier_vm() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let obj_o0 = emit_object(&mf, false);
@@ -901,6 +904,7 @@ fn test_a64_wave_a3_64bit_zero_bloat_atomics_asm_and_verifier_vm() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let o0_plan = super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
@@ -959,6 +963,7 @@ fn test_a64_inline_asm_rejects_unknown_mnemonic() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
     let _ = emit_object(&mf, false);
 }

@@ -15,6 +15,7 @@ fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     }
 }
 
@@ -180,6 +181,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let rec_bump_fn = MirFunction {
@@ -324,6 +326,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     for regalloc_o2 in [false, true] {
@@ -389,6 +392,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let callee = MirFunction {
@@ -441,6 +445,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let image = link_objects_for_verifier(&[
@@ -532,6 +537,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     // Parameter binding order mirrors `fn_ctx::bind_fn_params_on_entry`:
@@ -711,6 +717,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
         ],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     for regalloc_o2 in [false, true] {
@@ -793,6 +800,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
         .collect(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let callee16 = MirFunction {
@@ -840,6 +848,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     // Expected total: 248 + 100 + 205 + 309 = 862
@@ -879,6 +888,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
     assert!(!build_o0_plan(&leaf_static.insts).has_calls);
     assert!(!LinearScanRegAlloc::allocate(&leaf_static.insts, IsaKind::AArch64).has_calls);
@@ -946,6 +956,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     for o2 in [false, true] {
@@ -1065,6 +1076,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     use crate::mir::CallArgEntry;
@@ -1126,6 +1138,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
         )],
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     for o2 in [false, true] {
@@ -1201,6 +1214,7 @@ fn test_aarch64_m2b_unsigned_ops_and_branch_fusion_in_verifier_vm() {
         call_args_pool: Vec::new(),
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     for o2 in [false, true] {
@@ -1333,6 +1347,7 @@ fn test_aarch64_byte_ptr_ops_and_stack_direction_in_verifier_vm() {
             crate::mir::MirPtrOffsetSpec { dst_ptr_slot: 12, src_ptr_slot: 12, static_bytes: 0, elem_bytes: 0 },
         ],
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
 
     let expected = 250 + (-7) + 50_000 + (-1234) + 50_000 + 0x0102_0304 + 0x0040_1234 + 0x0040_1234;

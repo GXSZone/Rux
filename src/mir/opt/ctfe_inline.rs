@@ -421,6 +421,7 @@ fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEntry]) -> (u1
                 crate::mir::MirAtomicOp::Fence { .. } => {}
             },
             MirInst::InlineAsm { .. } => {}
+            MirInst::Intrinsic(iop) => max_r = max_r.max(iop.max_vreg()),
         }
     }
     (max_r, max_l)

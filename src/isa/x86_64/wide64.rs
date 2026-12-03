@@ -284,6 +284,9 @@ pub(super) fn visit_inst_vregs(
                 }
             }
         }
+        MirInst::Intrinsic(iop) => {
+            iop.visit_vregs(|r, is_def| if is_def { on_def(r) } else { on_read(r) })
+        }
     }
 }
 

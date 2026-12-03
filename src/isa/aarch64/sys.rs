@@ -446,6 +446,7 @@ mod a6_p2_tests {
             call_args_pool: Vec::new(),
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(), is_cold: false,
         };
 
         for use_14reg in [false, true] {
@@ -576,6 +577,7 @@ mod a6_p2_tests {
             call_args_pool: Vec::new(),
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(), is_cold: false,
         };
 
         let mut plan = build_o0_plan(&mf.insts);

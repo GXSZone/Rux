@@ -938,6 +938,26 @@ impl MirOptimizer {
                     }
                     out.push(rewritten);
                 }
+                MirInst::Intrinsic(mut iop) => {
+                    iop.rewrite_vregs(false, |r| resolve(r, &copies));
+                    if matches!(
+                        iop,
+                        crate::mir::MirIntrinsicOp::MemCopy { .. }
+                            | crate::mir::MirIntrinsicOp::MemWriteBytes { .. }
+                            | crate::mir::MirIntrinsicOp::Abort
+                    ) {
+                        slot_regs.clear();
+                        slot_consts.clear();
+                    }
+                    if matches!(iop, crate::mir::MirIntrinsicOp::Abort) {
+                        consts.clear();
+                        copies.clear();
+                    }
+                    if let Some(d) = iop.dst_vreg() {
+                        invalidate(d, &mut consts, &mut copies, &mut slot_regs);
+                    }
+                    out.push(MirInst::Intrinsic(iop));
+                }
             }
         }
     }

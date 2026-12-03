@@ -798,6 +798,7 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             is_unsigned,
             pool_idx,
         } => (32, is_unsigned as u8, 0, pool_idx, 0, 0),
+        ExprView::Transmute { expr, target_ty } => (29, 0, 0, expr.0, target_ty.0, 0),
     };
     buf.push(tag);
     buf.push(sub);

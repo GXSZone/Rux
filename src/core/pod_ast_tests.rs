@@ -867,3 +867,100 @@ fn test_a3_inline_asm_pod_16b_roundtrip_and_semantic_hash() {
     let sig2 = table.signature("m", Some(&table.functions[0]));
     assert_ne!(sig1.semantic_hash, sig2.semantic_hash);
 }
+
+#[test]
+fn test_a5_transmute_pod_and_function_signature_flags() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+    assert_eq!(std::mem::size_of::<FunctionSignature>(), 64);
+
+    let view = ExprView::Transmute {
+        expr: ExprId(11),
+        target_ty: TypeId::U64,
+    };
+    let pod = PodExpr::encode(view);
+    assert_eq!(pod.tag, 29);
+    assert_eq!(pod.sub, 0);
+    assert_eq!(pod.aux, 0);
+    assert_eq!(pod.a, 11);
+    assert_eq!(pod.b, TypeId::U64.0);
+    assert_eq!(pod.c, 0);
+    assert_eq!(pod.decode(), view);
+
+    let mut table = AstTable::default();
+    let fn_sym = table.symbols.intern("fast_panic_helper");
+    let x_sym = table.symbols.intern("x");
+    let x_expr = table.pod.push_expr(ExprView::Var(x_sym), Span::new(0, 1));
+    let t_expr = table.pod.push_expr(
+        ExprView::Transmute {
+            expr: x_expr,
+            target_ty: TypeId::U32,
+        },
+        Span::new(0, 10),
+    );
+    let (st_start, st_len) = table
+        .pod
+        .push_stmts(&[(StmtView::Return(t_expr), Span::new(0, 11))]);
+
+    let snapshot = table.pod.encode_ruxast_snapshot();
+    assert!(validate_ruxast_bytes(&snapshot).is_ok());
+    assert_eq!(
+        read_mapped_expr(&snapshot, t_expr),
+        Some((
+            ExprView::Transmute {
+                expr: x_expr,
+                target_ty: TypeId::U32,
+            },
+            Span::new(0, 10)
+        ))
+    );
+
+    table.functions.push(FunctionDef {
+        name: fn_sym,
+        name_span: Span::new(0, 17),
+        params: vec![(x_sym, TypeId::F32)],
+        return_ty: TypeId::U32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: st_start,
+        stmt_len: st_len,
+        span: Span::new(0, 20),
+    });
+
+    let ih_before = table.interface_hash();
+    let sig_base = table.signature("m", Some(&table.functions[0]));
+    assert!(!sig_base.is_inline_always());
+    assert!(!sig_base.is_inline_never());
+    assert!(!sig_base.is_cold_fn());
+    assert!(!sig_base.is_lang_or_intrinsic());
+
+    table.cold.no_std = true;
+    table.cold.no_main = true;
+    table.cold.set_lang_item(LangItem::Panic, fn_sym);
+    table.cold.set_fn_inline_hint(0, InlineHint::Always);
+    table.cold.set_fn_cold(0, true);
+    table.cold.set_fn_intrinsic(0, true);
+
+    let ih_after = table.interface_hash();
+    assert_ne!(ih_before, ih_after);
+
+    let sig_flagged = table.signature("m", Some(&table.functions[0]));
+    assert_ne!(sig_base.semantic_hash, sig_flagged.semantic_hash);
+    assert!(sig_flagged.is_inline_always());
+    assert!(!sig_flagged.is_inline_never());
+    assert!(sig_flagged.is_cold_fn());
+    assert!(sig_flagged.is_lang_or_intrinsic());
+    assert_eq!(
+        sig_flagged.fn_flags(),
+        FunctionSignature::FN_FLAG_INLINE_ALWAYS
+            | FunctionSignature::FN_FLAG_COLD
+            | FunctionSignature::FN_FLAG_LANG_OR_INTRINSIC
+    );
+
+    table.cold.set_fn_inline_hint(0, InlineHint::Never);
+    let sig_never = table.signature("m", Some(&table.functions[0]));
+    assert!(!sig_never.is_inline_always());
+    assert!(sig_never.is_inline_never());
+}

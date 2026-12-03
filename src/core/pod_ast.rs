@@ -7,7 +7,9 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 use crate::core::cold_meta::AstColdMeta;
-pub use crate::core::cold_meta::{AsmDir, AsmOperand, AsmOptions, InlineAsmSpec, UnionDef};
+pub use crate::core::cold_meta::{
+    AsmDir, AsmOperand, AsmOptions, InlineAsmSpec, InlineHint, LangItem, UnionDef,
+};
 pub use crate::core::StructFieldDef;
 use crate::core::{
     BinaryOp, BorrowKind, ExprId, Span, StmtId, SymbolId, SymbolInterner, TypeId, TypeKind,
@@ -175,6 +177,10 @@ pub enum ExprView {
     Int64Lit {
         is_unsigned: bool,
         pool_idx: u32,
+    },
+    Transmute {
+        expr: ExprId,
+        target_ty: TypeId,
     },
 }
 
@@ -361,6 +367,14 @@ impl PodExpr {
                 b: 0,
                 c: 0,
             },
+            ExprView::Transmute { expr, target_ty } => Self {
+                tag: 29,
+                sub: 0,
+                aux: 0,
+                a: expr.0,
+                b: target_ty.0,
+                c: 0,
+            },
         }
     }
 
@@ -456,6 +470,10 @@ impl PodExpr {
             28 => {
                 if self.sub == 0 { ExprView::SizeOf(TypeId(self.a)) } else { ExprView::AlignOf(TypeId(self.a)) }
             }
+            29 => ExprView::Transmute {
+                expr: ExprId(self.a),
+                target_ty: TypeId(self.b),
+            },
             30 => ExprView::UnaryNeg(ExprId(self.a)),
             31 => ExprView::UnionInit {
                 union_name: SymbolId(self.a), field: SymbolId(self.b), value: ExprId(self.c),
@@ -873,6 +891,10 @@ impl FunctionSignature {
     pub const FN_FLAG_CFG_TEST: u16 = 1 << 1;
     pub const FN_FLAG_UNSAFE: u16 = 1 << 2;
     pub const FN_FLAG_VIEW_MASK_OVERFLOW: u16 = 1 << 3;
+    pub const FN_FLAG_INLINE_ALWAYS: u16 = 1 << 4;
+    pub const FN_FLAG_INLINE_NEVER: u16 = 1 << 5;
+    pub const FN_FLAG_COLD: u16 = 1 << 6;
+    pub const FN_FLAG_LANG_OR_INTRINSIC: u16 = 1 << 7;
 
     #[inline(always)]
     pub const fn fn_flags(self) -> u16 {
@@ -892,6 +914,26 @@ impl FunctionSignature {
     #[inline(always)]
     pub const fn is_unsafe_fn(self) -> bool {
         (self._reserved & Self::FN_FLAG_UNSAFE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_inline_always(self) -> bool {
+        (self._reserved & Self::FN_FLAG_INLINE_ALWAYS) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_inline_never(self) -> bool {
+        (self._reserved & Self::FN_FLAG_INLINE_NEVER) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_cold_fn(self) -> bool {
+        (self._reserved & Self::FN_FLAG_COLD) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_lang_or_intrinsic(self) -> bool {
+        (self._reserved & Self::FN_FLAG_LANG_OR_INTRINSIC) != 0
     }
 }
 

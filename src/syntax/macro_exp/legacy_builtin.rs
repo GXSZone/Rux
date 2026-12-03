@@ -186,7 +186,8 @@ pub(in crate::syntax) fn expr_may_have_side_effect(
         | ExprView::UnsafeBlock(e)
         | ExprView::RawAddrOf { target: e, .. }
         | ExprView::UnionInit { value: e, .. }
-        | ExprView::Cast { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
+        | ExprView::Cast { expr: e, .. }
+        | ExprView::Transmute { expr: e, .. } => expr_may_have_side_effect(table, e, depth + 1),
         ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
             expr_may_have_side_effect(table, lhs, depth + 1)
                 || expr_may_have_side_effect(table, rhs, depth + 1)

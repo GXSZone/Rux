@@ -1164,6 +1164,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
+            MirInst::Intrinsic(_) => {}
             MirInst::Select {
                 dst,
                 cond_reg,

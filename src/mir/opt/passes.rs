@@ -659,6 +659,16 @@ pub(super) fn pass_local_cse_into(
                 alias.clear();
                 out.push(inst);
             }
+            MirInst::Intrinsic(mut iop) => {
+                iop.rewrite_vregs(false, |r| canon(r, &alias));
+                if let Some(dst) = iop.dst_vreg() {
+                    kill_reg(dst, &mut expr_map, &mut alias);
+                } else {
+                    expr_map.clear();
+                    alias.clear();
+                }
+                out.push(MirInst::Intrinsic(iop));
+            }
         }
     }
 }
@@ -1059,6 +1069,10 @@ pub(super) fn pass_canonical_renumber_with_pools(
                 MirInst::AtomicOp(aop)
             }
             MirInst::InlineAsm { spec_idx } => MirInst::InlineAsm { spec_idx },
+            MirInst::Intrinsic(mut iop) => {
+                iop.rewrite_vregs(true, &mut map_v);
+                MirInst::Intrinsic(iop)
+            }
         };
         out.push(mapped);
     }
@@ -1094,6 +1108,7 @@ mod tests {
             ptr_offsets: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(), is_cold: false,
         };
         let mut name_to_fn = HashMap::new();
         name_to_fn.insert("main".to_string(), 0);

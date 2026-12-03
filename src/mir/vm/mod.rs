@@ -684,49 +684,7 @@ impl MirVm {
 
     #[inline]
     pub(super) fn eval_binop(op: BinaryOp, l: i32, r: i32) -> i32 {
-        match op {
-            BinaryOp::Add => l.wrapping_add(r),
-            BinaryOp::Sub => l.wrapping_sub(r),
-            BinaryOp::Mul => l.wrapping_mul(r),
-            BinaryOp::Div => {
-                if r == 0 {
-                    0
-                } else {
-                    l.wrapping_div(r)
-                }
-            }
-            BinaryOp::Rem => {
-                if r == 0 || (l == i32::MIN && r == -1) {
-                    0
-                } else {
-                    l.wrapping_rem(r)
-                }
-            }
-            BinaryOp::BitAnd => l & r,
-            BinaryOp::BitOr => l | r,
-            BinaryOp::BitXor => l ^ r,
-            BinaryOp::Shl => l.wrapping_shl((r as u32) & 31),
-            BinaryOp::Shr => l.wrapping_shr((r as u32) & 31),
-            BinaryOp::Eq => i32::from(l == r),
-            BinaryOp::Ne => i32::from(l != r),
-            BinaryOp::Lt => i32::from(l < r),
-            BinaryOp::Le => i32::from(l <= r),
-            BinaryOp::Gt => i32::from(l > r),
-            BinaryOp::Ge => i32::from(l >= r),
-            BinaryOp::UDiv => {
-                let ru = r as u32;
-                if ru == 0 { 0 } else { (l as u32).wrapping_div(ru) as i32 }
-            }
-            BinaryOp::URem => {
-                let ru = r as u32;
-                if ru == 0 { 0 } else { (l as u32).wrapping_rem(ru) as i32 }
-            }
-            BinaryOp::ULt => i32::from((l as u32) < (r as u32)),
-            BinaryOp::ULe => i32::from((l as u32) <= (r as u32)),
-            BinaryOp::UGt => i32::from((l as u32) > (r as u32)),
-            BinaryOp::UGe => i32::from((l as u32) >= (r as u32)),
-            BinaryOp::UShr => (l as u32).wrapping_shr((r as u32) & 31) as i32,
-        }
+        a3_vm::eval_binop(op, l, r)
     }
 
     fn eval_sys_intrinsic(
@@ -1039,6 +997,7 @@ impl MirVm {
                     }
                     x
                 }
+                MirInst::Intrinsic(iop) => m.max(iop.max_vreg() as usize),
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
@@ -1429,6 +1388,7 @@ impl MirVm {
                 | MirInst::StackStore64 { .. }
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
+                | MirInst::Intrinsic(_)
                 | MirInst::InlineAsm { .. } => {
                     a3_vm::exec_wave_a3_inst(
                         mf.insts[pc],

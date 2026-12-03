@@ -1,6 +1,6 @@
 ﻿//! Three-address MIR instruction set and function/module container types.
 
-use crate::core::cold_meta::{AsmDir, AsmOptions};
+use crate::core::cold_meta::{AsmDir, AsmOptions, InlineHint};
 use crate::core::{BinaryOp, SymbolId};
 use std::collections::HashMap;
 
@@ -450,6 +450,131 @@ impl MirAtomicOp {
     }
 }
 
+/// Bit-manipulation intrinsic operations lowered from `core::intrinsics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitIntrinsicKind {
+    Ctlz,
+    Cttz,
+    Ctpop,
+    Bswap,
+    Rol,
+    Ror,
+}
+
+/// Low-level `core::intrinsics` operations lowered into MIR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirIntrinsicOp {
+    MemCopy {
+        dst_ptr_slot: u16,
+        src_ptr_slot: u16,
+        count_reg: u16,
+        elem_bytes: u32,
+        nonoverlapping: bool,
+    },
+    MemWriteBytes {
+        dst_ptr_slot: u16,
+        byte_reg: u16,
+        count_reg: u16,
+        elem_bytes: u32,
+    },
+    BitOp {
+        op: BitIntrinsicKind,
+        is_64: bool,
+        dst: u16,
+        src: u16,
+        shift_reg: u16,
+    },
+    BlackBox {
+        dst: u16,
+        src: u16,
+        is_64: bool,
+    },
+    Abort,
+}
+
+impl MirIntrinsicOp {
+    #[inline]
+    pub fn visit_vregs(self, mut on_vreg: impl FnMut(u16, bool)) {
+        match self {
+            Self::MemCopy { count_reg, .. } => on_vreg(count_reg, false),
+            Self::MemWriteBytes {
+                byte_reg, count_reg, ..
+            } => {
+                on_vreg(byte_reg, false);
+                on_vreg(count_reg, false);
+            }
+            Self::BitOp {
+                op,
+                dst,
+                src,
+                shift_reg,
+                ..
+            } => {
+                on_vreg(src, false);
+                if matches!(op, BitIntrinsicKind::Rol | BitIntrinsicKind::Ror) {
+                    on_vreg(shift_reg, false);
+                }
+                on_vreg(dst, true);
+            }
+            Self::BlackBox { dst, src, .. } => {
+                on_vreg(src, false);
+                on_vreg(dst, true);
+            }
+            Self::Abort => {}
+        }
+    }
+
+    #[inline]
+    pub fn max_vreg(self) -> u16 {
+        let mut max_r = 0u16;
+        self.visit_vregs(|r, _| max_r = max_r.max(r));
+        max_r
+    }
+
+    #[inline]
+    pub const fn dst_vreg(self) -> Option<u16> {
+        match self {
+            Self::BitOp { dst, .. } | Self::BlackBox { dst, .. } => Some(dst),
+            Self::MemCopy { .. } | Self::MemWriteBytes { .. } | Self::Abort => None,
+        }
+    }
+
+    #[inline]
+    pub fn rewrite_vregs(&mut self, include_defs: bool, mut f: impl FnMut(u16) -> u16) {
+        match self {
+            Self::MemCopy { count_reg, .. } => *count_reg = f(*count_reg),
+            Self::MemWriteBytes {
+                byte_reg, count_reg, ..
+            } => {
+                *byte_reg = f(*byte_reg);
+                *count_reg = f(*count_reg);
+            }
+            Self::BitOp {
+                op,
+                dst,
+                src,
+                shift_reg,
+                ..
+            } => {
+                *src = f(*src);
+                if matches!(op, BitIntrinsicKind::Rol | BitIntrinsicKind::Ror) {
+                    *shift_reg = f(*shift_reg);
+                }
+                if include_defs {
+                    *dst = f(*dst);
+                }
+            }
+            Self::BlackBox { dst, src, .. } => {
+                *src = f(*src);
+                if include_defs {
+                    *dst = f(*dst);
+                }
+            }
+            Self::Abort => {}
+        }
+    }
+}
+
 /// Compact 4-byte call-argument descriptor stored in `MirFunction::call_args_pool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -643,6 +768,7 @@ pub enum MirInst {
         newline: bool,
     },
     AtomicOp(MirAtomicOp),
+    Intrinsic(MirIntrinsicOp),
     InlineAsm {
         spec_idx: u32,
     },
@@ -681,6 +807,8 @@ pub struct MirFunction {
     pub ptr_offsets: Vec<MirPtrOffsetSpec>,
     pub insts: Vec<MirInst>,
     pub opt_stats: MirOptStats,
+    pub inline_hint: InlineHint,
+    pub is_cold: bool,
 }
 
 impl MirFunction {
@@ -743,6 +871,8 @@ mod tests {
         assert_copy::<AtomicOrdering>();
         assert_copy::<AtomicRmwOp>();
         assert_copy::<MirAtomicOp>();
+        assert_copy::<BitIntrinsicKind>();
+        assert_copy::<MirIntrinsicOp>();
         assert_copy::<CallArgEntry>();
         assert_copy::<MirPtrOffsetSpec>();
         assert_copy::<MirInst>();
@@ -882,6 +1012,32 @@ mod tests {
                 compiler_only: false,
             }),
             MirInst::InlineAsm { spec_idx: 0 },
+            MirInst::Intrinsic(MirIntrinsicOp::MemCopy {
+                dst_ptr_slot: 0,
+                src_ptr_slot: 2,
+                count_reg: 1,
+                elem_bytes: 4,
+                nonoverlapping: true,
+            }),
+            MirInst::Intrinsic(MirIntrinsicOp::MemWriteBytes {
+                dst_ptr_slot: 0,
+                byte_reg: 1,
+                count_reg: 2,
+                elem_bytes: 4,
+            }),
+            MirInst::Intrinsic(MirIntrinsicOp::BitOp {
+                op: BitIntrinsicKind::Ctlz,
+                is_64: true,
+                dst: 3,
+                src: 4,
+                shift_reg: 0,
+            }),
+            MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+                dst: 5,
+                src: 4,
+                is_64: false,
+            }),
+            MirInst::Intrinsic(MirIntrinsicOp::Abort),
             MirInst::Select {
                 dst: 11,
                 cond_reg: 1,

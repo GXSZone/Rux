@@ -2,7 +2,7 @@
 //!
 //! Extracted from `pod_ast.rs` to keep modules concise while preserving `AstTable` encapsulation.
 
-use crate::core::cold_meta::AstColdMeta;
+use crate::core::cold_meta::{AstColdMeta, InlineHint};
 use crate::core::hash::fnv1a_64;
 use crate::core::pod_ast::{
     AstTable, EnumDef, ExprView, FnAttrFlags, FunctionDef, FunctionSignature, ImportDecl, StmtView,
@@ -91,6 +91,9 @@ impl AstTable {
         for (idx, func) in self.functions.iter().enumerate() {
             self.write_fn_header_bytes(&mut buf, idx, func, self.fn_attrs(idx));
         }
+        buf.push(b'K');
+        self.cold
+            .append_crate_interface_stream(&self.symbols, &mut buf);
         fnv1a_64(&buf)
     }
 
@@ -512,6 +515,11 @@ impl AstTable {
                         out.extend_from_slice(&pool_idx.to_le_bytes());
                     }
                 }
+                ExprView::Transmute { expr, target_ty } => {
+                    out.push(29);
+                    out.extend_from_slice(&target_ty.0.to_le_bytes());
+                    stack.push(HashWork::Expr(expr));
+                }
             }
         }
     }
@@ -678,9 +686,26 @@ impl AstTable {
             extra_hash = extra_hash.wrapping_mul(16777619) ^ ty.0;
         }
         let is_unsafe = fn_idx.is_some_and(|i| self.cold.fn_is_unsafe(i));
+        let inline_hint = fn_idx
+            .map(|i| self.cold.fn_inline_hint(i))
+            .unwrap_or(InlineHint::None);
+        let is_cold = fn_idx.is_some_and(|i| self.cold.fn_is_cold(i));
+        let is_intrinsic = fn_idx.is_some_and(|i| self.cold.fn_is_intrinsic(i));
+        let is_lang = self.cold.is_lang_item_symbol(func.name);
         let fn_flags = u16::from(attrs.is_test)
             | (u16::from(attrs.is_cfg_test) << 1)
-            | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 };
+            | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 }
+            | match inline_hint {
+                InlineHint::Always => FunctionSignature::FN_FLAG_INLINE_ALWAYS,
+                InlineHint::Never => FunctionSignature::FN_FLAG_INLINE_NEVER,
+                InlineHint::None => 0,
+            }
+            | if is_cold { FunctionSignature::FN_FLAG_COLD } else { 0 }
+            | if is_intrinsic || is_lang {
+                FunctionSignature::FN_FLAG_LANG_OR_INTRINSIC
+            } else {
+                0
+            };
         FunctionSignature {
             name_hash: fnv1a_64(name_str.as_bytes()),
             semantic_hash: fnv1a_64(&buf),
@@ -712,6 +737,15 @@ impl AstTable {
         out.push(u8::from(attrs.is_test));
         out.push(u8::from(attrs.is_cfg_test));
         out.push(u8::from(fn_idx != usize::MAX && self.cold.fn_is_unsafe(fn_idx)));
+        out.push(if fn_idx != usize::MAX {
+            self.cold.fn_inline_hint(fn_idx).as_u8()
+        } else {
+            0
+        });
+        out.push(u8::from(fn_idx != usize::MAX && self.cold.fn_is_cold(fn_idx)));
+        out.push(u8::from(
+            fn_idx != usize::MAX && self.cold.fn_is_intrinsic(fn_idx),
+        ));
         match func.receiver_struct {
             Some(rs) => {
                 out.push(1);

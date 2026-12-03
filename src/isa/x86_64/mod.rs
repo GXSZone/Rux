@@ -1200,6 +1200,7 @@ fn emit_object_with_plan(
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, cs_bytes, spec);
             }
+            MirInst::Intrinsic(_) => {}
             MirInst::Select {
                 dst,
                 cond_reg,

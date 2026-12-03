@@ -20,6 +20,7 @@ fn run_single_fn(insts: Vec<MirInst>, args: &[i32]) -> (i32, String) {
         ptr_offsets: Vec::new(),
         insts,
         opt_stats: MirOptStats::default(),
+        inline_hint: Default::default(), is_cold: false,
     };
     let mut name_to_fn = HashMap::new();
     name_to_fn.insert("main".to_string(), 0);
@@ -658,6 +659,7 @@ fn test_a6_multi_round_inlining_and_cost_model_cap() {
             ptr_offsets: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(), is_cold: false,
         }
     };
 

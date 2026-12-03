@@ -6,6 +6,110 @@
 
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{ExprId, Span, StructFieldDef, SymbolId, SymbolInterner};
+use std::collections::HashMap;
+
+/// Compiler-known language items registered via `#[lang = "..."]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LangItem {
+    Sized,
+    Copy,
+    Clone,
+    DropInPlace,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    PartialOrd,
+    Index,
+    IndexMut,
+    Deref,
+    DerefMut,
+    Panic,
+    PanicFmt,
+    EhPersonality,
+    Start,
+    PhantomData,
+    ManuallyDrop,
+}
+
+impl LangItem {
+    /// Parses a canonical `#[lang = "..."]` attribute name into a [`LangItem`].
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sized" => Some(Self::Sized),
+            "copy" => Some(Self::Copy),
+            "clone" => Some(Self::Clone),
+            "drop_in_place" => Some(Self::DropInPlace),
+            "add" => Some(Self::Add),
+            "sub" => Some(Self::Sub),
+            "mul" => Some(Self::Mul),
+            "div" => Some(Self::Div),
+            "rem" => Some(Self::Rem),
+            "eq" => Some(Self::Eq),
+            "partial_ord" => Some(Self::PartialOrd),
+            "index" => Some(Self::Index),
+            "index_mut" => Some(Self::IndexMut),
+            "deref" => Some(Self::Deref),
+            "deref_mut" => Some(Self::DerefMut),
+            "panic" => Some(Self::Panic),
+            "panic_fmt" => Some(Self::PanicFmt),
+            "eh_personality" => Some(Self::EhPersonality),
+            "start" => Some(Self::Start),
+            "phantom_data" => Some(Self::PhantomData),
+            "manually_drop" => Some(Self::ManuallyDrop),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Sized => 0,
+            Self::Copy => 1,
+            Self::Clone => 2,
+            Self::DropInPlace => 3,
+            Self::Add => 4,
+            Self::Sub => 5,
+            Self::Mul => 6,
+            Self::Div => 7,
+            Self::Rem => 8,
+            Self::Eq => 9,
+            Self::PartialOrd => 10,
+            Self::Index => 11,
+            Self::IndexMut => 12,
+            Self::Deref => 13,
+            Self::DerefMut => 14,
+            Self::Panic => 15,
+            Self::PanicFmt => 16,
+            Self::EhPersonality => 17,
+            Self::Start => 18,
+            Self::PhantomData => 19,
+            Self::ManuallyDrop => 20,
+        }
+    }
+}
+
+/// Function inlining preference parsed from `#[inline(always)]` / `#[inline(never)]`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InlineHint {
+    #[default]
+    None,
+    Always,
+    Never,
+}
+
+impl InlineHint {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Always => 1,
+            Self::Never => 2,
+        }
+    }
+}
 
 /// Operand direction qualifier for `core::arch::asm!` inline assembly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,22 +193,27 @@ pub struct AstColdMeta {
     pub fn_is_unsafe: Vec<bool>,
     /// Out-of-line `core::arch::asm!` descriptors indexed by `ExprView::InlineAsm(idx)`.
     pub inline_asms: Vec<InlineAsmSpec>,
+    /// Crate-level `#![no_std]` flag.
+    pub no_std: bool,
+    /// Crate-level `#![no_main]` flag.
+    pub no_main: bool,
+    /// Crate-level `#![feature(...)]` entries.
+    pub features: Vec<String>,
+    /// Registered `#[lang = "..."]` item symbols.
+    pub lang_items: HashMap<LangItem, SymbolId>,
+    /// Per-function `#[inline(...)]` hints indexed by `fn_idx`.
+    pub fn_inline_hints: Vec<InlineHint>,
+    /// Per-function `#[cold]` flags indexed by `fn_idx`.
+    pub fn_is_cold: Vec<bool>,
+    /// Per-function intrinsic flags indexed by `fn_idx`.
+    pub fn_is_intrinsic: Vec<bool>,
 }
 
 impl AstColdMeta {
     /// Creates an empty cold metadata pool with zero upfront heap allocation.
     #[inline]
-    pub const fn new() -> Self {
-        Self {
-            float_consts: Vec::new(),
-            attr_blobs: Vec::new(),
-            cold_spans: Vec::new(),
-            struct_reprs: Vec::new(),
-            enum_reprs: Vec::new(),
-            unions: Vec::new(),
-            fn_is_unsafe: Vec::new(),
-            inline_asms: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     #[inline]
@@ -193,6 +302,97 @@ impl AstColdMeta {
             self.fn_is_unsafe.resize(fn_idx + 1, false);
         }
         self.fn_is_unsafe[fn_idx] = is_unsafe;
+    }
+
+    /// Registers a `#[lang = "..."]` item symbol.
+    #[inline]
+    pub fn set_lang_item(&mut self, item: LangItem, sym: SymbolId) {
+        self.lang_items.insert(item, sym);
+    }
+
+    /// Resolves the symbol registered for `item`, if any.
+    #[inline]
+    pub fn lang_item(&self, item: LangItem) -> Option<SymbolId> {
+        self.lang_items.get(&item).copied()
+    }
+
+    /// Returns whether `sym` is registered as any `#[lang = "..."]` item.
+    #[inline]
+    pub fn is_lang_item_symbol(&self, sym: SymbolId) -> bool {
+        self.lang_items.values().any(|&s| s == sym)
+    }
+
+    pub(super) fn append_crate_interface_stream(
+        &self,
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+    ) {
+        out.push(u8::from(self.no_std));
+        out.push(u8::from(self.no_main));
+        out.extend_from_slice(&(self.features.len() as u32).to_le_bytes());
+        for feat in &self.features {
+            let fb = feat.as_bytes();
+            out.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+            out.extend_from_slice(fb);
+        }
+        let mut sorted_lang: Vec<(u8, SymbolId)> = self
+            .lang_items
+            .iter()
+            .map(|(item, &sym)| (item.as_u8(), sym))
+            .collect();
+        sorted_lang.sort_unstable_by_key(|&(tag, sym)| (tag, sym.0));
+        out.extend_from_slice(&(sorted_lang.len() as u32).to_le_bytes());
+        for (tag, sym) in sorted_lang {
+            out.push(tag);
+            let sbytes = symbols.resolve(sym).as_bytes();
+            out.extend_from_slice(&(sbytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(sbytes);
+        }
+    }
+
+    /// Returns the inline hint for `fn_idx`, defaulting to [`InlineHint::None`].
+    #[inline]
+    pub fn fn_inline_hint(&self, fn_idx: usize) -> InlineHint {
+        self.fn_inline_hints
+            .get(fn_idx)
+            .copied()
+            .unwrap_or(InlineHint::None)
+    }
+
+    /// Sets the inline hint for `fn_idx`, growing the backing vector on demand.
+    pub fn set_fn_inline_hint(&mut self, fn_idx: usize, hint: InlineHint) {
+        if self.fn_inline_hints.len() <= fn_idx {
+            self.fn_inline_hints.resize(fn_idx + 1, InlineHint::None);
+        }
+        self.fn_inline_hints[fn_idx] = hint;
+    }
+
+    /// Returns whether `fn_idx` is marked `#[cold]`.
+    #[inline]
+    pub fn fn_is_cold(&self, fn_idx: usize) -> bool {
+        self.fn_is_cold.get(fn_idx).copied().unwrap_or(false)
+    }
+
+    /// Marks whether `fn_idx` has `#[cold]`, growing the backing vector on demand.
+    pub fn set_fn_cold(&mut self, fn_idx: usize, is_cold: bool) {
+        if self.fn_is_cold.len() <= fn_idx {
+            self.fn_is_cold.resize(fn_idx + 1, false);
+        }
+        self.fn_is_cold[fn_idx] = is_cold;
+    }
+
+    /// Returns whether `fn_idx` is an intrinsic function.
+    #[inline]
+    pub fn fn_is_intrinsic(&self, fn_idx: usize) -> bool {
+        self.fn_is_intrinsic.get(fn_idx).copied().unwrap_or(false)
+    }
+
+    /// Marks whether `fn_idx` is an intrinsic function, growing the backing vector on demand.
+    pub fn set_fn_intrinsic(&mut self, fn_idx: usize, is_intrinsic: bool) {
+        if self.fn_is_intrinsic.len() <= fn_idx {
+            self.fn_is_intrinsic.resize(fn_idx + 1, false);
+        }
+        self.fn_is_intrinsic[fn_idx] = is_intrinsic;
     }
 
     pub(super) fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
@@ -348,6 +548,13 @@ impl AstColdMeta {
             && self.unions.is_empty()
             && self.fn_is_unsafe.is_empty()
             && self.inline_asms.is_empty()
+            && !self.no_std
+            && !self.no_main
+            && self.features.is_empty()
+            && self.lang_items.is_empty()
+            && self.fn_inline_hints.is_empty()
+            && self.fn_is_cold.is_empty()
+            && self.fn_is_intrinsic.is_empty()
         {
             return;
         }
@@ -372,6 +579,37 @@ impl AstColdMeta {
         for spec in &self.inline_asms {
             Self::append_inline_asm_bytes(out, spec);
         }
+        out.push(u8::from(self.no_std));
+        out.push(u8::from(self.no_main));
+        out.extend_from_slice(&(self.features.len() as u32).to_le_bytes());
+        for feat in &self.features {
+            let fb = feat.as_bytes();
+            out.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+            out.extend_from_slice(fb);
+        }
+        let mut sorted_lang: Vec<(u8, u32)> = self
+            .lang_items
+            .iter()
+            .map(|(item, sym)| (item.as_u8(), sym.0))
+            .collect();
+        sorted_lang.sort_unstable();
+        out.extend_from_slice(&(sorted_lang.len() as u32).to_le_bytes());
+        for (tag, sym_id) in sorted_lang {
+            out.push(tag);
+            out.extend_from_slice(&sym_id.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.fn_inline_hints.len() as u32).to_le_bytes());
+        for &hint in &self.fn_inline_hints {
+            out.push(hint.as_u8());
+        }
+        out.extend_from_slice(&(self.fn_is_cold.len() as u32).to_le_bytes());
+        for &c in &self.fn_is_cold {
+            out.push(u8::from(c));
+        }
+        out.extend_from_slice(&(self.fn_is_intrinsic.len() as u32).to_le_bytes());
+        for &i in &self.fn_is_intrinsic {
+            out.push(u8::from(i));
+        }
     }
 
     /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
@@ -386,6 +624,11 @@ impl AstColdMeta {
             + self.unions.capacity() * std::mem::size_of::<UnionDef>()
             + self.fn_is_unsafe.capacity() * std::mem::size_of::<bool>()
             + self.inline_asms.capacity() * std::mem::size_of::<InlineAsmSpec>()
+            + self.features.capacity() * std::mem::size_of::<String>()
+            + self.lang_items.capacity() * std::mem::size_of::<(LangItem, SymbolId)>()
+            + self.fn_inline_hints.capacity() * std::mem::size_of::<InlineHint>()
+            + self.fn_is_cold.capacity() * std::mem::size_of::<bool>()
+            + self.fn_is_intrinsic.capacity() * std::mem::size_of::<bool>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.
@@ -408,6 +651,16 @@ impl AstColdMeta {
         self.fn_is_unsafe.shrink_to_fit();
         self.inline_asms.clear();
         self.inline_asms.shrink_to_fit();
+        self.features.clear();
+        self.features.shrink_to_fit();
+        self.lang_items.clear();
+        self.lang_items.shrink_to_fit();
+        self.fn_inline_hints.clear();
+        self.fn_inline_hints.shrink_to_fit();
+        self.fn_is_cold.clear();
+        self.fn_is_cold.shrink_to_fit();
+        self.fn_is_intrinsic.clear();
+        self.fn_is_intrinsic.shrink_to_fit();
         let after = self.heap_bytes();
         before.saturating_sub(after)
     }
@@ -529,6 +782,91 @@ mod tests {
         let mut s1 = Vec::new();
         cold.append_semantic_stream(&mut s1);
         assert!(!s1.is_empty());
+
+        assert!(cold.reclaim() > 0);
+        assert_eq!(cold.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn test_cold_meta_a5_no_std_lang_items_and_fn_hints() {
+        let cases = [
+            ("sized", LangItem::Sized),
+            ("copy", LangItem::Copy),
+            ("clone", LangItem::Clone),
+            ("drop_in_place", LangItem::DropInPlace),
+            ("add", LangItem::Add),
+            ("sub", LangItem::Sub),
+            ("mul", LangItem::Mul),
+            ("div", LangItem::Div),
+            ("rem", LangItem::Rem),
+            ("eq", LangItem::Eq),
+            ("partial_ord", LangItem::PartialOrd),
+            ("index", LangItem::Index),
+            ("index_mut", LangItem::IndexMut),
+            ("deref", LangItem::Deref),
+            ("deref_mut", LangItem::DerefMut),
+            ("panic", LangItem::Panic),
+            ("panic_fmt", LangItem::PanicFmt),
+            ("eh_personality", LangItem::EhPersonality),
+            ("start", LangItem::Start),
+            ("phantom_data", LangItem::PhantomData),
+            ("manually_drop", LangItem::ManuallyDrop),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(LangItem::parse(name), Some(expected));
+        }
+        assert_eq!(LangItem::parse("unknown_item"), None);
+
+        let mut cold = AstColdMeta::new();
+        assert_eq!(cold.heap_bytes(), 0);
+        assert!(!cold.no_std);
+        assert!(!cold.no_main);
+        assert_eq!(cold.fn_inline_hint(0), InlineHint::None);
+        assert!(!cold.fn_is_cold(0));
+        assert!(!cold.fn_is_intrinsic(0));
+        assert_eq!(cold.lang_item(LangItem::Panic), None);
+
+        let mut empty_stream = Vec::new();
+        cold.append_semantic_stream(&mut empty_stream);
+        assert!(empty_stream.is_empty());
+
+        cold.no_std = true;
+        cold.no_main = true;
+        cold.features.push("intrinsics".to_string());
+        cold.set_lang_item(LangItem::Panic, SymbolId(10));
+        cold.set_lang_item(LangItem::Start, SymbolId(20));
+        cold.set_fn_inline_hint(2, InlineHint::Always);
+        cold.set_fn_inline_hint(1, InlineHint::Never);
+        cold.set_fn_cold(2, true);
+        cold.set_fn_intrinsic(3, true);
+
+        assert_eq!(cold.lang_item(LangItem::Panic), Some(SymbolId(10)));
+        assert_eq!(cold.fn_inline_hint(0), InlineHint::None);
+        assert_eq!(cold.fn_inline_hint(1), InlineHint::Never);
+        assert_eq!(cold.fn_inline_hint(2), InlineHint::Always);
+        assert!(cold.fn_is_cold(2));
+        assert!(!cold.fn_is_cold(1));
+        assert!(cold.fn_is_intrinsic(3));
+        assert!(!cold.fn_is_intrinsic(0));
+
+        let mut s1 = Vec::new();
+        cold.append_semantic_stream(&mut s1);
+        assert!(!s1.is_empty());
+
+        let mut cold_reordered = AstColdMeta::new();
+        cold_reordered.no_std = true;
+        cold_reordered.no_main = true;
+        cold_reordered.features.push("intrinsics".to_string());
+        cold_reordered.set_lang_item(LangItem::Start, SymbolId(20));
+        cold_reordered.set_lang_item(LangItem::Panic, SymbolId(10));
+        cold_reordered.set_fn_inline_hint(2, InlineHint::Always);
+        cold_reordered.set_fn_inline_hint(1, InlineHint::Never);
+        cold_reordered.set_fn_cold(2, true);
+        cold_reordered.set_fn_intrinsic(3, true);
+
+        let mut s2 = Vec::new();
+        cold_reordered.append_semantic_stream(&mut s2);
+        assert_eq!(s1, s2);
 
         assert!(cold.reclaim() > 0);
         assert_eq!(cold.heap_bytes(), 0);

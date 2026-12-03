@@ -11,6 +11,53 @@ use crate::mir::{AtomicOrdering, AtomicRmwOp, MirAsmSpec, MirAtomicOp, MirInst};
 use std::fmt::Write as _;
 use std::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
 
+#[inline]
+pub(super) fn eval_binop(op: BinaryOp, l: i32, r: i32) -> i32 {
+    match op {
+        BinaryOp::Add => l.wrapping_add(r),
+        BinaryOp::Sub => l.wrapping_sub(r),
+        BinaryOp::Mul => l.wrapping_mul(r),
+        BinaryOp::Div => {
+            if r == 0 {
+                0
+            } else {
+                l.wrapping_div(r)
+            }
+        }
+        BinaryOp::Rem => {
+            if r == 0 || (l == i32::MIN && r == -1) {
+                0
+            } else {
+                l.wrapping_rem(r)
+            }
+        }
+        BinaryOp::BitAnd => l & r,
+        BinaryOp::BitOr => l | r,
+        BinaryOp::BitXor => l ^ r,
+        BinaryOp::Shl => l.wrapping_shl((r as u32) & 31),
+        BinaryOp::Shr => l.wrapping_shr((r as u32) & 31),
+        BinaryOp::Eq => i32::from(l == r),
+        BinaryOp::Ne => i32::from(l != r),
+        BinaryOp::Lt => i32::from(l < r),
+        BinaryOp::Le => i32::from(l <= r),
+        BinaryOp::Gt => i32::from(l > r),
+        BinaryOp::Ge => i32::from(l >= r),
+        BinaryOp::UDiv => {
+            let ru = r as u32;
+            if ru == 0 { 0 } else { (l as u32).wrapping_div(ru) as i32 }
+        }
+        BinaryOp::URem => {
+            let ru = r as u32;
+            if ru == 0 { 0 } else { (l as u32).wrapping_rem(ru) as i32 }
+        }
+        BinaryOp::ULt => i32::from((l as u32) < (r as u32)),
+        BinaryOp::ULe => i32::from((l as u32) <= (r as u32)),
+        BinaryOp::UGt => i32::from((l as u32) > (r as u32)),
+        BinaryOp::UGe => i32::from((l as u32) >= (r as u32)),
+        BinaryOp::UShr => (l as u32).wrapping_shr((r as u32) & 31) as i32,
+    }
+}
+
 static SIM_TSC: AtomicU64 = AtomicU64::new(1000);
 
 #[inline]
