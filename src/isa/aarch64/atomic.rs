@@ -11,8 +11,8 @@ use super::enc::{
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{AtomicOrdering, AtomicRmwOp, MirAtomicOp};
 
-const TMP_OLD: u8 = 16;
-const TMP_VAL: u8 = 17;
+const TMP_OLD: u8 = 26;
+const TMP_VAL: u8 = 27;
 
 #[inline(always)]
 const fn size_bits(width_bytes: u8) -> u32 {

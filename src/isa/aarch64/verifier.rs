@@ -253,15 +253,17 @@ impl<'a> Arm64Cpu<'a> {
         fd
     }
 
-    fn step_svc(&mut self) -> Result<Option<i32>, String> {
+    fn step_svc(&mut self, svc_imm16: u16) -> Result<Option<i32>, String> {
         let (x8, x16) = (self.x[8], self.x[16]);
-        let is_darwin = x8 == 0 && x16 != 0;
+        let is_darwin = svc_imm16 == 0x80 || (x8 == 0 && x16 != 0);
         // Linux `exit` (93) or macOS `exit` (1 / 0x2000001).
-        if x8 == 93 || x16 == 1 || x16 == 0x2000_001 {
+        if (!is_darwin && x8 == 93) || (is_darwin && (x16 == 1 || x16 == 0x2000_001)) {
             return Ok(Some(self.x[0] as i32));
         }
         // Linux `write` (64) or macOS `write` (4 / 0x2000004) targeting stdout (1) or stderr (2).
-        if (x8 == 64 || x16 == 4 || x16 == 0x2000_004) && (self.x[0] == 1 || self.x[0] == 2) {
+        if ((!is_darwin && x8 == 64) || (is_darwin && (x16 == 4 || x16 == 0x2000_004)))
+            && (self.x[0] == 1 || self.x[0] == 2)
+        {
             let (fd, buf, len) = (self.x[0], self.x[1], self.x[2] as usize);
             let mut raw = Vec::with_capacity(len);
             for i in 0..len {
@@ -279,7 +281,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `openat` (56).
-        if x8 == 56 {
+        if !is_darwin && x8 == 56 {
             let path = self.read_c_string(self.x[1])?;
             if path == "/proc/self/cmdline" {
                 let mut data = Vec::new();
@@ -298,7 +300,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // macOS `open` (5 / 0x2000005).
-        if x16 == 5 || x16 == 0x2000_005 {
+        if is_darwin && (x16 == 5 || x16 == 0x2000_005) {
             let path = self.read_c_string(self.x[0])?;
             if let Ok(data) = std::fs::read(&path) {
                 self.x[0] = self.alloc_fd(data) as u64;
@@ -311,7 +313,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `read` (63) or macOS `read` (3 / 0x2000003).
-        if x8 == 63 || x16 == 3 || x16 == 0x2000_003 {
+        if (!is_darwin && x8 == 63) || (is_darwin && (x16 == 3 || x16 == 0x2000_003)) {
             let fd = self.x[0] as i64;
             let (buf, count) = (self.x[1], self.x[2] as usize);
             if let Some(f) = self.fds.get(&fd) {
@@ -336,7 +338,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `pread64` (67) or macOS `pread` (153 / 0x2000099).
-        if x8 == 67 || x16 == 153 || x16 == 0x2000_099 {
+        if (!is_darwin && x8 == 67) || (is_darwin && (x16 == 153 || x16 == 0x2000_099)) {
             let fd = self.x[0] as i64;
             let (buf, count, off) = (self.x[1], self.x[2] as usize, self.x[3] as usize);
             if let Some(f) = self.fds.get(&fd) {
@@ -358,7 +360,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `lseek` (62) or macOS `lseek` (199 / 0x20000C7).
-        if x8 == 62 || x16 == 199 || x16 == 0x2000_0C7 {
+        if (!is_darwin && x8 == 62) || (is_darwin && (x16 == 199 || x16 == 0x2000_0C7)) {
             let fd = self.x[0] as i64;
             let off = self.x[1] as i64;
             let whence = self.x[2] as i32;
@@ -392,7 +394,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `close` (57) or macOS `close` (6 / 0x2000006).
-        if x8 == 57 || x16 == 6 || x16 == 0x2000_006 {
+        if (!is_darwin && x8 == 57) || (is_darwin && (x16 == 6 || x16 == 0x2000_006)) {
             let fd = self.x[0] as i64;
             self.fds.remove(&fd);
             self.x[0] = 0;
@@ -401,14 +403,14 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Linux `getpid` (172) or macOS `getpid` (20 / 0x2000014).
-        if x8 == 172 || x16 == 20 || x16 == 0x2000_014 {
+        if (!is_darwin && x8 == 172) || (is_darwin && (x16 == 20 || x16 == 0x2000_014)) {
             self.x[0] = 1000;
             self.c = false;
             self.pc += 4;
             return Ok(None);
         }
         // macOS `__sysctl` (202 / 0x20000CA): supports `CTL_KERN(1), KERN_PROCARGS2(49)`.
-        if x16 == 202 || x16 == 0x2000_0CA {
+        if is_darwin && (x16 == 202 || x16 == 0x2000_0CA) {
             let (mib_ptr, mib_len, oldp, oldlenp) =
                 (self.x[0], self.x[1] as usize, self.x[2], self.x[3]);
             if mib_len >= 2 {
@@ -464,7 +466,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // Anonymous `mmap` (`222` on Linux AArch64, `197` / `0x20000C5` on macOS ARM64).
-        if x8 == 222 || x16 == 197 || x16 == 0x2000_0C5 {
+        if (!is_darwin && x8 == 222) || (is_darwin && (x16 == 197 || x16 == 0x2000_0C5)) {
             let req = ((self.x[1] as usize).max(4096) + 4095) & !4095;
             let mut offset = None;
             for i in 0..self.mmap_free_blocks.len() {
@@ -499,7 +501,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         // `munmap` (`215` on Linux AArch64, `73` / `0x2000049` on macOS ARM64).
-        if x8 == 215 || x16 == 73 || x16 == 0x2000_049 {
+        if (!is_darwin && x8 == 215) || (is_darwin && (x16 == 73 || x16 == 0x2000_049)) {
             let addr = self.x[0];
             let len = ((self.x[1] as usize).max(4096) + 4095) & !4095;
             self.mmap_live.remove(&addr);
@@ -585,7 +587,7 @@ impl<'a> Arm64Cpu<'a> {
             return Ok(None);
         }
         if (inst & 0xFFE0_001F) == 0xD400_0001 {
-            return self.step_svc();
+            return self.step_svc(((inst >> 5) & 0xFFFF) as u16);
         }
 
         // 3. Unconditional branch (register): BR / BLR / RET

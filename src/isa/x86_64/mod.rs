@@ -17,6 +17,7 @@ mod enc;
 mod fp;
 mod ptr;
 mod sys;
+mod vec;
 mod wide64;
 
 use enc::*;
@@ -329,29 +330,98 @@ fn emit_object_with_plan(
             }
         }
 
-    // 2. Encode each MIR instruction sequentially (with O2 condition-branch peephole fusion).
+    // 2. Encode each MIR instruction sequentially (with O2 condition-branch & shift peephole fusion).
     let mut pc = 0usize;
     while pc < mf.insts.len() {
         let inst = mf.insts[pc];
 
-        // Peephole Branch Fusion: fuse single-use `BinOp(cmp) + JumpIfZero` into direct `cmp + jcc`.
+        // Parallel entry parameter scheduling to protect incoming ABI registers (`rsi`/`rdi`/`r8`/`r9`).
+        if matches!(
+            inst,
+            MirInst::LoadParam { .. }
+                | MirInst::LoadParam64 { .. }
+                | MirInst::PtrOp(MirPtrOp::LoadParamPtr { .. })
+                | MirInst::FloatOp(MirFloatOp::LoadParam { .. })
+        ) {
+            let consumed = sys::try_emit_param_group(
+                &mut code,
+                &mut relocs,
+                abi,
+                &plan,
+                pool,
+                &layout,
+                param_regs,
+                &param_table,
+                &call_save_xmms,
+                &mf.float_consts,
+                &mf.insts[pc..],
+            );
+            if consumed > 0 {
+                pc += consumed;
+                continue;
+            }
+        }
+
+        // Peephole Shift-Constant Fusion: fuse single-use `LoadImm + BinOp(Shl|Shr|UShr)` into immediate shift.
         if regalloc_o2 {
-            if let MirInst::BinOp {
-                op:
-                    op @ (BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-                    | BinaryOp::ULt
-                    | BinaryOp::ULe
-                    | BinaryOp::UGt
-                    | BinaryOp::UGe),
+            if let MirInst::LoadImm { dst: c_dst, imm } = inst {
+                if let Some(&MirInst::BinOp {
+                    op: op @ (BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr),
+                    dst,
+                    lhs,
+                    rhs,
+                }) = mf.insts.get(pc + 1)
+                {
+                    if rhs == c_dst && lhs != c_dst && use_counts[c_dst as usize] == 1 {
+                        let subop = match op {
+                            BinaryOp::Shl => 4u8,
+                            BinaryOp::UShr => 5u8,
+                            BinaryOp::Shr => 7u8,
+                            _ => unreachable!(),
+                        };
+                        let shift = (imm as u32 & 31) as u8;
+                        match plan.loc_of(dst) {
+                            RegLocation::Phys(idx) => {
+                                let rd = pool[idx as usize];
+                                load_vreg(&mut code, &plan, pool, cs_bytes, rd, lhs);
+                                emit_shift_ri32(&mut code, subop, rd, shift);
+                            }
+                            RegLocation::Spill(_) => {
+                                load_vreg(&mut code, &plan, pool, cs_bytes, EAX, lhs);
+                                emit_shift_ri32(&mut code, subop, EAX, shift);
+                                store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                            }
+                        }
+                        pc += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Peephole Branch Fusion: fuse single-use `BinOp/BinOp64(cmp) + JumpIfZero` into direct `cmp + jcc`.
+        if regalloc_o2 {
+            let cmp_pair = match inst {
+                MirInst::BinOp { op, dst, lhs, rhs } => Some((false, op, dst, lhs, rhs)),
+                MirInst::BinOp64 { op, dst, lhs, rhs } => Some((true, op, dst, lhs, rhs)),
+                _ => None,
+            };
+            if let Some((
+                is_wide,
+                op @ (BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::ULt
+                | BinaryOp::ULe
+                | BinaryOp::UGt
+                | BinaryOp::UGe),
                 dst,
                 lhs,
                 rhs,
-            } = inst
+            )) = cmp_pair
             {
                 if let Some(&MirInst::JumpIfZero {
                     cond_reg,
@@ -359,8 +429,7 @@ fn emit_object_with_plan(
                 }) = mf.insts.get(pc + 1)
                 {
                     if cond_reg == dst && use_counts[dst as usize] == 1 {
-                        load_vreg(&mut code, &plan, pool, cs_bytes, EAX, lhs);
-                        load_vreg(&mut code, &plan, pool, cs_bytes, ECX, rhs);
+                        emit_cmp_vregs(&mut code, &plan, pool, cs_bytes, is_wide, lhs, rhs);
                         let inv_jcc = match op {
                             BinaryOp::Eq => 0x85, // jne
                             BinaryOp::Ne => 0x84, // je
@@ -370,7 +439,6 @@ fn emit_object_with_plan(
                             BinaryOp::Ge => 0x8C, // jl
                             _ => sys::unsigned_inv_jcc(op).unwrap(),
                         };
-                        code.extend_from_slice(&[0x39, 0xC8]); // cmp eax, ecx
                         emit_branch(
                             &mut code,
                             &label_offsets,
@@ -501,19 +569,14 @@ fn emit_object_with_plan(
             }
 
             MirInst::BinOp { op, dst, lhs, rhs } => {
-                load_vreg(&mut code, &plan, pool, cs_bytes, EAX, lhs);
-                load_vreg(&mut code, &plan, pool, cs_bytes, ECX, rhs);
-                match op {
-                    BinaryOp::UDiv
-                    | BinaryOp::URem
-                    | BinaryOp::ULt
-                    | BinaryOp::ULe
-                    | BinaryOp::UGt
-                    | BinaryOp::UGe
-                    | BinaryOp::UShr => sys::emit_unsigned_binop(&mut code, op),
-                    _ => emit_binop_alu(&mut code, op),
+                if matches!(op, BinaryOp::UDiv | BinaryOp::URem) {
+                    load_vreg(&mut code, &plan, pool, cs_bytes, EAX, lhs);
+                    load_vreg(&mut code, &plan, pool, cs_bytes, ECX, rhs);
+                    sys::emit_unsigned_binop(&mut code, op);
+                    store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
+                } else {
+                    emit_binop_fast(&mut code, &plan, pool, cs_bytes, op, dst, lhs, rhs);
                 }
-                store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
             }
 
             MirInst::StackLoad {
@@ -713,7 +776,7 @@ fn emit_object_with_plan(
                 if saves_xmm {
                     fp::emit_sysv_call_save_xmms(&mut code, &layout, &call_save_xmms);
                 }
-                emit_vec_op(
+                vec::emit_vec_op(
                     &mut code,
                     &mut relocs,
                     abi,
@@ -1137,8 +1200,13 @@ fn emit_object_with_plan(
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, cs_bytes, spec);
             }
-            MirInst::Select { .. } => {
-                unimplemented!("Wave A6-Part2 MirInst::Select not yet lowered in x86_64 backend")
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                emit_select(&mut code, &plan, pool, cs_bytes, dst, cond_reg, true_val, false_val);
             }
         }
         pc += 1;

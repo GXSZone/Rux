@@ -3,7 +3,6 @@
 use crate::core::{AbiKind, BinaryOp};
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
-use crate::mir::MirVecOp;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +37,10 @@ pub(super) const R13D: PhysReg = PhysReg::new(5, true, true);
 pub(super) const R14D: PhysReg = PhysReg::new(6, true, true);
 pub(super) const R15D: PhysReg = PhysReg::new(7, true, true);
 
-/// Leaf-function register pool (7 registers; disjoint from `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`, `r9`).
-pub(super) const LEAF_POOL: [PhysReg; 7] = [R10D, R11D, EBX, R12D, R13D, R14D, R15D];
+/// Leaf-function register pool (11 registers; 7..11 alias ABI arg regs handled safely at entry).
+pub(super) const LEAF_POOL: [PhysReg; 11] = [
+    R10D, R11D, EBX, R12D, R13D, R14D, R15D, ESI, EDI, R8D, R9D,
+];
 
 /// Non-leaf register pool (5 ABI-universal callee-saved registers preserved across Win64 & SysV64 calls).
 pub(super) const CALL_POOL: [PhysReg; 5] = [EBX, R12D, R13D, R14D, R15D];
@@ -198,10 +199,6 @@ pub(super) fn emit_mov_reg_imm32(code: &mut Vec<u8>, dst: PhysReg, imm: i32) {
         }
         code.push(0x31);
         code.push(0xC0 | (dst.hw << 3) | dst.hw);
-    } else if (-128..=127).contains(&imm) {
-        code.push(0x6A);
-        code.push(imm as i8 as u8);
-        emit_pop64(code, dst);
     } else {
         if dst.ext {
             code.push(0x41);
@@ -507,6 +504,381 @@ pub(super) fn store_vreg_wide(
     }
 }
 
+/// Emits `rex` prefix for 32-bit or 64-bit `reg` + `rm` operands.
+#[inline]
+pub(super) fn emit_rex_rr(code: &mut Vec<u8>, wide: bool, reg_field: PhysReg, rm_field: PhysReg) {
+    let rex = (if wide { 0x08 } else { 0 })
+        | (if reg_field.ext { 0x04 } else { 0 })
+        | (if rm_field.ext { 0x01 } else { 0 });
+    if rex != 0 {
+        code.push(0x40 | rex);
+    }
+}
+
+#[inline]
+pub(super) fn emit_alu_rr(
+    code: &mut Vec<u8>,
+    wide: bool,
+    opcode: u8,
+    dst_rm: PhysReg,
+    src_reg: PhysReg,
+) {
+    emit_rex_rr(code, wide, src_reg, dst_rm);
+    code.push(opcode);
+    code.push(0xC0 | (src_reg.hw << 3) | dst_rm.hw);
+}
+
+#[inline]
+pub(super) fn emit_alu_rm(
+    code: &mut Vec<u8>,
+    wide: bool,
+    opcode: u8,
+    dst_reg: PhysReg,
+    disp: i32,
+) {
+    let rex = (if wide { 0x08 } else { 0 }) | (if dst_reg.ext { 0x04 } else { 0 });
+    if rex != 0 {
+        code.push(0x40 | rex);
+    }
+    code.push(opcode);
+    emit_rbp_disp(code, dst_reg.hw, disp);
+}
+
+#[inline]
+pub(super) fn emit_cmp_mr(code: &mut Vec<u8>, wide: bool, disp: i32, src_reg: PhysReg) {
+    let rex = (if wide { 0x08 } else { 0 }) | (if src_reg.ext { 0x04 } else { 0 });
+    if rex != 0 {
+        code.push(0x40 | rex);
+    }
+    code.push(0x39);
+    emit_rbp_disp(code, src_reg.hw, disp);
+}
+
+#[inline]
+fn emit_imul_rr32(code: &mut Vec<u8>, dst_reg: PhysReg, src_rm: PhysReg) {
+    emit_rex_rr(code, false, dst_reg, src_rm);
+    code.extend_from_slice(&[0x0F, 0xAF, 0xC0 | (dst_reg.hw << 3) | src_rm.hw]);
+}
+
+#[inline]
+fn emit_imul_rm32(code: &mut Vec<u8>, dst_reg: PhysReg, disp: i32) {
+    if dst_reg.ext {
+        code.push(0x44);
+    }
+    code.extend_from_slice(&[0x0F, 0xAF]);
+    emit_rbp_disp(code, dst_reg.hw, disp);
+}
+
+#[inline]
+fn emit_shift_rcl32(code: &mut Vec<u8>, subop: u8, dst_rm: PhysReg) {
+    if dst_rm.ext {
+        code.push(0x41);
+    }
+    code.extend_from_slice(&[0xD3, 0xC0 | (subop << 3) | dst_rm.hw]);
+}
+
+#[inline]
+pub(super) fn emit_shift_ri32(code: &mut Vec<u8>, subop: u8, dst_rm: PhysReg, shift: u8) {
+    let s = shift & 31;
+    if s == 0 {
+        return;
+    }
+    if dst_rm.ext {
+        code.push(0x41);
+    }
+    if s == 1 {
+        code.extend_from_slice(&[0xD1, 0xC0 | (subop << 3) | dst_rm.hw]);
+    } else {
+        code.extend_from_slice(&[0xC1, 0xC0 | (subop << 3) | dst_rm.hw, s]);
+    }
+}
+
+#[inline]
+fn emit_cmovcc_rr(code: &mut Vec<u8>, cc_opcode: u8, wide: bool, dst_reg: PhysReg, src_rm: PhysReg) {
+    emit_rex_rr(code, wide, dst_reg, src_rm);
+    code.extend_from_slice(&[0x0F, cc_opcode, 0xC0 | (dst_reg.hw << 3) | src_rm.hw]);
+}
+
+#[inline]
+fn emit_cmovcc_rm(code: &mut Vec<u8>, cc_opcode: u8, wide: bool, dst_reg: PhysReg, disp: i32) {
+    let rex = (if wide { 0x08 } else { 0 }) | (if dst_reg.ext { 0x04 } else { 0 });
+    if rex != 0 {
+        code.push(0x40 | rex);
+    }
+    code.extend_from_slice(&[0x0F, cc_opcode]);
+    emit_rbp_disp(code, dst_reg.hw, disp);
+}
+
+#[inline]
+fn emit_setcc_into_vreg(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    setcc: u8,
+    dst: u16,
+) {
+    code.extend_from_slice(&[0x0F, setcc, 0xC0]); // setcc al
+    match plan.loc_of(dst) {
+        RegLocation::Phys(idx) => {
+            let rd = pool[idx as usize];
+            if rd.ext {
+                code.push(0x44);
+            }
+            code.extend_from_slice(&[0x0F, 0xB6, 0xC0 | (rd.hw << 3)]); // movzx rd, al
+        }
+        RegLocation::Spill(_) => {
+            code.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+            store_vreg(code, plan, pool, cs_bytes, dst, EAX);
+        }
+    }
+}
+
+/// Emits `cmp lhs, rhs` in-place using physical registers or `[rbp + disp]` directly when possible.
+pub(super) fn emit_cmp_vregs(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    wide: bool,
+    lhs: u16,
+    rhs: u16,
+) {
+    let wf = plan.has_64bit_vreg;
+    match (plan.loc_of(lhs), plan.loc_of(rhs)) {
+        (RegLocation::Phys(l), RegLocation::Phys(r)) => {
+            emit_alu_rr(code, wide, 0x39, pool[l as usize], pool[r as usize]);
+        }
+        (RegLocation::Phys(l), RegLocation::Spill(s)) => {
+            emit_alu_rm(code, wide, 0x3B, pool[l as usize], spill_disp(cs_bytes, s, wf));
+        }
+        (RegLocation::Spill(s), RegLocation::Phys(r)) => {
+            emit_cmp_mr(code, wide, spill_disp(cs_bytes, s, wf), pool[r as usize]);
+        }
+        (RegLocation::Spill(sl), RegLocation::Spill(sr)) => {
+            let ldisp = spill_disp(cs_bytes, sl, wf);
+            if wide {
+                emit_load_rbp64(code, EAX, ldisp);
+            } else {
+                emit_load_rbp(code, EAX, ldisp);
+            }
+            emit_alu_rm(code, wide, 0x3B, EAX, spill_disp(cs_bytes, sr, wf));
+        }
+    }
+}
+
+/// Emits `BinOp` directly on physical registers without bouncing through `EAX`/`ECX` when possible.
+pub(super) fn emit_binop_fast(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    op: BinaryOp,
+    dst: u16,
+    lhs: u16,
+    rhs: u16,
+) {
+    let wf = plan.has_64bit_vreg;
+    let phys_of = |v: u16| match plan.loc_of(v) {
+        RegLocation::Phys(idx) => Some(pool[idx as usize]),
+        RegLocation::Spill(_) => None,
+    };
+    let same_reg = |a: PhysReg, b: PhysReg| a.hw == b.hw && a.ext == b.ext;
+
+    match op {
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::BitAnd
+        | BinaryOp::BitOr
+        | BinaryOp::BitXor => {
+            let (rr_op, rm_op, commutative) = match op {
+                BinaryOp::Add => (0x01u8, 0x03u8, true),
+                BinaryOp::Sub => (0x29u8, 0x2Bu8, false),
+                BinaryOp::BitAnd => (0x21u8, 0x23u8, true),
+                BinaryOp::BitOr => (0x09u8, 0x0Bu8, true),
+                BinaryOp::BitXor => (0x31u8, 0x33u8, true),
+                _ => unreachable!(),
+            };
+            let apply_rhs = |code: &mut Vec<u8>, target: PhysReg, v: u16| match plan.loc_of(v) {
+                RegLocation::Phys(idx) => emit_alu_rr(code, false, rr_op, target, pool[idx as usize]),
+                RegLocation::Spill(s) => emit_alu_rm(code, false, rm_op, target, spill_disp(cs_bytes, s, wf)),
+            };
+            if let Some(rd) = phys_of(dst) {
+                let rl = phys_of(lhs);
+                let rr = phys_of(rhs);
+                if rl.is_some_and(|r| same_reg(r, rd)) {
+                    apply_rhs(code, rd, rhs);
+                } else if commutative && rr.is_some_and(|r| same_reg(r, rd)) {
+                    apply_rhs(code, rd, lhs);
+                } else if !commutative && rr.is_some_and(|r| same_reg(r, rd)) {
+                    emit_mov_rr32(code, EAX, rd);
+                    load_vreg(code, plan, pool, cs_bytes, rd, lhs);
+                    emit_alu_rr(code, false, rr_op, rd, EAX);
+                } else {
+                    load_vreg(code, plan, pool, cs_bytes, rd, lhs);
+                    apply_rhs(code, rd, rhs);
+                }
+            } else {
+                load_vreg(code, plan, pool, cs_bytes, EAX, lhs);
+                apply_rhs(code, EAX, rhs);
+                store_vreg(code, plan, pool, cs_bytes, dst, EAX);
+            }
+        }
+        BinaryOp::Mul => {
+            let apply_mul = |code: &mut Vec<u8>, target: PhysReg, v: u16| match plan.loc_of(v) {
+                RegLocation::Phys(idx) => emit_imul_rr32(code, target, pool[idx as usize]),
+                RegLocation::Spill(s) => emit_imul_rm32(code, target, spill_disp(cs_bytes, s, wf)),
+            };
+            if let Some(rd) = phys_of(dst) {
+                let rl = phys_of(lhs);
+                let rr = phys_of(rhs);
+                if rl.is_some_and(|r| same_reg(r, rd)) {
+                    apply_mul(code, rd, rhs);
+                } else if rr.is_some_and(|r| same_reg(r, rd)) {
+                    apply_mul(code, rd, lhs);
+                } else {
+                    load_vreg(code, plan, pool, cs_bytes, rd, lhs);
+                    apply_mul(code, rd, rhs);
+                }
+            } else {
+                load_vreg(code, plan, pool, cs_bytes, EAX, lhs);
+                apply_mul(code, EAX, rhs);
+                store_vreg(code, plan, pool, cs_bytes, dst, EAX);
+            }
+        }
+        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr => {
+            let subop = match op {
+                BinaryOp::Shl => 4u8,
+                BinaryOp::UShr => 5u8,
+                BinaryOp::Shr => 7u8,
+                _ => unreachable!(),
+            };
+            load_vreg(code, plan, pool, cs_bytes, ECX, rhs);
+            if let Some(rd) = phys_of(dst) {
+                load_vreg(code, plan, pool, cs_bytes, rd, lhs);
+                emit_shift_rcl32(code, subop, rd);
+            } else {
+                load_vreg(code, plan, pool, cs_bytes, EAX, lhs);
+                emit_shift_rcl32(code, subop, EAX);
+                store_vreg(code, plan, pool, cs_bytes, dst, EAX);
+            }
+        }
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::ULt
+        | BinaryOp::ULe
+        | BinaryOp::UGt
+        | BinaryOp::UGe => {
+            let setcc = match op {
+                BinaryOp::Eq => 0x94,
+                BinaryOp::Ne => 0x95,
+                BinaryOp::Lt => 0x9C,
+                BinaryOp::Le => 0x9E,
+                BinaryOp::Gt => 0x9F,
+                BinaryOp::Ge => 0x9D,
+                BinaryOp::ULt => 0x92,
+                BinaryOp::ULe => 0x96,
+                BinaryOp::UGt => 0x97,
+                BinaryOp::UGe => 0x93,
+                _ => unreachable!(),
+            };
+            emit_cmp_vregs(code, plan, pool, cs_bytes, false, lhs, rhs);
+            emit_setcc_into_vreg(code, plan, pool, cs_bytes, setcc, dst);
+        }
+        BinaryOp::Div | BinaryOp::Rem => {
+            load_vreg(code, plan, pool, cs_bytes, EAX, lhs);
+            load_vreg(code, plan, pool, cs_bytes, ECX, rhs);
+            emit_binop_alu(code, op);
+            store_vreg(code, plan, pool, cs_bytes, dst, EAX);
+        }
+        BinaryOp::UDiv | BinaryOp::URem => {
+            unreachable!("unsigned div/rem dispatched in mod.rs")
+        }
+    }
+}
+
+/// Emits branchless `MirInst::Select { dst, cond_reg, true_val, false_val }` via `test + cmovcc`.
+pub(super) fn emit_select(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    dst: u16,
+    cond_reg: u16,
+    true_val: u16,
+    false_val: u16,
+) {
+    let wf = plan.has_64bit_vreg;
+    let cond_wide = plan.is_wide_vreg(cond_reg);
+    match plan.loc_of(cond_reg) {
+        RegLocation::Phys(idx) => {
+            let rc = pool[idx as usize];
+            if cond_wide {
+                emit_rex_rr(code, true, rc, rc);
+                code.extend_from_slice(&[0x85, 0xC0 | (rc.hw << 3) | rc.hw]);
+            } else {
+                emit_test_rr32(code, rc);
+            }
+        }
+        RegLocation::Spill(slot) => {
+            let disp = spill_disp(cs_bytes, slot, wf);
+            if cond_wide {
+                code.push(0x48);
+            }
+            emit_cmp_rbp_zero(code, disp);
+        }
+    }
+
+    let op_wide =
+        plan.is_wide_vreg(dst) || plan.is_wide_vreg(true_val) || plan.is_wide_vreg(false_val);
+    let cmov_src = |code: &mut Vec<u8>, cc_opcode: u8, target: PhysReg, v: u16| {
+        match plan.loc_of(v) {
+            RegLocation::Phys(idx) => {
+                let rs = pool[idx as usize];
+                if rs.hw != target.hw || rs.ext != target.ext {
+                    emit_cmovcc_rr(code, cc_opcode, op_wide, target, rs);
+                }
+            }
+            RegLocation::Spill(slot) => {
+                let disp = spill_disp(cs_bytes, slot, wf);
+                if !op_wide || plan.is_wide_vreg(v) {
+                    emit_cmovcc_rm(code, cc_opcode, op_wide, target, disp);
+                } else {
+                    emit_load_rbp(code, ECX, disp);
+                    emit_cmovcc_rr(code, cc_opcode, true, target, ECX);
+                }
+            }
+        }
+    };
+
+    let same_reg = |a: PhysReg, b: PhysReg| a.hw == b.hw && a.ext == b.ext;
+    let phys_of = |v: u16| match plan.loc_of(v) {
+        RegLocation::Phys(idx) => Some(pool[idx as usize]),
+        RegLocation::Spill(_) => None,
+    };
+
+    if let Some(rd) = phys_of(dst) {
+        let rt = phys_of(true_val);
+        let rf = phys_of(false_val);
+        if rt.is_some_and(|r| same_reg(r, rd)) {
+            cmov_src(code, 0x44, rd, false_val);
+        } else if rf.is_some_and(|r| same_reg(r, rd)) {
+            cmov_src(code, 0x45, rd, true_val);
+        } else {
+            load_vreg_wide(code, plan, pool, cs_bytes, rd, false_val);
+            cmov_src(code, 0x45, rd, true_val);
+        }
+    } else {
+        load_vreg_wide(code, plan, pool, cs_bytes, EAX, false_val);
+        cmov_src(code, 0x45, EAX, true_val);
+        store_vreg_wide(code, plan, pool, cs_bytes, dst, EAX);
+    }
+}
+
 /// Emits `eax = eax <op> ecx` for signed arithmetic, bitwise, shift, and signed comparison ops.
 pub(super) fn emit_binop_alu(code: &mut Vec<u8>, op: BinaryOp) {
     match op {
@@ -514,9 +886,6 @@ pub(super) fn emit_binop_alu(code: &mut Vec<u8>, op: BinaryOp) {
         BinaryOp::Sub => code.extend_from_slice(&[0x29, 0xC8]),
         BinaryOp::Mul => code.extend_from_slice(&[0x0F, 0xAF, 0xC1]),
         BinaryOp::Div => {
-            // Safe signed division matching `MirVm` and `sdiv` semantics:
-            // - `ecx == 0` -> `eax = 0` without executing `idiv`
-            // - `ecx == -1` -> `neg eax` (`i32::MIN` stays `i32::MIN`, avoiding `#DE`)
             code.extend_from_slice(&[
                 0x85, 0xC9, // test ecx, ecx
                 0x74, 0x0E, // jz .div_zero (+14)
@@ -573,349 +942,6 @@ pub(super) fn emit_binop_alu(code: &mut Vec<u8>, op: BinaryOp) {
         | BinaryOp::UGe
         | BinaryOp::UShr => {
             unreachable!("unsigned ops are dispatched to sys::emit_unsigned_binop")
-        }
-    }
-}
-
-/// Emits capacity check (`len < cap`) and grows the vector via `RuntimeVecGrow` when full.
-fn emit_vec_ensure_cap(
-    code: &mut Vec<u8>,
-    relocs: &mut Vec<CodeReloc>,
-    abi: AbiKind,
-    disp: i32,
-    elem_bytes: i32,
-) {
-    code.push(0x8B); // mov ecx, [rbp + disp + 8] (len)
-    emit_rbp_disp(code, 1, disp + 8);
-    code.push(0x3B); // cmp ecx, [rbp + disp + 12] (cap)
-    emit_rbp_disp(code, 1, disp + 12);
-    code.push(0x72); // jb .has_cap
-    let jb_rel = code.len();
-    code.push(0);
-
-    emit_vec_rt_call(code, relocs, abi, disp, elem_bytes, RelocTarget::RuntimeVecGrow);
-
-    code[jb_rel] = (code.len() - (jb_rel + 1)) as u8;
-}
-
-/// Emits `mov eax, [rdx + off]` or `mov [rdx + off], eax` using shortest displacement encoding.
-#[inline]
-pub(super) fn emit_rdx_off_u32(code: &mut Vec<u8>, is_store: bool, off: i32) {
-    let opcode = if is_store { 0x89 } else { 0x8B };
-    if off == 0 {
-        code.extend_from_slice(&[opcode, 0x02]);
-    } else if off <= 127 {
-        code.extend_from_slice(&[opcode, 0x42, off as u8]);
-    } else {
-        code.extend_from_slice(&[opcode, 0x82]);
-        code.extend_from_slice(&off.to_le_bytes());
-    }
-}
-
-/// Emits `MirVecOp` lowering sequences against stack-allocated `{ ptr, len, cap }` descriptors.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_vec_op(
-    code: &mut Vec<u8>,
-    relocs: &mut Vec<CodeReloc>,
-    abi: AbiKind,
-    plan: &RegAllocPlan,
-    pool: &[PhysReg],
-    cs_bytes: i32,
-    spill_slots: usize,
-    agg_slots: usize,
-    strings: &[String],
-    vop: MirVecOp,
-) {
-    match vop {
-        MirVecOp::Init { base_slot } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + disp], rax
-            emit_rbp_disp(code, 0, disp);
-            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + disp + 8], rax
-            emit_rbp_disp(code, 0, disp + 8);
-        }
-        MirVecOp::InitStaticStr { base_slot, str_idx } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            let str_len = strings.get(str_idx as usize).map(|s| s.len()).unwrap_or(0) as i32;
-            let lea_off = code.len();
-            code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]); // lea rax, [rip + 0]
-            relocs.push(CodeReloc {
-                call_offset: lea_off,
-                target: RelocTarget::RodataAddr { str_idx },
-                addr_load_offset: Some(lea_off),
-                aux_addr_load_offset: None,
-            });
-            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + disp], rax
-            emit_rbp_disp(code, EAX.hw, disp);
-            emit_store_rbp_imm32(code, disp + 8, str_len);
-            emit_store_rbp_imm32(code, disp + 12, 0);
-        }
-        MirVecOp::Get {
-            dst,
-            base_slot,
-            index_reg,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
-            code.push(0x8B); // mov edx, [rbp + disp + 8] (len)
-            emit_rbp_disp(code, 2, disp + 8);
-            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-            code.extend_from_slice(&[0x39, 0xD1]); // cmp ecx, edx
-            code.push(0x73); // jae .oob
-            let jae_rel = code.len();
-            code.push(0);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp] (ptr)
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x8B, 0x04, 0x8A]); // mov eax, [rdx + rcx*4]
-            code[jae_rel] = (code.len() - (jae_rel + 1)) as u8;
-            store_vreg(code, plan, pool, cs_bytes, dst, EAX);
-        }
-        MirVecOp::Set {
-            base_slot,
-            index_reg,
-            val_reg,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
-            load_vreg(code, plan, pool, cs_bytes, EAX, val_reg);
-            code.push(0x8B); // mov edx, [rbp + disp + 8] (len)
-            emit_rbp_disp(code, 2, disp + 8);
-            code.extend_from_slice(&[0x39, 0xD1]); // cmp ecx, edx
-            code.push(0x73); // jae .oob
-            let jae_rel = code.len();
-            code.push(0);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp] (ptr)
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x89, 0x04, 0x8A]); // mov [rdx + rcx*4], eax
-            code[jae_rel] = (code.len() - (jae_rel + 1)) as u8;
-        }
-        MirVecOp::PopOption {
-            base_slot,
-            dst_opt_slot,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            let opt_disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, dst_opt_slot);
-            code.push(0x8B); // mov ecx, [rbp + disp + 8] (len)
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0x85, 0xC9]); // test ecx, ecx
-            code.push(0x75); // jnz .non_empty
-            let jnz_rel = code.len();
-            code.push(0);
-
-            // Empty branch: `[opt+0, opt+1] = [0, 0]`
-            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-            code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + opt_disp], rax
-            emit_rbp_disp(code, 0, opt_disp);
-            code.push(0xEB); // jmp .done
-            let jmp_done_rel = code.len();
-            code.push(0);
-
-            code[jnz_rel] = (code.len() - (jnz_rel + 1)) as u8;
-            code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
-            code.push(0x89); // mov [rbp + disp + 8], ecx
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x8B, 0x04, 0x8A]); // mov eax, [rdx + rcx*4]
-            emit_store_rbp_imm32(code, opt_disp, 1);
-            code.push(0x89); // mov [rbp + opt_disp + 4], eax
-            emit_rbp_disp(code, 0, opt_disp + 4);
-            code[jmp_done_rel] = (code.len() - (jmp_done_rel + 1)) as u8;
-        }
-        MirVecOp::Push { base_slot, val_reg } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            emit_vec_ensure_cap(code, relocs, abi, disp, 4);
-            load_vreg(code, plan, pool, cs_bytes, EAX, val_reg);
-            code.push(0x8B); // mov ecx, [rbp + disp + 8] (len)
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp] (ptr)
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x89, 0x04, 0x8A]); // mov [rdx + rcx*4], eax
-            code.extend_from_slice(&[0xFF, 0xC1]); // inc ecx
-            code.push(0x89); // mov [rbp + disp + 8], ecx
-            emit_rbp_disp(code, 1, disp + 8);
-        }
-        MirVecOp::PushSlots {
-            base_slot,
-            src_slot,
-            stride_slots,
-        } => {
-            let stride = stride_slots.max(1) as usize;
-            let elem_bytes = (stride * 4) as i32;
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            emit_vec_ensure_cap(code, relocs, abi, disp, elem_bytes);
-            code.push(0x8B); // mov ecx, [rbp + disp + 8] (len)
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0x69, 0xC9]); // imul ecx, ecx, elem_bytes
-            code.extend_from_slice(&elem_bytes.to_le_bytes());
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x48, 0x01, 0xCA]); // add rdx, rcx
-            for k in 0..stride {
-                let sdisp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, src_slot + k as u16);
-                emit_load_rbp(code, EAX, sdisp);
-                emit_rdx_off_u32(code, true, (k * 4) as i32);
-            }
-            code.push(0x8B); // mov ecx, [rbp + disp + 8]
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0xFF, 0xC1, 0x89]); // inc ecx; mov [rbp + disp + 8], ecx
-            emit_rbp_disp(code, 1, disp + 8);
-        }
-        MirVecOp::GetSlots {
-            dst_slot,
-            base_slot,
-            index_reg,
-            stride_slots,
-        } => {
-            let stride = stride_slots.max(1) as usize;
-            let elem_bytes = (stride * 4) as i32;
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
-            code.push(0x8B); // mov edx, [rbp + disp + 8]
-            emit_rbp_disp(code, 2, disp + 8);
-            code.extend_from_slice(&[0x39, 0xD1, 0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // cmp ecx, edx; jb .in_bounds
-            let jb_next = code.len();
-            for k in 0..stride {
-                let ddisp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, dst_slot + k as u16);
-                emit_store_rbp_imm32(code, ddisp, 0);
-            }
-            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp .done
-            let jmp_next = code.len();
-            let in_bounds_rel = (jmp_next - jb_next) as i32;
-            code[jb_next - 4..jb_next].copy_from_slice(&in_bounds_rel.to_le_bytes());
-
-            code.extend_from_slice(&[0x69, 0xC9]); // imul ecx, ecx, elem_bytes
-            code.extend_from_slice(&elem_bytes.to_le_bytes());
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x48, 0x01, 0xCA]); // add rdx, rcx
-            for k in 0..stride {
-                emit_rdx_off_u32(code, false, (k * 4) as i32);
-                let ddisp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, dst_slot + k as u16);
-                emit_store_rbp(code, ddisp, EAX);
-            }
-            let done_rel = (code.len() - jmp_next) as i32;
-            code[jmp_next - 4..jmp_next].copy_from_slice(&done_rel.to_le_bytes());
-        }
-        MirVecOp::SetSlots {
-            base_slot,
-            index_reg,
-            src_slot,
-            stride_slots,
-        } => {
-            let stride = stride_slots.max(1) as usize;
-            let elem_bytes = (stride * 4) as i32;
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
-            code.push(0x8B); // mov edx, [rbp + disp + 8]
-            emit_rbp_disp(code, 2, disp + 8);
-            code.extend_from_slice(&[0x39, 0xD1, 0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // cmp ecx, edx; jae .done
-            let jae_next = code.len();
-            code.extend_from_slice(&[0x69, 0xC9]); // imul ecx, ecx, elem_bytes
-            code.extend_from_slice(&elem_bytes.to_le_bytes());
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x48, 0x01, 0xCA]); // add rdx, rcx
-            for k in 0..stride {
-                let sdisp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, src_slot + k as u16);
-                emit_load_rbp(code, EAX, sdisp);
-                emit_rdx_off_u32(code, true, (k * 4) as i32);
-            }
-            let done_rel = (code.len() - jae_next) as i32;
-            code[jae_next - 4..jae_next].copy_from_slice(&done_rel.to_le_bytes());
-        }
-        MirVecOp::PushByte {
-            base_slot,
-            byte_reg,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            emit_vec_ensure_cap(code, relocs, abi, disp, 1);
-            load_vreg(code, plan, pool, cs_bytes, EAX, byte_reg);
-            code.push(0x8B); // mov ecx, [rbp + disp + 8]
-            emit_rbp_disp(code, 1, disp + 8);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x88, 0x04, 0x0A]); // mov [rdx + rcx], al
-            code.extend_from_slice(&[0xFF, 0xC1, 0x89]); // inc ecx; mov [rbp + disp + 8], ecx
-            emit_rbp_disp(code, 1, disp + 8);
-        }
-        MirVecOp::GetByte {
-            dst,
-            base_slot,
-            index_reg,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            load_vreg(code, plan, pool, cs_bytes, ECX, index_reg);
-            code.push(0x8B); // mov edx, [rbp + disp + 8]
-            emit_rbp_disp(code, 2, disp + 8);
-            code.extend_from_slice(&[0x31, 0xC0, 0x39, 0xD1, 0x73]); // xor eax,eax; cmp ecx,edx; jae .oob
-            let jae_rel = code.len();
-            code.push(0);
-            code.extend_from_slice(&[0x48, 0x8B]); // mov rdx, [rbp + disp]
-            emit_rbp_disp(code, 2, disp);
-            code.extend_from_slice(&[0x0F, 0xB6, 0x04, 0x0A]); // movzx eax, byte ptr [rdx + rcx]
-            code[jae_rel] = (code.len() - (jae_rel + 1)) as u8;
-            store_vreg(code, plan, pool, cs_bytes, dst, EAX);
-        }
-        MirVecOp::PrintDynStr { base_slot } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            match abi {
-                AbiKind::Win64 => {
-                    code.extend_from_slice(&[0x48, 0x8B]); // mov rcx, [rbp + disp]
-                    emit_rbp_disp(code, 1, disp);
-                    code.push(0x8B); // mov edx, [rbp + disp + 8]
-                    emit_rbp_disp(code, 2, disp + 8);
-                    code.extend_from_slice(&[0x85, 0xD2, 0x74, 0x05]); // test edx, edx; jz +5
-                }
-                _ => {
-                    code.extend_from_slice(&[0x48, 0x8B]); // mov rdi, [rbp + disp]
-                    emit_rbp_disp(code, 7, disp);
-                    code.push(0x8B); // mov esi, [rbp + disp + 8]
-                    emit_rbp_disp(code, 6, disp + 8);
-                    code.extend_from_slice(&[0x85, 0xF6, 0x74, 0x05]); // test esi, esi; jz +5
-                }
-            }
-            let call_offset = emit_call_rel32(code);
-            relocs.push(CodeReloc {
-                call_offset,
-                target: RelocTarget::RuntimePrintDynStr,
-                addr_load_offset: None,
-                aux_addr_load_offset: None,
-            });
-        }
-        MirVecOp::AllocZero {
-            base_slot,
-            stride_slots,
-        } => {
-            let elem_bytes = (stride_slots.max(1) as i32) * 4;
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            emit_store_rbp_imm32(code, disp, 0);
-            emit_store_rbp_imm32(code, disp + 4, 0);
-            emit_store_rbp_imm32(code, disp + 8, 0);
-            emit_vec_rt_call(code, relocs, abi, disp, elem_bytes, RelocTarget::RuntimeVecGrow);
-            emit_load_rbp(code, EAX, disp + 12);
-            emit_store_rbp(code, disp + 8, EAX);
-        }
-        MirVecOp::Free {
-            base_slot,
-            elem_bytes,
-        } => {
-            let disp = agg_slot_disp(cs_bytes, spill_slots, agg_slots, base_slot);
-            emit_vec_rt_call(
-                code,
-                relocs,
-                abi,
-                disp,
-                elem_bytes.max(1) as i32,
-                RelocTarget::RuntimeVecFree,
-            );
-        }
-        MirVecOp::GetUnchecked { .. }
-        | MirVecOp::SetUnchecked { .. }
-        | MirVecOp::GetSlotField { .. }
-        | MirVecOp::SetSlotField { .. } => {
-            unimplemented!("Wave A6-Part2 MirVecOp variant not yet lowered in x86_64 backend")
         }
     }
 }

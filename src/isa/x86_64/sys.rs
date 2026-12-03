@@ -1,13 +1,15 @@
 //! x86-64 unsigned ALU/comparison encoding and M2-B `SysIntrinsic` lowering helpers.
 
-use super::{
-    agg_slot_disp, emit_call_rel32, emit_mov_reg_imm32, emit_rbp_disp, load_vreg, AbiKind,
-    PhysReg, EAX, ECX,
+use super::enc::{
+    agg_slot_disp, emit_call_rel32, emit_load_rbp, emit_load_rbp64, emit_mov_reg_imm32,
+    emit_mov_rr32, emit_mov_rr64, emit_rbp_disp, load_vreg, store_vreg, store_vreg_wide, PhysReg,
+    EAX, ECX,
 };
-use crate::core::BinaryOp;
+use super::fp::{self, FrameLayout, ParamAbiTable, ParamSlotLoc};
+use crate::core::{AbiKind, BinaryOp};
 use crate::isa::{CodeReloc, RelocTarget};
-use crate::mir::regalloc::RegAllocPlan;
-use crate::mir::SysIntrinsic;
+use crate::mir::regalloc::{RegAllocPlan, RegLocation};
+use crate::mir::{MirFloatOp, MirInst, MirPtrOp, SysIntrinsic};
 
 /// Returns the inverted `jcc` opcode (`0x0F <op>`) for O2 branch fusion on unsigned comparisons.
 #[inline]
@@ -147,4 +149,234 @@ pub(super) fn emit_m2b_sys_intrinsic(
         _ => unreachable!(),
     }
     let _ = (EAX, ECX);
+}
+
+#[derive(Clone, Copy)]
+enum ParamKind {
+    Gp32 { dst: u16 },
+    Gp64 { dst: u16 },
+    Ptr { ptr_slot: u16 },
+}
+
+#[derive(Clone, Copy)]
+struct RegParamMove {
+    dst_vreg: u16,
+    dst_phys: PhysReg,
+    src_phys: PhysReg,
+    is_64: bool,
+    zero_ext32: bool,
+}
+
+#[inline]
+fn same_phys_reg(a: PhysReg, b: PhysReg) -> bool {
+    a.hw == b.hw && a.ext == b.ext
+}
+
+/// Safely lowers a contiguous run of `LoadParam*` instructions without clobbering incoming ABI
+/// parameter registers (`rsi`/`rdi`/`r8`/`r9`) when the leaf register pool overlaps ABI inputs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_emit_param_group(
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<CodeReloc>,
+    abi: AbiKind,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    layout: &FrameLayout,
+    param_regs: &[PhysReg],
+    param_table: &ParamAbiTable,
+    call_save_xmms: &[(u8, u8)],
+    float_consts: &[u64],
+    insts: &[MirInst],
+) -> usize {
+    let mut count = 0usize;
+    let mut gp_items: Vec<(ParamKind, ParamSlotLoc)> = Vec::new();
+    let mut fp_items: Vec<MirFloatOp> = Vec::new();
+
+    for &inst in insts {
+        match inst {
+            MirInst::LoadParam { dst, param_idx } => {
+                gp_items.push((
+                    ParamKind::Gp32 { dst },
+                    param_table.loc_of(abi, param_idx, param_regs),
+                ));
+                count += 1;
+            }
+            MirInst::LoadParam64 { dst, param_idx } => {
+                gp_items.push((
+                    ParamKind::Gp64 { dst },
+                    param_table.loc_of(abi, param_idx, param_regs),
+                ));
+                count += 1;
+            }
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot,
+                param_idx,
+            }) => {
+                gp_items.push((
+                    ParamKind::Ptr { ptr_slot },
+                    param_table.loc_of(abi, param_idx, param_regs),
+                ));
+                count += 1;
+            }
+            MirInst::FloatOp(fop @ MirFloatOp::LoadParam { .. }) => {
+                fp_items.push(fop);
+                count += 1;
+            }
+            _ => break,
+        }
+    }
+
+    if count == 0 {
+        return 0;
+    }
+
+    // 1. Emit FP parameter loads first; they never touch GP parameter registers.
+    for fop in fp_items {
+        fp::emit_float_op(
+            code,
+            relocs,
+            abi,
+            plan,
+            pool,
+            layout,
+            param_regs,
+            param_table,
+            call_save_xmms,
+            float_consts,
+            fop,
+        );
+    }
+
+    // 2. Emit all GP-register-sourced writes that target stack/agg memory (reads before any phys overwrite).
+    let mut reg_moves: Vec<RegParamMove> = Vec::new();
+    let mut deferred_mem_or_fp: Vec<(ParamKind, ParamSlotLoc)> = Vec::new();
+
+    for (kind, loc) in gp_items {
+        match loc {
+            ParamSlotLoc::GpReg(src_preg) => match kind {
+                ParamKind::Ptr { ptr_slot } => {
+                    let ptr_disp = layout.agg_slot_disp(ptr_slot);
+                    let rex = 0x48 | if src_preg.ext { 0x04 } else { 0 };
+                    code.extend_from_slice(&[rex, 0x89]);
+                    emit_rbp_disp(code, src_preg.hw, ptr_disp);
+                }
+                ParamKind::Gp32 { dst } => match plan.loc_of(dst) {
+                    RegLocation::Spill(_) => {
+                        if plan.is_wide_vreg(dst) {
+                            emit_mov_rr32(code, EAX, src_preg);
+                            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+                        } else {
+                            store_vreg(code, plan, pool, layout.cs_bytes, dst, src_preg);
+                        }
+                    }
+                    RegLocation::Phys(idx) => {
+                        let dst_phys = pool[idx as usize];
+                        let zero_ext32 = plan.is_wide_vreg(dst);
+                        if !same_phys_reg(dst_phys, src_preg) || zero_ext32 {
+                            reg_moves.push(RegParamMove {
+                                dst_vreg: dst,
+                                dst_phys,
+                                src_phys: src_preg,
+                                is_64: false,
+                                zero_ext32,
+                            });
+                        }
+                    }
+                },
+                ParamKind::Gp64 { dst } => match plan.loc_of(dst) {
+                    RegLocation::Spill(_) => {
+                        store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, src_preg);
+                    }
+                    RegLocation::Phys(idx) => {
+                        let dst_phys = pool[idx as usize];
+                        if !same_phys_reg(dst_phys, src_preg) {
+                            reg_moves.push(RegParamMove {
+                                dst_vreg: dst,
+                                dst_phys,
+                                src_phys: src_preg,
+                                is_64: true,
+                                zero_ext32: false,
+                            });
+                        }
+                    }
+                },
+            },
+            other => deferred_mem_or_fp.push((kind, other)),
+        }
+    }
+
+    // 3. Execute parallel register-to-register parameter moves using EAX only to break cycles.
+    while !reg_moves.is_empty() {
+        let ready = reg_moves.iter().enumerate().position(|(i, m)| {
+            !reg_moves
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && same_phys_reg(other.src_phys, m.dst_phys))
+        });
+        if let Some(idx) = ready {
+            let m = reg_moves.swap_remove(idx);
+            if m.is_64 {
+                emit_mov_rr64(code, m.dst_phys, m.src_phys);
+            } else if same_phys_reg(m.dst_phys, m.src_phys) && m.zero_ext32 {
+                store_vreg(code, plan, pool, layout.cs_bytes, m.dst_vreg, m.src_phys);
+            } else {
+                emit_mov_rr32(code, m.dst_phys, m.src_phys);
+            }
+        } else {
+            let pivot_src = reg_moves[0].src_phys;
+            let any_64 = reg_moves
+                .iter()
+                .any(|m| same_phys_reg(m.src_phys, pivot_src) && m.is_64);
+            if any_64 {
+                emit_mov_rr64(code, EAX, pivot_src);
+            } else {
+                emit_mov_rr32(code, EAX, pivot_src);
+            }
+            for m in &mut reg_moves {
+                if same_phys_reg(m.src_phys, pivot_src) {
+                    m.src_phys = EAX;
+                }
+            }
+        }
+    }
+
+    // 4. Emit stack/FP-fallback parameter loads after all incoming ABI registers have been read.
+    let in_shadow = if abi == AbiKind::Win64 { 32i32 } else { 0i32 };
+    for (kind, loc) in deferred_mem_or_fp {
+        match (kind, loc) {
+            (ParamKind::Gp32 { dst }, ParamSlotLoc::FpReg(_)) => {
+                emit_mov_reg_imm32(code, EAX, 0);
+                store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            }
+            (ParamKind::Gp32 { dst }, ParamSlotLoc::Stack(stack_slot)) => {
+                let disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                emit_load_rbp(code, EAX, disp);
+                store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            }
+            (ParamKind::Gp64 { dst }, ParamSlotLoc::FpReg(_)) => {
+                emit_mov_reg_imm32(code, EAX, 0);
+                store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
+            }
+            (ParamKind::Gp64 { dst }, ParamSlotLoc::Stack(stack_slot)) => {
+                let disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                emit_load_rbp64(code, EAX, disp);
+                store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
+            }
+            (ParamKind::Ptr { ptr_slot }, ParamSlotLoc::FpReg(_)) => {
+                let ptr_disp = layout.agg_slot_disp(ptr_slot);
+                code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x89]);
+                emit_rbp_disp(code, EAX.hw, ptr_disp);
+            }
+            (ParamKind::Ptr { ptr_slot }, ParamSlotLoc::Stack(stack_slot)) => {
+                let ptr_disp = layout.agg_slot_disp(ptr_slot);
+                let param_disp = 16 + in_shadow + (stack_slot as i32) * 8;
+                emit_load_rbp64(code, EAX, param_disp);
+                code.extend_from_slice(&[0x48, 0x89]);
+                emit_rbp_disp(code, EAX.hw, ptr_disp);
+            }
+            (_, ParamSlotLoc::GpReg(_)) => unreachable!(),
+        }
+    }
+
+    count
 }

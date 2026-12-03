@@ -19,10 +19,11 @@ use enc::{
     emit_agg_addr_x, emit_binop_alu, emit_ldr_sp_word, emit_load_imm_w, emit_sp_add, emit_sp_sub,
     emit_str_sp_word, emit_str_sp_x, emit_vec_op, enc_add_x_from_sp_imm12, enc_add_x_imm12,
     enc_add_x_lsl, enc_b, enc_b_cond, enc_cbz_w, enc_cbz_x, enc_cmp_w_imm12, enc_cmp_w_reg,
-    enc_csel_w, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff,
-    enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w, enc_umaddl, patch_branches, phys_of, push_inst,
-    read_vreg, read_vreg_64, read_vreg_into, read_vreg_into_64, spill_slot8_offset,
-    spill_word_offset, write_vreg_from, BranchKind, BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
+    enc_cmp_x_imm12, enc_cmp_x_reg, enc_csel_w, enc_csel_x, enc_ldr_w_uoff, enc_ldr_x_sp,
+    enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff, enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w,
+    enc_umaddl, patch_branches, phys_of, push_inst, read_vreg, read_vreg_64, read_vreg_into,
+    read_vreg_into_64, spill_slot8_offset, spill_word_offset, write_vreg_from, BranchKind,
+    BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 #[cfg(test)]
 use enc::enc_mov_w;
@@ -35,8 +36,8 @@ use crate::mir::{
 };
 use std::collections::HashMap;
 
-/// Leaf-function register pool (10 registers): `w12..w15` (caller-saved) + `w19..w24` (callee-saved).
-const LEAF_POOL: [(u8, bool); 10] = [
+/// Leaf-function register pool (14 registers): `w12..w15`, `w19..w24`, `w9..w11`, `w25`.
+const LEAF_POOL: [(u8, bool); 14] = [
     (12, false),
     (13, false),
     (14, false),
@@ -47,6 +48,10 @@ const LEAF_POOL: [(u8, bool); 10] = [
     (22, true),
     (23, true),
     (24, true),
+    (9, false),
+    (10, false),
+    (11, false),
+    (25, true),
 ];
 
 /// Non-leaf register pool (6 registers): `w19..w24` (callee-saved across AAPCS64 calls).
@@ -93,6 +98,21 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         if let Some(&(preg, is_cs)) = pool.get(idx as usize) {
             if is_cs && !saved_callee_regs.contains(&preg) {
                 saved_callee_regs.push(preg);
+            }
+        }
+    }
+    let uses_atomic_tmps = mf.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            MirInst::AtomicOp(
+                MirAtomicOp::Swap { .. } | MirAtomicOp::Rmw { .. } | MirAtomicOp::Cas { .. }
+            )
+        )
+    });
+    if uses_atomic_tmps {
+        for r in [26u8, 27u8] {
+            if !saved_callee_regs.contains(&r) {
+                saved_callee_regs.push(r);
             }
         }
     }
@@ -346,24 +366,29 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
     while pc < mf.insts.len() {
         let inst = mf.insts[pc];
 
-        // Peephole Branch Fusion: fuse single-use `BinOp(cmp) + JumpIfZero` into direct `cmp + b.cond`.
+        // Peephole Branch Fusion: fuse single-use `BinOp/BinOp64(cmp) + JumpIfZero` into direct `cmp + b.cond`.
         if regalloc_o2 {
-            if let MirInst::BinOp {
-                op:
-                    op @ (BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-                    | BinaryOp::ULt
-                    | BinaryOp::ULe
-                    | BinaryOp::UGt
-                    | BinaryOp::UGe),
+            let cmp_pair = match inst {
+                MirInst::BinOp { op, dst, lhs, rhs } => Some((false, op, dst, lhs, rhs)),
+                MirInst::BinOp64 { op, dst, lhs, rhs } => Some((true, op, dst, lhs, rhs)),
+                _ => None,
+            };
+            if let Some((
+                is_wide,
+                op @ (BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::ULt
+                | BinaryOp::ULe
+                | BinaryOp::UGt
+                | BinaryOp::UGe),
                 dst,
                 lhs,
                 rhs,
-            } = inst
+            )) = cmp_pair
             {
                 if let Some(&MirInst::JumpIfZero {
                     cond_reg,
@@ -371,8 +396,15 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }) = mf.insts.get(pc + 1)
                 {
                     if cond_reg == dst && use_counts[dst as usize] == 1 {
-                        let rl = read_vreg(&mut code, &plan, pool, spill_word_base, lhs, SCRATCH0);
-                        let rr = read_vreg(&mut code, &plan, pool, spill_word_base, rhs, SCRATCH1);
+                        if is_wide {
+                            let rl = read_vreg_64(&mut code, &plan, pool, spill_word_base, lhs, SCRATCH0);
+                            let rr = read_vreg_64(&mut code, &plan, pool, spill_word_base, rhs, SCRATCH1);
+                            push_inst(&mut code, enc_cmp_x_reg(rl, rr));
+                        } else {
+                            let rl = read_vreg(&mut code, &plan, pool, spill_word_base, lhs, SCRATCH0);
+                            let rr = read_vreg(&mut code, &plan, pool, spill_word_base, rhs, SCRATCH1);
+                            push_inst(&mut code, enc_cmp_w_reg(rl, rr));
+                        }
                         let inv_cond = match op {
                             BinaryOp::Eq => 0x1, // NE
                             BinaryOp::Ne => 0x0, // EQ
@@ -382,7 +414,6 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                             BinaryOp::Ge => 0xB, // LT
                             _ => sys::unsigned_inv_cond(op).unwrap(),
                         };
-                        push_inst(&mut code, enc_cmp_w_reg(rl, rr));
                         let inst_offset = code.len();
                         push_inst(&mut code, enc_b_cond(inv_cond, 0));
                         patches.push(BranchPatch {
@@ -747,16 +778,29 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 write_vreg_from(&mut code, &plan, pool, spill_word_base, dst, 0);
             }
 
-            MirInst::VecOp(vop) => emit_vec_op(
-                &mut code,
-                &mut relocs,
-                &plan,
-                pool,
-                spill_word_base,
-                agg_word_base,
-                &mf.strings,
-                vop,
-            ),
+            MirInst::VecOp(vop) => match vop {
+                MirVecOp::GetUnchecked { .. }
+                | MirVecOp::SetUnchecked { .. }
+                | MirVecOp::GetSlotField { .. }
+                | MirVecOp::SetSlotField { .. } => sys::emit_fast_vec_op(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    vop,
+                ),
+                _ => emit_vec_op(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    &mf.strings,
+                    vop,
+                ),
+            },
 
             MirInst::PrintInt { src, newline } => {
                 read_vreg_into(&mut code, &plan, pool, spill_word_base, src, 0);
@@ -1120,8 +1164,58 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
-            MirInst::Select { .. } => {
-                unimplemented!("Wave A6-Part2 MirInst::Select not yet lowered in aarch64 backend")
+            MirInst::Select {
+                dst,
+                cond_reg,
+                true_val,
+                false_val,
+            } => {
+                let op_wide = plan.is_wide_vreg(dst)
+                    || plan.is_wide_vreg(true_val)
+                    || plan.is_wide_vreg(false_val);
+                let rc = if plan.is_wide_vreg(cond_reg) {
+                    read_vreg_64(&mut code, &plan, pool, spill_word_base, cond_reg, SCRATCH0)
+                } else {
+                    read_vreg(&mut code, &plan, pool, spill_word_base, cond_reg, SCRATCH0)
+                };
+                let rn = if op_wide {
+                    read_vreg_64(&mut code, &plan, pool, spill_word_base, true_val, SCRATCH1)
+                } else {
+                    read_vreg(&mut code, &plan, pool, spill_word_base, true_val, SCRATCH1)
+                };
+                let rm = if op_wide {
+                    read_vreg_64(&mut code, &plan, pool, spill_word_base, false_val, SCRATCH2)
+                } else {
+                    read_vreg(&mut code, &plan, pool, spill_word_base, false_val, SCRATCH2)
+                };
+                if plan.is_wide_vreg(cond_reg) {
+                    push_inst(&mut code, enc_cmp_x_imm12(rc, 0));
+                } else {
+                    push_inst(&mut code, enc_cmp_w_imm12(rc, 0));
+                }
+                let (rd, spill_slot) = match plan.loc_of(dst) {
+                    RegLocation::Phys(idx) => (phys_of(pool, idx), None),
+                    RegLocation::Spill(s) => (SCRATCH0, Some(s)),
+                };
+                push_inst(
+                    &mut code,
+                    if op_wide {
+                        enc_csel_x(rd, rn, rm, 0x1)
+                    } else {
+                        enc_csel_w(rd, rn, rm, 0x1)
+                    },
+                );
+                if let Some(s) = spill_slot {
+                    if plan.is_wide_vreg(dst) {
+                        emit_str_sp_x(&mut code, rd, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(
+                            &mut code,
+                            rd,
+                            spill_word_offset(&plan, spill_word_base, s),
+                        );
+                    }
+                }
             }
         }
         pc += 1;

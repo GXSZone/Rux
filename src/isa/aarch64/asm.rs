@@ -296,7 +296,7 @@ pub(super) fn emit_inline_asm(
     spill_word_base: usize,
     spec: &MirAsmSpec,
 ) {
-    const SCRATCH_CANDIDATES: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 16, 17];
+    const SCRATCH_CANDIDATES: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 17];
 
     let mut used_hw: Vec<u8> = spec
         .operands

@@ -7,9 +7,9 @@ use crate::mir::MirVecOp;
 use std::collections::HashMap;
 
 /// Dedicated caller-saved scratch registers disjoint from `LEAF_POOL`, `NON_LEAF_POOL`, `w0..w7`, and `x18`.
-pub(super) const SCRATCH0: u8 = 9;
-pub(super) const SCRATCH1: u8 = 10;
-pub(super) const SCRATCH2: u8 = 11;
+pub(super) const SCRATCH0: u8 = 16;
+pub(super) const SCRATCH1: u8 = 17;
+pub(super) const SCRATCH2: u8 = 8;
 
 // ============================================================================
 // Public A64 Instruction Encoders (shared with `link` runtime synthesis)
@@ -703,14 +703,28 @@ pub(super) fn spill_slot8_offset(spill_word_base: usize, slot: u16) -> usize {
     (spill_word_base / 2) + (slot as usize)
 }
 
+#[inline]
+fn two_scratch_regs_excluding(rt: u8) -> (u8, u8) {
+    let mut picks = [0u8; 2];
+    let mut n = 0;
+    for cand in [SCRATCH0, SCRATCH1, SCRATCH2] {
+        if cand != rt && n < 2 {
+            picks[n] = cand;
+            n += 1;
+        }
+    }
+    (picks[0], picks[1])
+}
+
 pub(super) fn emit_ldr_sp_x(code: &mut Vec<u8>, rt: u8, slot8: usize) {
     if slot8 < 4096 {
         push_inst(code, enc_ldr_x_sp(rt, slot8 as u16));
     } else {
-        emit_load_imm_w(code, 16, (slot8 * 8) as i32);
-        push_inst(code, enc_add_x_from_sp_imm12(17, 0));
-        push_inst(code, enc_add_x_lsl(17, 17, 16, 0));
-        push_inst(code, enc_ldr_x_uoff(rt, 17, 0));
+        let (t0, t1) = two_scratch_regs_excluding(rt);
+        emit_load_imm_w(code, t0, (slot8 * 8) as i32);
+        push_inst(code, enc_add_x_from_sp_imm12(t1, 0));
+        push_inst(code, enc_add_x_lsl(t1, t1, t0, 0));
+        push_inst(code, enc_ldr_x_uoff(rt, t1, 0));
     }
 }
 
@@ -718,10 +732,11 @@ pub(super) fn emit_str_sp_x(code: &mut Vec<u8>, rt: u8, slot8: usize) {
     if slot8 < 4096 {
         push_inst(code, enc_str_x_sp(rt, slot8 as u16));
     } else {
-        emit_load_imm_w(code, 16, (slot8 * 8) as i32);
-        push_inst(code, enc_add_x_from_sp_imm12(17, 0));
-        push_inst(code, enc_add_x_lsl(17, 17, 16, 0));
-        push_inst(code, enc_str_x_uoff(rt, 17, 0));
+        let (t0, t1) = two_scratch_regs_excluding(rt);
+        emit_load_imm_w(code, t0, (slot8 * 8) as i32);
+        push_inst(code, enc_add_x_from_sp_imm12(t1, 0));
+        push_inst(code, enc_add_x_lsl(t1, t1, t0, 0));
+        push_inst(code, enc_str_x_uoff(rt, t1, 0));
     }
 }
 
@@ -784,6 +799,25 @@ pub(super) fn read_vreg_into(
         RegLocation::Spill(s) => {
             emit_ldr_sp_word(code, dst_phys, spill_word_offset(plan, spill_word_base, s));
         }
+    }
+}
+
+#[inline]
+pub(super) fn write_vreg_from_spill_only(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    spill_word_base: usize,
+    dst_vreg: u16,
+    slot: u16,
+    src_phys: u8,
+) {
+    if plan.is_wide_vreg(dst_vreg) {
+        if src_phys != 31 {
+            push_inst(code, enc_mov_w(src_phys, src_phys));
+        }
+        emit_str_sp_x(code, src_phys, spill_slot8_offset(spill_word_base, slot));
+    } else {
+        emit_str_sp_word(code, src_phys, spill_word_offset(plan, spill_word_base, slot));
     }
 }
 
@@ -938,10 +972,12 @@ pub(super) fn emit_binop_alu(code: &mut Vec<u8>, op: BinaryOp, rd: u8, rl: u8, r
     }
 }
 
-/// Emits capacity check (`len < cap`) and grows the A64 vector via `RuntimeVecGrow` when full.
+/// Emits capacity check (`len < cap`) and grows the A64 vector via `RuntimeVecGrow` in a shrink-wrapped cold path.
 fn emit_vec_ensure_cap(
     code: &mut Vec<u8>,
     relocs: &mut Vec<CodeReloc>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
     agg_word_base: usize,
     base_slot: u16,
     elem_bytes: i32,
@@ -952,6 +988,37 @@ fn emit_vec_ensure_cap(
     push_inst(code, enc_cmp_w_reg(SCRATCH1, SCRATCH2));
     let b_lo_off = code.len();
     push_inst(code, enc_b_cond(0x3, 0));
+
+    let mut gp_saves: Vec<u8> = Vec::new();
+    let mut fp_saves: Vec<u8> = Vec::new();
+    if !plan.has_calls {
+        gp_saves.push(30); // LR must be preserved across BL in leaf functions
+        for &idx in &plan.used_pool_indices {
+            if let Some(&(preg, is_cs)) = pool.get(idx as usize) {
+                if !is_cs && !gp_saves.contains(&preg) {
+                    gp_saves.push(preg);
+                }
+            }
+        }
+        for &idx in &plan.used_fp_pool_indices {
+            let dreg = (8 + idx).min(28);
+            if dreg >= 16 && !fp_saves.contains(&dreg) {
+                fp_saves.push(dreg);
+            }
+        }
+    }
+    let save_bytes = ((gp_saves.len() + fp_saves.len()) * 8 + 15) & !15;
+    if save_bytes > 0 {
+        emit_sp_sub(code, save_bytes);
+        for (i, &reg) in gp_saves.iter().enumerate() {
+            emit_str_sp_x(code, reg, i);
+        }
+        for (i, &dreg) in fp_saves.iter().enumerate() {
+            let slot8 = (gp_saves.len() + i) as u32;
+            push_inst(code, 0xFD00_03E0 | ((slot8 & 0x0FFF) << 10) | ((dreg as u32) & 0x1F));
+        }
+    }
+
     emit_load_imm_w(code, 1, elem_bytes);
     let call_offset = code.len();
     push_inst(code, enc_bl(0));
@@ -961,6 +1028,18 @@ fn emit_vec_ensure_cap(
         addr_load_offset: None,
         aux_addr_load_offset: None,
     });
+
+    if save_bytes > 0 {
+        for (i, &dreg) in fp_saves.iter().enumerate().rev() {
+            let slot8 = (gp_saves.len() + i) as u32;
+            push_inst(code, 0xFD40_03E0 | ((slot8 & 0x0FFF) << 10) | ((dreg as u32) & 0x1F));
+        }
+        for (i, &reg) in gp_saves.iter().enumerate().rev() {
+            emit_ldr_sp_x(code, reg, i);
+        }
+        emit_sp_add(code, save_bytes);
+    }
+
     let has_cap_rel = (code.len() - b_lo_off) as i32;
     code[b_lo_off..b_lo_off + 4].copy_from_slice(&enc_b_cond(0x3, has_cap_rel).to_le_bytes());
 }
@@ -1062,7 +1141,7 @@ pub(super) fn emit_vec_op(
             push_inst(code, enc_str_w_uoff(31, 0, 1));
         }
         MirVecOp::Push { base_slot, val_reg } => {
-            emit_vec_ensure_cap(code, relocs, agg_word_base, base_slot, 4);
+            emit_vec_ensure_cap(code, relocs, plan, pool, agg_word_base, base_slot, 4);
             emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
             read_vreg_into(code, plan, pool, spill_word_base, val_reg, 0);
             push_inst(code, enc_ldr_w_uoff(SCRATCH1, SCRATCH0, 2));
@@ -1081,7 +1160,7 @@ pub(super) fn emit_vec_op(
         } => {
             let stride = stride_slots.max(1) as usize;
             let elem_bytes = (stride * 4) as i32;
-            emit_vec_ensure_cap(code, relocs, agg_word_base, base_slot, elem_bytes);
+            emit_vec_ensure_cap(code, relocs, plan, pool, agg_word_base, base_slot, elem_bytes);
 
             emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
             push_inst(code, enc_ldr_w_uoff(SCRATCH1, SCRATCH0, 2)); // w10 = len
@@ -1168,7 +1247,7 @@ pub(super) fn emit_vec_op(
             base_slot,
             byte_reg,
         } => {
-            emit_vec_ensure_cap(code, relocs, agg_word_base, base_slot, 1);
+            emit_vec_ensure_cap(code, relocs, plan, pool, agg_word_base, base_slot, 1);
             emit_agg_addr_x(code, SCRATCH0, agg_word_base, base_slot);
             read_vreg_into(code, plan, pool, spill_word_base, byte_reg, 0);
             push_inst(code, enc_ldr_w_uoff(SCRATCH1, SCRATCH0, 2));
@@ -1256,7 +1335,7 @@ pub(super) fn emit_vec_op(
         | MirVecOp::SetUnchecked { .. }
         | MirVecOp::GetSlotField { .. }
         | MirVecOp::SetSlotField { .. } => {
-            unimplemented!("Wave A6-Part2 MirVecOp variant not yet lowered in aarch64 backend")
+            unreachable!("fast-path MirVecOp variants are dispatched in mod.rs")
         }
     }
 }
