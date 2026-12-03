@@ -4,6 +4,7 @@
 //! complete orthogonality from all frontend, MIR, ISA, and sibling `emit` container backends.
 
 mod callbacks;
+mod dyn_sym;
 mod platform;
 
 pub use crate::link::HostRuntimeCallbacks;
@@ -112,10 +113,28 @@ impl JitExecutor {
 
         callbacks::prepare_tls_for_run(cli_args);
 
+        let mut prepared = match dyn_sym::prepare_jit_image(image) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = callbacks::drain_tls_after_run();
+                return Err(e);
+            }
+        };
+        if let Err(e) = prepared.validate_rw_region() {
+            let _ = callbacks::drain_tls_after_run();
+            return Err(e);
+        }
+
         // Allocate 16KB-aligned pages compatible with both 4KB (x86_64/Linux) and 16KB (Apple Silicon) hosts.
-        let alloc_size = align_up(image.code.len(), 0x4000);
-        let run_res =
-            platform::run_machine_code(&image.code, alloc_size, image.entry_offset, arg0, arg1);
+        let alloc_size = align_up(prepared.code.len(), 0x4000);
+        let run_res = platform::run_machine_code(
+            &prepared.code,
+            alloc_size,
+            image.entry_offset,
+            arg0,
+            arg1,
+        );
+        drop(prepared);
         let (live_allocs, assertion_failed, captured) = callbacks::drain_tls_after_run();
         let (mut exit_code, elapsed) = run_res?;
         if assertion_failed.is_some() {
