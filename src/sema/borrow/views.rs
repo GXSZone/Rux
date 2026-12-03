@@ -53,10 +53,10 @@ impl BorrowChecker {
     ) {
         let name = table.symbols.resolve(sym);
         if !self.declared_vars.contains(&sym) {
-            let ext = table.cold.ext_meta();
+            let ext = table.cold.pools().ext.view();
             if table.functions.iter().any(|f| f.name == sym)
-                || ext.extern_statics().iter().any(|s| s.local_name == sym)
-                || ext.extern_fns().iter().any(|ef| ef.local_name == sym)
+                || ext.extern_statics.iter().any(|s| s.local_name == sym)
+                || ext.extern_fns.iter().any(|ef| ef.local_name == sym)
             {
                 return;
             }

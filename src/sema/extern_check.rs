@@ -19,10 +19,10 @@ use std::collections::HashMap;
 /// Validates `#[no_mangle]` / `#[export_name]` symbol uniqueness and FFI `#[repr]`
 /// safety across `extern` declarations, `extern static`s, and exported C-ABI functions.
 pub(super) fn validate_extern_and_ffi(table: &AstTable, report: &mut SemaReport) {
-    let ext = table.cold.ext_meta();
+    let ext = table.cold.pools().ext.view();
     let mut seen_exports: HashMap<String, Span> = HashMap::new();
 
-    for exp in ext.fn_exports() {
+    for exp in ext.fn_exports {
         let Some(func) = table.functions.get(exp.fn_idx as usize) else {
             continue;
         };
@@ -87,7 +87,7 @@ pub(super) fn validate_extern_and_ffi(table: &AstTable, report: &mut SemaReport)
         }
     }
 
-    for decl in ext.extern_fns() {
+    for decl in ext.extern_fns {
         if decl.abi.is_c_abi() {
             let ctx = format!("`extern` declaration `{}`", table.symbols.resolve(decl.local_name));
             for &pty in &decl.params {
@@ -97,7 +97,7 @@ pub(super) fn validate_extern_and_ffi(table: &AstTable, report: &mut SemaReport)
         }
     }
 
-    for st in ext.extern_statics() {
+    for st in ext.extern_statics {
         let ctx = format!("`extern static` `{}`", table.symbols.resolve(st.local_name));
         check_ffi_safe_type(table, st.ty, &ctx, st.span, report, 0);
     }
@@ -249,8 +249,10 @@ pub(super) fn check_extern_fn_call(
     }
     let Some(decl) = table
         .cold
-        .ext_meta()
-        .extern_fns()
+        .pools()
+        .ext
+        .view()
+        .extern_fns
         .iter()
         .find(|ef| ef.local_name == callee)
         .cloned()
@@ -325,8 +327,10 @@ pub(super) fn check_extern_static_read(
     }
     if table
         .cold
-        .ext_meta()
-        .extern_statics()
+        .pools()
+        .ext
+        .view()
+        .extern_statics
         .iter()
         .any(|s| s.local_name == sym)
         && !checker.is_in_unsafe()
@@ -366,8 +370,10 @@ pub(super) fn check_extern_static_raw_addr(
                 }
                 if let Some(st) = table
                     .cold
-                    .ext_meta()
-                    .extern_statics()
+                    .pools()
+                    .ext
+                    .view()
+                    .extern_statics
                     .iter()
                     .find(|s| s.local_name == sym)
                 {
@@ -419,8 +425,10 @@ pub(super) fn check_extern_static_assign(
     }
     let Some(st) = table
         .cold
-        .ext_meta()
-        .extern_statics()
+        .pools()
+        .ext
+        .view()
+        .extern_statics
         .iter()
         .find(|s| s.local_name == target)
         .cloned()

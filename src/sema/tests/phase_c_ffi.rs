@@ -27,7 +27,7 @@ fn add_extern_fn(
     is_variadic: bool,
 ) {
     let local_name = table.symbols.intern(name);
-    table.cold.ext_meta_mut().register_extern_fn(ExternFnDecl {
+    table.cold.pools_mut().ext.register_extern_fn(ExternFnDecl {
         local_name,
         link_name: name.to_string(),
         lib_name: None,
@@ -44,7 +44,8 @@ fn add_extern_static(table: &mut AstTable, name: &str, ty: TypeId, is_mut: bool)
     let local_name = table.symbols.intern(name);
     table
         .cold
-        .ext_meta_mut()
+        .pools_mut()
+        .ext
         .register_extern_static(ExternStaticDecl {
             local_name,
             link_name: name.to_string(),
@@ -430,14 +431,14 @@ fn test_export_collisions_and_ffi_repr_checks() {
         TypeId::I32,
         vec![(StmtView::Return(v2), sp())],
     );
-    col_tbl.cold.ext_meta_mut().register_fn_export(FnExportMeta {
+    col_tbl.cold.pools_mut().ext.register_fn_export(FnExportMeta {
         fn_idx: fn0 as u32,
         abi: ExternAbi::C,
         export_name: None,
         no_mangle: true,
         link_section: None,
     });
-    col_tbl.cold.ext_meta_mut().register_fn_export(FnExportMeta {
+    col_tbl.cold.pools_mut().ext.register_fn_export(FnExportMeta {
         fn_idx: fn1 as u32,
         abi: ExternAbi::C,
         export_name: Some("shared_sym".to_string()),

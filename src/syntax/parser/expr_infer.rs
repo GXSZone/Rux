@@ -78,8 +78,10 @@ impl<'a> PodParser<'a> {
         } else {
             self.table
                 .cold
-                .ext_meta()
-                .extern_statics()
+                .pools()
+                .ext
+                .view()
+                .extern_statics
                 .iter()
                 .find(|st| st.local_name == sym)
                 .map(|st| st.ty)
@@ -520,8 +522,10 @@ impl<'a> PodParser<'a> {
                                 .or_else(|| {
                                     self.table
                                         .cold
-                                        .ext_meta()
-                                        .extern_fns()
+                                        .pools()
+                                        .ext
+                                        .view()
+                                        .extern_fns
                                         .iter()
                                         .find(|ef| ef.local_name == callee)
                                         .map(|ef| ef.return_ty)

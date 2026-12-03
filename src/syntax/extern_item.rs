@@ -74,7 +74,7 @@ impl<'a> PodParser<'a> {
         }
         let block_lib_name = attrs.link_libs.first().map(|l| l.name.clone());
         for lib in attrs.link_libs {
-            self.table.cold.ext_meta_mut().register_link_lib(lib);
+            self.table.cold.pools_mut().ext.register_link_lib(lib);
         }
 
         self.expect(TokenKind::LBrace, "`{`");
@@ -100,7 +100,7 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             for lib in &item_attrs.link_libs {
-                self.table.cold.ext_meta_mut().register_link_lib(lib.clone());
+                self.table.cold.pools_mut().ext.register_link_lib(lib.clone());
             }
             let item_lib = item_attrs
                 .link_libs
@@ -214,7 +214,7 @@ impl<'a> PodParser<'a> {
         };
         let semi = self.expect(TokenKind::Semi, "`;`");
         let span = Span::new(fn_tok.span.start, semi.span.end.max(rp.span.end));
-        self.table.cold.ext_meta_mut().register_extern_fn(ExternFnDecl {
+        self.table.cold.pools_mut().ext.register_extern_fn(ExternFnDecl {
             local_name,
             link_name,
             lib_name,
@@ -249,7 +249,8 @@ impl<'a> PodParser<'a> {
         let semi = self.expect(TokenKind::Semi, "`;`");
         self.table
             .cold
-            .ext_meta_mut()
+            .pools_mut()
+            .ext
             .register_extern_static(ExternStaticDecl {
                 local_name,
                 link_name,
@@ -274,7 +275,7 @@ impl<'a> PodParser<'a> {
         {
             return;
         }
-        self.table.cold.ext_meta_mut().register_fn_export(FnExportMeta {
+        self.table.cold.pools_mut().ext.register_fn_export(FnExportMeta {
             fn_idx: fn_idx as u32,
             abi,
             export_name: attrs.export_name.clone(),

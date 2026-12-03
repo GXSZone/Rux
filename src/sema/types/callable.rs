@@ -124,8 +124,10 @@ fn check_fn_ptr_coercion(
                 let fn_is_unsafe = table.cold.fn_attrs(fn_idx).is_unsafe;
                 let fn_abi = table
                     .cold
-                    .ext_meta()
-                    .fn_exports()
+                    .pools()
+                    .ext
+                    .view()
+                    .fn_exports
                     .iter()
                     .find(|e| e.fn_idx == fn_idx as u32)
                     .map(|e| e.abi)
@@ -152,8 +154,10 @@ fn check_fn_ptr_coercion(
                 }
             } else if let Some(ef) = table
                 .cold
-                .ext_meta()
-                .extern_fns()
+                .pools()
+                .ext
+                .view()
+                .extern_fns
                 .iter()
                 .find(|ef| ef.local_name == sym)
             {

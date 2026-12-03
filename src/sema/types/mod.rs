@@ -324,8 +324,10 @@ fn infer_expr_type_depth(
             lookup_var_type_maps(var_types, var_structs, var_enums, sym).or_else(|| {
                 table
                     .cold
-                    .ext_meta()
-                    .extern_statics()
+                    .pools()
+                    .ext
+                    .view()
+                    .extern_statics
                     .iter()
                     .find(|s| s.local_name == sym)
                     .map(|s| s.ty)
@@ -513,8 +515,10 @@ fn infer_expr_type_depth(
                 .or_else(|| {
                     table
                         .cold
-                        .ext_meta()
-                        .extern_fns()
+                        .pools()
+                        .ext
+                        .view()
+                        .extern_fns
                         .iter()
                         .find(|ef| ef.local_name == callee)
                         .map(|ef| ef.return_ty)

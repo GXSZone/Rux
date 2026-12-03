@@ -1,7 +1,7 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
 use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, ProcMacroKind, UnionDef};
-use crate::core::ext_meta::{CfgEnv, ExternLinkLib};
+use crate::core::ext_meta::{CfgEnv, ExtConfigOp, ExternLinkLib};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -395,7 +395,11 @@ impl<'a> PodParser<'a> {
 
     /// Configures a target and feature `CfgEnv` for evaluating `#[cfg(...)]` and `cfg!(...)`.
     pub fn with_cfg_env(mut self, cfg_env: CfgEnv) -> Self {
-        self.table.cold.ext_meta_mut().set_cfg_env(Some(cfg_env.clone()));
+        self.table
+            .cold
+            .pools_mut()
+            .ext
+            .apply_config(ExtConfigOp::SetCfgEnv(Some(cfg_env.clone())));
         self.cfg_env = cfg_env;
         self.has_explicit_cfg_env = true;
         self

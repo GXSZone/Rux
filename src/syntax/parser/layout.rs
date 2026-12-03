@@ -739,8 +739,10 @@ impl<'a> PodParser<'a> {
         if let Some(ef) = self
             .table
             .cold
-            .ext_meta()
-            .extern_fns()
+            .pools()
+            .ext
+            .view()
+            .extern_fns
             .iter()
             .find(|ef| ef.local_name == fn_sym)
             .cloned()
@@ -788,8 +790,10 @@ impl<'a> PodParser<'a> {
         let abi = self
             .table
             .cold
-            .ext_meta()
-            .fn_exports()
+            .pools()
+            .ext
+            .view()
+            .fn_exports
             .iter()
             .find(|e| e.fn_idx == fn_idx as u32)
             .map(|e| e.abi)
