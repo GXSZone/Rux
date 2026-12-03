@@ -32,7 +32,8 @@ use crate::core::{BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{
-    MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
+    MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp,
+    SysIntrinsic,
 };
 use std::collections::HashMap;
 
@@ -258,6 +259,14 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             ) => {
                 let end_bytes = (byte_offset as usize).saturating_add(width_bytes.max(1) as usize);
                 Some(base_slot as usize + end_bytes.div_ceil(4))
+            }
+            MirInst::Intrinsic(MirIntrinsicOp::MemCopy {
+                dst_ptr_slot,
+                src_ptr_slot,
+                ..
+            }) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::Intrinsic(MirIntrinsicOp::MemWriteBytes { dst_ptr_slot, .. }) => {
+                Some(dst_ptr_slot as usize + 2)
             }
             _ => None,
         })
@@ -1164,7 +1173,17 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
-            MirInst::Intrinsic(_) => {}
+            MirInst::Intrinsic(iop) => {
+                ptr::emit_intrinsic_op(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    iop,
+                );
+            }
             MirInst::Select {
                 dst,
                 cond_reg,

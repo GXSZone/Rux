@@ -15,8 +15,8 @@ use crate::core::BinaryOp;
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{
-    call_args_slice, CallArgEntry, MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst, MirPtrOp,
-    MirVecOp, SysIntrinsic,
+    call_args_slice, BitIntrinsicKind, CallArgEntry, MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst,
+    MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -415,6 +415,32 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry
                     wide.insert(dst_ok);
                     wide.insert(expected_reg);
                     wide.insert(new_reg);
+                }
+                _ => {}
+            },
+            MirInst::Intrinsic(iop) => match iop {
+                MirIntrinsicOp::BitOp {
+                    op,
+                    is_64: true,
+                    dst,
+                    src,
+                    ..
+                } => {
+                    wide.insert(src);
+                    if matches!(
+                        op,
+                        BitIntrinsicKind::Bswap | BitIntrinsicKind::Rol | BitIntrinsicKind::Ror
+                    ) {
+                        wide.insert(dst);
+                    }
+                }
+                MirIntrinsicOp::BlackBox {
+                    dst,
+                    src,
+                    is_64: true,
+                } => {
+                    wide.insert(src);
+                    wide.insert(dst);
                 }
                 _ => {}
             },

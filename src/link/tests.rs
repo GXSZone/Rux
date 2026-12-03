@@ -1114,3 +1114,87 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
     assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_i64_ln"));
     assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_u64"));
 }
+
+#[test]
+fn test_wave_a5_intrinsics_zero_bloat_and_abort_link() {
+    use crate::isa::aarch64::Arm64VerifierVm;
+    use crate::mir::{BitIntrinsicKind, MirFunction, MirInst, MirIntrinsicOp, MirModule, MirOptStats};
+
+    let make_mod = |insts: Vec<MirInst>| {
+        let mf = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".to_string(),
+            agg_slots: 0,
+            strings: Vec::new(),
+            callees: Vec::new(),
+            float_consts: Vec::new(),
+            inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: Vec::new(),
+            insts,
+            opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(),
+            is_cold: false,
+        };
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        MirModule {
+            functions: vec![mf],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        }
+    };
+
+    let base_mod = make_mod(vec![
+        MirInst::LoadImm { dst: 0, imm: 42 },
+        MirInst::Ret { src: 0 },
+    ]);
+    let bits_mod = make_mod(vec![
+        MirInst::LoadImm { dst: 0, imm: 0x1234_5678 },
+        MirInst::Intrinsic(MirIntrinsicOp::BitOp {
+            op: BitIntrinsicKind::Ctpop,
+            is_64: false,
+            dst: 1,
+            src: 0,
+            shift_reg: 0,
+        }),
+        MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+            dst: 2,
+            src: 1,
+            is_64: false,
+        }),
+        MirInst::Ret { src: 2 },
+    ]);
+    let abort_mod = make_mod(vec![MirInst::Intrinsic(MirIntrinsicOp::Abort)]);
+
+    for target in [
+        TargetTriple::X86_64Windows,
+        TargetTriple::X86_64Linux,
+        TargetTriple::AArch64Linux,
+        TargetTriple::AArch64MacOS,
+    ] {
+        let base_img = StaticLinker::link_standalone(&base_mod, target, OptLevel::O2).unwrap();
+        let bits_img = StaticLinker::link_standalone(&bits_mod, target, OptLevel::O2).unwrap();
+        assert_eq!(
+            bits_img.sections.runtime_stub_bytes, base_img.sections.runtime_stub_bytes,
+            "non-abort intrinsics must not emit runtime stubs for {:?}",
+            target
+        );
+        assert!(!bits_img.symbol_offsets.contains_key("__rux_rt_assert_fail"));
+
+        let abort_img = StaticLinker::link_standalone(&abort_mod, target, OptLevel::O2).unwrap();
+        assert!(abort_img.symbol_offsets.contains_key("__rux_rt_assert_fail"));
+        if matches!(target, TargetTriple::AArch64Linux | TargetTriple::AArch64MacOS) {
+            let rep = Arm64VerifierVm::execute_with_report(
+                &abort_img.code,
+                abort_img.entry_offset,
+                0,
+                0,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(rep.exit_code, 101, "abort exit code mismatch for {:?}", target);
+        }
+    }
+}

@@ -589,6 +589,13 @@ impl<'a> Arm64Cpu<'a> {
         if (inst & 0xFFE0_001F) == 0xD400_0001 {
             return self.step_svc(((inst >> 5) & 0xFFFF) as u16);
         }
+        if (inst & 0xFFE0_001F) == 0xD420_0000 {
+            return Err(format!(
+                "Arm64VerifierVm: BRK #{} at 0x{:X}",
+                (inst >> 5) & 0xFFFF,
+                self.pc
+            ));
+        }
 
         // 3. Unconditional branch (register): BR / BLR / RET
         if (inst & 0xFE1F_FC1F) == 0xD61F_0000 {
@@ -933,6 +940,31 @@ impl<'a> Arm64Cpu<'a> {
                     }
                 };
                 r32 as u64
+            };
+            self.write_zr(sf, rd, res);
+            self.pc += 4;
+            return Ok(None);
+        }
+
+        // 15b. Data-processing (1-source): RBIT / REV / CLZ
+        if (inst & 0x7FFF_0000) == 0x5AC0_0000 {
+            let sf = (inst >> 31) & 1;
+            let opcode = (inst >> 10) & 0x3F;
+            let rn = ((inst >> 5) & 0x1F) as u8;
+            let rd = (inst & 0x1F) as u8;
+            let res = match (sf, opcode) {
+                (0, 0x00) => self.read_w_zr(rn).reverse_bits() as u64,
+                (1, 0x00) => self.read_x_zr(rn).reverse_bits(),
+                (0, 0x02) => self.read_w_zr(rn).swap_bytes() as u64,
+                (1, 0x03) => self.read_x_zr(rn).swap_bytes(),
+                (0, 0x04) => self.read_w_zr(rn).leading_zeros() as u64,
+                (1, 0x04) => self.read_x_zr(rn).leading_zeros() as u64,
+                _ => {
+                    return Err(format!(
+                        "Arm64VerifierVm: unsupported dp1 opcode 0x{:X} at 0x{:X}",
+                        opcode, self.pc
+                    ));
+                }
             };
             self.write_zr(sf, rd, res);
             self.pc += 4;

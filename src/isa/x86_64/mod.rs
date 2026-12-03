@@ -7,7 +7,8 @@ use crate::core::{AbiKind, BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{
-    MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
+    MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp,
+    SysIntrinsic,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +16,7 @@ mod asm;
 mod atomic;
 mod enc;
 mod fp;
+mod intrinsics;
 mod ptr;
 mod sys;
 mod vec;
@@ -198,6 +200,14 @@ fn emit_object_with_plan(
             ) => {
                 let end_bytes = (byte_offset as usize).saturating_add(width_bytes.max(1) as usize);
                 Some(base_slot as usize + end_bytes.div_ceil(4))
+            }
+            MirInst::Intrinsic(MirIntrinsicOp::MemCopy {
+                dst_ptr_slot,
+                src_ptr_slot,
+                ..
+            }) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::Intrinsic(MirIntrinsicOp::MemWriteBytes { dst_ptr_slot, .. }) => {
+                Some(dst_ptr_slot as usize + 2)
             }
             _ => None,
         })
@@ -1200,7 +1210,20 @@ fn emit_object_with_plan(
                 let spec = &mf.inline_asms[spec_idx as usize];
                 asm::emit_inline_asm(&mut code, &plan, pool, cs_bytes, spec);
             }
-            MirInst::Intrinsic(_) => {}
+            MirInst::Intrinsic(iop) => {
+                intrinsics::emit_intrinsic_op(
+                    &mut code,
+                    &mut relocs,
+                    abi,
+                    &plan,
+                    pool,
+                    &layout,
+                    param_regs,
+                    omit_frame,
+                    has_calls,
+                    iop,
+                );
+            }
             MirInst::Select {
                 dst,
                 cond_reg,
