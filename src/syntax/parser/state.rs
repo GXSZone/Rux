@@ -48,6 +48,7 @@ pub(in crate::syntax) struct GenericFnTemplate {
     pub(in crate::syntax) mod_prefix: Option<String>,
     pub(in crate::syntax) impl_struct: Option<(usize, String)>,
     pub(in crate::syntax) is_cfg_test: bool,
+    pub(in crate::syntax) is_async: bool,
     pub(in crate::syntax) is_unsafe: bool,
     pub(in crate::syntax) inline_hint: InlineHint,
     pub(in crate::syntax) is_cold: bool,
@@ -138,6 +139,12 @@ impl ParsedAttrFlags {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub(in crate::syntax) struct AsyncParseCtx {
+    pub(in crate::syntax) suspend_counter: u16,
+    pub(in crate::syntax) await_futures: Vec<(u16, TypeId, Span)>,
+}
+
 pub struct PodParser<'a> {
     pub(in crate::syntax) source: &'a str,
     pub(in crate::syntax) tokens: Vec<Token>,
@@ -216,6 +223,10 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) allow_for_iter: bool,
     pub(in crate::syntax) pending_for_iter: Option<PendingForIterChain>,
     pub(in crate::syntax) synth_counter: u32,
+    pub(in crate::syntax) async_prim_mask: u8,
+    pub(in crate::syntax) async_machine_by_name: HashMap<String, u32>,
+    pub(in crate::syntax) async_machine_by_struct: HashMap<usize, u32>,
+    pub(in crate::syntax) async_scope_stack: Vec<AsyncParseCtx>,
     pub(in crate::syntax) parse_mono_items: fn(&mut PodParser<'_>),
     pub(in crate::syntax) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
@@ -327,6 +338,10 @@ impl<'a> PodParser<'a> {
             allow_for_iter: false,
             pending_for_iter: None,
             synth_counter: 0,
+            async_prim_mask: 0,
+            async_machine_by_name: HashMap::new(),
+            async_machine_by_struct: HashMap::new(),
+            async_scope_stack: Vec::new(),
             parse_mono_items,
             parse_stmt_block,
             parse_expr_hook,
@@ -375,6 +390,9 @@ impl<'a> PodParser<'a> {
         sub.closure_env_by_struct = self.closure_env_by_struct.clone();
         sub.known_impl_assoc_srcs = self.known_impl_assoc_srcs.clone();
         sub.synth_counter = self.synth_counter;
+        sub.async_prim_mask = self.async_prim_mask;
+        sub.async_machine_by_name = self.async_machine_by_name.clone();
+        sub.async_machine_by_struct = self.async_machine_by_struct.clone();
         sub.coerce_expected_hook = self.coerce_expected_hook;
         sub
     }
@@ -395,7 +413,44 @@ impl<'a> PodParser<'a> {
         self.closure_env_by_struct = sub.closure_env_by_struct;
         self.known_impl_assoc_srcs = sub.known_impl_assoc_srcs;
         self.synth_counter = sub.synth_counter;
+        self.async_prim_mask |= sub.async_prim_mask;
+        self.async_machine_by_name.extend(sub.async_machine_by_name);
+        self.async_machine_by_struct.extend(sub.async_machine_by_struct);
         self.errors.extend(sub.errors);
+    }
+
+    pub(in crate::syntax) fn clear_fn_local_scopes(&mut self) {
+        self.slice_vars.clear();
+        self.str_vars.clear();
+        self.array_vars.clear();
+        self.vec_vars.clear();
+        self.untyped_vec_vars.clear();
+        self.untyped_vec_links.clear();
+        self.inferred_let_vars.clear();
+        self.map_vars.clear();
+        self.string_vars.clear();
+        self.bytes_alias_str.clear();
+        self.result_vars.clear();
+        self.local_structs.clear();
+        self.local_enums.clear();
+        self.local_unions.clear();
+        self.ref_params.clear();
+        self.ref_param_kinds.clear();
+        self.closure_vars.clear();
+        self.last_closure_expr = None;
+        self.scoped_scalars.clear();
+        self.scalar_var_types.clear();
+        self.fn_ptr_vars.clear();
+        self.tuple_lit_types.clear();
+        self.expected_fn_sig = None;
+        self.pending_stmts.clear();
+        self.current_fn_name = None;
+        self.current_fn_params.clear();
+        self.expected_float_ty = None;
+        self.expected_int_ty = None;
+        self.expected_atomic_ty = None;
+        self.expected_ptr_ty = None;
+        self.expected_transmute_ty = None;
     }
 
     pub(in crate::syntax) fn with_token_lexemes(mut self, lexemes: Vec<String>) -> Self {
@@ -951,5 +1006,37 @@ impl<'a> PodParser<'a> {
                 break;
             }
         }
+    }
+
+    /// Attempts to parse a lifetime token sequence (`'a`, `'static`) without consuming
+    /// non-lifetime tokens.
+    pub(in crate::syntax) fn try_parse_lifetime_sym(&mut self) -> Option<SymbolId> {
+        let tok = self.peek();
+        let lx = self.peek_lex().to_string();
+        if tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\'') {
+            self.advance();
+            return Some(self.table.symbols.intern(&lx));
+        }
+        if matches!(tok.kind, TokenKind::IntLit(_)) && lx.starts_with('\'') && !lx.ends_with('\'') {
+            let mut merged = lx;
+            let mut last_end = tok.span.end;
+            self.advance();
+            while !self.is_eof() {
+                let nxt = self.peek();
+                if nxt.span.start != last_end {
+                    break;
+                }
+                let nlx = self.peek_lex();
+                if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    merged.push_str(nlx);
+                    last_end = nxt.span.end;
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            return Some(self.table.symbols.intern(&merged));
+        }
+        None
     }
 }

@@ -420,8 +420,12 @@ impl<'a> PodParser<'a> {
             ExprView::Try(e)
             | ExprView::UnsafeBlock(e)
             | ExprView::Transmute { expr: e, .. }
-            | ExprView::Closure { env_init: e, .. } => {
+            | ExprView::Closure { env_init: e, .. }
+            | ExprView::AsyncBlock { env_init: e, .. } => {
                 self.scan_expr_usage(e, ctx_usage, outer_locals, bound, usages, order);
+            }
+            ExprView::Await { future_expr, .. } => {
+                self.scan_expr_usage(future_expr, AccessUsage::Consume, outer_locals, bound, usages, order);
             }
             ExprView::DynCoerce {
                 expr: e, is_mut, ..

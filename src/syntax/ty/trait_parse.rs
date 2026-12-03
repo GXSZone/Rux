@@ -181,7 +181,10 @@ impl<'a> PodParser<'a> {
             self.advance();
             if self.peek().kind == TokenKind::Colon {
                 self.advance();
-                let _ = self.parse_elem_type_preserving_borrow();
+                let ty = self.parse_elem_type_preserving_borrow();
+                if let Some(inner) = ty.pin_inner_ty() {
+                    return Some((inner.borrow_kind().or(Some(BorrowKind::Mutable)), false));
+                }
             }
             return Some((None, true));
         }

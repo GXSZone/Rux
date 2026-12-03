@@ -12,38 +12,6 @@ use crate::syntax::lexer::{SwarLexer, TokenKind};
 use crate::syntax::state::PodParser;
 
 impl<'a> PodParser<'a> {
-    /// Attempts to parse a lifetime token sequence (`'a`, `'static`) without consuming
-    /// non-lifetime tokens.
-    pub(in crate::syntax) fn try_parse_lifetime_sym(&mut self) -> Option<SymbolId> {
-        let tok = self.peek();
-        let lx = self.peek_lex().to_string();
-        if tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\'') {
-            self.advance();
-            return Some(self.table.symbols.intern(&lx));
-        }
-        if matches!(tok.kind, TokenKind::IntLit(_)) && lx.starts_with('\'') && !lx.ends_with('\'') {
-            let mut merged = lx;
-            let mut last_end = tok.span.end;
-            self.advance();
-            while !self.is_eof() {
-                let nxt = self.peek();
-                if nxt.span.start != last_end {
-                    break;
-                }
-                let nlx = self.peek_lex();
-                if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    merged.push_str(nlx);
-                    last_end = nxt.span.end;
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            return Some(self.table.symbols.intern(&merged));
-        }
-        None
-    }
-
     fn consume_generic_close_gt(&mut self) {
         if self.pending_close_gt {
             self.pending_close_gt = false;
@@ -128,6 +96,9 @@ impl<'a> PodParser<'a> {
             .rsplit_once("::")
             .map(|(_, s)| s)
             .unwrap_or(&canon_trait);
+        if short_or_canon == "Future" {
+            self.ensure_future_trait();
+        }
         let trait_name = if self.table.traits.iter().any(|t| {
             let tn = self.table.symbols.resolve(t.name);
             tn == canon_trait || tn == short_or_canon

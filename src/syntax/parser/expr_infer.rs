@@ -706,6 +706,11 @@ impl<'a> PodParser<'a> {
                 .get(dyn_call_idx as usize)
                 .map(|m| m.return_ty)
                 .filter(|&ty| ty != TypeId::UNKNOWN),
+            ExprView::AsyncBlock { machine_idx, .. } => Some(TypeId::future_sm(machine_idx)),
+            ExprView::Await { future_expr, .. } => self
+                .resolve_expr_type_inner(future_expr, overrides, depth + 1)
+                .map(|t| self.unwrap_resolved_cold_ty(t))
+                .and_then(|ft| self.resolve_future_output_ty(ft)),
             _ => None,
         }
     }
@@ -790,6 +795,13 @@ impl<'a> PodParser<'a> {
                 .cold
                 .closure_meta(cidx)
                 .and_then(|m| m.env_struct_idx);
+        }
+        if let Some(midx) = ty.strip_ref().future_sm_idx() {
+            return self
+                .table
+                .cold
+                .async_machine_meta(midx)
+                .and_then(|m| m.state_struct_idx);
         }
         match ty.classify() {
             TypeKind::Struct(sidx) => Some(sidx),
@@ -1033,36 +1045,6 @@ impl<'a> PodParser<'a> {
             }
             _ => false,
         }
-    }
-
-    pub(in crate::syntax) fn resolve_scrutinee_concrete_enum(
-        &self,
-        scrutinee: ExprId,
-        parsed_enum: SymbolId,
-    ) -> SymbolId {
-        let Some(ty) = self.resolve_expr_type(scrutinee) else {
-            return parsed_enum;
-        };
-        let TypeKind::Enum(eidx) = ty.classify() else {
-            return parsed_enum;
-        };
-        let Some(edef) = self.table.enums.get(eidx) else {
-            return parsed_enum;
-        };
-        let scrut_sym = edef.name;
-        if parsed_enum == SymbolId::NONE {
-            return scrut_sym;
-        }
-        let parsed_name = self.table.symbols.resolve(parsed_enum);
-        let scrut_name = self.table.symbols.resolve(scrut_sym);
-        if (parsed_name == "Option"
-            && (scrut_name == "Option" || scrut_name.starts_with("__Option_")))
-            || (parsed_name == "Result"
-                && (scrut_name == "Result" || scrut_name.starts_with("__Result_")))
-        {
-            return scrut_sym;
-        }
-        parsed_enum
     }
 
     pub(in crate::syntax) fn resolve_unsigned_binop(

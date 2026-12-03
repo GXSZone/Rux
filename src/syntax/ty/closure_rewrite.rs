@@ -640,6 +640,22 @@ fn rewrite_expr(
             env_init: rewrite_expr(table, env_init, false, self_sym, caps, bound),
             is_move,
         },
+        ExprView::AsyncBlock {
+            machine_idx,
+            env_init,
+            is_move,
+        } => ExprView::AsyncBlock {
+            machine_idx,
+            env_init: rewrite_expr(table, env_init, false, self_sym, caps, bound),
+            is_move,
+        },
+        ExprView::Await {
+            future_expr,
+            suspend_id,
+        } => ExprView::Await {
+            future_expr: rewrite_expr(table, future_expr, false, self_sym, caps, bound),
+            suspend_id,
+        },
         ExprView::DynCoerce {
             expr: inner,
             vtable_spec_idx,

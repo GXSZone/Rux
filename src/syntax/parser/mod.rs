@@ -855,18 +855,20 @@ impl<'a> PodParser<'a> {
                     ty = TypeId::union_type(uidx as u32);
                 }
             }
-        } else if let Some(sidx) = self.infer_expr_struct_idx(init) {
-            self.local_structs.insert(name, sidx);
-            if ty == TypeId::UNKNOWN {
-                ty = TypeId::struct_type(sidx as u32);
-            }
-        } else if let Some((ExprView::EnumInit { enum_name, .. }, _)) =
-            self.table.pod.expr_node(init)
-        {
-            if let Some((eidx, _)) = self.lookup_enum(enum_name) {
-                self.local_enums.insert(name, eidx);
+        } else if !eff_ty.is_future_sm() && !eff_ty.is_pin() {
+            if let Some(sidx) = self.infer_expr_struct_idx(init) {
+                self.local_structs.insert(name, sidx);
                 if ty == TypeId::UNKNOWN {
-                    ty = TypeId::enum_type(eidx as u32);
+                    ty = TypeId::struct_type(sidx as u32);
+                }
+            } else if let Some((ExprView::EnumInit { enum_name, .. }, _)) =
+                self.table.pod.expr_node(init)
+            {
+                if let Some((eidx, _)) = self.lookup_enum(enum_name) {
+                    self.local_enums.insert(name, eidx);
+                    if ty == TypeId::UNKNOWN {
+                        ty = TypeId::enum_type(eidx as u32);
+                    }
                 }
             }
         }

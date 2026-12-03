@@ -7,49 +7,16 @@ use crate::core::cold_meta::{
     FnTraitBoundsMeta, GenericParamKind, InlineHint, LangItem, TraitDefExt, TraitImplExt,
 };
 use crate::core::pod_ast::{FnAttrFlags, FunctionDef, StmtView, TraitDef, TraitImplDef};
-use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{BorrowKind, Span, TypeId};
 use crate::syntax::generics::snapshot_body_tokens;
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::{
-    GenericFnTemplate, GenericImplTemplate, ImplTargetContext, ParsedAttrFlags, PodParser,
-    TraitImplDefaultCandidate, TraitTemplateEntry,
+    GenericImplTemplate, ImplTargetContext, ParsedAttrFlags, PodParser, TraitImplDefaultCandidate,
+    TraitTemplateEntry,
 };
 use std::collections::{HashMap, HashSet};
 
 impl<'a> PodParser<'a> {
-    pub(super) fn parse_generic_param_names(&mut self) -> Vec<String> {
-        let mut params = Vec::new();
-        if self.peek().kind != TokenKind::Lt {
-            return params;
-        }
-        self.advance();
-        let mut depth = 1usize;
-        let mut paren = 0usize;
-        let mut expect_param = true;
-        while !self.is_eof() && depth > 0 {
-            if depth == 1 && paren == 0 && self.try_parse_lifetime_sym().is_some() {
-                expect_param = false;
-                continue;
-            }
-            let (tok, tok_idx) = self.advance_idx();
-            match tok.kind {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => depth -= 1,
-                TokenKind::Shr => depth = depth.saturating_sub(2),
-                TokenKind::LParen => paren += 1,
-                TokenKind::RParen => paren = paren.saturating_sub(1),
-                TokenKind::Comma if depth == 1 && paren == 0 => expect_param = true,
-                TokenKind::Colon if depth == 1 && paren == 0 => expect_param = false,
-                TokenKind::Ident if depth == 1 && paren == 0 && expect_param => {
-                    params.push(self.lex_at(tok_idx).to_string());
-                    expect_param = false;
-                }
-                _ => {}
-            }
-        }
-        params
-    }
-
     pub(super) fn precollect_generic_fn_templates(&mut self, stop_on_rbrace: bool) {
         let saved = self.cursor;
         let mut pending_attrs = ParsedAttrFlags::default();
@@ -73,7 +40,10 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             let mut fn_off = 0usize;
-            if self.peek().kind == TokenKind::KwUnsafe {
+            if self.peek().kind == TokenKind::Ident && self.peek_lex() == "async" {
+                fn_off += 1;
+            }
+            if self.peek_n(fn_off).kind == TokenKind::KwUnsafe {
                 fn_off += 1;
             }
             if self.peek_n(fn_off).kind == TokenKind::Ident && self.peek_n_lex(fn_off) == "extern" {
@@ -115,179 +85,6 @@ impl<'a> PodParser<'a> {
                 _ => {}
             }
         }
-    }
-
-    pub(super) fn collect_param_type_tokens(&mut self) -> Vec<Vec<(bool, String)>> {
-        let mut out = Vec::new();
-        if self.peek().kind != TokenKind::LParen {
-            return out;
-        }
-        self.advance();
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            let mut param_toks: Vec<(bool, String)> = Vec::new();
-            let mut angle = 0usize;
-            let mut paren = 0usize;
-            let mut brack = 0usize;
-            let mut colon_idx: Option<usize> = None;
-            while !self.is_eof() {
-                let tk = self.peek();
-                if angle == 0 && paren == 0 && brack == 0 {
-                    if tk.kind == TokenKind::RParen || tk.kind == TokenKind::Comma {
-                        break;
-                    }
-                    if tk.kind == TokenKind::Colon && colon_idx.is_none() {
-                        colon_idx = Some(param_toks.len());
-                    }
-                }
-                let lx = self.peek_lex().to_string();
-                if matches!(tk.kind, TokenKind::IntLit(_))
-                    && lx.starts_with('\'')
-                    && !lx.ends_with('\'')
-                {
-                    let mut merged = lx;
-                    let mut last_end = tk.span.end;
-                    self.advance();
-                    while !self.is_eof() {
-                        let nxt = self.peek();
-                        if nxt.span.start != last_end {
-                            break;
-                        }
-                        let nlx = self.peek_lex();
-                        if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                            merged.push_str(nlx);
-                            last_end = nxt.span.end;
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    param_toks.push((false, merged));
-                    continue;
-                }
-                match tk.kind {
-                    TokenKind::Lt => angle += 1,
-                    TokenKind::Gt => angle = angle.saturating_sub(1),
-                    TokenKind::Shr => angle = angle.saturating_sub(2),
-                    TokenKind::LParen => paren += 1,
-                    TokenKind::RParen => paren = paren.saturating_sub(1),
-                    TokenKind::LBracket => brack += 1,
-                    TokenKind::RBracket => brack = brack.saturating_sub(1),
-                    _ => {}
-                }
-                self.advance();
-                param_toks.push((tk.kind == TokenKind::Ident && !lx.starts_with('\''), lx));
-            }
-            if let Some(ci) = colon_idx {
-                out.push(param_toks[(ci + 1)..].to_vec());
-            }
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-        }
-        if self.peek().kind == TokenKind::RParen {
-            self.advance();
-        }
-        out
-    }
-
-    pub(super) fn capture_generic_fn_template(&mut self, attrs: ParsedAttrFlags) {
-        let is_cfg_test = attrs.is_cfg_test || self.in_cfg_test_mod;
-        let mut is_unsafe = false;
-        if self.peek().kind == TokenKind::KwUnsafe {
-            is_unsafe = true;
-            self.advance();
-        }
-        if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
-            self.advance();
-            if self.peek().kind == TokenKind::StrLit {
-                self.advance();
-            }
-        }
-        let fn_start = self.cursor;
-        if self.peek().kind != TokenKind::KwFn {
-            return;
-        }
-        self.advance();
-        if self.peek().kind != TokenKind::Ident {
-            return;
-        }
-        let (_, name_idx) = self.advance_idx();
-        let raw_name = self.lex_at(name_idx).to_string();
-        let type_params = self.parse_generic_param_names();
-        let param_type_tokens = self.collect_param_type_tokens();
-        let mut brack = 0usize;
-        let mut paren = 0usize;
-        while !self.is_eof() {
-            let k = self.peek().kind;
-            if brack == 0 && paren == 0 && matches!(k, TokenKind::LBrace | TokenKind::Semi) {
-                break;
-            }
-            match k {
-                TokenKind::LBracket => brack += 1,
-                TokenKind::RBracket => brack = brack.saturating_sub(1),
-                TokenKind::LParen => paren += 1,
-                TokenKind::RParen => paren = paren.saturating_sub(1),
-                _ => {}
-            }
-            self.advance();
-        }
-        if self.peek().kind != TokenKind::LBrace {
-            if self.peek().kind == TokenKind::Semi {
-                self.advance();
-            }
-            return;
-        }
-        self.advance();
-        let mut depth = 1usize;
-        while !self.is_eof() && depth > 0 {
-            match self.advance().kind {
-                TokenKind::LBrace => depth += 1,
-                TokenKind::RBrace => depth -= 1,
-                _ => {}
-            }
-        }
-        let fn_end = self.cursor.saturating_sub(1);
-        let fn_tokens = snapshot_body_tokens(
-            self.source,
-            &self.tokens,
-            self.token_lexemes.as_deref(),
-            fn_start,
-            fn_end,
-        );
-        let impl_struct = self
-            .current_impl
-            .as_ref()
-            .and_then(|c| c.struct_idx.map(|sidx| (sidx, c.target_name.clone())));
-        let mod_prefix = if impl_struct.is_none() && !self.mod_stack.is_empty() {
-            Some(self.mod_stack.join("::"))
-        } else {
-            None
-        };
-        let tmpl_key = if let Some((_, ref sname)) = impl_struct {
-            format!("{}::{}", sname, raw_name)
-        } else if let Some(ref mp) = mod_prefix {
-            let qual = format!("{}::{}", mp, raw_name);
-            self.mod_local_fns.insert(raw_name.clone(), qual.clone());
-            qual
-        } else {
-            raw_name.clone()
-        };
-        self.generic_fn_templates.insert(
-            tmpl_key,
-            GenericFnTemplate {
-                name: raw_name,
-                mod_prefix,
-                impl_struct,
-                is_cfg_test,
-                is_unsafe,
-                inline_hint: attrs.inline_hint,
-                is_cold: attrs.is_cold,
-                is_intrinsic: attrs.is_intrinsic,
-                type_params,
-                param_type_tokens,
-                fn_tokens,
-            },
-        );
     }
 
     pub(super) fn capture_body_tokens(&mut self) -> Vec<(bool, String)> {
@@ -551,7 +348,10 @@ impl<'a> PodParser<'a> {
                 .map(|t| self.table.symbols.resolve(t.name).to_string())
                 .unwrap_or(short);
             trait_sym = Some(self.table.symbols.intern(&matched_name));
-            trait_name_str = Some(matched_name);
+            trait_name_str = Some(matched_name.clone());
+            if matched_name == "Future" || matched_name.ends_with("::Future") {
+                self.ensure_future_trait();
+            }
             if self.peek().kind == TokenKind::Lt {
                 trait_arg_srcs = self
                     .parse_angle_type_args()
@@ -605,6 +405,25 @@ impl<'a> PodParser<'a> {
             if self.peek().kind == TokenKind::Ident && self.peek_lex() == "type" {
                 pending_attrs = ParsedAttrFlags::default();
                 assoc_types.push(self.parse_impl_assoc_type_item(&mut assoc_type_srcs));
+            } else if self.peek().kind == TokenKind::Ident
+                && self.peek_lex() == "async"
+                && (self.peek_n(1).kind == TokenKind::KwFn
+                    || (self.peek_n(1).kind == TokenKind::KwUnsafe
+                        && self.peek_n(2).kind == TokenKind::KwFn))
+            {
+                let m_off = if self.peek_n(1).kind == TokenKind::KwUnsafe { 3 } else { 2 };
+                let m_tok = self.peek_n(m_off);
+                if Self::is_ident_like(m_tok.kind) {
+                    let m_str = self.lex_at(self.cursor + m_off).to_string();
+                    implemented_methods.push(self.table.symbols.intern(&m_str));
+                    overridden_methods.insert(m_str);
+                }
+                let fn_attrs = std::mem::take(&mut pending_attrs);
+                if target.is_concrete {
+                    self.parse_async_function(fn_attrs);
+                } else {
+                    self.skip_prescan_item();
+                }
             } else if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe) {
                 let m_off = if self.peek().kind == TokenKind::KwUnsafe { 2 } else { 1 };
                 let m_tok = self.peek_n(m_off);
@@ -739,96 +558,10 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn register_param_var_in_scope(&mut self, p_sym: SymbolId, p_ty: TypeId) {
-        let base_p_ty = p_ty.strip_ref();
-        if base_p_ty == TypeId::STR {
-            self.str_vars.insert(p_sym);
-            self.slice_vars.insert(p_sym);
-        } else if base_p_ty == TypeId::BYTES {
-            self.slice_vars.insert(p_sym);
-        } else if let TypeKind::ArrayI32(arr_len) = p_ty.classify() {
-            self.array_vars.insert(p_sym, arr_len as u32);
-        } else if let TypeKind::Vec(elem_ty) = p_ty.classify() {
-            self.vec_vars.insert(p_sym, elem_ty);
-        } else if let TypeKind::Map(k_ty, v_ty) = p_ty.classify() {
-            self.map_vars.insert(p_sym, (k_ty, v_ty));
-        } else if base_p_ty == TypeId::STRING {
-            self.string_vars.insert(p_sym);
-        } else if let TypeKind::Enum(eidx) = p_ty.classify() {
-            self.local_enums.insert(p_sym, eidx);
-            if self
-                .table
-                .enums
-                .get(eidx)
-                .map(|e| {
-                    let en = self.table.symbols.resolve(e.name);
-                    en == "Result" || en.starts_with("__Result_")
-                })
-                .unwrap_or(false)
-            {
-                self.result_vars.insert(p_sym);
-            }
-        } else if let TypeKind::Struct(sidx) = p_ty.classify() {
-            self.local_structs.insert(p_sym, sidx);
-            if let Some(&(cidx, _, ref fn_name)) = self.closure_env_by_struct.get(&sidx) {
-                self.closure_vars.insert(
-                    p_sym,
-                    crate::syntax::state::ClosureBinding {
-                        fn_name: fn_name.clone(),
-                        env_struct_idx: Some(sidx),
-                        closure_idx: cidx,
-                        fn_ptr_adapter: None,
-                    },
-                );
-            }
-        } else if let TypeKind::Union(uidx) = p_ty.classify() {
-            self.local_unions.insert(p_sym, uidx);
-        } else {
-            if p_ty.is_fn_ptr() {
-                self.fn_ptr_vars.insert(p_sym, p_ty);
-            } else {
-                self.scoped_scalars.insert(p_sym);
-            }
-            if p_ty != TypeId::UNKNOWN {
-                self.scalar_var_types.insert(p_sym, p_ty);
-            }
-        }
-    }
-
     pub(super) fn parse_function(&mut self, attrs: ParsedAttrFlags) {
-        self.slice_vars.clear();
-        self.str_vars.clear();
-        self.array_vars.clear();
-        self.vec_vars.clear();
-        self.untyped_vec_vars.clear();
-        self.untyped_vec_links.clear();
-        self.inferred_let_vars.clear();
-        self.map_vars.clear();
-        self.string_vars.clear();
-        self.bytes_alias_str.clear();
-        self.result_vars.clear();
-        self.local_structs.clear();
-        self.local_enums.clear();
-        self.local_unions.clear();
-        self.ref_params.clear();
-        self.ref_param_kinds.clear();
-        self.closure_vars.clear();
-        self.last_closure_expr = None;
-        self.scoped_scalars.clear();
-        self.scalar_var_types.clear();
-        self.fn_ptr_vars.clear();
-        self.tuple_lit_types.clear();
-        self.expected_fn_sig = None;
-        self.pending_stmts.clear();
+        self.clear_fn_local_scopes();
         let saved_active_generics = self.active_generic_params.clone();
         self.active_generic_params.clear();
-        self.current_fn_name = None;
-        self.current_fn_params.clear();
-        self.expected_float_ty = None;
-        self.expected_int_ty = None;
-        self.expected_atomic_ty = None;
-        self.expected_ptr_ty = None;
-        self.expected_transmute_ty = None;
         let mut is_unsafe = false;
         let mut fn_start_span = self.peek().span;
         if self.peek().kind == TokenKind::KwUnsafe {
@@ -888,47 +621,13 @@ impl<'a> PodParser<'a> {
         let mut receiver_struct = None;
         let mut receiver_borrow = None;
         while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            if let Some((impl_sidx, impl_ty)) = self
-                .current_impl
-                .as_ref()
-                .map(|c| (c.struct_idx, c.target_ty))
-            {
-                let self_match = if self.peek().kind == TokenKind::Amp {
-                    if self.peek_n(1).kind == TokenKind::KwMut && self.peek_n_lex(2) == "self" {
-                        Some((2usize, Some(BorrowKind::Mutable), true))
-                    } else if self.peek_n_lex(1) == "self" {
-                        Some((1usize, Some(BorrowKind::Shared), false))
-                    } else {
-                        None
-                    }
-                } else if self.peek_lex() == "self" {
-                    Some((0usize, None, false))
-                } else if self.peek().kind == TokenKind::KwMut && self.peek_n_lex(1) == "self" {
-                    Some((1usize, None, true))
-                } else {
-                    None
-                };
-                if let Some((skip_cnt, bkind, is_mut_recv)) = self_match {
-                    for _ in 0..skip_cnt {
-                        self.advance();
-                    }
-                    let (_, self_idx) = self.advance_idx();
-                    let self_sym = self.intern_at(self_idx);
-                    receiver_struct = impl_sidx;
-                    receiver_borrow = bkind;
-                    if let Some(bk) = bkind {
-                        self.ref_params.insert(self_sym);
-                        self.ref_param_kinds.insert(self_sym, bk);
-                    }
-                    self.register_param_var_in_scope(self_sym, impl_ty);
-                    params.push((self_sym, impl_ty));
-                    param_borrows.push(bkind);
-                    param_muts.push(is_mut_recv);
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                    }
-                    continue;
+            if self.try_parse_impl_self_param(&mut params, &mut param_borrows, &mut param_muts) {
+                receiver_struct = self.current_impl.as_ref().and_then(|c| c.struct_idx);
+                receiver_borrow = param_borrows.last().copied().flatten();
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
                 }
+                continue;
             }
             let mut is_mut_binding = false;
             if self.peek().kind == TokenKind::KwMut {
@@ -937,6 +636,9 @@ impl<'a> PodParser<'a> {
             }
             let (_, p_idx) = self.expect_idx(TokenKind::Ident, "parameter");
             let p_sym = self.intern_at(p_idx);
+            if params.is_empty() && self.table.symbols.resolve(p_sym) == "self" {
+                receiver_struct = self.current_impl.as_ref().and_then(|c| c.struct_idx);
+            }
             self.expect(TokenKind::Colon, "`:`");
             let (p_ty, p_borrow) = self.parse_type_with_borrow();
             if let Some(bk) = p_borrow {

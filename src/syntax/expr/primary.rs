@@ -130,6 +130,18 @@ impl<'a> PodParser<'a> {
             TokenKind::KwUnsafe if self.peek().kind == TokenKind::LBrace => {
                 self.parse_unsafe_block_expr(tok)
             }
+            TokenKind::Ident
+                if self.lex_at(tok_idx) == "async" && self.peek().kind == TokenKind::LBrace =>
+            {
+                self.parse_async_block_expr(tok.span, false)
+            }
+            TokenKind::Ident
+                if self.lex_at(tok_idx) == "async"
+                    && self.peek().kind == TokenKind::KwMove
+                    && self.peek_n(1).kind == TokenKind::LBrace =>
+            {
+                self.parse_async_block_expr(tok.span, true)
+            }
             TokenKind::Ident | TokenKind::KwUnion => self.parse_ident_or_path_expr(tok, tok_idx),
             _ => self.table.pod.push_expr(ExprView::IntLit(0), tok.span),
         }
@@ -384,10 +396,10 @@ impl<'a> PodParser<'a> {
         variant: &str,
         payloads: &[ExprId],
     ) -> SymbolId {
-        let pfx = if base_enum == "Option" {
-            "__Option_"
-        } else {
-            "__Result_"
+        let pfx = match base_enum {
+            "Option" => "__Option_",
+            "Poll" => "__Poll_",
+            _ => "__Result_",
         };
         if let Some(ref exp) = self.expected_struct_name {
             if exp == base_enum || exp.starts_with(pfx) {
@@ -407,6 +419,8 @@ impl<'a> PodParser<'a> {
                 if pty != TypeId::I32 && pty != TypeId::UNKNOWN {
                     let eidx = if base_enum == "Option" {
                         self.ensure_option_enum(pty)
+                    } else if base_enum == "Poll" {
+                        self.ensure_poll_enum(pty)
                     } else if variant == "Ok" {
                         self.ensure_result_enum(pty, TypeId::I32)
                     } else {
@@ -416,7 +430,11 @@ impl<'a> PodParser<'a> {
                 }
             }
         }
-        let eidx = ensure_builtin_enum(&mut self.table, base_enum);
+        let eidx = if base_enum == "Poll" {
+            self.ensure_poll_enum(TypeId::I32)
+        } else {
+            ensure_builtin_enum(&mut self.table, base_enum)
+        };
         self.table.enums[eidx].name
     }
 
@@ -561,7 +579,40 @@ impl<'a> PodParser<'a> {
                 joined_raw
             };
             let joined = normalize_std_path(&expanded, &self.std_fn_aliases);
+            self.ensure_async_prim_for_path(&joined);
+            let async_short = crate::syntax::ty::async_prim::strip_async_std_prefix(&joined);
+            if matches!(async_short, "Poll::Ready" | "Poll::Pending") {
+                let var_str = if async_short == "Poll::Ready" { "Ready" } else { "Pending" };
+                let sub_sym = self.table.symbols.intern(var_str);
+                let (payloads, end_p) = if var_str == "Ready" && self.peek().kind == TokenKind::LParen {
+                    let expected_payload = match self.current_return_ty.classify() {
+                        TypeKind::Enum(eidx) => self
+                            .table
+                            .enums
+                            .get(eidx)
+                            .and_then(|ed| ed.variants.iter().find(|v| v.discriminant == 0))
+                            .map(|v| v.payload_types.clone())
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    self.parse_paren_args_with_expected(&expected_payload)
+                } else {
+                    (Vec::new(), last_end)
+                };
+                let enum_sym = self.resolve_contextual_prelude_enum("Poll", var_str, &payloads);
+                let (list_start, len) = self.table.pod.push_expr_list(&payloads);
+                return self.table.pod.push_expr(
+                    ExprView::EnumInit {
+                        enum_name: enum_sym,
+                        variant: sub_sym,
+                        list_start,
+                        payload_len: len.min(255) as u8,
+                    },
+                    Span::new(tok.span.start, end_p),
+                );
+            }
             self.ensure_builtin_call_result_enums(&joined);
+            self.ensure_async_prim_for_path(&joined);
             if let Some(lowered) =
                 self.try_lower_atomic_path_expr(&joined, &explicit_targs, tok.span, last_end)
             {
@@ -578,6 +629,11 @@ impl<'a> PodParser<'a> {
                     self.try_lower_intrinsic_call(&joined, &explicit_targs, &args, call_sp)
                 {
                     return intrinsic;
+                }
+                if let Some(async_call) =
+                    self.try_lower_async_primitive_path_call(&joined, &args, call_sp)
+                {
+                    return async_call;
                 }
                 if let Some((prefix, method)) = joined.rsplit_once("::") {
                     let _ = self.ensure_trait_default_method_monomorphized(prefix, method);
@@ -671,6 +727,7 @@ impl<'a> PodParser<'a> {
                 Vec::new()
             } else {
                 let target_name = self.resolve_unqualified_call_name(&resolved_ident);
+                self.ensure_async_prim_for_path(&target_name);
                 let norm = normalize_std_path(&target_name, &self.std_fn_aliases);
                 let mut params = self.lookup_fn_param_types_with_hints(&norm, false);
                 if params.is_empty() {
@@ -742,6 +799,7 @@ impl<'a> PodParser<'a> {
         }
         if !explicit_targs.is_empty() {
             let target_name = self.resolve_unqualified_call_name(&resolved_ident);
+            self.ensure_async_prim_for_path(&target_name);
             if let Some(mono_name) =
                 self.try_monomorphize_fn_call(&target_name, &explicit_targs, &[])
             {

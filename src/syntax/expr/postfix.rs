@@ -551,6 +551,14 @@ impl<'a> PodParser<'a> {
                     }
                     let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field or method name");
                     let mname = self.lex_at(f_idx).to_string();
+                    if mname == "await"
+                        && self.peek().kind != TokenKind::LParen
+                        && !(self.peek().kind == TokenKind::ColonColon
+                            && self.peek_n(1).kind == TokenKind::Lt)
+                    {
+                        expr = self.lower_await_postfix(expr, f_tok.span);
+                        continue;
+                    }
                     let method_targs = if self.peek().kind == TokenKind::ColonColon
                         && self.peek_n(1).kind == TokenKind::Lt
                     {
@@ -722,6 +730,18 @@ impl<'a> PodParser<'a> {
                         ) {
                             expr = lowered;
                             continue;
+                        }
+                        if let Some(full_recv_ty) = self.resolve_expr_type(expr) {
+                            if let Some(lowered_async) = self.try_lower_async_primitive_method_call(
+                                expr,
+                                full_recv_ty,
+                                &mname,
+                                &args,
+                                sp,
+                            ) {
+                                expr = lowered_async;
+                                continue;
+                            }
                         }
                         if let Some(eq_lowered) =
                             self.try_lower_scalar_eq_method(expr, &mname, &args, sp)

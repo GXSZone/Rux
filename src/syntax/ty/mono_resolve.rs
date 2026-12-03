@@ -149,6 +149,17 @@ impl<'a> PodParser<'a> {
         if let Some(didx) = ty.dyn_trait_idx() {
             return self.format_dyn_trait_src_local(didx);
         }
+        if let Some(inner) = ty.pin_inner_ty() {
+            return format!("Pin<{}>", self.type_id_to_rust_src(inner));
+        }
+        if let Some(midx) = ty.future_sm_idx() {
+            if let Some(meta) = self.table.cold.async_machine_meta(midx) {
+                return self.table.symbols.resolve(meta.state_struct_name).to_string();
+            }
+        }
+        if ty == TypeId::WAKER {
+            return "Waker".to_string();
+        }
         match ty.classify() {
             TypeKind::Primitive(lbl) => {
                 if lbl == "?" || lbl == "Custom" || lbl == "T" {
@@ -235,6 +246,18 @@ impl<'a> PodParser<'a> {
                             self.type_id_to_rust_src(ok),
                             self.type_id_to_rust_src(err)
                         );
+                    }
+                    if ename == "Poll" {
+                        return "Poll<i32>".to_string();
+                    }
+                    if ename.starts_with("__Poll_") {
+                        let inner = ed
+                            .variants
+                            .iter()
+                            .find(|v| self.table.symbols.resolve(v.name) == "Ready")
+                            .and_then(|v| v.payload_types.first().copied())
+                            .unwrap_or(TypeId::I32);
+                        return format!("Poll<{}>", self.type_id_to_rust_src(inner));
                     }
                     if let Some((base, args)) = self.monomorphized_origins.get(ename) {
                         return format!("{}<{}>", base, args.join(", "));

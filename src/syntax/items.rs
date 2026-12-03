@@ -102,6 +102,14 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwUnsafe if self.peek_n(1).kind == TokenKind::KwImpl => {
                     self.parse_top_impl();
                 }
+                TokenKind::Ident
+                    if self.peek_lex() == "async"
+                        && (self.peek_n(1).kind == TokenKind::KwFn
+                            || (self.peek_n(1).kind == TokenKind::KwUnsafe
+                                && self.peek_n(2).kind == TokenKind::KwFn)) =>
+                {
+                    self.parse_async_function(attrs)
+                }
                 TokenKind::KwFn | TokenKind::KwUnsafe => self.parse_function(attrs),
                 TokenKind::Ident if self.peek_lex() == "extern" => self.parse_function(attrs),
                 _ => {
@@ -477,6 +485,14 @@ impl<'a> PodParser<'a> {
                 TokenKind::KwImpl => sub.parse_concrete_impl_block(),
                 TokenKind::KwUnsafe if sub.peek_n(1).kind == TokenKind::KwImpl => {
                     sub.parse_concrete_impl_block()
+                }
+                TokenKind::Ident
+                    if sub.peek_lex() == "async"
+                        && (sub.peek_n(1).kind == TokenKind::KwFn
+                            || (sub.peek_n(1).kind == TokenKind::KwUnsafe
+                                && sub.peek_n(2).kind == TokenKind::KwFn)) =>
+                {
+                    sub.parse_async_function(attrs)
                 }
                 TokenKind::KwFn | TokenKind::KwUnsafe => sub.parse_function(attrs),
                 _ => {

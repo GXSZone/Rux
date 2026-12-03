@@ -41,6 +41,15 @@ impl<'a> PodParser<'a> {
                 .and_then(|sidx| self.table.structs.get(sidx))
                 .map(|s| (s.size_bytes, s.align_bytes.max(1)));
         }
+        if let Some(midx) = ty.future_sm_idx() {
+            return self
+                .table
+                .cold
+                .async_machine_meta(midx)
+                .and_then(|m| m.state_struct_idx)
+                .and_then(|sidx| self.table.structs.get(sidx))
+                .map(|s| (s.size_bytes, s.align_bytes.max(1)));
+        }
         match ty.classify() {
             TypeKind::Struct(sidx) => self
                 .table
@@ -423,6 +432,12 @@ impl<'a> PodParser<'a> {
                     format!("ImplTrait_{}", bidx)
                 } else if let Some(didx) = ty.dyn_trait_idx() {
                     format!("Dyn_{}", didx)
+                } else if let Some(inner) = ty.pin_inner_ty() {
+                    format!("Pin_{}", self.format_type_mangle(inner))
+                } else if let Some(midx) = ty.future_sm_idx() {
+                    format!("AsyncSM_{}", midx)
+                } else if ty == TypeId::WAKER {
+                    "Waker".to_string()
                 } else if ty.is_self_type() {
                     "Self".to_string()
                 } else if ty == TypeId::GENERIC_T {
@@ -518,6 +533,12 @@ impl<'a> PodParser<'a> {
                 .closure_meta(cidx)
                 .is_some_and(|m| m.is_copy);
         }
+        if let Some(inner) = ty.pin_inner_ty() {
+            return self.is_copy_type_syntax_depth(inner, depth + 1);
+        }
+        if ty.future_sm_idx().is_some() {
+            return false;
+        }
         if ty.is_integer()
             || ty.is_float()
             || matches!(
@@ -561,6 +582,19 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn type_slots(&self, ty: TypeId) -> u32 {
+        if let Some(inner) = ty.pin_inner_ty() {
+            return self.type_slots(inner);
+        }
+        if let Some(midx) = ty.future_sm_idx() {
+            return self
+                .table
+                .cold
+                .async_machine_meta(midx)
+                .and_then(|m| m.state_struct_idx)
+                .and_then(|sidx| self.table.structs.get(sidx))
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1);
+        }
         if ty.is_dyn_fat_ptr() || ty.is_dyn_trait() {
             return 4;
         }
@@ -824,6 +858,46 @@ impl<'a> PodParser<'a> {
             span: zsp,
         });
         idx
+    }
+
+    pub(in crate::syntax) fn resolve_future_output_ty(&self, future_ty: TypeId) -> Option<TypeId> {
+        let base_ty = future_ty.strip_ref();
+        if let Some(midx) = base_ty.future_sm_idx() {
+            return self
+                .table
+                .cold
+                .async_machine_meta(midx)
+                .map(|m| m.output_ty);
+        }
+        if let Some(didx) = base_ty.dyn_trait_idx() {
+            if let Some(spec) = self.table.cold.pools().dyn_traits.get(didx as usize) {
+                if let Some(ab) = spec
+                    .assoc_bindings
+                    .iter()
+                    .find(|b| self.table.symbols.resolve(b.name) == "Output")
+                {
+                    return Some(ab.ty);
+                }
+            }
+        }
+        for imp in self.table.cold.pools().trait_impl_exts {
+            if imp.target_ty == base_ty {
+                let tn = self.table.symbols.resolve(imp.trait_name);
+                let short = tn.rsplit_once("::").map(|(_, s)| s).unwrap_or(tn);
+                if short == "Future" {
+                    if let Some(at) = imp
+                        .assoc_types
+                        .iter()
+                        .find(|a| self.table.symbols.resolve(a.name) == "Output")
+                    {
+                        if let Some(ty) = at.assigned_ty.or(at.default_ty) {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
 }

@@ -2,7 +2,7 @@
 //! expression parsers for `rux::syntax`.
 
 use crate::core::pod_ast::{ExprView, MatchArm, StmtView};
-use crate::core::{ExprId, Span, SymbolId, TypeId};
+use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{Token, TokenKind};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{build_ordered_struct_init, emit_for_range_loop, emit_vec_push_stmt};
@@ -636,5 +636,37 @@ impl<'a> PodParser<'a> {
             }
         }
         self.table.pod.push_expr(ExprView::Var(vec_sym), full_sp)
+    }
+
+    pub(in crate::syntax) fn resolve_scrutinee_concrete_enum(
+        &self,
+        scrutinee: ExprId,
+        parsed_enum: SymbolId,
+    ) -> SymbolId {
+        let Some(ty) = self.resolve_expr_type(scrutinee) else {
+            return parsed_enum;
+        };
+        let TypeKind::Enum(eidx) = ty.classify() else {
+            return parsed_enum;
+        };
+        let Some(edef) = self.table.enums.get(eidx) else {
+            return parsed_enum;
+        };
+        let scrut_sym = edef.name;
+        if parsed_enum == SymbolId::NONE {
+            return scrut_sym;
+        }
+        let parsed_name = self.table.symbols.resolve(parsed_enum);
+        let scrut_name = self.table.symbols.resolve(scrut_sym);
+        if (parsed_name == "Option"
+            && (scrut_name == "Option" || scrut_name.starts_with("__Option_")))
+            || (parsed_name == "Result"
+                && (scrut_name == "Result" || scrut_name.starts_with("__Result_")))
+            || (parsed_name == "Poll"
+                && (scrut_name == "Poll" || scrut_name.starts_with("__Poll_")))
+        {
+            return scrut_sym;
+        }
+        parsed_enum
     }
 }

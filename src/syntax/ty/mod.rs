@@ -1,5 +1,8 @@
 //! Type parsing, generic monomorphization, and closure capture analysis for `rux::syntax`.
 
+pub(in crate::syntax) mod async_liveness;
+pub(in crate::syntax) mod async_prim;
+pub(in crate::syntax) mod async_sm;
 pub(in crate::syntax) mod closure;
 mod closure_rewrite;
 mod closure_scan;

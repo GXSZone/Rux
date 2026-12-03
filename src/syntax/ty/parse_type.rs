@@ -583,6 +583,9 @@ impl<'a> PodParser<'a> {
                     || inner.is_assoc_proj()
                     || inner.is_impl_trait()
                     || inner.is_dyn_trait()
+                    || inner.is_pin()
+                    || inner.is_future_sm()
+                    || inner == TypeId::WAKER
                     || matches!(
                         inner,
                         TypeId::BOOL
@@ -634,6 +637,9 @@ impl<'a> PodParser<'a> {
                 || inner.is_assoc_proj()
                 || inner.is_impl_trait()
                 || inner.is_dyn_trait()
+                || inner.is_pin()
+                || inner.is_future_sm()
+                || inner == TypeId::WAKER
                 || matches!(
                     inner,
                     TypeId::BOOL
@@ -846,6 +852,39 @@ impl<'a> PodParser<'a> {
         if let Some(prim) = primitive_type_by_name(atomic_short) {
             return (prim, None);
         }
+        let async_short = crate::syntax::ty::async_prim::strip_async_std_prefix(&raw_ty);
+        if async_short == "Pin" && self.peek().kind == TokenKind::Lt {
+            self.advance();
+            let inner = self.parse_elem_type_preserving_borrow();
+            self.consume_gt_token();
+            return (TypeId::pin_ty(inner), None);
+        }
+        if async_short == "Poll" {
+            let inner = if self.peek().kind == TokenKind::Lt {
+                self.advance();
+                let t = self.parse_elem_type_preserving_borrow();
+                self.consume_gt_token();
+                t
+            } else {
+                TypeId::I32
+            };
+            if self.generic_templates.contains_key("Poll") {
+                let arg_src = self.type_id_to_rust_src(inner);
+                if let Some(mangled) = self.ensure_monomorphized("Poll", &[arg_src]) {
+                    let sym = self.table.symbols.intern(&mangled);
+                    if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+                        return (TypeId::enum_type(idx as u32), None);
+                    }
+                }
+            }
+            return (TypeId::enum_type(self.ensure_poll_enum(inner) as u32), None);
+        }
+        if matches!(async_short, "Context" | "Waker" | "RawWaker" | "RawWakerVTable") {
+            self.skip_angle_args();
+        }
+        if let Some(res) = self.resolve_async_struct_or_machine(&raw_ty) {
+            return res;
+        }
         if raw_ty == "Vec" {
             let elem_ty = if self.peek().kind == TokenKind::Lt {
                 self.advance();
@@ -980,13 +1019,25 @@ impl<'a> PodParser<'a> {
         let (_, p_idx) = self.advance_idx();
         let raw_first = self.lex_at(p_idx).to_string();
         if self.peek().kind == TokenKind::ColonColon {
-            if raw_first == "Option" || raw_first == "Result" {
-                let _ = ensure_builtin_enum(&mut self.table, &raw_first);
+            let mut segs = vec![raw_first.clone()];
+            while self.peek().kind == TokenKind::ColonColon {
+                self.advance();
+                let (_, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
+                segs.push(self.lex_at(v_idx).to_string());
             }
-            enum_name = self.table.symbols.intern(&raw_first);
-            self.advance();
-            let (_, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
-            variant_name = self.intern_at(v_idx);
+            let last_var = segs.pop().unwrap();
+            let base_path = segs.join("::");
+            let short_base = crate::syntax::ty::async_prim::strip_async_std_prefix(&base_path);
+            if short_base == "Option" || short_base == "Result" {
+                let _ = ensure_builtin_enum(&mut self.table, short_base);
+                enum_name = self.table.symbols.intern(short_base);
+            } else if short_base == "Poll" {
+                let _ = self.ensure_poll_enum(TypeId::I32);
+                enum_name = self.table.symbols.intern("Poll");
+            } else {
+                enum_name = self.table.symbols.intern(&base_path);
+            }
+            variant_name = self.table.symbols.intern(&last_var);
         } else if let Some((e_str, v_str, _)) = resolve_prelude_variant(&raw_first) {
             let _ = ensure_builtin_enum(&mut self.table, e_str);
             enum_name = self.table.symbols.intern(e_str);
