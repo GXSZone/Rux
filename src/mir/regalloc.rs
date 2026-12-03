@@ -100,8 +100,8 @@ pub struct LinearScanRegAlloc;
 
 impl LinearScanRegAlloc {
     /// Allocates physical registers or spill slots:
-    /// - `x86_64`: 7 regs for leaf (`r10d, r11d, ebx, r12d..r15d`), 5 callee-saved for non-leaf (`ebx, r12d..r15d`)
-    /// - `AArch64`: 10 regs for leaf (`w12..w15, w19..w24`), 6 callee-saved for non-leaf (`w19..w24`)
+    /// - `x86_64`: 11 regs for leaf (`r10d, r11d, ebx, r12d..r15d, esi, edi, r8d, r9d`), 5 callee-saved for non-leaf (`ebx, r12d..r15d`)
+    /// - `AArch64`: 14 regs for leaf (`w12..w15, w19..w24, w9..w11, w25`), 6 callee-saved for non-leaf (`w19..w24`)
     pub fn allocate(mir: &[MirInst], isa: IsaKind) -> RegAllocPlan {
         Self::allocate_with_pools(mir, &[], &[], isa)
     }
@@ -122,10 +122,7 @@ impl LinearScanRegAlloc {
                 MirInst::Call { .. }
                     | MirInst::SysCall { .. }
                     | MirInst::VecOp(
-                        MirVecOp::Push { .. }
-                            | MirVecOp::PushSlots { .. }
-                            | MirVecOp::PushByte { .. }
-                            | MirVecOp::PrintDynStr { .. }
+                        MirVecOp::PrintDynStr { .. }
                             | MirVecOp::AllocZero { .. }
                             | MirVecOp::Free { .. }
                     )
@@ -136,9 +133,9 @@ impl LinearScanRegAlloc {
             )
         });
         let gp_pool_size = match (isa, has_calls) {
-            (IsaKind::X86_64, false) => 7,
+            (IsaKind::X86_64, false) => 11,
             (IsaKind::X86_64, true) => 5,
-            (IsaKind::AArch64, false) => 10,
+            (IsaKind::AArch64, false) => 14,
             (IsaKind::AArch64, true) => 6,
         };
         let fp_pool_size = match (isa, has_calls) {
@@ -772,9 +769,19 @@ impl LinearScanRegAlloc {
         let mut lbl_pos = vec![usize::MAX; max_lbl as usize + 1];
         let mut loops = Vec::new();
         let mut asm_positions: Vec<(usize, u32)> = Vec::new();
+        let mut param_defs: Vec<(u16, bool)> = Vec::new();
+        let mut last_param_pos: usize = 0;
 
         for (i, &inst) in mir.iter().enumerate() {
             match inst {
+                MirInst::LoadParam { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
+                    param_defs.push((dst, false));
+                    last_param_pos = i;
+                }
+                MirInst::FloatOp(MirFloatOp::LoadParam { dst, .. }) => {
+                    param_defs.push((dst, true));
+                    last_param_pos = i;
+                }
                 MirInst::Label(l) => {
                     lbl_pos[l as usize] = i;
                 }
@@ -1130,6 +1137,18 @@ impl LinearScanRegAlloc {
                         *s = asm_i;
                     }
                 }
+            }
+        }
+
+        for (dst, is_fp) in param_defs {
+            let bounds = if is_fp || fp_kind_vec[dst as usize].is_some() {
+                &mut fp_bounds[dst as usize]
+            } else {
+                &mut gp_bounds[dst as usize]
+            };
+            if bounds.0 != usize::MAX {
+                bounds.0 = 0;
+                bounds.1 = bounds.1.max(last_param_pos);
             }
         }
 

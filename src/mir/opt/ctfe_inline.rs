@@ -6,6 +6,7 @@
 
 use super::flat::FlatEpochTable;
 use super::float_fold::{float_op_gp_dst, float_op_max_vreg};
+use crate::core::BinaryOp;
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
 use crate::mir::{
@@ -16,7 +17,12 @@ use std::collections::HashSet;
 
 const CTFE_STEP_BUDGET: usize = 20_000;
 const CTFE_MAX_DEPTH: usize = 64;
-const INLINE_MAX_INSTS: usize = 36;
+const INLINE_MAX_ROUNDS: usize = 3;
+const INLINE_LEAF_INSTS_COLD: usize = 72;
+const INLINE_LEAF_INSTS_HOT: usize = 120;
+const INLINE_LOOP_CALLEE_MAX_INSTS: usize = 48;
+const MAX_INLINE_GROWTH_PER_FN: usize = 1_200;
+const MAX_INLINE_TOTAL_FN_INSTS: usize = 4_000;
 const MAX_SAFE_VREG: usize = 16_384;
 
 pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
@@ -24,42 +30,59 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
         return;
     }
 
-    let pure_fns = compute_pure_functions(module);
+    let initial_lens: Vec<usize> = module.functions.iter().map(|f| f.insts.len()).collect();
 
-    // Phase 1: Leaf-function inlining into callers (e.g., `is_digit`, `is_alpha`, `combine4`)
-    let snapshot: Vec<MirFunction> = module.functions.clone();
-    for caller_idx in 0..module.functions.len() {
-        let mut inlined_count = 0usize;
-        let new_insts = try_inline_leaf_calls(
-            caller_idx,
-            &module.functions[caller_idx],
-            &snapshot,
-            module,
-            &mut inlined_count,
-        );
-        if inlined_count > 0 {
-            let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
-            let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
-            let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
-            let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
-            let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
-                &new_insts,
-                &mut fconsts,
-                &mut asms,
-                &mut call_pool,
-                &ptr_offs,
+    // Phase 1: Multi-round cost-model inlining (up to 3 rounds for recursive/layered leaf expansion)
+    for _round in 0..INLINE_MAX_ROUNDS {
+        let snapshot: Vec<MirFunction> = module.functions.clone();
+        let call_counts = compute_callee_call_counts(&snapshot, module);
+        let mut any_inlined = false;
+
+        for caller_idx in 0..module.functions.len() {
+            let growth_cap = initial_lens[caller_idx]
+                .saturating_add(MAX_INLINE_GROWTH_PER_FN)
+                .min(MAX_INLINE_TOTAL_FN_INSTS);
+            let mut inlined_count = 0usize;
+            let new_insts = try_inline_leaf_calls(
+                caller_idx,
+                &module.functions[caller_idx],
+                &snapshot,
+                module,
+                &call_counts,
+                growth_cap,
+                &mut inlined_count,
             );
-            new_stats.raw_inst_count = prev_raw;
-            new_stats.inlined_calls += inlined_count;
-            module.functions[caller_idx].float_consts = fconsts;
-            module.functions[caller_idx].inline_asms = asms;
-            module.functions[caller_idx].call_args_pool = call_pool;
-            module.functions[caller_idx].ptr_offsets = ptr_offs;
-            module.functions[caller_idx].insts = opt_insts;
-            module.functions[caller_idx].opt_stats = new_stats;
+            if inlined_count > 0 {
+                any_inlined = true;
+                let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
+                let prev_inlined = module.functions[caller_idx].opt_stats.inlined_calls;
+                let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
+                let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
+                let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
+                let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
+                let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
+                    &new_insts,
+                    &mut fconsts,
+                    &mut asms,
+                    &mut call_pool,
+                    &ptr_offs,
+                );
+                new_stats.raw_inst_count = prev_raw;
+                new_stats.inlined_calls = prev_inlined + inlined_count;
+                module.functions[caller_idx].float_consts = fconsts;
+                module.functions[caller_idx].inline_asms = asms;
+                module.functions[caller_idx].call_args_pool = call_pool;
+                module.functions[caller_idx].ptr_offsets = ptr_offs;
+                module.functions[caller_idx].insts = opt_insts;
+                module.functions[caller_idx].opt_stats = new_stats;
+            }
+        }
+        if !any_inlined {
+            break;
         }
     }
+
+    let pure_fns = compute_pure_functions(module);
 
     // Phase 2: Compile-Time Function Evaluation (CTFE) for pure calls with all-constant arguments
     let snapshot_ctfe: Vec<MirFunction> = module.functions.clone();
@@ -98,6 +121,51 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
     }
 }
 
+fn compute_callee_call_counts(functions: &[MirFunction], module: &MirModule) -> Vec<usize> {
+    let mut counts = vec![0usize; functions.len()];
+    for mf in functions {
+        for &inst in &mf.insts {
+            if let MirInst::Call { callee_idx, .. } = inst {
+                if let Some(cname) = mf.callees.get(callee_idx as usize) {
+                    if let Some(target_idx) = MirVm::resolve_callee_index(module, cname) {
+                        if let Some(c) = counts.get_mut(target_idx) {
+                            *c += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn collect_loop_ranges(insts: &[MirInst]) -> Vec<(usize, usize)> {
+    let mut max_l = 0u16;
+    for &inst in insts {
+        match inst {
+            MirInst::Label(l) | MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
+                max_l = max_l.max(l);
+            }
+            _ => {}
+        }
+    }
+    let mut lbl_pos = vec![usize::MAX; max_l as usize + 1];
+    let mut loops = Vec::new();
+    for (idx, &inst) in insts.iter().enumerate() {
+        match inst {
+            MirInst::Label(l) => lbl_pos[l as usize] = idx,
+            MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
+                let target = lbl_pos[l as usize];
+                if target <= idx {
+                    loops.push((target, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    loops
+}
+
 fn has_self_calls(module: &MirModule) -> bool {
     module.functions.iter().any(|mf| {
         mf.insts
@@ -124,10 +192,7 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::SliceLoadByte { .. }
                 | MirInst::FloatOp(_)
-                | MirInst::LoadImm64 { .. }
                 | MirInst::LoadParam64 { .. }
-                | MirInst::BinOp64 { .. }
-                | MirInst::IntCvt { .. }
                 | MirInst::StackLoad64 { .. }
                 | MirInst::StackStore64 { .. }
                 | MirInst::PrintInt64 { .. }
@@ -166,8 +231,27 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
     pure
 }
 
-fn is_inlinable_leaf(mf: &MirFunction) -> bool {
-    if mf.insts.is_empty() || mf.insts.len() > INLINE_MAX_INSTS || mf.agg_slots > 0 || !mf.strings.is_empty() {
+fn is_inlinable_leaf(
+    mf: &MirFunction,
+    in_loop: bool,
+    static_call_count: usize,
+) -> bool {
+    if mf.insts.is_empty() || mf.agg_slots > 0 || !mf.strings.is_empty() {
+        return false;
+    }
+    let callee_has_loop = !collect_loop_ranges(&mf.insts).is_empty();
+    let max_len = if callee_has_loop {
+        if in_loop {
+            INLINE_LOOP_CALLEE_MAX_INSTS
+        } else {
+            36
+        }
+    } else if in_loop || static_call_count <= 1 {
+        INLINE_LEAF_INSTS_HOT
+    } else {
+        INLINE_LEAF_INSTS_COLD
+    };
+    if mf.insts.len() > max_len {
         return false;
     }
     mf.insts.iter().all(|inst| {
@@ -182,13 +266,8 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
                 | MirInst::StackLoad { .. }
                 | MirInst::StackStore { .. }
                 | MirInst::FloatOp(_)
-                | MirInst::LoadImm64 { .. }
-                | MirInst::LoadParam64 { .. }
-                | MirInst::BinOp64 { .. }
-                | MirInst::IntCvt { .. }
                 | MirInst::StackLoad64 { .. }
                 | MirInst::StackStore64 { .. }
-                | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::InlineAsm { .. }
         )
@@ -352,13 +431,17 @@ fn try_inline_leaf_calls(
     caller: &MirFunction,
     snapshot: &[MirFunction],
     module: &MirModule,
+    call_counts: &[usize],
+    growth_cap: usize,
     inlined_count: &mut usize,
 ) -> Vec<MirInst> {
     let (mut cur_max_reg, mut cur_max_lbl) =
         max_vreg_and_label(&caller.insts, &caller.call_args_pool);
+    let caller_loops = collect_loop_ranges(&caller.insts);
     let mut out = Vec::with_capacity(caller.insts.len() + 32);
+    let mut projected_len = caller.insts.len();
 
-    for &inst in &caller.insts {
+    for (inst_pos, &inst) in caller.insts.iter().enumerate() {
         let MirInst::Call {
             dst: call_dst,
             callee_idx,
@@ -371,7 +454,7 @@ fn try_inline_leaf_calls(
             continue;
         };
         let call_args = caller.call_args(arg_start, arg_count);
-        if call_args.iter().any(|e| e.is_ptr()) {
+        if call_args.iter().any(|e| e.is_ptr() || e.is_fp()) {
             out.push(inst);
             continue;
         }
@@ -384,12 +467,35 @@ fn try_inline_leaf_calls(
             out.push(inst);
             continue;
         };
-        if target_idx == caller_idx || !is_inlinable_leaf(&snapshot[target_idx]) {
+        let in_loop = caller_loops
+            .iter()
+            .any(|&(ls, le)| inst_pos >= ls && inst_pos <= le);
+        let static_calls = call_counts.get(target_idx).copied().unwrap_or(2);
+        if target_idx == caller_idx
+            || !is_inlinable_leaf(&snapshot[target_idx], in_loop, static_calls)
+        {
             out.push(inst);
             continue;
         }
 
         let callee = &snapshot[target_idx];
+        let param64_safe = callee.insts.iter().all(|c| match c {
+            MirInst::LoadParam64 { param_idx, .. } => call_args
+                .get(*param_idx as usize)
+                .is_none_or(|e| e.is_wide64()),
+            _ => true,
+        });
+        if !param64_safe {
+            out.push(inst);
+            continue;
+        }
+
+        let new_projected = projected_len.saturating_add(callee.insts.len());
+        if new_projected > growth_cap {
+            out.push(inst);
+            continue;
+        }
+
         let (callee_max_reg, callee_max_lbl) =
             max_vreg_and_label(&callee.insts, &callee.call_args_pool);
         let next_reg_ceil = (cur_max_reg as usize) + 1 + (callee_max_reg as usize) + 1;
@@ -408,6 +514,11 @@ fn try_inline_leaf_calls(
                     dst: dst + reg_bias,
                     imm,
                 }),
+                MirInst::LoadImm64 { dst, lo, hi } => out.push(MirInst::LoadImm64 {
+                    dst: dst + reg_bias,
+                    lo,
+                    hi,
+                }),
                 MirInst::LoadParam { dst, param_idx } => {
                     if let Some(entry) = call_args.get(param_idx as usize) {
                         out.push(MirInst::MoveReg {
@@ -418,6 +529,20 @@ fn try_inline_leaf_calls(
                         out.push(MirInst::LoadImm {
                             dst: dst + reg_bias,
                             imm: 0,
+                        });
+                    }
+                }
+                MirInst::LoadParam64 { dst, param_idx } => {
+                    if let Some(entry) = call_args.get(param_idx as usize) {
+                        out.push(MirInst::MoveReg {
+                            dst: dst + reg_bias,
+                            src: entry.reg_or_slot,
+                        });
+                    } else {
+                        out.push(MirInst::LoadImm64 {
+                            dst: dst + reg_bias,
+                            lo: 0,
+                            hi: 0,
                         });
                     }
                 }
@@ -451,8 +576,36 @@ fn try_inline_leaf_calls(
                     lhs: lhs + reg_bias,
                     rhs: rhs + reg_bias,
                 }),
+                MirInst::BinOp64 { op, dst, lhs, rhs } => out.push(MirInst::BinOp64 {
+                    op,
+                    dst: dst + reg_bias,
+                    lhs: lhs + reg_bias,
+                    rhs: rhs + reg_bias,
+                }),
+                MirInst::IntCvt {
+                    dst,
+                    src,
+                    src_bits,
+                    dst_bits,
+                    signed,
+                } => out.push(MirInst::IntCvt {
+                    dst: dst + reg_bias,
+                    src: src + reg_bias,
+                    src_bits,
+                    dst_bits,
+                    signed,
+                }),
                 MirInst::PrintInt { src, newline } => out.push(MirInst::PrintInt {
                     src: src + reg_bias,
+                    newline,
+                }),
+                MirInst::PrintInt64 {
+                    src,
+                    signed,
+                    newline,
+                } => out.push(MirInst::PrintInt64 {
+                    src: src + reg_bias,
+                    signed,
                     newline,
                 }),
                 MirInst::Label(l) => out.push(MirInst::Label(l + lbl_bias)),
@@ -478,6 +631,7 @@ fn try_inline_leaf_calls(
 
         cur_max_reg = reg_bias.saturating_add(callee_max_reg);
         cur_max_lbl = exit_lbl;
+        projected_len = new_projected;
         *inlined_count += 1;
     }
 
@@ -624,7 +778,10 @@ fn eval_pure_fn_ctfe(
     }
     let mf = snapshot.get(fn_idx)?;
     let (max_r, max_l) = max_vreg_and_label(&mf.insts, &mf.call_args_pool);
-    let mut regs = vec![0i32; (max_r as usize) + 1];
+    let rlen = (max_r as usize) + 1;
+    let mut regs = vec![0i32; rlen];
+    let mut regs64 = vec![0i64; rlen];
+    let mut is64 = vec![false; rlen];
     let stack_len = mf.agg_slots.max(512);
     let mut stack = vec![0i32; stack_len];
     let mut labels = vec![usize::MAX; (max_l as usize) + 1];
@@ -641,26 +798,153 @@ fn eval_pure_fn_ctfe(
         }
         *rem_steps -= 1;
         match mf.insts[pc] {
-            MirInst::LoadImm { dst, imm } => regs[dst as usize] = imm,
+            MirInst::LoadImm { dst, imm } => {
+                regs[dst as usize] = imm;
+                is64[dst as usize] = false;
+            }
+            MirInst::LoadImm64 { dst, lo, hi } => {
+                let bits = (((hi as u64) << 32) | (lo as u64)) as i64;
+                regs[dst as usize] = bits as i32;
+                regs64[dst as usize] = bits;
+                is64[dst as usize] = true;
+            }
             MirInst::LoadParam { dst, param_idx } => {
                 regs[dst as usize] = args.get(param_idx as usize).copied().unwrap_or(0);
+                is64[dst as usize] = false;
             }
-            MirInst::MoveReg { dst, src } => regs[dst as usize] = regs[src as usize],
+            MirInst::MoveReg { dst, src } => {
+                let (d, s) = (dst as usize, src as usize);
+                regs[d] = regs[s];
+                regs64[d] = regs64[s];
+                is64[d] = is64[s];
+            }
             MirInst::Select {
                 dst,
                 cond_reg,
                 true_val,
                 false_val,
             } => {
-                regs[dst as usize] = if regs[cond_reg as usize] != 0 {
-                    regs[true_val as usize]
+                let chosen = if regs[cond_reg as usize] != 0 {
+                    true_val as usize
                 } else {
-                    regs[false_val as usize]
+                    false_val as usize
                 };
+                let d = dst as usize;
+                regs[d] = regs[chosen];
+                regs64[d] = regs64[chosen];
+                is64[d] = is64[chosen];
             }
             MirInst::BinOp { op, dst, lhs, rhs } => {
                 regs[dst as usize] =
                     MirVm::eval_binop(op, regs[lhs as usize], regs[rhs as usize]);
+                is64[dst as usize] = false;
+            }
+            MirInst::BinOp64 { op, dst, lhs, rhs } => {
+                let read_i = |r: u16| -> i64 {
+                    if is64[r as usize] {
+                        regs64[r as usize]
+                    } else {
+                        regs[r as usize] as i64
+                    }
+                };
+                let read_u = |r: u16| -> u64 {
+                    if is64[r as usize] {
+                        regs64[r as usize] as u64
+                    } else {
+                        regs[r as usize] as u32 as u64
+                    }
+                };
+                let li = read_i(lhs);
+                let ri = read_i(rhs);
+                let lu = read_u(lhs);
+                let ru = read_u(rhs);
+                let d = dst as usize;
+                match op {
+                    BinaryOp::Add => {
+                        let v = li.wrapping_add(ri);
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::Sub => {
+                        let v = li.wrapping_sub(ri);
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::Mul => {
+                        let v = li.wrapping_mul(ri);
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::Shl => {
+                        let v = li.wrapping_shl((ru & 63) as u32);
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::Shr => {
+                        let v = li.wrapping_shr((ru & 63) as u32);
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::UShr => {
+                        let v = lu.wrapping_shr((ru & 63) as u32) as i64;
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::BitAnd => {
+                        let v = li & ri;
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::BitOr => {
+                        let v = li | ri;
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    BinaryOp::BitXor => {
+                        let v = li ^ ri;
+                        regs[d] = v as i32;
+                        regs64[d] = v;
+                        is64[d] = true;
+                    }
+                    _ => return None,
+                }
+            }
+            MirInst::IntCvt {
+                dst,
+                src,
+                src_bits,
+                dst_bits,
+                signed,
+            } => {
+                let raw = if is64[src as usize] {
+                    regs64[src as usize] as u64
+                } else {
+                    regs[src as usize] as u32 as u64
+                };
+                let val64: i64 = match src_bits {
+                    1 => (raw & 1) as i64,
+                    8 => if signed { (raw as u8 as i8) as i64 } else { (raw as u8) as i64 },
+                    16 => if signed { (raw as u16 as i16) as i64 } else { (raw as u16) as i64 },
+                    32 => if signed { (raw as u32 as i32) as i64 } else { (raw as u32) as i64 },
+                    _ => raw as i64,
+                };
+                let d = dst as usize;
+                if dst_bits == 64 {
+                    regs[d] = val64 as i32;
+                    regs64[d] = val64;
+                    is64[d] = true;
+                } else {
+                    regs[d] = val64 as i32;
+                    is64[d] = false;
+                }
             }
             MirInst::StackLoad {
                 dst,

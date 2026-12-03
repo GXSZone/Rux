@@ -97,3 +97,50 @@ impl<T: Copy + Default> FlatEpochTable<T> {
         }
     }
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RegBitSet {
+    pub(super) words: Vec<u64>,
+}
+
+impl RegBitSet {
+    pub(super) fn new(word_len: usize) -> Self {
+        Self {
+            words: vec![0u64; word_len],
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    #[inline(always)]
+    pub(super) fn insert(&mut self, r: u16) {
+        let w = (r >> 6) as usize;
+        if w < self.words.len() {
+            self.words[w] |= 1u64 << (r & 63);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn remove(&mut self, r: u16) {
+        let w = (r >> 6) as usize;
+        if w < self.words.len() {
+            self.words[w] &= !(1u64 << (r & 63));
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn contains(&self, r: u16) -> bool {
+        let w = (r >> 6) as usize;
+        w < self.words.len() && (self.words[w] & (1u64 << (r & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn or_from(&mut self, rhs: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(rhs.words.iter()) {
+            *a |= b;
+        }
+    }
+}

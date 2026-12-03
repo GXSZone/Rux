@@ -5,11 +5,14 @@
 //! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
-use super::a3_opt::{inline_asm_in_vregs, inline_asm_out_vregs, rewrite_a3_inst_uses, wave_a3_barrier_flags, wave_a3_max_vreg};
+use super::a3_opt::{
+    compute_live_out, find_max_vreg, inline_asm_out_vregs, rewrite_a3_inst_uses,
+    wave_a3_barrier_flags,
+};
 use super::flat::FlatEpochTable;
 use super::float_fold::{
-    float_op_dst, float_op_gp_dst, float_op_has_side_effect, float_op_max_vreg, float_op_uses,
-    pass_float_const_fold, rewrite_float_op_gp_uses,
+    float_op_dst, float_op_gp_dst, float_op_has_side_effect, pass_float_const_fold,
+    rewrite_float_op_gp_uses,
 };
 use super::passes::{
     pass_canonical_renumber, pass_canonical_renumber_with_pools, pass_jump_threading_into,
@@ -18,57 +21,10 @@ use super::passes::{
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
 use crate::mir::{
-    call_args_slice, call_args_slice_mut, CallArgEntry, MirAsmSpec, MirInst, MirPtrOffsetSpec,
-    MirPtrOp, MirVecOp, SysIntrinsic,
+    call_args_slice_mut, CallArgEntry, MirAsmSpec, MirInst, MirPtrOffsetSpec, MirPtrOp, MirVecOp,
+    SysIntrinsic,
 };
 use std::collections::HashSet;
-
-#[derive(Clone, PartialEq, Eq)]
-struct RegBitSet {
-    words: Vec<u64>,
-}
-
-impl RegBitSet {
-    fn new(word_len: usize) -> Self {
-        Self {
-            words: vec![0u64; word_len],
-        }
-    }
-
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.words.fill(0);
-    }
-
-    #[inline(always)]
-    fn insert(&mut self, r: u16) {
-        let w = (r >> 6) as usize;
-        if w < self.words.len() {
-            self.words[w] |= 1u64 << (r & 63);
-        }
-    }
-
-    #[inline(always)]
-    fn remove(&mut self, r: u16) {
-        let w = (r >> 6) as usize;
-        if w < self.words.len() {
-            self.words[w] &= !(1u64 << (r & 63));
-        }
-    }
-
-    #[inline(always)]
-    fn contains(&self, r: u16) -> bool {
-        let w = (r >> 6) as usize;
-        w < self.words.len() && (self.words[w] & (1u64 << (r & 63))) != 0
-    }
-
-    #[inline(always)]
-    fn or_from(&mut self, rhs: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(rhs.words.iter()) {
-            *a |= b;
-        }
-    }
-}
 
 pub struct MirOptimizer;
 
@@ -108,40 +64,110 @@ impl MirOptimizer {
         let mut cur = mir.to_vec();
         let mut prev = Vec::with_capacity(mir.len() + 16);
         let mut scratch = Vec::with_capacity(mir.len() + 16);
-        for _ in 0..8 {
-            stats.passes_run += 1;
-            prev.clear();
-            prev.extend_from_slice(&cur);
-            Self::pass_const_copy_algebraic_into(
-                &cur,
-                &mut scratch,
-                inline_asms.as_deref(),
-                call_args_pool,
-                ptr_offsets,
-                &mut stats,
-            );
-            std::mem::swap(&mut cur, &mut scratch);
-            if let Some(fc) = float_consts.as_deref_mut() {
-                cur = pass_float_const_fold(&cur, fc, &mut stats);
+        let run_fixpoint = |cur: &mut Vec<MirInst>,
+                            prev: &mut Vec<MirInst>,
+                            scratch: &mut Vec<MirInst>,
+                            float_consts: &mut Option<&mut Vec<u64>>,
+                            inline_asms: &Option<&mut [MirAsmSpec]>,
+                            call_args_pool: &mut [CallArgEntry],
+                            stats: &mut MirOptStats,
+                            max_iters: usize| {
+            for _ in 0..max_iters {
+                stats.passes_run += 1;
+                prev.clear();
+                prev.extend_from_slice(cur);
+                Self::pass_const_copy_algebraic_into(
+                    cur,
+                    scratch,
+                    inline_asms.as_deref(),
+                    call_args_pool,
+                    ptr_offsets,
+                    stats,
+                );
+                std::mem::swap(cur, scratch);
+                if let Some(fc) = float_consts.as_deref_mut() {
+                    *cur = pass_float_const_fold(cur, fc, stats);
+                }
+                pass_local_cse_into(cur, scratch, call_args_pool, stats);
+                std::mem::swap(cur, scratch);
+                pass_jump_threading_into(cur, scratch, stats);
+                std::mem::swap(cur, scratch);
+                Self::pass_unreachable_and_labels_into(cur, scratch, stats);
+                std::mem::swap(cur, scratch);
+                Self::pass_liveness_dce_into(
+                    cur,
+                    scratch,
+                    inline_asms.as_deref(),
+                    call_args_pool,
+                    stats,
+                );
+                std::mem::swap(cur, scratch);
+                if cur == prev {
+                    break;
+                }
             }
-            pass_local_cse_into(&cur, &mut scratch, call_args_pool, &mut stats);
-            std::mem::swap(&mut cur, &mut scratch);
-            pass_jump_threading_into(&cur, &mut scratch, &mut stats);
-            std::mem::swap(&mut cur, &mut scratch);
-            Self::pass_unreachable_and_labels_into(&cur, &mut scratch, &mut stats);
-            std::mem::swap(&mut cur, &mut scratch);
-            Self::pass_liveness_dce_into(
-                &cur,
+        };
+
+        run_fixpoint(
+            &mut cur,
+            &mut prev,
+            &mut scratch,
+            &mut float_consts,
+            &inline_asms,
+            call_args_pool,
+            &mut stats,
+            8,
+        );
+
+        let unrolled = super::loop_opt::pass_short_loop_unroll(&cur, &mut stats);
+        if unrolled != cur {
+            cur = unrolled;
+            run_fixpoint(
+                &mut cur,
+                &mut prev,
                 &mut scratch,
-                inline_asms.as_deref(),
+                &mut float_consts,
+                &inline_asms,
                 call_args_pool,
                 &mut stats,
+                4,
             );
-            std::mem::swap(&mut cur, &mut scratch);
-            if cur == prev {
-                break;
-            }
         }
+
+        let after_licm = super::loop_opt::pass_licm(
+            &cur,
+            inline_asms.as_deref(),
+            call_args_pool,
+            ptr_offsets,
+            &mut stats,
+        );
+        let after_bce = super::loop_opt::pass_bce(&after_licm, ptr_offsets, &mut stats);
+        let after_sel = super::loop_opt::pass_branchless_select(
+            &after_bce,
+            inline_asms.as_deref(),
+            call_args_pool,
+            &mut stats,
+        );
+        let after_div = super::magic_div::pass_magic_div_rem(
+            &after_sel,
+            inline_asms.as_deref(),
+            call_args_pool,
+            &mut stats,
+        );
+        if after_div != cur {
+            cur = after_div;
+            run_fixpoint(
+                &mut cur,
+                &mut prev,
+                &mut scratch,
+                &mut float_consts,
+                &inline_asms,
+                call_args_pool,
+                &mut stats,
+                3,
+            );
+        }
+
         cur = pass_canonical_renumber_with_pools(&cur, inline_asms.as_deref_mut(), call_args_pool);
         stats.opt_inst_count = cur.len();
         (cur, stats)
@@ -149,120 +175,6 @@ impl MirOptimizer {
 
     pub fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
         pass_canonical_renumber(mir)
-    }
-
-    fn find_max_vreg(mir: &[MirInst], call_args_pool: &[CallArgEntry]) -> u16 {
-        let mut max_r = 0u16;
-        for &inst in mir {
-            match inst {
-                MirInst::LoadImm { dst, .. }
-                | MirInst::LoadParam { dst, .. }
-                | MirInst::LoadByteSlice { dst, .. }
-                | MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
-                MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
-                    max_r = max_r.max(dst).max(src);
-                }
-                MirInst::Select {
-                    dst,
-                    cond_reg,
-                    true_val,
-                    false_val,
-                } => {
-                    max_r = max_r.max(dst).max(cond_reg).max(true_val).max(false_val);
-                }
-                MirInst::SliceLoadByte { dst, slice, index } => {
-                    max_r = max_r.max(dst).max(slice).max(index);
-                }
-                MirInst::BinOp { dst, lhs, rhs, .. } => {
-                    max_r = max_r.max(dst).max(lhs).max(rhs);
-                }
-                MirInst::StackLoad { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
-                MirInst::StackStore { index_reg, src, .. } => max_r = max_r.max(index_reg).max(src),
-                MirInst::Call {
-                    dst,
-                    arg_start,
-                    arg_count,
-                    ..
-                } => {
-                    max_r = max_r.max(dst);
-                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_ptr() {
-                            max_r = max_r.max(entry.reg_or_slot);
-                        }
-                    }
-                }
-                MirInst::PrintInt { src, .. }
-                | MirInst::Ret { src }
-                | MirInst::JumpIfZero { cond_reg: src, .. } => max_r = max_r.max(src),
-                MirInst::PtrOp(pop) => match pop {
-                    MirPtrOp::AddrOfSlot {
-                        index_reg,
-                        has_index: true,
-                        ..
-                    }
-                    | MirPtrOp::OffsetPtr {
-                        index_reg,
-                        has_index: true,
-                        ..
-                    }
-                    | MirPtrOp::OffsetBytes {
-                        index_reg,
-                        has_index: true,
-                        ..
-                    }
-                    | MirPtrOp::AddrOfVecElem { index_reg, .. } => {
-                        max_r = max_r.max(index_reg);
-                    }
-                    MirPtrOp::LoadFromPtrBytes { dst, .. }
-                    | MirPtrOp::LoadFloatFromPtr { dst, .. }
-                    | MirPtrOp::StackLoadBytes { dst, .. }
-                    | MirPtrOp::PtrToInt { dst, .. } => {
-                        max_r = max_r.max(dst);
-                    }
-                    MirPtrOp::StoreToPtrBytes { src, .. }
-                    | MirPtrOp::StoreFloatToPtr { src, .. }
-                    | MirPtrOp::StackStoreBytes { src, .. }
-                    | MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
-                        max_r = max_r.max(src);
-                    }
-                    _ => {}
-                },
-                MirInst::VecOp(vop) => match vop {
-                    MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
-                        max_r = max_r.max(val_reg);
-                    }
-                    MirVecOp::Get { dst, index_reg, .. }
-                    | MirVecOp::GetUnchecked { dst, index_reg, .. }
-                    | MirVecOp::GetSlotField { dst, index_reg, .. }
-                    | MirVecOp::GetByte { dst, index_reg, .. } => {
-                        max_r = max_r.max(dst).max(index_reg);
-                    }
-                    MirVecOp::Set {
-                        index_reg, val_reg, ..
-                    }
-                    | MirVecOp::SetUnchecked {
-                        index_reg, val_reg, ..
-                    }
-                    | MirVecOp::SetSlotField {
-                        index_reg,
-                        src: val_reg,
-                        ..
-                    } => max_r = max_r.max(index_reg).max(val_reg),
-                    MirVecOp::GetSlots { index_reg, .. }
-                    | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
-                    MirVecOp::Init { .. }
-                    | MirVecOp::InitStaticStr { .. }
-                    | MirVecOp::PopOption { .. }
-                    | MirVecOp::PushSlots { .. }
-                    | MirVecOp::PrintDynStr { .. }
-                    | MirVecOp::AllocZero { .. }
-                    | MirVecOp::Free { .. } => {}
-                },
-                MirInst::FloatOp(fop) => max_r = max_r.max(float_op_max_vreg(fop)),
-                other => max_r = max_r.max(wave_a3_max_vreg(other)),
-            }
-        }
-        max_r
     }
 
     fn pass_const_copy_algebraic_into(
@@ -277,7 +189,7 @@ impl MirOptimizer {
         if out.capacity() < mir.len() + 8 {
             out.reserve((mir.len() + 8) - out.capacity());
         }
-        let max_r = Self::find_max_vreg(mir, call_args_pool);
+        let max_r = find_max_vreg(mir, call_args_pool);
         let reg_cap = (max_r as usize).saturating_add(64);
         let mut consts = FlatEpochTable::<i32>::with_capacity(reg_cap);
         let mut copies = FlatEpochTable::<u16>::with_capacity(reg_cap);
@@ -460,6 +372,29 @@ impl MirOptimizer {
                                 lhs: r,
                                 rhs: sreg,
                             });
+                            stats.algebraic_simplified += 1;
+                            continue;
+                        }
+                    }
+
+                    if let Some(cval) = cr.filter(|_| {
+                        matches!(
+                            op,
+                            BinaryOp::Div | BinaryOp::Rem | BinaryOp::UDiv | BinaryOp::URem
+                        )
+                    }) {
+                        let reduced = super::magic_div::try_emit_pow2_div_rem(
+                            op,
+                            dst,
+                            l,
+                            cval,
+                            &mut next_synth_reg,
+                            out,
+                            &mut consts,
+                            &mut copies,
+                            &mut slot_regs,
+                        );
+                        if reduced {
                             stats.algebraic_simplified += 1;
                             continue;
                         }
@@ -1069,237 +1004,7 @@ impl MirOptimizer {
         if n == 0 {
             return;
         }
-        let mut max_lbl = 0u16;
-        for &inst in mir {
-            match inst {
-                MirInst::Label(l) | MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
-                    max_lbl = max_lbl.max(l);
-                }
-                _ => {}
-            }
-        }
-        let mut lbl_idx = vec![usize::MAX; max_lbl as usize + 1];
-        for (i, &inst) in mir.iter().enumerate() {
-            if let MirInst::Label(l) = inst {
-                lbl_idx[l as usize] = i;
-            }
-        }
-        let word_len = (Self::find_max_vreg(mir, call_args_pool) as usize / 64) + 1;
-        let mut live_in = vec![RegBitSet::new(word_len); n];
-        let mut live_out = vec![RegBitSet::new(word_len); n];
-        let mut om = RegBitSet::new(word_len);
-        let mut im = RegBitSet::new(word_len);
-
-        loop {
-            let mut changed = false;
-            for i in (0..n).rev() {
-                om.clear();
-                match mir[i] {
-                    MirInst::Ret { .. } => {}
-                    MirInst::Jump(l) => {
-                        let t = lbl_idx[l as usize];
-                        if t != usize::MAX {
-                            om.or_from(&live_in[t]);
-                        }
-                    }
-                    MirInst::JumpIfZero { target_label, .. } => {
-                        let t = lbl_idx[target_label as usize];
-                        if t != usize::MAX {
-                            om.or_from(&live_in[t]);
-                        }
-                        if i + 1 < n {
-                            om.or_from(&live_in[i + 1]);
-                        }
-                    }
-                    _ => {
-                        if i + 1 < n {
-                            om.or_from(&live_in[i + 1]);
-                        }
-                    }
-                }
-
-                im.words.copy_from_slice(&om.words);
-                match mir[i] {
-                    MirInst::LoadImm { dst, .. }
-                    | MirInst::LoadParam { dst, .. }
-                    | MirInst::LoadByteSlice { dst, .. } => im.remove(dst),
-                    MirInst::MoveReg { dst, src } | MirInst::SliceLen { dst, src } => {
-                        im.remove(dst);
-                        im.insert(src);
-                    }
-                    MirInst::Select {
-                        dst,
-                        cond_reg,
-                        true_val,
-                        false_val,
-                    } => {
-                        im.remove(dst);
-                        im.insert(cond_reg);
-                        im.insert(true_val);
-                        im.insert(false_val);
-                    }
-                    MirInst::SliceLoadByte { dst, slice, index } => {
-                        im.remove(dst);
-                        im.insert(slice);
-                        im.insert(index);
-                    }
-                    MirInst::BinOp { dst, lhs, rhs, .. } => {
-                        im.remove(dst);
-                        im.insert(lhs);
-                        im.insert(rhs);
-                    }
-                    MirInst::StackLoad {
-                        dst,
-                        index_reg,
-                        has_index,
-                        ..
-                    } => {
-                        im.remove(dst);
-                        if has_index {
-                            im.insert(index_reg);
-                        }
-                    }
-                    MirInst::StackStore {
-                        index_reg,
-                        has_index,
-                        src,
-                        ..
-                    } => {
-                        if has_index {
-                            im.insert(index_reg);
-                        }
-                        im.insert(src);
-                    }
-                    MirInst::Call {
-                        dst,
-                        arg_start,
-                        arg_count,
-                        ..
-                    } => {
-                        im.remove(dst);
-                        for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                            if !entry.is_ptr() {
-                                im.insert(entry.reg_or_slot);
-                            }
-                        }
-                    }
-                    MirInst::PtrOp(pop) => match pop {
-                        crate::mir::MirPtrOp::AddrOfSlot {
-                            index_reg,
-                            has_index: true,
-                            ..
-                        }
-                        | crate::mir::MirPtrOp::OffsetPtr {
-                            index_reg,
-                            has_index: true,
-                            ..
-                        }
-                        | crate::mir::MirPtrOp::OffsetBytes {
-                            index_reg,
-                            has_index: true,
-                            ..
-                        }
-                        | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
-                            im.insert(index_reg);
-                        }
-                        crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
-                        | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
-                        | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
-                        | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
-                            im.remove(dst);
-                        }
-                        crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
-                        | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
-                        | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
-                        | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
-                            im.insert(src);
-                        }
-                        _ => {}
-                    },
-                    MirInst::SysCall { dst, op } => {
-                        im.remove(dst);
-                        match op {
-                            SysIntrinsic::FsReadByte { index_reg, .. } => im.insert(index_reg),
-                            SysIntrinsic::OsAllocPage { size_reg } => im.insert(size_reg),
-                            SysIntrinsic::CliArgAt { idx_reg, .. } => im.insert(idx_reg),
-                            _ => {}
-                        }
-                    }
-                    MirInst::VecOp(vop) => match vop {
-                        MirVecOp::Init { .. }
-                        | MirVecOp::InitStaticStr { .. }
-                        | MirVecOp::PopOption { .. }
-                        | MirVecOp::PushSlots { .. }
-                        | MirVecOp::PrintDynStr { .. }
-                        | MirVecOp::AllocZero { .. }
-                        | MirVecOp::Free { .. } => {}
-                        MirVecOp::Push { val_reg, .. }
-                        | MirVecOp::PushByte { byte_reg: val_reg, .. } => im.insert(val_reg),
-                        MirVecOp::Get { dst, index_reg, .. }
-                        | MirVecOp::GetUnchecked { dst, index_reg, .. }
-                        | MirVecOp::GetSlotField { dst, index_reg, .. }
-                        | MirVecOp::GetByte { dst, index_reg, .. } => {
-                            im.remove(dst);
-                            im.insert(index_reg);
-                        }
-                        MirVecOp::Set {
-                            index_reg, val_reg, ..
-                        }
-                        | MirVecOp::SetUnchecked {
-                            index_reg, val_reg, ..
-                        }
-                        | MirVecOp::SetSlotField {
-                            index_reg,
-                            src: val_reg,
-                            ..
-                        } => {
-                            im.insert(index_reg);
-                            im.insert(val_reg);
-                        }
-                        MirVecOp::GetSlots { index_reg, .. }
-                        | MirVecOp::SetSlots { index_reg, .. } => {
-                            im.insert(index_reg);
-                        }
-                    },
-                    MirInst::PrintInt { src, .. } => im.insert(src),
-                    MirInst::PrintStr { .. }
-                    | MirInst::Label(_)
-                    | MirInst::Jump(_) => {}
-                    MirInst::FloatOp(fop) => {
-                        if let Some(dst) = float_op_dst(fop) {
-                            im.remove(dst);
-                        }
-                        let (u1, u2) = float_op_uses(fop);
-                        if let Some(r1) = u1 {
-                            im.insert(r1);
-                        }
-                        if let Some(r2) = u2 {
-                            im.insert(r2);
-                        }
-                    }
-                    MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
-                    MirInst::Ret { src } => im.insert(src),
-                    MirInst::InlineAsm { spec_idx } => {
-                        for d in inline_asm_out_vregs(spec_idx, inline_asms) { im.remove(d); }
-                        for u in inline_asm_in_vregs(spec_idx, inline_asms) { im.insert(u); }
-                    }
-                    other => {
-                        let (defs, uses) = super::a3_opt::wave_a3_defs_uses(other);
-                        for d in defs.into_iter().flatten() { im.remove(d); }
-                        for u in uses.into_iter().flatten() { im.insert(u); }
-                    }
-                }
-
-                if om != live_out[i] || im != live_in[i] {
-                    live_out[i].words.copy_from_slice(&om.words);
-                    live_in[i].words.copy_from_slice(&im.words);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let live_out = compute_live_out(mir, inline_asms, call_args_pool);
 
         if out.capacity() < n {
             out.reserve(n - out.capacity());

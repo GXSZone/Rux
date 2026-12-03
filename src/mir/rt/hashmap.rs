@@ -1,6 +1,6 @@
 //! Zero-CRT open-addressing `HashMap<K, V>` MIR lowering engine.
 //!
-//! Uses anonymous OS pages (`AllocZero` / `GetSlots` / `SetSlots` / `Free`) with
+//! Uses anonymous OS pages (`AllocZero` / `GetSlotField` / `SetSlotField` / `Free`) with
 //! power-of-two capacity, FNV-1a hashing, linear probing, and tombstones so all
 //! four native targets + JIT + Arm64VerifierVm + MirVm share identical code paths.
 
@@ -230,6 +230,73 @@ impl<'a> HashMapBuilder<'a> {
         }
     }
 
+    #[inline]
+    fn get_slot_field(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+        field_offset_slots: u16,
+    ) -> u16 {
+        let dst = self.reg();
+        self.insts.push(MirInst::VecOp(MirVecOp::GetSlotField {
+            dst,
+            base_slot,
+            index_reg,
+            stride_slots,
+            field_offset_slots,
+        }));
+        dst
+    }
+
+    #[inline]
+    fn set_slot_field(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        src: u16,
+        stride_slots: u16,
+        field_offset_slots: u16,
+    ) {
+        self.insts.push(MirInst::VecOp(MirVecOp::SetSlotField {
+            base_slot,
+            index_reg,
+            src,
+            stride_slots,
+            field_offset_slots,
+        }));
+    }
+
+    fn read_bucket_range(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+        start_off: u16,
+        count: u16,
+        dst_slot: u16,
+    ) {
+        for off in 0..count {
+            let r = self.get_slot_field(base_slot, index_reg, stride_slots, start_off + off);
+            self.store_slot(dst_slot + off, r);
+        }
+    }
+
+    fn write_bucket_range(
+        &mut self,
+        base_slot: u16,
+        index_reg: u16,
+        stride_slots: u16,
+        start_off: u16,
+        count: u16,
+        src_slot: u16,
+    ) {
+        for off in 0..count {
+            let r = self.load_slot(src_slot + off);
+            self.set_slot_field(base_slot, index_reg, r, stride_slots, start_off + off);
+        }
+    }
+
     /// Zero-initializes all 6 stack descriptor slots (`[ptr_lo, ptr_hi, cap_len, cap, map_len, used]`).
     fn emit_init(&mut self, base_slot: u16) {
         let z = self.load_imm(0);
@@ -311,32 +378,36 @@ impl<'a> HashMapBuilder<'a> {
         h
     }
 
-    fn emit_key_eq(&mut self, bucket_tmp: u16, key: MapKeyInput) -> u16 {
+    fn emit_key_eq(&mut self, layout: MapLayout, idx_reg: u16, key: MapKeyInput) -> u16 {
         match key {
             MapKeyInput::ScalarReg(kr) => {
-                let stored = self.load_slot(bucket_tmp + 2);
+                let stored =
+                    self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, 2);
                 self.bin(BinaryOp::Eq, stored, kr)
             }
             MapKeyInput::DynString { slot, .. } => {
-                let b_len = self.load_slot(bucket_tmp + 4);
+                let b_len =
+                    self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, 4);
                 let q_len = self.load_slot(slot + 2);
-                self.emit_byte_loop_eq(bucket_tmp + 2, b_len, q_len, false, slot)
+                self.emit_str_bucket_eq(layout, idx_reg, b_len, q_len, false, slot)
             }
             MapKeyInput::SliceLit(slice_r) => {
-                let b_len = self.load_slot(bucket_tmp + 4);
+                let b_len =
+                    self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, 4);
                 let q_len = self.reg();
                 self.insts.push(MirInst::SliceLen {
                     dst: q_len,
                     src: slice_r,
                 });
-                self.emit_byte_loop_eq(bucket_tmp + 2, b_len, q_len, true, slice_r)
+                self.emit_str_bucket_eq(layout, idx_reg, b_len, q_len, true, slice_r)
             }
         }
     }
 
-    fn emit_byte_loop_eq(
+    fn emit_str_bucket_eq(
         &mut self,
-        bucket_str_slot: u16,
+        layout: MapLayout,
+        idx_reg: u16,
         b_len: u16,
         q_len: u16,
         is_slice: bool,
@@ -349,6 +420,15 @@ impl<'a> HashMapBuilder<'a> {
             cond_reg: len_eq,
             target_label: l_done,
         });
+        let bucket_str_slot = self.agg(4);
+        self.read_bucket_range(
+            layout.base_slot,
+            idx_reg,
+            layout.bucket_stride,
+            2,
+            4,
+            bucket_str_slot,
+        );
         let idx = self.load_imm(0);
         let one = self.load_imm(1);
         let lh = self.lbl();
@@ -413,8 +493,6 @@ impl<'a> HashMapBuilder<'a> {
         let new_cap = self.load_slot(new_desc + 3);
         let one = self.load_imm(1);
         let new_mask = self.bin(BinaryOp::Sub, new_cap, one);
-        let old_bucket = self.agg(layout.bucket_stride);
-        let probe_bucket = self.agg(layout.bucket_stride);
 
         let i = self.load_imm(0);
         let l_outer = self.lbl();
@@ -425,13 +503,7 @@ impl<'a> HashMapBuilder<'a> {
             cond_reg: cond_outer,
             target_label: l_outer_done,
         });
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: old_bucket,
-            base_slot: map_slot,
-            index_reg: i,
-            stride_slots: layout.bucket_stride,
-        }));
-        let st = self.load_slot(old_bucket);
+        let st = self.get_slot_field(map_slot, i, layout.bucket_stride, 0);
         let is_occ = self.bin(BinaryOp::Eq, st, one);
         let l_next_old = self.lbl();
         self.insts.push(MirInst::JumpIfZero {
@@ -439,18 +511,12 @@ impl<'a> HashMapBuilder<'a> {
             target_label: l_next_old,
         });
 
-        let bh = self.load_slot(old_bucket + 1);
+        let bh = self.get_slot_field(map_slot, i, layout.bucket_stride, 1);
         let pidx = self.bin(BinaryOp::BitAnd, bh, new_mask);
         let l_probe = self.lbl();
         let l_probe_hit = self.lbl();
         self.insts.push(MirInst::Label(l_probe));
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: probe_bucket,
-            base_slot: new_desc,
-            index_reg: pidx,
-            stride_slots: layout.bucket_stride,
-        }));
-        let pst = self.load_slot(probe_bucket);
+        let pst = self.get_slot_field(new_desc, pidx, layout.bucket_stride, 0);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: pst,
             target_label: l_probe_hit,
@@ -464,12 +530,12 @@ impl<'a> HashMapBuilder<'a> {
         self.insts.push(MirInst::Jump(l_probe));
 
         self.insts.push(MirInst::Label(l_probe_hit));
-        self.insts.push(MirInst::VecOp(MirVecOp::SetSlots {
-            base_slot: new_desc,
-            index_reg: pidx,
-            src_slot: old_bucket,
-            stride_slots: layout.bucket_stride,
-        }));
+        self.set_slot_field(new_desc, pidx, one, layout.bucket_stride, 0);
+        self.set_slot_field(new_desc, pidx, bh, layout.bucket_stride, 1);
+        for off in 2..layout.bucket_stride {
+            let word = self.get_slot_field(map_slot, i, layout.bucket_stride, off);
+            self.set_slot_field(new_desc, pidx, word, layout.bucket_stride, off);
+        }
 
         self.insts.push(MirInst::Label(l_next_old));
         let ni = self.bin(BinaryOp::Add, i, one);
@@ -488,15 +554,14 @@ impl<'a> HashMapBuilder<'a> {
         self.store_slot(map_slot + 5, cur_len);
     }
 
-    /// Shared lookup probe returning `(found_reg, bucket_idx_reg, tmp_bucket_slot)`.
+    /// Shared lookup probe returning `(found_reg, bucket_idx_reg)`.
     fn emit_lookup_probe(
         &mut self,
         layout: MapLayout,
         key: MapKeyInput,
         hash_reg: u16,
-    ) -> (u16, u16, u16) {
+    ) -> (u16, u16) {
         let map_slot = layout.base_slot;
-        let tmp_bucket = self.agg(layout.bucket_stride);
         let found_r = self.load_imm(0);
         let idx_r = self.load_imm(0);
         let cap_r = self.load_slot(map_slot + 3);
@@ -517,13 +582,7 @@ impl<'a> HashMapBuilder<'a> {
         let l_loop = self.lbl();
         let l_advance = self.lbl();
         self.insts.push(MirInst::Label(l_loop));
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: tmp_bucket,
-            base_slot: map_slot,
-            index_reg: idx_r,
-            stride_slots: layout.bucket_stride,
-        }));
-        let st = self.load_slot(tmp_bucket);
+        let st = self.get_slot_field(map_slot, idx_r, layout.bucket_stride, 0);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: st,
             target_label: l_done,
@@ -533,13 +592,13 @@ impl<'a> HashMapBuilder<'a> {
             cond_reg: is_occ,
             target_label: l_advance,
         });
-        let bh = self.load_slot(tmp_bucket + 1);
+        let bh = self.get_slot_field(map_slot, idx_r, layout.bucket_stride, 1);
         let heq = self.bin(BinaryOp::Eq, bh, hash_reg);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: heq,
             target_label: l_advance,
         });
-        let keq = self.emit_key_eq(tmp_bucket, key);
+        let keq = self.emit_key_eq(layout, idx_r, key);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: keq,
             target_label: l_advance,
@@ -570,12 +629,12 @@ impl<'a> HashMapBuilder<'a> {
                 elem_bytes: 1,
             }));
         }
-        (found_r, idx_r, tmp_bucket)
+        (found_r, idx_r)
     }
 
     fn emit_get_option(&mut self, layout: MapLayout, key: MapKeyInput, dst_opt_slot: u16) {
         let hash_r = self.emit_key_hash(key);
-        let (found_r, _, tmp_bucket) = self.emit_lookup_probe(layout, key, hash_r);
+        let (found_r, idx_r) = self.emit_lookup_probe(layout, key, hash_r);
         let l_none = self.lbl();
         let l_done = self.lbl();
         self.insts.push(MirInst::JumpIfZero {
@@ -585,7 +644,14 @@ impl<'a> HashMapBuilder<'a> {
         let one = self.load_imm(1);
         self.store_slot(dst_opt_slot, one);
         let val_off = 2 + layout.key_stride;
-        self.copy_slots(tmp_bucket + val_off, dst_opt_slot + 1, layout.val_stride);
+        self.read_bucket_range(
+            layout.base_slot,
+            idx_r,
+            layout.bucket_stride,
+            val_off,
+            layout.val_stride,
+            dst_opt_slot + 1,
+        );
         self.insts.push(MirInst::Jump(l_done));
 
         self.insts.push(MirInst::Label(l_none));
@@ -598,7 +664,7 @@ impl<'a> HashMapBuilder<'a> {
 
     fn emit_contains_key(&mut self, layout: MapLayout, key: MapKeyInput) -> u16 {
         let hash_r = self.emit_key_hash(key);
-        let (found_r, _, _) = self.emit_lookup_probe(layout, key, hash_r);
+        let (found_r, _) = self.emit_lookup_probe(layout, key, hash_r);
         found_r
     }
 
@@ -609,7 +675,7 @@ impl<'a> HashMapBuilder<'a> {
         dest_slot_opt: Option<u16>,
     ) -> u16 {
         let hash_r = self.emit_key_hash(key);
-        let (found_r, _, tmp_bucket) = self.emit_lookup_probe(layout, key, hash_r);
+        let (found_r, idx_r) = self.emit_lookup_probe(layout, key, hash_r);
         let val_off = 2 + layout.key_stride;
         let l_none = self.lbl();
         let l_done = self.lbl();
@@ -618,7 +684,14 @@ impl<'a> HashMapBuilder<'a> {
             target_label: l_none,
         });
         if let Some(dslot) = dest_slot_opt {
-            self.copy_slots(tmp_bucket + val_off, dslot, layout.val_stride);
+            self.read_bucket_range(
+                layout.base_slot,
+                idx_r,
+                layout.bucket_stride,
+                val_off,
+                layout.val_stride,
+                dslot,
+            );
             self.insts.push(MirInst::Jump(l_done));
             self.insts.push(MirInst::Label(l_none));
             let z = self.load_imm(0);
@@ -629,7 +702,7 @@ impl<'a> HashMapBuilder<'a> {
             0
         } else {
             let out_r = self.load_imm(0);
-            let vr = self.load_slot(tmp_bucket + val_off);
+            let vr = self.get_slot_field(layout.base_slot, idx_r, layout.bucket_stride, val_off);
             self.insts.push(MirInst::MoveReg { dst: out_r, src: vr });
             self.insts.push(MirInst::Label(l_none));
             out_r
@@ -638,7 +711,7 @@ impl<'a> HashMapBuilder<'a> {
 
     fn emit_remove_option(&mut self, layout: MapLayout, key: MapKeyInput, dst_opt_slot: u16) {
         let hash_r = self.emit_key_hash(key);
-        let (found_r, idx_r, tmp_bucket) = self.emit_lookup_probe(layout, key, hash_r);
+        let (found_r, idx_r) = self.emit_lookup_probe(layout, key, hash_r);
         let l_none = self.lbl();
         let l_done = self.lbl();
         self.insts.push(MirInst::JumpIfZero {
@@ -648,22 +721,25 @@ impl<'a> HashMapBuilder<'a> {
         let one = self.load_imm(1);
         self.store_slot(dst_opt_slot, one);
         let val_off = 2 + layout.key_stride;
-        self.copy_slots(tmp_bucket + val_off, dst_opt_slot + 1, layout.val_stride);
+        self.read_bucket_range(
+            layout.base_slot,
+            idx_r,
+            layout.bucket_stride,
+            val_off,
+            layout.val_stride,
+            dst_opt_slot + 1,
+        );
 
         if layout.key_owned_free {
+            let key_tmp = self.agg(4);
+            self.read_bucket_range(layout.base_slot, idx_r, layout.bucket_stride, 2, 4, key_tmp);
             self.insts.push(MirInst::VecOp(MirVecOp::Free {
-                base_slot: tmp_bucket + 2,
+                base_slot: key_tmp,
                 elem_bytes: 1,
             }));
         }
         let tomb = self.load_imm(TOMBSTONE_STATE);
-        self.store_slot(tmp_bucket, tomb);
-        self.insts.push(MirInst::VecOp(MirVecOp::SetSlots {
-            base_slot: layout.base_slot,
-            index_reg: idx_r,
-            src_slot: tmp_bucket,
-            stride_slots: layout.bucket_stride,
-        }));
+        self.set_slot_field(layout.base_slot, idx_r, tomb, layout.bucket_stride, 0);
         let old_len = self.load_slot(layout.base_slot + 4);
         let new_len = self.bin(BinaryOp::Sub, old_len, one);
         self.store_slot(layout.base_slot + 4, new_len);
@@ -706,7 +782,6 @@ impl<'a> HashMapBuilder<'a> {
         let first_tomb = self.load_imm(-1);
         let neg_one = self.load_imm(-1);
         let tomb_state = self.load_imm(TOMBSTONE_STATE);
-        let tmp_bucket = self.agg(layout.bucket_stride);
         let hit_existing = self.load_imm(0);
 
         let l_probe = self.lbl();
@@ -715,13 +790,7 @@ impl<'a> HashMapBuilder<'a> {
         let l_next = self.lbl();
 
         self.insts.push(MirInst::Label(l_probe));
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: tmp_bucket,
-            base_slot: map_slot,
-            index_reg: idx_r,
-            stride_slots: layout.bucket_stride,
-        }));
-        let st = self.load_slot(tmp_bucket);
+        let st = self.get_slot_field(map_slot, idx_r, layout.bucket_stride, 0);
         let empty_s = self.load_imm(EMPTY_STATE);
         let is_empty = self.bin(BinaryOp::Eq, st, empty_s);
         self.insts.push(MirInst::JumpIfZero {
@@ -750,13 +819,13 @@ impl<'a> HashMapBuilder<'a> {
             cond_reg: is_occ,
             target_label: l_is_tomb,
         });
-        let bh = self.load_slot(tmp_bucket + 1);
+        let bh = self.get_slot_field(map_slot, idx_r, layout.bucket_stride, 1);
         let heq = self.bin(BinaryOp::Eq, bh, hash_r);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: heq,
             target_label: l_next,
         });
-        let keq = self.emit_key_eq(tmp_bucket, key);
+        let keq = self.emit_key_eq(layout, idx_r, key);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: keq,
             target_label: l_next,
@@ -803,10 +872,26 @@ impl<'a> HashMapBuilder<'a> {
 
         if let Some(dopt) = dst_opt_slot {
             self.store_slot(dopt, one);
-            self.copy_slots(tmp_bucket + val_off, dopt + 1, layout.val_stride);
+            self.read_bucket_range(
+                map_slot,
+                idx_r,
+                layout.bucket_stride,
+                val_off,
+                layout.val_stride,
+                dopt + 1,
+            );
         } else if layout.val_free_elem_bytes > 0 {
+            let old_val_tmp = self.agg(4);
+            self.read_bucket_range(
+                map_slot,
+                idx_r,
+                layout.bucket_stride,
+                val_off,
+                4,
+                old_val_tmp,
+            );
             self.insts.push(MirInst::VecOp(MirVecOp::Free {
-                base_slot: tmp_bucket + val_off,
+                base_slot: old_val_tmp,
                 elem_bytes: layout.val_free_elem_bytes,
             }));
         }
@@ -818,13 +903,14 @@ impl<'a> HashMapBuilder<'a> {
                 }));
             }
         }
-        self.copy_slots(val_src_slot, tmp_bucket + val_off, layout.val_stride);
-        self.insts.push(MirInst::VecOp(MirVecOp::SetSlots {
-            base_slot: map_slot,
-            index_reg: idx_r,
-            src_slot: tmp_bucket,
-            stride_slots: layout.bucket_stride,
-        }));
+        self.write_bucket_range(
+            map_slot,
+            idx_r,
+            layout.bucket_stride,
+            val_off,
+            layout.val_stride,
+            val_src_slot,
+        );
         self.insts.push(MirInst::Jump(l_done));
 
         self.insts.push(MirInst::Label(l_write_new));
@@ -834,11 +920,15 @@ impl<'a> HashMapBuilder<'a> {
                 self.store_slot(dopt + off, z);
             }
         }
-        self.store_slot(tmp_bucket, one);
-        self.store_slot(tmp_bucket + 1, hash_r);
+        self.set_slot_field(map_slot, idx_r, one, layout.bucket_stride, 0);
+        self.set_slot_field(map_slot, idx_r, hash_r, layout.bucket_stride, 1);
         match key {
-            MapKeyInput::ScalarReg(kr) => self.store_slot(tmp_bucket + 2, kr),
-            MapKeyInput::DynString { slot, .. } => self.copy_slots(slot, tmp_bucket + 2, 4),
+            MapKeyInput::ScalarReg(kr) => {
+                self.set_slot_field(map_slot, idx_r, kr, layout.bucket_stride, 2);
+            }
+            MapKeyInput::DynString { slot, .. } => {
+                self.write_bucket_range(map_slot, idx_r, layout.bucket_stride, 2, 4, slot);
+            }
             MapKeyInput::SliceLit(slice_r) => {
                 let s_tmp = self.agg(4);
                 self.insts.push(MirInst::VecOp(MirVecOp::Init { base_slot: s_tmp }));
@@ -854,16 +944,17 @@ impl<'a> HashMapBuilder<'a> {
                         src_id: slice_r,
                         len_reg: len_r,
                     });
-                self.copy_slots(s_tmp, tmp_bucket + 2, 4);
+                self.write_bucket_range(map_slot, idx_r, layout.bucket_stride, 2, 4, s_tmp);
             }
         }
-        self.copy_slots(val_src_slot, tmp_bucket + val_off, layout.val_stride);
-        self.insts.push(MirInst::VecOp(MirVecOp::SetSlots {
-            base_slot: map_slot,
-            index_reg: idx_r,
-            src_slot: tmp_bucket,
-            stride_slots: layout.bucket_stride,
-        }));
+        self.write_bucket_range(
+            map_slot,
+            idx_r,
+            layout.bucket_stride,
+            val_off,
+            layout.val_stride,
+            val_src_slot,
+        );
         let old_len = self.load_slot(map_slot + 4);
         let new_len = self.bin(BinaryOp::Add, old_len, one);
         self.store_slot(map_slot + 4, new_len);
@@ -888,14 +979,7 @@ impl<'a> HashMapBuilder<'a> {
     }
 
     fn emit_slot_occupied(&mut self, layout: MapLayout, idx_reg: u16) -> u16 {
-        let tmp_bucket = self.agg(layout.bucket_stride);
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: tmp_bucket,
-            base_slot: layout.base_slot,
-            index_reg: idx_reg,
-            stride_slots: layout.bucket_stride,
-        }));
-        let st = self.load_slot(tmp_bucket);
+        let st = self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, 0);
         let one = self.load_imm(1);
         self.bin(BinaryOp::Eq, st, one)
     }
@@ -906,18 +990,18 @@ impl<'a> HashMapBuilder<'a> {
         idx_reg: u16,
         dest_slot_opt: Option<u16>,
     ) -> u16 {
-        let tmp_bucket = self.agg(layout.bucket_stride);
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: tmp_bucket,
-            base_slot: layout.base_slot,
-            index_reg: idx_reg,
-            stride_slots: layout.bucket_stride,
-        }));
         if let Some(dslot) = dest_slot_opt {
-            self.copy_slots(tmp_bucket + 2, dslot, layout.key_stride);
+            self.read_bucket_range(
+                layout.base_slot,
+                idx_reg,
+                layout.bucket_stride,
+                2,
+                layout.key_stride,
+                dslot,
+            );
             0
         } else {
-            self.load_slot(tmp_bucket + 2)
+            self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, 2)
         }
     }
 
@@ -927,19 +1011,19 @@ impl<'a> HashMapBuilder<'a> {
         idx_reg: u16,
         dest_slot_opt: Option<u16>,
     ) -> u16 {
-        let tmp_bucket = self.agg(layout.bucket_stride);
-        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
-            dst_slot: tmp_bucket,
-            base_slot: layout.base_slot,
-            index_reg: idx_reg,
-            stride_slots: layout.bucket_stride,
-        }));
         let val_off = 2 + layout.key_stride;
         if let Some(dslot) = dest_slot_opt {
-            self.copy_slots(tmp_bucket + val_off, dslot, layout.val_stride);
+            self.read_bucket_range(
+                layout.base_slot,
+                idx_reg,
+                layout.bucket_stride,
+                val_off,
+                layout.val_stride,
+                dslot,
+            );
             0
         } else {
-            self.load_slot(tmp_bucket + val_off)
+            self.get_slot_field(layout.base_slot, idx_reg, layout.bucket_stride, val_off)
         }
     }
 }
