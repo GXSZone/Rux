@@ -255,7 +255,7 @@ fn join_type_tokens(toks: &[String]) -> String {
     for (idx, tok) in toks.iter().enumerate() {
         if idx > 0 {
             let prev = toks[idx - 1].as_str();
-            if matches!(prev, "mut" | "," | ";" | ":") {
+            if matches!(prev, "mut" | "const" | "dyn" | "impl" | "," | ";" | ":") {
                 out.push(' ');
             }
         }

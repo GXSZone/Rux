@@ -530,7 +530,11 @@ impl<'a> PodParser<'a> {
 
     pub(super) fn parse_vec_macro_expr(&mut self, kw_tok: Token) -> ExprId {
         self.advance(); // `!`
-        self.advance(); // `[`
+        let close_kind = match self.advance().kind {
+            TokenKind::LParen => TokenKind::RParen,
+            TokenKind::LBrace => TokenKind::RBrace,
+            _ => TokenKind::RBracket,
+        };
         let new_callee = self.table.symbols.intern("Vec::new");
         let init_call = self.table.pod.push_expr(
             ExprView::Call {
@@ -544,7 +548,7 @@ impl<'a> PodParser<'a> {
         let mut repeat_spec: Option<(ExprId, ExprId)> = None;
         let prev_exp_float = self.expected_float_ty;
         let prev_exp_int = self.expected_int_ty;
-        if self.peek().kind != TokenKind::RBracket {
+        if self.peek().kind != close_kind {
             let first = self.parse_sub_expr(0);
             if self.peek().kind == TokenKind::Semi {
                 self.advance();
@@ -565,7 +569,7 @@ impl<'a> PodParser<'a> {
                 elems.push(first);
                 while self.peek().kind == TokenKind::Comma {
                     self.advance();
-                    if self.peek().kind == TokenKind::RBracket {
+                    if self.peek().kind == close_kind {
                         break;
                     }
                     let el = self.parse_sub_expr(0);
@@ -585,7 +589,7 @@ impl<'a> PodParser<'a> {
         }
         self.expected_float_ty = prev_exp_float;
         self.expected_int_ty = prev_exp_int;
-        let rb = self.expect(TokenKind::RBracket, "`]`");
+        let rb = self.expect(close_kind, "closing `vec!` delimiter");
         let full_sp = Span::new(kw_tok.span.start, rb.span.end);
         let elem_ty = if repeat_spec
             .is_some_and(|(v, _)| self.resolve_expr_type(v) == Some(TypeId::F32))

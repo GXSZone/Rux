@@ -65,12 +65,17 @@ impl<'a> PodParser<'a> {
         if let Some(env) = cfg_env {
             p = p.with_cfg_env(env.clone());
         }
+        p.apply_lazy_std_injection(Self::parse_std_shard_items);
         p.parse_item_sequence(false);
         if p.errors.is_empty() {
             Ok(p.table)
         } else {
             Err(p.errors)
         }
+    }
+
+    fn parse_std_shard_items(sub: &mut PodParser<'_>) {
+        sub.parse_item_sequence(false);
     }
 
     fn parse_item_sequence(&mut self, stop_on_rbrace: bool) {
@@ -119,6 +124,12 @@ impl<'a> PodParser<'a> {
                 }
                 TokenKind::KwUnsafe if self.peek_n(1).kind == TokenKind::KwImpl => {
                     self.parse_top_impl();
+                }
+                TokenKind::Ident
+                    if self.peek_lex() == "thread_local"
+                        && self.peek_n(1).kind == TokenKind::Bang =>
+                {
+                    self.parse_thread_local_macro(Self::parse_std_shard_items);
                 }
                 TokenKind::Ident
                     if self.peek_lex() == "async"
@@ -200,56 +211,14 @@ impl<'a> PodParser<'a> {
         });
     }
 
-    fn register_std_use(&mut self, joined: &str, alias: Option<&str>) {
-        let joined = joined.strip_suffix("::self").unwrap_or(joined);
-        let mapped: Option<&'static str> = match joined {
-            "std::fs::write" => Some("fs_write"),
-            "std::process::exit" => Some("process_exit"),
-            "std::fs::read_to_string" => Some("__rux_fs_read_to_string"),
-            "std::fs::read" => Some("__rux_fs_read"),
-            "std::env::args" => Some("__rux_env_args"),
-            _ => None,
-        };
-        if let Some(target) = mapped {
-            let key = alias
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| joined.rsplit("::").next().unwrap_or(joined).to_string());
-            self.std_fn_aliases.insert(key, target);
-        } else if let Some(al) = alias {
-            self.use_aliases.insert(al.to_string(), joined.to_string());
-        } else if joined.starts_with("core::sync::atomic::")
-            || joined.starts_with("std::sync::atomic::")
-            || joined.starts_with("core::intrinsics::")
-            || joined.starts_with("std::intrinsics::")
-            || joined.starts_with("core::mem::")
-            || joined.starts_with("std::mem::")
-            || joined.starts_with("core::ptr::")
-            || joined.starts_with("std::ptr::")
-            || joined.starts_with("core::hint::")
-            || joined.starts_with("std::hint::")
-            || matches!(
-                joined,
-                "core::sync::atomic"
-                    | "std::sync::atomic"
-                    | "core::intrinsics"
-                    | "std::intrinsics"
-                    | "core::mem"
-                    | "std::mem"
-                    | "core::ptr"
-                    | "std::ptr"
-                    | "core::hint"
-                    | "std::hint"
-                    | "core::arch::asm"
-                    | "std::arch::asm"
-                    | "core::arch"
-                    | "std::arch"
-            )
-        {
-            if let Some(short) = joined.rsplit("::").next() {
-                self.use_aliases
-                    .insert(short.to_string(), joined.to_string());
-            }
-        }
+    fn register_std_use(&mut self, joined: &str, alias: Option<&str>, is_glob: bool) {
+        crate::syntax::std_inject::register_std_use_aliases(
+            joined,
+            alias,
+            is_glob,
+            &mut self.std_fn_aliases,
+            &mut self.use_aliases,
+        );
     }
 
     fn record_resolved_use(
@@ -264,7 +233,7 @@ impl<'a> PodParser<'a> {
         }
         if matches!(resolved[0].as_str(), "std" | "core") {
             let joined = resolved.join("::");
-            self.register_std_use(&joined, alias.as_deref());
+            self.register_std_use(&joined, alias.as_deref(), is_glob);
             return;
         }
 
@@ -546,12 +515,27 @@ impl<'a> PodParser<'a> {
         if let Some(lang) = lang_item {
             self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
-        let sidx = self
+        let sidx = if let Some(pos) = self
             .table
             .structs
             .iter()
             .position(|s| s.name == name && s.fields.is_empty() && s.total_slots == 0)
-            .unwrap_or(self.table.structs.len());
+        {
+            pos
+        } else {
+            let pos = self.table.structs.len();
+            self.table.structs.push(crate::core::pod_ast::StructDef {
+                name,
+                name_span: name_tok.span,
+                fields: Vec::new(),
+                size_bytes: 0,
+                align_bytes: 1,
+                total_slots: 0,
+                is_copy,
+                span: name_tok.span,
+            });
+            pos
+        };
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
         }
