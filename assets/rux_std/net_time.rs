@@ -364,7 +364,8 @@ pub mod std {
             pub fn accept(&self) -> Result<TcpStream, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: i32 = 16;
-                let client: usize = unsafe { accept(self.fd, sa.as_mut_ptr(), &mut slen) };
+                let client: usize =
+                    unsafe { accept(self.fd, sa.as_mut_ptr(), &mut slen as *mut i32) };
                 if client == 0xFFFFFFFFFFFFFFFFusize {
                     return Err(-1);
                 }
@@ -375,7 +376,8 @@ pub mod std {
             pub fn accept(&self) -> Result<TcpStream, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: u32 = 16u32;
-                let client: i32 = unsafe { accept(self.fd as i32, sa.as_mut_ptr(), &mut slen) };
+                let client: i32 =
+                    unsafe { accept(self.fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) };
                 if client < 0 {
                     return Err(-1);
                 }
@@ -388,7 +390,7 @@ pub mod std {
             pub fn local_addr(&self) -> Result<SocketAddr, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: i32 = 16;
-                if unsafe { getsockname(self.fd, sa.as_mut_ptr(), &mut slen) } != 0 {
+                if unsafe { getsockname(self.fd, sa.as_mut_ptr(), &mut slen as *mut i32) } != 0 {
                     return Err(-1);
                 }
                 Ok(decode_sockaddr_in(&sa))
@@ -398,7 +400,9 @@ pub mod std {
             pub fn local_addr(&self) -> Result<SocketAddr, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: u32 = 16u32;
-                if unsafe { getsockname(self.fd as i32, sa.as_mut_ptr(), &mut slen) } != 0 {
+                if unsafe { getsockname(self.fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) }
+                    != 0
+                {
                     return Err(-1);
                 }
                 Ok(decode_sockaddr_in(&sa))
@@ -591,8 +595,8 @@ pub mod std {
                 let mut cnt: i64 = 0i64;
                 let mut freq: i64 = 1i64;
                 unsafe {
-                    QueryPerformanceCounter(&mut cnt);
-                    QueryPerformanceFrequency(&mut freq);
+                    QueryPerformanceCounter(&mut cnt as *mut i64);
+                    QueryPerformanceFrequency(&mut freq as *mut i64);
                 }
                 let f: u64 = if freq <= 0i64 { 1u64 } else { freq as u64 };
                 let c: u64 = cnt as u64;
@@ -651,7 +655,7 @@ pub mod std {
             pub fn now() -> SystemTime {
                 let mut ft: u64 = 0u64;
                 unsafe {
-                    GetSystemTimeAsFileTime(&mut ft);
+                    GetSystemTimeAsFileTime(&mut ft as *mut u64);
                 }
                 let diff_100ns: u64 = 116444736000000000u64;
                 let unix_100ns: u64 = if ft > diff_100ns { ft - diff_100ns } else { 0u64 };

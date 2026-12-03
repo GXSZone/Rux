@@ -763,6 +763,10 @@ impl<'a> PodParser<'a> {
                                     Some("HashMap".to_string())
                                 } else if self.is_slice_expr(expr) {
                                     Some("str".to_string())
+                                } else if self.is_array_expr(expr).is_some()
+                                    && matches!(mname.as_str(), "as_ptr" | "as_mut_ptr")
+                                {
+                                    Some("Array".to_string())
                                 } else {
                                     self.resolve_expr_type(expr).and_then(|ty| match ty.classify() {
                                         TypeKind::Enum(eidx) => self

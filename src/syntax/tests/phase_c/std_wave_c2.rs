@@ -479,3 +479,141 @@ fn check_macros(ptr: *const u8) -> i32 {
         .find(|s| table.symbols.resolve(s.name) == "TLS_COUNT");
     assert!(tls_struct.is_some(), "thread_local! must synthesize struct TLS_COUNT");
 }
+
+#[test]
+fn test_mod_local_struct_qualified_calls_and_builtin_string_preservation() {
+    let src = r#"
+use std::fs::File;
+use std::io::stdout;
+use std::string::String;
+use std::time::Instant;
+
+fn f() -> i32 {
+    let _out = stdout();
+    let _now = Instant::now();
+    let _s = String::new();
+    let _res = File::open("demo.txt");
+    0
+}
+"#;
+    let table = PodParser::parse_module(src).expect("std module calls must parse cleanly");
+    assert!(
+        !table
+            .structs
+            .iter()
+            .any(|s| {
+                let n = table.symbols.resolve(s.name);
+                n == "String" || n == "std::string::String"
+            }),
+        "core_alloc must leave String as built-in TypeId::STRING without emitting a String StructDef"
+    );
+
+    let err_callees = collect_all_callees(&table, "std::io::Error::last_os_error");
+    assert!(
+        err_callees
+            .iter()
+            .any(|c| c == "std::io::Error::from_raw_os_error"),
+        "expected std::io::Error::from_raw_os_error, got {:?}",
+        err_callees
+    );
+
+    let stdout_callees = collect_all_callees(&table, "std::io::Stdout::write_bytes");
+    assert!(
+        stdout_callees
+            .iter()
+            .any(|c| c == "std::io::Error::last_os_error"),
+        "expected std::io::Error::last_os_error, got {:?}",
+        stdout_callees
+    );
+
+    let open_callees = collect_all_callees(&table, "std::fs::File::open");
+    assert!(
+        open_callees
+            .iter()
+            .any(|c| c == "std::fs::File::open_with_flags"),
+        "expected std::fs::File::open_with_flags, got {:?}",
+        open_callees
+    );
+
+    let opts_callees = collect_all_callees(&table, "std::fs::File::options");
+    assert!(
+        opts_callees
+            .iter()
+            .any(|c| c == "std::fs::OpenOptions::new"),
+        "expected std::fs::OpenOptions::new, got {:?}",
+        opts_callees
+    );
+
+    let elapsed_callees = collect_all_callees(&table, "std::time::Instant::elapsed");
+    assert!(
+        elapsed_callees
+            .iter()
+            .any(|c| c == "std::time::Instant::now"),
+        "expected std::time::Instant::now, got {:?}",
+        elapsed_callees
+    );
+}
+
+#[test]
+fn test_array_and_vec_as_ptr_as_mut_ptr_routing() {
+    let src = r#"
+struct Holder {
+    arr: [u64; 4],
+}
+
+fn probe(h: &mut Holder) -> *const u8 {
+    let mut buf: [u8; 16] = [0u8; 16];
+    let mut v: Vec<u16> = Vec::new();
+    let _p1: *const u8 = buf.as_ptr();
+    let _p2: *mut u8 = buf.as_mut_ptr();
+    let _p3: *mut u64 = h.arr.as_mut_ptr();
+    let _p4: *const u16 = v.as_ptr();
+    let _p5: *mut u16 = v.as_mut_ptr();
+    buf.as_ptr()
+}
+"#;
+    let table = PodParser::parse_module(src).expect("array/vec ptr methods must parse");
+    let callees = collect_all_callees(&table, "probe");
+    for expected in [
+        "Array::as_ptr",
+        "Array::as_mut_ptr",
+        "Vec::as_ptr",
+        "Vec::as_mut_ptr",
+    ] {
+        assert!(
+            callees.iter().any(|c| c == expected),
+            "expected `{}` in callees {:?}",
+            expected,
+            callees
+        );
+    }
+    assert!(
+        !callees
+            .iter()
+            .any(|c| c == "Self::as_ptr" || c == "Self::as_mut_ptr"),
+        "unexpected Self::as_ptr fallback in {:?}",
+        callees
+    );
+}
+
+#[test]
+fn test_all_embedded_std_shards_parse_under_windows_and_unix_cfg() {
+    use crate::core::ext_meta::CfgEnv;
+    use crate::core::TargetTriple;
+
+    for target in [TargetTriple::X86_64Windows, TargetTriple::X86_64Linux] {
+        let env = CfgEnv::new(target);
+        for (name, src) in [
+            ("core_alloc", SHARD_CORE_ALLOC),
+            ("panic_tls", SHARD_PANIC_TLS),
+            ("io_fs", SHARD_IO_FS),
+            ("env_proc", SHARD_ENV_PROC),
+            ("sync_thread", SHARD_SYNC_THREAD),
+            ("net_time", SHARD_NET_TIME),
+        ] {
+            if let Err(errs) = PodParser::parse_module_with_cfg(src, &env) {
+                panic!("{} failed under {:?}: {:?}", name, target, errs);
+            }
+        }
+    }
+}

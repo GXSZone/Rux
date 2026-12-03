@@ -590,16 +590,7 @@ impl<'a> PodParser<'a> {
                 }
             }
 
-            let joined_raw = final_segs.join("::");
-            let expanded = if final_segs.len() >= 2 {
-                if let Some(prefix_alias) = self.use_aliases.get(&final_segs[0]) {
-                    format!("{}::{}", prefix_alias, final_segs[1..].join("::"))
-                } else {
-                    joined_raw
-                }
-            } else {
-                joined_raw
-            };
+            let expanded = self.expand_path_prefix_for_call(&final_segs);
             let joined = normalize_std_path(&expanded, &self.std_fn_aliases);
             self.ensure_async_prim_for_path(&joined);
             let async_short = crate::syntax::ty::async_prim::strip_async_std_prefix(&joined);

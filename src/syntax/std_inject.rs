@@ -506,8 +506,36 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
     }
 }
 
-/// Resolves a qualified or aliased generic template key (e.g. `"std::boxed::Box"` -> `"Box"`).
+/// Resolves the leading segment of a multi-segment path through `use` aliases and
+/// module-local/imported struct, enum, or union declarations.
 impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn expand_path_prefix_for_call(&self, segs: &[String]) -> String {
+        let joined_raw = segs.join("::");
+        if segs.len() < 2 {
+            return joined_raw;
+        }
+        let tail = segs[1..].join("::");
+        if let Some(prefix_alias) = self.use_aliases.get(&segs[0]) {
+            return format!("{}::{}", prefix_alias, tail);
+        }
+        let resolved_head = self
+            .lookup_struct_by_name(&segs[0])
+            .map(|(_, sdef)| self.table.symbols.resolve(sdef.name))
+            .or_else(|| {
+                self.lookup_enum_by_name(&segs[0])
+                    .map(|(_, edef)| self.table.symbols.resolve(edef.name))
+            })
+            .or_else(|| {
+                self.lookup_union_by_name(&segs[0])
+                    .map(|(_, udef)| self.table.symbols.resolve(udef.name))
+            });
+        if let Some(head) = resolved_head {
+            format!("{}::{}", head, tail)
+        } else {
+            joined_raw
+        }
+    }
+
     /// Lazily detects `#![no_std]` or reachable `std` modules, updates `AstExtMeta`
     /// (`SetStdMode` + `SetStdMask`), and injects ONLY the needed `assets/rux_std/*.rs` shards.
     pub(in crate::syntax) fn apply_lazy_std_injection(

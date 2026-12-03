@@ -256,7 +256,7 @@ pub mod std {
                     WaitForSingleObject(self.handle, 0xFFFFFFFFu32);
                 }
                 let mut code: u32 = 0u32;
-                let ok: i32 = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+                let ok: i32 = unsafe { GetExitCodeProcess(self.handle, &mut code as *mut u32) };
                 if ok == 0 {
                     return Err(-1);
                 }
@@ -266,7 +266,7 @@ pub mod std {
             #[cfg(unix)]
             pub fn wait(&mut self) -> Result<ExitStatus, i32> {
                 let mut status: i32 = 0;
-                let rc: i32 = unsafe { waitpid(self.pid, &mut status, 0) };
+                let rc: i32 = unsafe { waitpid(self.pid, &mut status as *mut i32, 0) };
                 if rc < 0 {
                     return Err(-1);
                 }

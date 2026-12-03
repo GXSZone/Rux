@@ -207,7 +207,13 @@ pub mod std {
             pub fn write_bytes(&mut self, ptr: *const u8, len: usize) -> Result<usize, Error> {
                 let mut written: u32 = 0u32;
                 let ok: i32 = unsafe {
-                    WriteFile(self.handle, ptr, len as u32, &mut written, core::ptr::null_mut())
+                    WriteFile(
+                        self.handle,
+                        ptr,
+                        len as u32,
+                        &mut written as *mut u32,
+                        core::ptr::null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(Error::last_os_error());
@@ -230,7 +236,13 @@ pub mod std {
             pub fn write_bytes(&mut self, ptr: *const u8, len: usize) -> Result<usize, Error> {
                 let mut written: u32 = 0u32;
                 let ok: i32 = unsafe {
-                    WriteFile(self.handle, ptr, len as u32, &mut written, core::ptr::null_mut())
+                    WriteFile(
+                        self.handle,
+                        ptr,
+                        len as u32,
+                        &mut written as *mut u32,
+                        core::ptr::null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(Error::last_os_error());
@@ -517,7 +529,13 @@ pub mod std {
             pub fn read_raw(&mut self, buf: *mut u8, cap: usize) -> Result<usize, i32> {
                 let mut read_n: u32 = 0u32;
                 let ok: i32 = unsafe {
-                    ReadFile(self.handle, buf, cap as u32, &mut read_n, core::ptr::null_mut())
+                    ReadFile(
+                        self.handle,
+                        buf,
+                        cap as u32,
+                        &mut read_n as *mut u32,
+                        core::ptr::null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(-1);
@@ -538,7 +556,13 @@ pub mod std {
             pub fn write_raw(&mut self, buf: *const u8, len: usize) -> Result<usize, i32> {
                 let mut wr_n: u32 = 0u32;
                 let ok: i32 = unsafe {
-                    WriteFile(self.handle, buf, len as u32, &mut wr_n, core::ptr::null_mut())
+                    WriteFile(
+                        self.handle,
+                        buf,
+                        len as u32,
+                        &mut wr_n as *mut u32,
+                        core::ptr::null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(-1);
@@ -558,7 +582,7 @@ pub mod std {
             #[cfg(windows)]
             pub fn metadata(&self) -> Result<Metadata, i32> {
                 let mut sz: i64 = 0i64;
-                let ok: i32 = unsafe { GetFileSizeEx(self.handle, &mut sz) };
+                let ok: i32 = unsafe { GetFileSizeEx(self.handle, &mut sz as *mut i64) };
                 if ok == 0 {
                     return Err(-1);
                 }

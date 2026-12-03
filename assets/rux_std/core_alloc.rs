@@ -197,65 +197,23 @@ pub mod std {
             pub fn clear(&mut self) {
                 self.len = 0usize;
             }
+
+            #[inline]
+            pub fn as_ptr(&self) -> *const T {
+                self.ptr as *const T
+            }
+
+            #[inline]
+            pub fn as_mut_ptr(&mut self) -> *mut T {
+                self.ptr
+            }
         }
     }
 
     pub mod string {
-        pub struct String {
-            pub ptr: *mut u8,
-            pub len: usize,
-            pub cap: usize,
-        }
-
-        impl String {
-            #[inline]
-            pub fn new() -> String {
-                String {
-                    ptr: core::ptr::null_mut(),
-                    len: 0usize,
-                    cap: 0usize,
-                }
-            }
-
-            pub fn with_capacity(cap: usize) -> String {
-                if cap == 0usize {
-                    return String::new();
-                }
-                unsafe {
-                    let raw: *mut u8 = __rux_rt_alloc(cap, 1usize);
-                    String {
-                        ptr: raw,
-                        len: 0usize,
-                        cap,
-                    }
-                }
-            }
-
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.len
-            }
-
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.len == 0usize
-            }
-
-            #[inline]
-            pub fn capacity(&self) -> usize {
-                self.cap
-            }
-
-            #[inline]
-            pub fn as_ptr(&self) -> *const u8 {
-                self.ptr as *const u8
-            }
-
-            #[inline]
-            pub fn clear(&mut self) {
-                self.len = 0usize;
-            }
-        }
+        // `String` is a built-in compiler aggregate (`TypeId::STRING`) whose methods
+        // (`new`, `with_capacity`, `len`, `is_empty`, `capacity`, `as_ptr`, `clear`,
+        // `as_str`, `as_bytes`, `push_str`) are lowered directly by `sema`/`mir`.
     }
 
     pub mod str {

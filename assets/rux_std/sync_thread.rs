@@ -107,7 +107,7 @@ pub mod std {
             pub fn join(self) -> Result<T, usize> {
                 let mut ret: *mut u8 = core::ptr::null_mut();
                 unsafe {
-                    pthread_join(self.handle, &mut ret);
+                    pthread_join(self.handle, &mut ret as *mut *mut u8);
                     if self.panicked {
                         return Err(1usize);
                     }
@@ -126,7 +126,14 @@ pub mod std {
         pub fn spawn<T>(start_fn: usize, arg: *mut u8) -> JoinHandle<T> {
             let mut tid: u32 = 0u32;
             let h: usize = unsafe {
-                CreateThread(core::ptr::null_mut(), 0usize, start_fn, arg, 0u32, &mut tid)
+                CreateThread(
+                    core::ptr::null_mut(),
+                    0usize,
+                    start_fn,
+                    arg,
+                    0u32,
+                    &mut tid as *mut u32,
+                )
             };
             JoinHandle {
                 handle: h,
@@ -139,7 +146,7 @@ pub mod std {
         pub fn spawn<T>(start_fn: usize, arg: *mut u8) -> JoinHandle<T> {
             let mut tid: usize = 0usize;
             unsafe {
-                pthread_create(&mut tid, core::ptr::null(), start_fn, arg);
+                pthread_create(&mut tid as *mut usize, core::ptr::null(), start_fn, arg);
             }
             JoinHandle {
                 handle: tid,

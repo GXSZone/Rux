@@ -149,7 +149,7 @@ impl<'a> PodParser<'a> {
                         .find(|f| f.name == field)
                         .map(|f| f.ty);
                 }
-                match base_ty.classify() {
+                match base_ty.strip_ref().classify() {
                     TypeKind::Struct(sidx) => self
                         .table
                         .structs
