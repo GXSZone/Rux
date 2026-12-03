@@ -12,6 +12,8 @@ mod pod_hash;
 pub mod pod_pool;
 pub mod slab_arena;
 
+pub use cold_meta::{ProcMacroKind, ProcMacroMeta};
+
 /// Phase B frozen function signature flags (bits 8..=11 of `FunctionSignature::_reserved`).
 #[allow(dead_code)]
 pub const FN_FLAG_ASYNC: u16 = 1 << 8;

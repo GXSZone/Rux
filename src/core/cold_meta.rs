@@ -424,6 +424,26 @@ pub struct AsyncMachineMeta {
     pub span: Span,
 }
 
+/// Discriminator for Rust procedural macro entrypoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProcMacroKind {
+    Function = 0,
+    Derive = 1,
+    Attribute = 2,
+}
+
+/// Cold-side descriptor for a procedural macro entrypoint registered via `#[proc_macro*]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcMacroMeta {
+    pub kind: ProcMacroKind,
+    pub macro_name: SymbolId,
+    pub fn_name: SymbolId,
+    pub fn_idx: Option<u32>,
+    pub helper_attrs: Vec<SymbolId>,
+    pub span: Span,
+}
+
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
 
@@ -534,6 +554,10 @@ pub enum ColdEntryUpdate {
         is_send: bool,
         suspend_vars: Vec<AsyncSuspendVarSpec>,
     },
+    ProcMacroResolved {
+        proc_idx: u32,
+        fn_idx: Option<u32>,
+    },
 }
 
 /// Unified read-only slice view over cold metadata pools.
@@ -554,6 +578,7 @@ pub struct ColdPools<'a> {
     pub vtable_specs: &'a [VTableMeta],
     pub dyn_calls: &'a [DynCallMeta],
     pub async_machines: &'a [AsyncMachineMeta],
+    pub proc_macro_defs: &'a [ProcMacroMeta],
 }
 
 /// Unified mutable slice view over resolvable cold metadata pools.
@@ -569,6 +594,7 @@ pub struct ColdPoolsMut<'a> {
     pub vtable_specs: &'a mut [VTableMeta],
     pub dyn_calls: &'a mut [DynCallMeta],
     pub async_machines: &'a mut [AsyncMachineMeta],
+    pub proc_macro_defs: &'a mut [ProcMacroMeta],
 }
 
 /// Stream encoding target within `crate::core`.
@@ -636,6 +662,8 @@ pub struct AstColdMeta {
     dyn_calls: Vec<DynCallMeta>,
     /// Stackless `async` state machine descriptors indexed by `TypeId::future_sm_idx()`.
     async_machines: Vec<AsyncMachineMeta>,
+    /// Procedural macro entrypoint descriptors registered via `#[proc_macro*]`.
+    pub(super) proc_macro_defs: Vec<ProcMacroMeta>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -671,6 +699,7 @@ impl AstColdMeta {
             vtable_specs: &self.vtable_specs,
             dyn_calls: &self.dyn_calls,
             async_machines: &self.async_machines,
+            proc_macro_defs: &self.proc_macro_defs,
         }
     }
 
@@ -688,6 +717,7 @@ impl AstColdMeta {
             vtable_specs: &mut self.vtable_specs,
             dyn_calls: &mut self.dyn_calls,
             async_machines: &mut self.async_machines,
+            proc_macro_defs: &mut self.proc_macro_defs,
         }
     }
 
@@ -987,6 +1017,13 @@ impl AstColdMeta {
                 entry.suspend_vars = suspend_vars;
                 true
             }
+            ColdEntryUpdate::ProcMacroResolved { proc_idx, fn_idx } => {
+                let Some(entry) = self.proc_macro_defs.get_mut(proc_idx as usize) else {
+                    return false;
+                };
+                entry.fn_idx = fn_idx;
+                true
+            }
         }
     }
 
@@ -1057,6 +1094,7 @@ impl AstColdMeta {
             + self.vtable_specs.capacity() * std::mem::size_of::<VTableMeta>()
             + self.dyn_calls.capacity() * std::mem::size_of::<DynCallMeta>()
             + self.async_machines.capacity() * std::mem::size_of::<AsyncMachineMeta>()
+            + self.proc_macro_defs.capacity() * std::mem::size_of::<ProcMacroMeta>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.

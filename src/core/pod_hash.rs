@@ -790,6 +790,14 @@ impl AstTable {
                 .iter()
                 .any(|m| m.fn_idx == Some(idx))
         });
+        let is_proc_macro = fn_idx.is_some_and(|i| {
+            let idx = i as u32;
+            self.cold
+                .pools()
+                .proc_macro_defs
+                .iter()
+                .any(|m| m.fn_idx == Some(idx))
+        });
         let fn_flags = u16::from(attrs.is_test)
             | (u16::from(attrs.is_cfg_test) << 1)
             | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 }
@@ -811,6 +819,11 @@ impl AstTable {
             }
             | if has_trait_bounds {
                 FunctionSignature::FN_FLAG_HAS_TRAIT_BOUNDS
+            } else {
+                0
+            }
+            | if is_proc_macro {
+                FunctionSignature::FN_FLAG_PROC_MACRO
             } else {
                 0
             };
@@ -869,6 +882,15 @@ impl AstTable {
                 .any(|m| m.fn_idx == Some(fn_idx as u32))
             {
                 out.push(b'A');
+            }
+            if self
+                .cold
+                .pools()
+                .proc_macro_defs
+                .iter()
+                .any(|m| m.fn_idx == Some(fn_idx as u32))
+            {
+                out.push(b'P');
             }
         }
         match func.receiver_struct {

@@ -725,3 +725,116 @@ fn test_b4_async_fn_signature_flag_and_hash() {
     assert_ne!(async_sig.semantic_hash, sync_sig.semantic_hash);
     assert_ne!(table.interface_hash(), sync_ih);
 }
+
+#[test]
+fn test_b5_proc_macro_cold_pool_roundtrip_and_flag() {
+    use crate::core::pod_ast::{AstTable, FunctionDef, FunctionSignature};
+
+    let mut cold = AstColdMeta::new();
+    assert_eq!(cold.heap_bytes(), 0);
+    assert!(cold.pools().proc_macro_defs.is_empty());
+    assert_eq!(
+        cold.find_proc_macro(ProcMacroKind::Derive, SymbolId(1)),
+        None
+    );
+
+    let sp = Span::new(4, 28);
+    let idx0 = cold.push_proc_macro(ProcMacroMeta {
+        kind: ProcMacroKind::Derive,
+        macro_name: SymbolId(10),
+        fn_name: SymbolId(11),
+        fn_idx: None,
+        helper_attrs: vec![SymbolId(12)],
+        span: sp,
+    });
+    assert_eq!(idx0, 0);
+    assert!(cold.heap_bytes() > 0);
+    assert_eq!(
+        cold.find_proc_macro(ProcMacroKind::Derive, SymbolId(10))
+            .map(|m| (m.fn_name, m.fn_idx, m.helper_attrs.as_slice())),
+        Some((SymbolId(11), None, &[SymbolId(12)][..]))
+    );
+
+    // Same (kind, macro_name) deduplicates and updates cleanly; distinct kind stays separate.
+    let idx0_dup = cold.push_proc_macro(ProcMacroMeta {
+        kind: ProcMacroKind::Derive,
+        macro_name: SymbolId(10),
+        fn_name: SymbolId(11),
+        fn_idx: None,
+        helper_attrs: vec![SymbolId(12), SymbolId(13)],
+        span: sp,
+    });
+    assert_eq!(idx0_dup, 0);
+    assert_eq!(cold.pools().proc_macro_defs.len(), 1);
+    assert_eq!(cold.pools().proc_macro_defs[0].helper_attrs.len(), 2);
+
+    let idx1 = cold.push_proc_macro(ProcMacroMeta {
+        kind: ProcMacroKind::Attribute,
+        macro_name: SymbolId(10),
+        fn_name: SymbolId(14),
+        fn_idx: Some(2),
+        helper_attrs: Vec::new(),
+        span: sp,
+    });
+    assert_eq!(idx1, 1);
+
+    assert!(cold.update_entry(ColdEntryUpdate::ProcMacroResolved {
+        proc_idx: idx0,
+        fn_idx: Some(5),
+    }));
+    assert!(!cold.update_entry(ColdEntryUpdate::ProcMacroResolved {
+        proc_idx: 99,
+        fn_idx: Some(1),
+    }));
+    assert_eq!(cold.pools().proc_macro_defs[0].fn_idx, Some(5));
+    cold.pools_mut().proc_macro_defs[1].fn_idx = Some(8);
+    assert_eq!(
+        cold.find_proc_macro(ProcMacroKind::Attribute, SymbolId(10))
+            .and_then(|m| m.fn_idx),
+        Some(8)
+    );
+
+    let mut stream = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut stream);
+    assert!(!stream.is_empty());
+    assert!(cold.reclaim() > 0);
+    assert_eq!(cold.heap_bytes(), 0);
+
+    let mut table = AstTable::default();
+    let f_name = table.symbols.intern("my_derive");
+    table.functions.push(FunctionDef {
+        name: f_name,
+        name_span: sp,
+        params: Vec::new(),
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: 0,
+        stmt_len: 0,
+        span: sp,
+    });
+    let mut plain_sig = table.signature("m", Some(&table.functions[0]));
+    assert!(!plain_sig.is_proc_macro());
+    plain_sig.set_proc_macro(true);
+    assert!(plain_sig.is_proc_macro());
+    plain_sig.set_proc_macro(false);
+    assert!(!plain_sig.is_proc_macro());
+    let plain_ih = table.interface_hash();
+
+    table.cold.push_proc_macro(ProcMacroMeta {
+        kind: ProcMacroKind::Function,
+        macro_name: f_name,
+        fn_name: f_name,
+        fn_idx: Some(0),
+        helper_attrs: Vec::new(),
+        span: sp,
+    });
+    let macro_sig = table.signature("m", Some(&table.functions[0]));
+    assert!(macro_sig.is_proc_macro());
+    assert_ne!(macro_sig.fn_flags() & FunctionSignature::FN_FLAG_PROC_MACRO, 0);
+    assert_ne!(macro_sig.semantic_hash, plain_sig.semantic_hash);
+    assert_ne!(table.interface_hash(), plain_ih);
+}

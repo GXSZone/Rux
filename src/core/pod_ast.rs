@@ -10,9 +10,9 @@ pub use crate::core::cold_meta::{
     AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec,
     AsyncMachineMeta, AsyncSuspendVarSpec, CaptureMode, ClosureCaptureSpec, ClosureFnKind,
     ClosureMeta, DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind,
-    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, InlineHint, LangItem, TraitBoundSpec,
-    TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta,
-    WherePredicateSpec,
+    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, InlineHint, LangItem, ProcMacroKind,
+    ProcMacroMeta, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
+    VTableMeta, WherePredicateSpec,
 };
 pub use crate::core::pod_pool::{validate_ruxast_bytes, AstTable, PodPool};
 pub(in crate::core) use crate::core::pod_pool::{read_mapped_expr, read_mapped_stmt};
@@ -975,6 +975,20 @@ impl FunctionSignature {
             self._reserved &= !Self::FN_FLAG_ASYNC;
         }
         self
+    }
+
+    #[inline(always)]
+    pub const fn is_proc_macro(self) -> bool {
+        (self._reserved & Self::FN_FLAG_PROC_MACRO) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_proc_macro(&mut self, enabled: bool) {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_PROC_MACRO;
+        } else {
+            self._reserved &= !Self::FN_FLAG_PROC_MACRO;
+        }
     }
 }
 

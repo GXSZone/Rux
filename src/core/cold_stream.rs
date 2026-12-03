@@ -6,8 +6,9 @@
 use crate::core::cold_meta::{
     AssocProjMeta, AssocTypeSpec, AstColdMeta, AsyncMachineMeta, ClosureMeta, ColdStreamKind,
     CrateAttrQuery, DynCallMeta, DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind,
-    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec, TraitDefExt,
-    TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
+    GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, ProcMacroKind, ProcMacroMeta,
+    TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta,
+    WherePredicateSpec,
 };
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
@@ -127,6 +128,30 @@ impl AstColdMeta {
     #[inline]
     pub fn async_machine_meta(&self, machine_idx: u32) -> Option<&AsyncMachineMeta> {
         self.async_machines.get(machine_idx as usize)
+    }
+
+    /// Registers or updates a procedural macro descriptor, deduplicating by `(kind, macro_name)`.
+    pub fn push_proc_macro(&mut self, meta: ProcMacroMeta) -> u32 {
+        if let Some(pos) = self
+            .proc_macro_defs
+            .iter()
+            .position(|existing| existing.kind == meta.kind && existing.macro_name == meta.macro_name)
+        {
+            self.proc_macro_defs[pos] = meta;
+            return pos as u32;
+        }
+        let idx = u32::try_from(self.proc_macro_defs.len())
+            .expect("ProcMacro cold pool exceeded u32 index space");
+        self.proc_macro_defs.push(meta);
+        idx
+    }
+
+    /// Finds a registered procedural macro descriptor by `(kind, macro_name)`.
+    #[inline]
+    pub fn find_proc_macro(&self, kind: ProcMacroKind, name: SymbolId) -> Option<&ProcMacroMeta> {
+        self.proc_macro_defs
+            .iter()
+            .find(|m| m.kind == kind && m.macro_name == name)
     }
 
     /// Encodes a cold metadata or interface stream within `crate::core`.
@@ -553,6 +578,11 @@ impl AstColdMeta {
         !self.async_machines.is_empty()
     }
 
+    #[inline]
+    fn has_b5_cold_meta(&self) -> bool {
+        !self.proc_macro_defs.is_empty()
+    }
+
     fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
         Self::push_u32(out, flags.len() as u32);
         for &f in flags {
@@ -578,7 +608,8 @@ impl AstColdMeta {
             && !self.has_trait_cold_meta()
             && !self.has_b2_cold_meta()
             && !self.has_b3_cold_meta()
-            && !self.has_b4_cold_meta())
+            && !self.has_b4_cold_meta()
+            && !self.has_b5_cold_meta())
     }
 
     fn append_lang_items_bytes(&self, out: &mut Vec<u8>) {
@@ -728,5 +759,25 @@ impl AstColdMeta {
         self.append_b2_stream(out);
         self.append_b3_stream(out);
         self.append_b4_stream(out);
+        self.append_b5_stream(out);
+    }
+
+    fn append_b5_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_b5_cold_meta() {
+            return;
+        }
+        out.push(b'5');
+        Self::push_u32(out, self.proc_macro_defs.len() as u32);
+        for pm in &self.proc_macro_defs {
+            out.push(pm.kind as u8);
+            Self::push_u32(out, pm.macro_name.0);
+            Self::push_u32(out, pm.fn_name.0);
+            Self::push_opt_u32(out, pm.fn_idx);
+            Self::push_u32_iter(
+                out,
+                pm.helper_attrs.len(),
+                pm.helper_attrs.iter().map(|s| s.0),
+            );
+        }
     }
 }
