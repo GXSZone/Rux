@@ -291,7 +291,7 @@ impl<'a> FnLowerer<'a> {
             ExprView::Deref(t) => {
                 if self
                     .infer_expr_agg_info(t)
-                    .is_some_and(|(pty, _)| pty.is_raw_ptr())
+                    .is_some_and(|(pty, _)| pty.is_raw_ptr() && !pty.is_dyn_fat_ptr())
                 {
                     let ptr_slot = self.alloc_agg(2);
                     let pty = self.lower_raw_ptr_into_slot(t, ptr_slot);
@@ -476,10 +476,10 @@ impl<'a> FnLowerer<'a> {
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && (self
                         .infer_expr_agg_info(lhs)
-                        .is_some_and(|(t, _)| t.is_raw_ptr())
+                        .is_some_and(|(t, _)| t.is_raw_ptr() && !t.is_dyn_fat_ptr())
                         || self
                             .infer_expr_agg_info(rhs)
-                            .is_some_and(|(t, _)| t.is_raw_ptr()))
+                            .is_some_and(|(t, _)| t.is_raw_ptr() && !t.is_dyn_fat_ptr()))
                 {
                     let p1 = self.alloc_agg(2);
                     let p2 = self.alloc_agg(2);
@@ -1001,6 +1001,20 @@ impl<'a> FnLowerer<'a> {
                 list_start,
                 arg_count,
             } => self.lower_fn_ptr_call(fn_expr, list_start, arg_count, None),
+            ExprView::DynCall {
+                dyn_call_idx,
+                receiver,
+                list_start,
+                arg_count,
+            } => self.lower_dyn_call(dyn_call_idx, receiver, list_start, arg_count, None),
+            ExprView::DynCoerce {
+                expr,
+                vtable_spec_idx,
+                ..
+            } => {
+                let tmp = self.alloc_agg(4);
+                self.lower_dyn_coerce_into_slots(expr, vtable_spec_idx, tmp)
+            }
             ExprView::TupleLit {
                 list_start,
                 list_len,

@@ -200,6 +200,8 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::AtomicOp(_)
                 | MirInst::Intrinsic(_)
                 | MirInst::FnAddr { .. }
+                | MirInst::VTableAddr { .. }
+                | MirInst::VTableLoadMethod { .. }
                 | MirInst::CallIndirect { .. }
                 | MirInst::InlineAsm { .. } => false,
                 MirInst::Call {
@@ -272,6 +274,8 @@ fn is_inlinable_leaf(
             inst,
             MirInst::Call { .. }
                 | MirInst::FnAddr { .. }
+                | MirInst::VTableAddr { .. }
+                | MirInst::VTableLoadMethod { .. }
                 | MirInst::CallIndirect { .. }
                 | MirInst::PtrOp(_)
                 | MirInst::SysCall { .. }

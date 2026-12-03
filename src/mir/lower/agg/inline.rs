@@ -66,15 +66,18 @@ impl<'a> FnLowerer<'a> {
             };
             let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
             let param_borrow = callee_fn_idx.and_then(|idx| callee_table.param_borrow(idx, i));
-            let param_is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
-                || pty.borrow_kind() == Some(BorrowKind::Mutable)
-                || (i == 0 && func.receiver_borrow == Some(BorrowKind::Mutable));
-            let param_is_borrowed = param_borrow.is_some()
-                || pty.is_explicit_ref()
-                || matches!(pty, TypeId::STR | TypeId::BYTES)
-                || (i == 0
-                    && func.receiver_struct.is_some()
-                    && (func.receiver_borrow.is_some() || is_drop_fn));
+            let is_fat = pty.is_dyn_fat_ptr();
+            let param_is_mut_borrow = !is_fat
+                && (param_borrow == Some(BorrowKind::Mutable)
+                    || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                    || (i == 0 && func.receiver_borrow == Some(BorrowKind::Mutable)));
+            let param_is_borrowed = !is_fat
+                && (param_borrow.is_some()
+                    || pty.is_explicit_ref()
+                    || matches!(pty, TypeId::STR | TypeId::BYTES)
+                    || (i == 0
+                        && func.receiver_struct.is_some()
+                        && (func.receiver_borrow.is_some() || is_drop_fn)));
             if param_is_mut_borrow
                 && (callee_escaping_muts.contains(&psym)
                     || self.resolve_indirect_target(arg_eid).is_some())
@@ -106,6 +109,7 @@ impl<'a> FnLowerer<'a> {
                     } else if pty.is_tuple()
                         || pty.is_fn_ptr()
                         || pty.is_closure_ty()
+                        || pty.is_dyn_fat_ptr()
                         || matches!(
                             pty.classify(),
                             TypeKind::Struct(_)
@@ -203,6 +207,7 @@ impl<'a> FnLowerer<'a> {
                         } else if pty.is_tuple()
                             || pty.is_fn_ptr()
                             || pty.is_closure_ty()
+                            || pty.is_dyn_fat_ptr()
                             || matches!(
                                 pty.classify(),
                                 TypeKind::Struct(_)

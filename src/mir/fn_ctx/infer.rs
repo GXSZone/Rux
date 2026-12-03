@@ -15,6 +15,7 @@ impl<'a> FnLowerer<'a> {
             | ExprView::TupleLit { .. }
             | ExprView::Closure { .. }
             | ExprView::FnPtrCall { .. }
+            | ExprView::DynCall { .. }
             | ExprView::Try(_) => true,
             ExprView::Var(s) if self.dyn_slice_vars.contains(&s) => true,
             ExprView::SubSlice { .. } => self.is_dyn_subslice_expr(expr_id),
@@ -297,6 +298,10 @@ impl<'a> FnLowerer<'a> {
             return false;
         }
         let ty = self.resolve_mir_ty(ty);
+        if ty.is_dyn_fat_ptr() {
+            return ty.borrow_kind() != Some(BorrowKind::Mutable)
+                && ty.strip_one_raw_ptr().is_none_or(|(_, m)| !m);
+        }
         match ty.borrow_kind() {
             Some(BorrowKind::Shared) => return true,
             Some(BorrowKind::Mutable) => return false,

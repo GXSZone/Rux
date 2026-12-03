@@ -456,7 +456,12 @@ pub(super) fn loop_memory_effects(
             | MirInst::Intrinsic(MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. } | MirIntrinsicOp::Abort) => {
                 has_opaque_mem = true;
             }
-            MirInst::FnAddr { dst_slot, .. } => {
+            MirInst::FnAddr { dst_slot, .. }
+            | MirInst::VTableAddr { dst_slot, .. }
+            | MirInst::VTableLoadMethod {
+                dst_fn_slot: dst_slot,
+                ..
+            } => {
                 written_slots.insert(dst_slot);
                 written_slots.insert(dst_slot.saturating_add(1));
             }

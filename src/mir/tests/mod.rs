@@ -1,6 +1,7 @@
 mod agg;
 mod b1_assoc_ops;
 mod b2_closure_fnptr;
+mod b3_dyn_vtable;
 mod drop;
 mod legacy;
 mod lower;

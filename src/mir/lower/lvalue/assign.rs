@@ -130,7 +130,7 @@ impl<'a> FnLowerer<'a> {
         is_ref: bool,
         value: ExprId,
     ) -> u16 {
-        if is_mut_field || fty.borrow_kind() == Some(BorrowKind::Mutable) {
+        if !fty.is_dyn_fat_ptr() && (is_mut_field || fty.borrow_kind() == Some(BorrowKind::Mutable)) {
             self.emit_store_mut_ptr(value, field_start);
             return 0;
         }
@@ -237,7 +237,7 @@ impl<'a> FnLowerer<'a> {
             let is_ref = self.ref_agg_vars.contains(&base);
             if !layout.is_packed_or_union
                 && layout.offset_bytes.is_multiple_of(4)
-                && !layout.ty.is_raw_ptr()
+                && (!layout.ty.is_raw_ptr() || layout.ty.is_dyn_fat_ptr())
                 && (self.is_agg_ty(layout.ty) || !matches!(layout.ty.strip_ref(), TypeId::I8 | TypeId::U8 | TypeId::I16 | TypeId::U16 | TypeId::BOOL))
             {
                 let fslot = layout.slot_index;
@@ -689,9 +689,9 @@ impl<'a> FnLowerer<'a> {
         }
         if stride > 1 || self.is_agg_ty(elem_ty) || elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
             let tmp = self.alloc_agg(stride);
-            let is_borrowed_val = elem_ty.is_explicit_ref()
+            let is_borrowed_val = (!elem_ty.is_dyn_fat_ptr() && elem_ty.is_explicit_ref())
                 || (!self.is_type_copy_mir(elem_ty) && self.infer_expr_is_borrowed_agg(value));
-            let last = if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            let last = if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) && !elem_ty.is_dyn_fat_ptr() {
                 self.emit_store_mut_ptr(value, tmp);
                 0
             } else {
@@ -778,9 +778,9 @@ impl<'a> FnLowerer<'a> {
             || elem_ty.strip_ref().is_64bit_int()
         {
             let tmp = self.alloc_agg(stride);
-            let is_borrowed_val = elem_ty.is_explicit_ref()
+            let is_borrowed_val = (!elem_ty.is_dyn_fat_ptr() && elem_ty.is_explicit_ref())
                 || (!self.is_type_copy_mir(elem_ty) && self.infer_expr_is_borrowed_agg(value));
-            let last = if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            let last = if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) && !elem_ty.is_dyn_fat_ptr() {
                 self.emit_store_mut_ptr(value, tmp);
                 0
             } else {
@@ -1018,11 +1018,11 @@ impl<'a> FnLowerer<'a> {
         fty: TypeId,
         value: ExprId,
     ) -> u16 {
-        if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+        if fty.borrow_kind() == Some(BorrowKind::Mutable) && !fty.is_dyn_fat_ptr() {
             let eff_ptr = self.offset_ptr_slot_by_bytes(ptr_slot, offset_bytes);
             return self.assign_indirect_slot(eff_ptr, fty, value);
         }
-        if fty.is_raw_ptr() {
+        if fty.is_raw_ptr() && !fty.is_dyn_fat_ptr() {
             let tmp_p = self.alloc_agg(2);
             let _ = self.lower_raw_ptr_into_slot(value, tmp_p);
             let eff_ptr = self.offset_ptr_slot_by_bytes(ptr_slot, offset_bytes);
@@ -1081,7 +1081,7 @@ impl<'a> FnLowerer<'a> {
         let check_expr = deref_target.unwrap_or(lhs);
         if self
             .infer_expr_agg_info(check_expr)
-            .is_some_and(|(t, _)| t.is_raw_ptr())
+            .is_some_and(|(t, _)| t.is_raw_ptr() && !t.is_dyn_fat_ptr())
         {
             let ptr_slot = self.alloc_agg(2);
             if let Some(pty) = self.lower_raw_ptr_into_slot(check_expr, ptr_slot) {

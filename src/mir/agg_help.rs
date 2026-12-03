@@ -6,7 +6,7 @@ use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind,
 };
-use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, MatchArm};
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
 
@@ -113,6 +113,9 @@ fn resolve_mir_type_cold(
 #[inline]
 pub(in crate::mir) fn ty_byte_width_and_signed(ty: TypeId) -> Option<(u8, bool)> {
     let bare = ty.strip_ref();
+    if ty.is_dyn_fat_ptr() || bare.is_dyn_fat_ptr() || bare.is_dyn_trait() {
+        return None;
+    }
     if bare.is_raw_ptr() {
         return Some((8, false));
     }
@@ -723,6 +726,9 @@ pub(in crate::mir) fn map_callee_agg_type(
     cty: TypeId,
 ) -> Option<(TypeId, u16)> {
     let cty = resolve_mir_type(ctable, cty);
+    if cty.is_dyn_fat_ptr() {
+        return Some((cty, 4));
+    }
     if matches!(cty, TypeId::MUT_REF_I32 | TypeId::REF_I32) {
         return None;
     }
@@ -853,6 +859,9 @@ pub(in crate::mir) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId
 
 pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
     let ty = resolve_mir_type(table, ty);
+    if super::b2_meta::is_dyn_fat_ptr_or_ref(ty) {
+        return true;
+    }
     if ty.strip_ref().is_atomic() {
         return true;
     }
@@ -908,6 +917,9 @@ pub(in crate::mir) fn call_exprs_pass_agg(
 
 pub(in crate::mir) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
     let ty = resolve_mir_type(table, ty);
+    if let Some(slots) = super::b2_meta::b3_dyn_fat_ptr_slots(ty) {
+        return slots;
+    }
     if ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
     }
@@ -979,6 +991,9 @@ pub(in crate::mir) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
 
 pub(in crate::mir) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
     let elem_ty = resolve_mir_type(table, elem_ty);
+    if let Some(slots) = super::b2_meta::b3_dyn_fat_ptr_slots(elem_ty) {
+        return slots;
+    }
     if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
     }
@@ -1040,54 +1055,6 @@ pub(in crate::mir) fn resolve_vec_slot_and_elem(
         }
         _ => (0, TypeId::I32),
     }
-}
-
-pub(in crate::mir) fn resolve_enum_discriminant(
-    table: &AstTable,
-    enum_name: SymbolId,
-    variant: SymbolId,
-) -> i32 {
-    if let Some(edef) = table.enums.iter().find(|d| d.name == enum_name) {
-        if let Some(v) = edef.variants.iter().find(|v| v.name == variant) {
-            return v.discriminant;
-        }
-    }
-    match table.symbols.resolve(variant) {
-        "None" | "Err" => 0,
-        "Some" | "Ok" => 1,
-        _ => 0,
-    }
-}
-
-pub(in crate::mir) fn resolve_arm_discriminant(
-    table: &AstTable,
-    enum_idx: Option<usize>,
-    arm: &MatchArm,
-) -> i32 {
-    if arm.enum_name != SymbolId::NONE {
-        if let Some(edef) = table.enums.iter().find(|d| d.name == arm.enum_name) {
-            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
-                return v.discriminant;
-            }
-        }
-        match table.symbols.resolve(arm.variant_name) {
-            "None" | "Err" => return 0,
-            "Some" | "Ok" => return 1,
-            _ => {}
-        }
-    }
-    if let Some(eidx) = enum_idx {
-        if let Some(edef) = table.enums.get(eidx) {
-            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
-                return v.discriminant;
-            }
-        }
-    }
-    table
-        .symbols
-        .resolve(arm.variant_name)
-        .parse::<i32>()
-        .unwrap_or(0)
 }
 
 #[inline]

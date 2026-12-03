@@ -333,6 +333,9 @@ fn ty_contains_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     if depth >= 16 {
         return false;
     }
+    if ty.is_dyn_fat_ptr() {
+        return false;
+    }
     if ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return true;
     }
@@ -451,10 +454,34 @@ fn scan_expr_mut_capture(
                 depth + 1,
             );
         }
+        ExprView::DynCoerce { expr, .. } => {
+            if let Some((
+                ExprView::Borrow { target, .. } | ExprView::BorrowField { base: target, .. },
+                _,
+            )) = table.pod.expr_node(expr)
+            {
+                captured.insert(target);
+            }
+            scan_expr_mut_capture(
+                table,
+                expr,
+                true,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
         ExprView::FnPtrCall {
             fn_expr,
             list_start,
             arg_count,
+        }
+        | ExprView::DynCall {
+            receiver: fn_expr,
+            list_start,
+            arg_count,
+            ..
         } => {
             scan_expr_mut_capture(
                 table,

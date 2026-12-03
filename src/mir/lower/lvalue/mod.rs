@@ -353,6 +353,9 @@ impl<'a> FnLowerer<'a> {
         field: SymbolId,
         fty: TypeId,
     ) -> (bool, TypeId) {
+        if fty.is_dyn_fat_ptr() {
+            return (false, fty);
+        }
         if let TypeKind::Struct(sidx) = struct_ty.classify() {
             if let Some(sdef) = self.table.structs.get(sidx) {
                 if let Some(fi) = sdef.fields.iter().position(|f| f.name == field) {
@@ -738,7 +741,7 @@ impl<'a> FnLowerer<'a> {
                         }));
                     }
                 }
-                if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+                if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) && !elem_ty.is_dyn_fat_ptr() {
                     let deref_p = self.alloc_agg(2);
                     self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
                         dst_slot: deref_p,
@@ -771,7 +774,7 @@ impl<'a> FnLowerer<'a> {
                     index_reg: ir,
                     stride_slots: stride,
                 }));
-                if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+                if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) && !elem_ty.is_dyn_fat_ptr() {
                     let deref_p = self.alloc_agg(2);
                     self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
                         dst_slot: deref_p,

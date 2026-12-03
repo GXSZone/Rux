@@ -20,6 +20,8 @@ use std::collections::HashMap;
 /// Sentinel upper-32 tag for valid function-pointer handles in `MirVm` stack slots.
 /// Must have bits `[62:32] == 0` so `PtrToInt` / `PtrFromInt` preserves it without colliding with heap IDs.
 const VM_FN_PTR_TAG: i32 = i32::MIN;
+/// Sentinel upper-32 tag for VTable handle addresses in `MirVm` stack slots.
+const VM_VTABLE_TAG: i32 = -0x4000_0000;
 
 /// Authoritative multi-function MIR reference interpreter.
 pub struct MirVm;
@@ -498,7 +500,47 @@ impl MirVm {
                         vm_stack[s + 1] = 0;
                     }
                 }
-                MirInst::VTableAddr { .. } | MirInst::VTableLoadMethod { .. } => {}
+                MirInst::VTableAddr {
+                    dst_slot,
+                    vtable_idx,
+                } => {
+                    let s = frame_base + (dst_slot as usize).min(stack_cap.saturating_sub(2));
+                    if (vtable_idx as usize) < module.vtables.len() {
+                        vm_stack[s] = vtable_idx as i32;
+                        vm_stack[s + 1] = VM_VTABLE_TAG;
+                    } else {
+                        vm_stack[s] = 0;
+                        vm_stack[s + 1] = 0;
+                    }
+                }
+                MirInst::VTableLoadMethod {
+                    dst_fn_slot,
+                    vtable_ptr_slot,
+                    method_slot,
+                } => {
+                    let vs = frame_base
+                        + (vtable_ptr_slot as usize).min(stack_cap.saturating_sub(2));
+                    let vtable_idx = vm_stack[vs] as u32 as usize;
+                    let vt_tag = vm_stack[vs + 1];
+                    let ds =
+                        frame_base + (dst_fn_slot as usize).min(stack_cap.saturating_sub(2));
+                    let resolved_idx = if vt_tag == VM_VTABLE_TAG {
+                        module
+                            .vtables
+                            .get(vtable_idx)
+                            .and_then(|vt| vt.methods.get(method_slot as usize))
+                            .and_then(|mname| Self::resolve_callee_index(module, mname))
+                    } else {
+                        None
+                    };
+                    if let Some(target_idx) = resolved_idx {
+                        vm_stack[ds] = target_idx as i32;
+                        vm_stack[ds + 1] = VM_FN_PTR_TAG;
+                    } else {
+                        vm_stack[ds] = 0;
+                        vm_stack[ds + 1] = 0;
+                    }
+                }
                 MirInst::CallIndirect {
                     dst,
                     fn_ptr_slot,

@@ -166,18 +166,26 @@ fn scan_expr_has_dyn_str_source(
                 )
             })
         }
-        ExprView::Closure { env_init, .. } => scan_expr_has_dyn_str_source(
-            table,
-            all_modules,
-            import_aliases,
-            env_init,
-            visited,
-            depth + 1,
-        ),
+        ExprView::Closure { env_init, .. } | ExprView::DynCoerce { expr: env_init, .. } => {
+            scan_expr_has_dyn_str_source(
+                table,
+                all_modules,
+                import_aliases,
+                env_init,
+                visited,
+                depth + 1,
+            )
+        }
         ExprView::FnPtrCall {
             fn_expr,
             list_start,
             arg_count,
+        }
+        | ExprView::DynCall {
+            receiver: fn_expr,
+            list_start,
+            arg_count,
+            ..
         } => {
             let args = table.pod.expr_list(list_start, arg_count).to_vec();
             scan_expr_has_dyn_str_source(table, all_modules, import_aliases, fn_expr, visited, depth + 1)
@@ -544,6 +552,9 @@ pub(in crate::mir) fn ret_ty_uses_agg_sret(
         return None;
     }
     let eff_ret = resolve_mir_type(table, eff_ret);
+    if eff_ret.is_dyn_fat_ptr() {
+        return Some((eff_ret, 4));
+    }
     if eff_ret.borrow_kind() == Some(BorrowKind::Mutable) {
         return Some((eff_ret, 2));
     }
@@ -654,6 +665,12 @@ fn scan_expr_for_reassigned(
             fn_expr,
             list_start,
             arg_count,
+        }
+        | ExprView::DynCall {
+            receiver: fn_expr,
+            list_start,
+            arg_count,
+            ..
         } => {
             scan_expr_for_reassigned(table, fn_expr, out, depth + 1);
             for &e in table.pod.expr_list(list_start, arg_count) {
@@ -675,6 +692,7 @@ fn scan_expr_for_reassigned(
         | ExprView::Cast { expr: value, .. }
         | ExprView::Transmute { expr: value, .. }
         | ExprView::Closure { env_init: value, .. }
+        | ExprView::DynCoerce { expr: value, .. }
         | ExprView::Deref(value) => {
             scan_expr_for_reassigned(table, value, out, depth + 1);
         }

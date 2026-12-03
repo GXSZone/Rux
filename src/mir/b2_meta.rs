@@ -1,9 +1,9 @@
 //! Tuple layout computation, closure environment resolution, and function-pointer
 //! metadata helpers for MIR lowering (`crate::core` only).
 
-use crate::core::cold_meta::{CaptureMode, ClosureMeta, FnPtrSig};
+use crate::core::cold_meta::{CaptureMode, ClosureMeta, DynCallMeta, FnPtrSig, VTableMeta};
 use crate::core::layout::{FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprSpec};
-use crate::core::pod_ast::{AstTable, StructDef};
+use crate::core::pod_ast::{AstTable, MatchArm, StructDef};
 use crate::core::{BorrowKind, SymbolId, TypeId};
 
 const TYPE_INTERNED_TAG: u32 = 0x8000_0000;
@@ -348,4 +348,120 @@ pub(in crate::mir) fn fn_ptr_sig_for_ty<'a>(
                 .iter()
                 .find_map(|(_, mt)| mt.cold.fn_ptr_sig(sig_idx).map(|s| (mt, s)))
         })
+}
+
+/// Resolves a `VTableMeta` entry by `vtable_spec_idx` across the current table or module list.
+pub(in crate::mir) fn find_vtable_meta<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    vtable_spec_idx: u32,
+) -> Option<(&'a AstTable, &'a VTableMeta)> {
+    table
+        .cold
+        .pools()
+        .vtable_specs
+        .get(vtable_spec_idx as usize)
+        .map(|m| (table, m))
+        .or_else(|| {
+            all_modules.iter().find_map(|(_, mt)| {
+                mt.cold
+                    .pools()
+                    .vtable_specs
+                    .get(vtable_spec_idx as usize)
+                    .map(|m| (mt, m))
+            })
+        })
+}
+
+/// Resolves a `DynCallMeta` entry by `dyn_call_idx` across the current table or module list.
+pub(in crate::mir) fn find_dyn_call_meta<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    dyn_call_idx: u32,
+) -> Option<(&'a AstTable, &'a DynCallMeta)> {
+    table
+        .cold
+        .pools()
+        .dyn_calls
+        .get(dyn_call_idx as usize)
+        .map(|m| (table, m))
+        .or_else(|| {
+            all_modules.iter().find_map(|(_, mt)| {
+                mt.cold
+                    .pools()
+                    .dyn_calls
+                    .get(dyn_call_idx as usize)
+                    .map(|m| (mt, m))
+            })
+        })
+}
+
+/// Returns `true` when `ty` is a 16B `dyn Trait` fat pointer or a direct reference to one.
+#[inline]
+pub(in crate::mir) fn is_dyn_fat_ptr_or_ref(ty: TypeId) -> bool {
+    ty.is_dyn_fat_ptr() || (ty.is_explicit_ref() && ty.strip_one_ref().is_dyn_fat_ptr())
+}
+
+/// Returns the MIR stack slot count for a `dyn Trait` fat pointer or reference to one.
+#[inline]
+pub(in crate::mir) fn b3_dyn_fat_ptr_slots(ty: TypeId) -> Option<u16> {
+    if ty.is_dyn_fat_ptr() {
+        return Some(4);
+    }
+    if ty.is_explicit_ref() && ty.strip_one_ref().is_dyn_fat_ptr() {
+        return Some(if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            2
+        } else {
+            4
+        });
+    }
+    None
+}
+
+pub(in crate::mir) fn resolve_enum_discriminant(
+    table: &AstTable,
+    enum_name: SymbolId,
+    variant: SymbolId,
+) -> i32 {
+    if let Some(edef) = table.enums.iter().find(|d| d.name == enum_name) {
+        if let Some(v) = edef.variants.iter().find(|v| v.name == variant) {
+            return v.discriminant;
+        }
+    }
+    match table.symbols.resolve(variant) {
+        "None" | "Err" => 0,
+        "Some" | "Ok" => 1,
+        _ => 0,
+    }
+}
+
+pub(in crate::mir) fn resolve_arm_discriminant(
+    table: &AstTable,
+    enum_idx: Option<usize>,
+    arm: &MatchArm,
+) -> i32 {
+    if arm.enum_name != SymbolId::NONE {
+        if let Some(edef) = table.enums.iter().find(|d| d.name == arm.enum_name) {
+            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
+                return v.discriminant;
+            }
+        }
+        match table.symbols.resolve(arm.variant_name) {
+            "None" | "Err" => return 0,
+            "Some" | "Ok" => return 1,
+            _ => {}
+        }
+    }
+    if let Some(eidx) = enum_idx {
+        if let Some(edef) = table.enums.get(eidx) {
+            if let Some(v) = edef.variants.iter().find(|v| v.name == arm.variant_name) {
+                return v.discriminant;
+            }
+        }
+    }
+    table
+        .symbols
+        .resolve(arm.variant_name)
+        .parse::<i32>()
+        .unwrap_or(0)
 }

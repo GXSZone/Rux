@@ -216,17 +216,20 @@ impl<'a> FnLowerer<'a> {
                 self.var_tys.insert(psym, pty);
             }
             let param_borrow = fn_idx.and_then(|idx| self.table.param_borrow(idx, i));
-            let is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
-                || pty.borrow_kind() == Some(BorrowKind::Mutable)
-                || (i == 0
-                    && func.receiver_struct.is_some()
-                    && func.receiver_borrow == Some(BorrowKind::Mutable));
-            let is_borrowed = param_borrow.is_some()
-                || pty.is_explicit_ref()
-                || matches!(pty, TypeId::STR | TypeId::BYTES)
-                || (i == 0
-                    && func.receiver_struct.is_some()
-                    && (func.receiver_borrow.is_some() || is_drop_fn));
+            let is_fat = pty.is_dyn_fat_ptr();
+            let is_mut_borrow = !is_fat
+                && (param_borrow == Some(BorrowKind::Mutable)
+                    || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                    || (i == 0
+                        && func.receiver_struct.is_some()
+                        && func.receiver_borrow == Some(BorrowKind::Mutable)));
+            let is_borrowed = !is_fat
+                && (param_borrow.is_some()
+                    || pty.is_explicit_ref()
+                    || matches!(pty, TypeId::STR | TypeId::BYTES)
+                    || (i == 0
+                        && func.receiver_struct.is_some()
+                        && (func.receiver_borrow.is_some() || is_drop_fn)));
             if is_mut_borrow && i < 255 && self.escaping_mut_params.contains(&psym) {
                 let ptr_slot = self.alloc_agg(2);
                 self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
@@ -305,12 +308,12 @@ impl<'a> FnLowerer<'a> {
                 self.mut_ref_param_writebacks.push((ptr_slot, local_base, slots));
                 continue;
             }
-            let eff_pty = if pty.borrow_kind() == Some(BorrowKind::Mutable) {
+            let eff_pty = if !is_fat && pty.borrow_kind() == Some(BorrowKind::Mutable) {
                 strip_mut_ref_target(pty)
             } else {
                 pty
             };
-            if eff_pty.is_raw_ptr() || eff_pty.is_fn_ptr() {
+            if (eff_pty.is_raw_ptr() && !eff_pty.is_dyn_fat_ptr()) || eff_pty.is_fn_ptr() {
                 let ptr_slot = self.alloc_agg(2);
                 if i < 255 {
                     self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
@@ -612,16 +615,19 @@ impl<'a> FnLowerer<'a> {
                         .map(|(t, _)| t)
                         .unwrap_or(raw_pty);
                     let param_borrow = callee_fn_idx.and_then(|idx| ctable.param_borrow(idx, i));
-                    let param_is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
-                        || pty.borrow_kind() == Some(BorrowKind::Mutable)
-                        || (i == 0 && f.receiver_borrow == Some(BorrowKind::Mutable));
+                    let is_fat = pty.is_dyn_fat_ptr();
+                    let param_is_mut_borrow = !is_fat
+                        && (param_borrow == Some(BorrowKind::Mutable)
+                            || pty.borrow_kind() == Some(BorrowKind::Mutable)
+                            || (i == 0 && f.receiver_borrow == Some(BorrowKind::Mutable)));
                     let is_drop_fn = ctable.symbols.resolve(f.name).ends_with("::drop");
-                    let param_is_borrowed = param_borrow.is_some()
-                        || pty.is_explicit_ref()
-                        || matches!(pty, TypeId::STR | TypeId::BYTES)
-                        || (i == 0
-                            && f.receiver_struct.is_some()
-                            && (f.receiver_borrow.is_some() || is_drop_fn));
+                    let param_is_borrowed = !is_fat
+                        && (param_borrow.is_some()
+                            || pty.is_explicit_ref()
+                            || matches!(pty, TypeId::STR | TypeId::BYTES)
+                            || (i == 0
+                                && f.receiver_struct.is_some()
+                                && (f.receiver_borrow.is_some() || is_drop_fn)));
                     let param_is_agg =
                         self.is_agg_ty(pty) || (i == 0 && f.receiver_struct.is_some());
                     CallArgSpec {
@@ -706,7 +712,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            if pty.is_raw_ptr() || pty.is_fn_ptr() {
+            if (pty.is_raw_ptr() && !pty.is_dyn_fat_ptr()) || pty.is_fn_ptr() {
                 let is_fn_ptr = pty.is_fn_ptr();
                 let existing = if let Some(ExprView::Var(sym)) = arg_view {
                     self.agg_vars.get(&sym).and_then(|&(s, st)| {
@@ -976,6 +982,9 @@ pub(in crate::mir::lower) struct CallArgSpec {
 }
 
 pub(in crate::mir::lower) fn compute_scalar_ret_flags(rty: TypeId) -> u8 {
+    if rty.is_dyn_fat_ptr() {
+        return 0;
+    }
     let rty = rty.strip_ref();
     if rty == TypeId::F64 {
         CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64

@@ -46,12 +46,13 @@ impl<'a> FnLowerer<'a> {
                 | ExprView::Try(_)
                 | ExprView::Call { .. }
                 | ExprView::FnPtrCall { .. }
+                | ExprView::DynCall { .. }
         );
-        if dest_ty.borrow_kind() == Some(BorrowKind::Mutable) && !is_mut_branch {
+        if dest_ty.borrow_kind() == Some(BorrowKind::Mutable) && !dest_ty.is_dyn_fat_ptr() && !is_mut_branch {
             self.emit_store_mut_ptr(expr_id, dest_base);
             return 0;
         }
-        if dest_ty.borrow_kind() != Some(BorrowKind::Mutable)
+        if (dest_ty.borrow_kind() != Some(BorrowKind::Mutable) || dest_ty.is_dyn_fat_ptr())
             && !matches!(
                 view,
                 ExprView::StructInit { .. }
@@ -59,6 +60,8 @@ impl<'a> FnLowerer<'a> {
                     | ExprView::ArrayLit { .. }
                     | ExprView::TupleLit { .. }
                     | ExprView::Closure { .. }
+                    | ExprView::DynCoerce { .. }
+                    | ExprView::DynCall { .. }
                     | ExprView::EnumInit { .. }
                     | ExprView::Block { .. }
                     | ExprView::UnsafeBlock { .. }
@@ -128,13 +131,30 @@ impl<'a> FnLowerer<'a> {
                 list_start,
                 arg_count,
             } => self.lower_fn_ptr_call(fn_expr, list_start, arg_count, Some(dest_base)),
+            ExprView::DynCoerce {
+                expr,
+                vtable_spec_idx,
+                ..
+            } => self.lower_dyn_coerce_into_slots(expr, vtable_spec_idx, dest_base),
+            ExprView::DynCall {
+                dyn_call_idx,
+                receiver,
+                list_start,
+                arg_count,
+            } => self.lower_dyn_call(dyn_call_idx, receiver, list_start, arg_count, Some(dest_base)),
             ExprView::RawAddrOf { .. } => {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
             }
-            ExprView::Cast { ty, .. } if self.resolve_mir_ty(ty).is_raw_ptr() => {
+            ExprView::Cast { ty, .. }
+                if self.resolve_mir_ty(ty).is_raw_ptr()
+                    && !self.resolve_mir_ty(ty).is_dyn_fat_ptr() =>
+            {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
+            }
+            ExprView::Cast { expr, ty } if self.resolve_mir_ty(ty).is_dyn_fat_ptr() => {
+                self.lower_agg_into_slots(expr, dest_base, self.resolve_mir_ty(ty))
             }
             ExprView::Transmute { expr, target_ty } => {
                 let target_ty = self.resolve_mir_ty(target_ty);
@@ -259,14 +279,15 @@ impl<'a> FnLowerer<'a> {
                         });
                     let off = layout.slot_index;
                     let fty = layout.ty;
-                    let is_mut_field = fty.borrow_kind() == Some(BorrowKind::Mutable)
-                        || field_sidx_opt.is_some_and(|sidx| {
-                            self.table.struct_field_borrow(sidx, fi) == Some(BorrowKind::Mutable)
-                        });
+                    let is_mut_field = !fty.is_dyn_fat_ptr()
+                        && (fty.borrow_kind() == Some(BorrowKind::Mutable)
+                            || field_sidx_opt.is_some_and(|sidx| {
+                                self.table.struct_field_borrow(sidx, fi) == Some(BorrowKind::Mutable)
+                            }));
                     if is_mut_field {
                         self.emit_store_mut_ptr(eid, dest_base + off);
                         last_r = 0;
-                    } else if fty.is_raw_ptr() {
+                    } else if fty.is_raw_ptr() && !fty.is_dyn_fat_ptr() {
                         if layout.offset_bytes.is_multiple_of(4) {
                             let _ = self.lower_raw_ptr_into_slot(eid, dest_base + off);
                         } else {
@@ -392,7 +413,8 @@ impl<'a> FnLowerer<'a> {
                             .as_ref()
                             .and_then(|pts| pts.get(pi).copied())
                             .map(|t| self.resolve_mir_ty(t));
-                        if raw_decl_pty.is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable))
+                        if raw_decl_pty
+                            .is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable) && !t.is_dyn_fat_ptr())
                         {
                             self.emit_store_mut_ptr(eid, dest_base + slot_off);
                             slot_off = slot_off.saturating_add(2);
@@ -402,7 +424,7 @@ impl<'a> FnLowerer<'a> {
                             .filter(|&t| self.is_agg_ty(t))
                             .map(|t| (t, self.agg_type_slots(t)));
                         if let Some((pty, pslots)) = decl_pty.or_else(|| self.infer_expr_agg_info(eid)) {
-                            if pty.borrow_kind() == Some(BorrowKind::Mutable) {
+                            if pty.borrow_kind() == Some(BorrowKind::Mutable) && !pty.is_dyn_fat_ptr() {
                                 self.emit_store_mut_ptr(eid, dest_base + slot_off);
                                 slot_off = slot_off.saturating_add(2);
                             } else {
@@ -630,7 +652,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Deref(inner) => {
                 if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
-                    if pty.is_raw_ptr() {
+                    if pty.is_raw_ptr() && !pty.is_dyn_fat_ptr() {
                         let ptr_slot = self.alloc_agg(2);
                         let _ = self.lower_raw_ptr_into_slot(inner, ptr_slot);
                         let elem = pty

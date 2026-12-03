@@ -5,6 +5,7 @@ mod builtin;
 mod drop_emit;
 mod expr;
 mod expr_ops;
+mod indirect;
 mod lvalue;
 mod match_expr;
 mod sret;
@@ -31,6 +32,7 @@ pub(super) fn compile_fn(
     concrete_ty: TypeId,
     opt: OptLevel,
     allow_byte_slice_handle: bool,
+    vtable_base_offset: u32,
 ) -> MirFunction {
     FnLowerer::compile(
         table,
@@ -40,10 +42,12 @@ pub(super) fn compile_fn(
         concrete_ty,
         opt,
         allow_byte_slice_handle,
+        vtable_base_offset,
     )
 }
 
 impl<'a> FnLowerer<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn compile(
         table: &'a AstTable,
         all_modules: &'a [(String, AstTable)],
@@ -52,6 +56,7 @@ impl<'a> FnLowerer<'a> {
         concrete_ty: TypeId,
         opt: OptLevel,
         allow_byte_slice_handle: bool,
+        vtable_base_offset: u32,
     ) -> MirFunction {
         let base_name = table.symbols.resolve(func.name);
         let is_main_fn = module_prefix.is_none() && base_name == "main";
@@ -150,6 +155,7 @@ impl<'a> FnLowerer<'a> {
             active_drop_slots: HashSet::new(),
             stmt_temp_drop_frames: vec![Vec::new()],
             inline_ret_stack: Vec::new(),
+            vtable_base_offset,
             next_reg: 0,
             reg_floor: 0,
             next_agg: 0,

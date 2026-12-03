@@ -38,7 +38,7 @@ impl<'a> FnLowerer<'a> {
         fty: TypeId,
     ) -> u16 {
         let fty = self.resolve_mir_ty(fty);
-        if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+        if fty.borrow_kind() == Some(BorrowKind::Mutable) && !fty.is_dyn_fat_ptr() {
             if offset_bytes.is_multiple_of(4) {
                 self.emit_store_mut_ptr(eid, dest_base + slot_index);
             } else {
@@ -55,7 +55,7 @@ impl<'a> FnLowerer<'a> {
             }
             return 0;
         }
-        if fty.is_raw_ptr() {
+        if fty.is_raw_ptr() && !fty.is_dyn_fat_ptr() {
             if offset_bytes.is_multiple_of(4) {
                 let _ = self.lower_raw_ptr_into_slot(eid, dest_base + slot_index);
             } else {
@@ -377,9 +377,11 @@ impl<'a> FnLowerer<'a> {
                 sig.param_types.get(i).map(|&raw| {
                     let raw_pty = resolve_mir_type(st, raw);
                     let pty = raw_pty;
-                    let param_is_mut_borrow = pty.borrow_kind() == Some(BorrowKind::Mutable);
-                    let param_is_borrowed =
-                        pty.is_explicit_ref() || matches!(pty, TypeId::STR | TypeId::BYTES);
+                    let is_fat = pty.is_dyn_fat_ptr();
+                    let param_is_mut_borrow =
+                        !is_fat && pty.borrow_kind() == Some(BorrowKind::Mutable);
+                    let param_is_borrowed = !is_fat
+                        && (pty.is_explicit_ref() || matches!(pty, TypeId::STR | TypeId::BYTES));
                     let param_is_agg = self.is_agg_ty(pty);
                     CallArgSpec {
                         raw_pty,

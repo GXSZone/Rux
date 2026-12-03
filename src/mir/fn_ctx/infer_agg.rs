@@ -3,60 +3,6 @@
 use super::*;
 
 impl<'a> FnLowerer<'a> {
-    pub(super) fn find_block_let_init(
-        &self,
-        stmt_start: u32,
-        stmt_len: u16,
-        sym: SymbolId,
-    ) -> Option<(TypeId, ExprId)> {
-        let start = stmt_start as usize;
-        let end = start.saturating_add(stmt_len as usize);
-        for idx in (start..end).rev() {
-            if let Some((StmtView::Let { name, ty, init, .. }, _)) =
-                self.table.pod.stmt_node(StmtId(idx as u32))
-            {
-                if name == sym {
-                    return Some((ty, init));
-                }
-            }
-        }
-        None
-    }
-
-    pub(super) fn unwrap_block_tail_var(&self, expr_id: ExprId) -> Option<SymbolId> {
-        let cur = expr_id;
-        for _ in 0..8 {
-            match self.table.pod.expr_node(cur).map(|(v, _)| v)? {
-                ExprView::Var(sym) => return Some(sym),
-                ExprView::Block { stmt_start, stmt_len, tail } if tail != ExprId::NONE => {
-                    if let Some(sym) = self.unwrap_block_tail_var(tail) {
-                        if self.find_block_let_init(stmt_start, stmt_len, sym).is_none() {
-                            return Some(sym);
-                        }
-                    }
-                    return None;
-                }
-                ExprView::UnsafeBlock(inner) => return self.unwrap_block_tail_var(inner),
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    fn find_builtin_enum_idx(&self, primary: &str, mono_prefix: &str) -> u32 {
-        self.table
-            .enums
-            .iter()
-            .position(|e| self.table.symbols.resolve(e.name) == primary)
-            .or_else(|| {
-                self.table
-                    .enums
-                    .iter()
-                    .position(|e| self.table.symbols.resolve(e.name).starts_with(mono_prefix))
-            })
-            .unwrap_or(0) as u32
-    }
-
     pub(in crate::mir) fn infer_expr_agg_info(&self, expr_id: ExprId) -> Option<(TypeId, u16)> {
         self.infer_expr_agg_info_masked(expr_id, &HashSet::new(), 0)
     }
@@ -607,6 +553,13 @@ impl<'a> FnLowerer<'a> {
                 let cands = self.fn_ptr_callee_cands(fn_expr);
                 self.infer_fn_ptr_call_agg_info_from_cands(fn_expr, &cands)
             }
+            ExprView::DynCoerce { expr, vtable_spec_idx, is_mut } => {
+                let is_raw_agg = self
+                    .infer_expr_agg_info(expr)
+                    .is_some_and(|(t, _)| t.is_raw_ptr() && !t.is_dyn_fat_ptr());
+                self.infer_dyn_coerce_agg_info(expr, vtable_spec_idx, is_mut, is_raw_agg)
+            }
+            ExprView::DynCall { dyn_call_idx, .. } => self.infer_dyn_call_agg_info(dyn_call_idx),
             _ => None,
         }
     }
@@ -1020,15 +973,13 @@ impl<'a> FnLowerer<'a> {
                 let cands = self.fn_ptr_callee_cands(fn_expr);
                 self.infer_fn_ptr_call_scalar_ty_from_cands(fn_expr, &cands)
             }
+            ExprView::DynCall { dyn_call_idx, .. } => self.infer_dyn_call_scalar_ty(dyn_call_idx),
             _ => None,
         }
     }
 
     fn fn_ptr_callee_cands(&self, fn_expr: ExprId) -> [TypeId; 2] {
-        [
-            self.infer_expr_agg_info(fn_expr).map(|(t, _)| t).unwrap_or(TypeId::UNKNOWN),
-            self.infer_expr_scalar_ty(fn_expr, 0).unwrap_or(TypeId::UNKNOWN),
-        ]
+        [self.infer_expr_agg_info(fn_expr).map(|(t, _)| t).unwrap_or(TypeId::UNKNOWN), self.infer_expr_scalar_ty(fn_expr, 0).unwrap_or(TypeId::UNKNOWN)]
     }
 
     pub(in crate::mir) fn infer_any_expr_ty(&self, eid: ExprId, depth: usize) -> TypeId {
@@ -1053,46 +1004,78 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn is_slice_handle_expr(&self, expr_id: ExprId) -> bool {
-        let Some((view, _)) = self.table.pod.expr_node(expr_id) else { return false; };
+        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
+            return false;
+        };
         match view {
             ExprView::StrLit(_) | ExprView::ByteStrLit(_) => true,
             ExprView::SubSlice { .. } => !self.is_dyn_subslice_expr(expr_id),
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
                 !self.agg_vars.contains_key(&sym) && self.slice_vars.contains(&sym)
             }
-            ExprView::Call { callee, list_start, arg_count } => {
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            } => {
                 let cname = self.table.symbols.resolve(callee);
                 if matches!(cname, "String::as_str" | "String::as_bytes" | "HashMap::index") {
                     return false;
                 }
                 if cname == "__rux_str_trim" {
-                    return self.table.pod.expr_list(list_start, arg_count).first().is_some_and(|&a| {
-                        !matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
-                    });
+                    return self
+                        .table
+                        .pod
+                        .expr_list(list_start, arg_count)
+                        .first()
+                        .is_some_and(|&a| {
+                            !matches!(self.infer_expr_agg_info(a), Some((t, _)) if is_str_like_ty(t))
+                        });
                 }
-                self.resolve_ast_callee(callee).is_some_and(|(ctable, _, func)| {
-                    !fn_uses_str_sret(ctable, self.all_modules, func)
-                        && (func.return_ty == TypeId::STR || func.return_ty == TypeId::BYTES)
-                })
+                self.resolve_ast_callee(callee)
+                    .is_some_and(|(ctable, _, func)| {
+                        !fn_uses_str_sret(ctable, self.all_modules, func)
+                            && (func.return_ty == TypeId::STR || func.return_ty == TypeId::BYTES)
+                    })
             }
-            ExprView::If { then_expr, else_expr, has_else, .. } => {
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
                 self.is_slice_handle_expr(then_expr)
-                    || (has_else && else_expr != ExprId::NONE && self.is_slice_handle_expr(else_expr))
+                    || (has_else
+                        && else_expr != ExprId::NONE
+                        && self.is_slice_handle_expr(else_expr))
             }
-            ExprView::Match { arm_start, arm_count, .. } => self
-                .table.pod.match_arms(arm_start, arm_count)
+            ExprView::Match {
+                arm_start,
+                arm_count,
+                ..
+            } => self
+                .table
+                .pod
+                .match_arms(arm_start, arm_count)
                 .iter()
                 .any(|arm| self.is_slice_handle_expr(arm.body)),
             ExprView::UnsafeBlock(inner) => self.is_slice_handle_expr(inner),
-            ExprView::Block { stmt_start, stmt_len, tail } if tail != ExprId::NONE => {
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } if tail != ExprId::NONE => {
                 if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
-                    if let Some((lty, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym) {
+                    if let Some((lty, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym)
+                    {
                         if self.is_dyn_slice_source_expr(linit)
                             || matches!(self.infer_expr_agg_info(linit), Some((t, _)) if is_str_like_ty(t))
                         {
                             return false;
                         }
-                        return lty == TypeId::STR || lty == TypeId::BYTES || self.is_slice_handle_expr(linit);
+                        return lty == TypeId::STR
+                            || lty == TypeId::BYTES
+                            || self.is_slice_handle_expr(linit);
                     }
                 }
                 self.is_slice_handle_expr(tail)

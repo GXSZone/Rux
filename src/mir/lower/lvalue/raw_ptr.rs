@@ -57,6 +57,21 @@ impl<'a> FnLowerer<'a> {
                     }));
                     return Some(bare_ty);
                 }
+                if let Some(po) = self.ptr_origins.get(&sym).copied() {
+                    let vty = self.var_tys.get(&sym).copied().unwrap_or(TypeId::I32);
+                    match po {
+                        crate::mir::fn_ctx::PtrOrigin::AggSlot(slot) => {
+                            self.emit_addr_of_slot(dst_ptr_slot, slot);
+                        }
+                        crate::mir::fn_ctx::PtrOrigin::VReg(vr) => {
+                            let slots = self.scalar_slot_count(vty);
+                            let sslot = self.alloc_agg(slots);
+                            self.emit_scalar_stack_store(sslot, 0, false, vr, vty);
+                            self.emit_addr_of_slot(dst_ptr_slot, sslot);
+                        }
+                    }
+                    return Some(vty);
+                }
                 if let Some(&vr) = self.var_regs.get(&sym) {
                     let vty = self.var_tys.get(&sym).copied().unwrap_or(TypeId::I32);
                     let slots = self.scalar_slot_count(vty);
@@ -103,7 +118,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Deref(inner) => {
                 if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
-                    if pty.is_raw_ptr() {
+                    if pty.is_raw_ptr() && !pty.is_dyn_fat_ptr() {
                         let res = self.lower_raw_ptr_into_slot(inner, dst_ptr_slot);
                         return res
                             .and_then(|t| t.strip_one_raw_ptr().map(|(et, _)| et))
@@ -191,7 +206,7 @@ impl<'a> FnLowerer<'a> {
         match view {
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
                 if let Some(&(src_slot, ty)) = self.agg_vars.get(&sym) {
-                    if ty.is_raw_ptr() {
+                    if ty.is_raw_ptr() && !ty.is_dyn_fat_ptr() {
                         self.insts.push(MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
                             dst_ptr_slot,
                             src_ptr_slot: src_slot,
@@ -243,7 +258,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 if self
                     .infer_expr_agg_info(expr)
-                    .is_some_and(|(st, _)| st.is_raw_ptr())
+                    .is_some_and(|(st, _)| st.is_raw_ptr() && !st.is_dyn_fat_ptr())
                 {
                     let _ = self.lower_raw_ptr_into_slot(expr, dst_ptr_slot);
                     return Some(ty);
@@ -406,7 +421,7 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<(u16, TypeId)> {
         if let Some((ExprView::Deref(inner), _)) = self.table.pod.expr_node(expr_id) {
             if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
-                if pty.is_raw_ptr() {
+                if pty.is_raw_ptr() && !pty.is_dyn_fat_ptr() {
                     let ptr_slot = self.alloc_agg(2);
                     let _ = self.lower_raw_ptr_into_slot(inner, ptr_slot)?;
                     let bare = pty.strip_one_raw_ptr().map(|(t, _)| t).unwrap_or(pty);
@@ -416,7 +431,7 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         let (pty, _) = self.infer_expr_agg_info(expr_id)?;
-        if pty.is_raw_ptr() {
+        if pty.is_raw_ptr() && !pty.is_dyn_fat_ptr() {
             let ptr_slot = self.alloc_agg(2);
             let _ = self.lower_raw_ptr_into_slot(expr_id, ptr_slot)?;
             return Some((ptr_slot, pty.strip_one_raw_ptr().map(|(t, _)| t).unwrap_or(pty)));

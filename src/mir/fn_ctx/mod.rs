@@ -13,12 +13,12 @@ use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKi
 use super::agg_help::{
     agg_type_slots as help_agg_type_slots, elem_stride as help_elem_stride,
     is_option_enum_name, is_result_enum_name, is_str_like_ty, map_callee_agg_type,
-    resolve_ast_callee_with_self, resolve_composite_field_layout,
-    resolve_enum_discriminant as help_resolve_enum_disc, resolve_mir_type,
+    resolve_ast_callee_with_self, resolve_composite_field_layout, resolve_mir_type,
     resolve_nested_agg_slot, resolve_struct_field_layout, resolve_struct_field_slot,
     resolve_type_layout_mir, resolve_vec_slot_and_elem as help_resolve_vec_slot,
     ty_byte_width_and_signed, ty_is_agg as help_ty_is_agg,
 };
+use super::b2_meta::resolve_enum_discriminant as help_resolve_enum_disc;
 use super::sret_scan::{fn_effective_return_ty, fn_uses_str_sret};
 use super::drop_lower::{DropResource, DropScopeTracker};
 use super::ir::{CallArgEntry, MirAsmSpec, MirFloatOp, MirInst, MirPtrOffsetSpec, MirPtrOp};
@@ -151,6 +151,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) active_drop_slots: HashSet<(u16, usize)>,
     pub(in crate::mir) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
     pub(in crate::mir) inline_ret_stack: Vec<InlineRetTarget>,
+    pub(in crate::mir) vtable_base_offset: u32,
     pub(in crate::mir) next_reg: u16,
     pub(in crate::mir) reg_floor: u16,
     pub(in crate::mir) next_agg: u16,

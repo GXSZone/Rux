@@ -20,8 +20,65 @@ pub use ir::*;
 pub use vm::{HeapAudit, MirVm};
 
 use crate::core::pod_ast::{AstTable, FunctionDef};
-use crate::core::{OptLevel, TypeId};
+use crate::core::{OptLevel, SymbolId, TypeId};
 use std::collections::{HashMap, HashSet};
+
+fn qualify_vtable_fn_name(
+    table: &AstTable,
+    module_prefix: Option<&str>,
+    sym: SymbolId,
+) -> String {
+    let raw = table.symbols.resolve(sym);
+    if let Some(pfx) = module_prefix.filter(|p| !p.is_empty()) {
+        if !raw.contains("::")
+            && table
+                .functions
+                .iter()
+                .any(|f| !f.is_generic && (f.name == sym || table.symbols.resolve(f.name) == raw))
+        {
+            return format!("{}::{}", pfx, raw);
+        }
+    }
+    raw.to_string()
+}
+
+fn build_mir_vtables(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    module_prefix: Option<&str>,
+) -> Vec<MirVTable> {
+    let specs = table.cold.pools().vtable_specs;
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    specs
+        .iter()
+        .map(|spec| {
+            let (concrete_size, concrete_align) = if spec.concrete_align > 0 {
+                (spec.concrete_size as u64, spec.concrete_align as u64)
+            } else {
+                let (sz, al) =
+                    agg_help::resolve_type_layout_mir(table, all_modules, spec.concrete_ty);
+                (sz as u64, al.max(1) as u64)
+            };
+            let drop_fn = spec
+                .drop_fn_name
+                .map(|sym| qualify_vtable_fn_name(table, module_prefix, sym));
+            let methods = spec
+                .method_fn_names
+                .iter()
+                .map(|&sym| qualify_vtable_fn_name(table, module_prefix, sym))
+                .collect();
+            MirVTable {
+                symbol_name: spec.symbol_name.clone(),
+                concrete_size,
+                concrete_align,
+                drop_fn,
+                methods,
+            }
+        })
+        .collect()
+}
 
 fn estimate_rodata_bytes(functions: &[MirFunction]) -> usize {
     let mut raw_set: HashSet<&str> = HashSet::new();
@@ -101,7 +158,7 @@ impl MirLowerer {
             if table.symbols.resolve(func.name) == "main" {
                 entry_index = idx;
             }
-            let mf = lower::compile_fn(table, &[], module_prefix, func, TypeId::I32, opt, true);
+            let mf = lower::compile_fn(table, &[], module_prefix, func, TypeId::I32, opt, true, 0);
             sym_to_fn.insert(func.name, idx);
             name_to_fn.insert(mf.symbol_name.clone(), idx);
             functions.push(mf);
@@ -123,17 +180,19 @@ impl MirLowerer {
                         TypeId::I32,
                         opt,
                         false,
+                        0,
                     );
                 }
             }
         }
 
+        let vtables = build_mir_vtables(table, &[], module_prefix);
         let mut module = MirModule {
             functions,
             entry_index,
             sym_to_fn,
             name_to_fn,
-            vtables: Vec::new(),
+            vtables,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -148,14 +207,17 @@ impl MirLowerer {
         opt: OptLevel,
     ) -> MirModule {
         let mut functions = Vec::new();
-        let mut fn_sources: Vec<(&AstTable, Option<&str>, &FunctionDef)> = Vec::new();
+        let mut fn_sources: Vec<(&AstTable, Option<&str>, &FunctionDef, u32)> = Vec::new();
         let mut sym_to_fn = HashMap::new();
         let mut name_to_fn = HashMap::new();
+        let mut vtables = Vec::new();
         let mut entry_index = 0usize;
 
         for (mod_name, table) in modules {
             let is_entry = mod_name == entry_module;
             let prefix = if is_entry { None } else { Some(mod_name.as_str()) };
+            let vt_base = vtables.len() as u32;
+            vtables.extend(build_mir_vtables(table, modules, prefix));
             for func in &table.functions {
                 if func.is_generic {
                     continue;
@@ -164,18 +226,19 @@ impl MirLowerer {
                 if is_entry && table.symbols.resolve(func.name) == "main" {
                     entry_index = idx;
                 }
-                let mf = lower::compile_fn(table, modules, prefix, func, TypeId::I32, opt, true);
+                let mf =
+                    lower::compile_fn(table, modules, prefix, func, TypeId::I32, opt, true, vt_base);
                 if is_entry {
                     sym_to_fn.insert(func.name, idx);
                 }
                 name_to_fn.insert(mf.symbol_name.clone(), idx);
                 functions.push(mf);
-                fn_sources.push((table, prefix, func));
+                fn_sources.push((table, prefix, func, vt_base));
             }
         }
 
         if estimate_rodata_bytes(&functions) > 60_000 {
-            for (idx, &(table, prefix, func)) in fn_sources.iter().enumerate() {
+            for (idx, &(table, prefix, func, vt_base)) in fn_sources.iter().enumerate() {
                 if functions[idx]
                     .insts
                     .iter()
@@ -189,6 +252,7 @@ impl MirLowerer {
                         TypeId::I32,
                         opt,
                         false,
+                        vt_base,
                     );
                 }
             }
@@ -199,7 +263,7 @@ impl MirLowerer {
             entry_index,
             sym_to_fn,
             name_to_fn,
-            vtables: Vec::new(),
+            vtables,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -213,6 +277,6 @@ impl MirLowerer {
         concrete_ty: TypeId,
         opt: OptLevel,
     ) -> MirFunction {
-        lower::compile_fn(table, &[], None, func, concrete_ty, opt, true)
+        lower::compile_fn(table, &[], None, func, concrete_ty, opt, true, 0)
     }
 }

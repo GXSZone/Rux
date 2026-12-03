@@ -395,7 +395,8 @@ impl<'a> FnLowerer<'a> {
                                     && !matches!(init_view, ExprView::ArrayLit { .. })
                                 {
                                     self.expr_yields_mut_ptr(init, 0).or_else(|| {
-                                        (ty.borrow_kind() == Some(BorrowKind::Mutable))
+                                        (ty.borrow_kind() == Some(BorrowKind::Mutable)
+                                            && !ty.is_dyn_fat_ptr())
                                             .then(|| strip_mut_ref_target(ty))
                                     })
                                 } else {
@@ -520,6 +521,8 @@ impl<'a> FnLowerer<'a> {
                                                     || self.is_dyn_slice_source_expr(init)
                                                     || matches!(ty, TypeId::BYTES | TypeId::STR)));
                                         let is_borrowed = !is_dyn_slice
+                                            && !agg_ty.is_dyn_fat_ptr()
+                                            && !ty.is_dyn_fat_ptr()
                                             && (agg_ty.borrow_kind() == Some(BorrowKind::Shared)
                                                 || ty.borrow_kind() == Some(BorrowKind::Shared)
                                                 || self.infer_expr_is_borrowed_agg(init));
