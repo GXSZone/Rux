@@ -774,3 +774,169 @@ fn test_a64_load_store_float_from_ptr_in_verifier_vm() {
     let ret_o2 = Arm64VerifierVm::execute_at(&img_o2, 0, 0, 0).expect("VM failed");
     assert_eq!(ret_o2, 60, "o2=true");
 }
+
+fn a64_imm64(dst: u16, val: i64) -> MirInst {
+    let u = val as u64;
+    MirInst::LoadImm64 {
+        dst,
+        lo: u as u32,
+        hi: (u >> 32) as u32,
+    }
+}
+
+#[test]
+fn test_a64_wave_a3_64bit_zero_bloat_atomics_asm_and_verifier_vm() {
+    use crate::core::pod_ast::{AsmDir, AsmOptions};
+    use crate::mir::{
+        AtomicOrdering, AtomicRmwOp, MirAsmOperand, MirAsmSpec, MirAtomicOp, MirPtrOp,
+    };
+
+    // Pure 32-bit function must preserve 4B spill stride (`!has_64bit_vreg`).
+    let fn32 = make_fp_fn(
+        "fn32",
+        vec![
+            MirInst::LoadImm { dst: 0, imm: 10 },
+            MirInst::LoadImm { dst: 1, imm: 32 },
+            MirInst::BinOp {
+                op: BinaryOp::Add,
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            MirInst::Ret { src: 2 },
+        ],
+        Vec::new(),
+    );
+    assert!(!build_o0_plan(&fn32.insts).has_64bit_vreg);
+
+    let mf = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "wave_a3_a64".to_string(),
+        agg_slots: 8,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: Vec::new(),
+        insts: vec![
+            a64_imm64(0, i64::MIN),
+            a64_imm64(1, -1),
+            a64_imm64(2, 0),
+            MirInst::BinOp64 { op: BinaryOp::Div, dst: 3, lhs: 0, rhs: 1 }, // i64::MIN
+            MirInst::BinOp64 { op: BinaryOp::Rem, dst: 4, lhs: 0, rhs: 1 }, // 0
+            MirInst::BinOp64 { op: BinaryOp::Div, dst: 5, lhs: 1, rhs: 2 }, // 0
+            MirInst::BinOp64 { op: BinaryOp::Eq, dst: 6, lhs: 3, rhs: 0 },  // 1
+            // StackStore64 / StackLoad64 round-trip
+            a64_imm64(7, 0x0123_4567_89AB_CDEFu64 as i64),
+            MirInst::StackStore64 { base_slot: 0, index_reg: 0, has_index: false, src: 7 },
+            MirInst::StackLoad64 { dst: 8, base_slot: 0, index_reg: 0, has_index: false },
+            MirInst::BinOp64 { op: BinaryOp::Eq, dst: 9, lhs: 7, rhs: 8 },  // 1
+            // LL/SC 8B & 1B atomics targeting slot 4 via ptr_slot 2
+            MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot: 2,
+                base_slot: 4,
+                index_reg: 0,
+                has_index: false,
+            }),
+            a64_imm64(11, 20),
+            a64_imm64(12, 5),
+            MirInst::AtomicOp(MirAtomicOp::Store {
+                ptr_slot: 2, val_reg: 11, width_bytes: 8, ordering: AtomicOrdering::Release,
+            }),
+            MirInst::AtomicOp(MirAtomicOp::Rmw {
+                op: AtomicRmwOp::Add, dst_old: 13, ptr_slot: 2, val_reg: 12, width_bytes: 8, ordering: AtomicOrdering::AcqRel,
+            }), // mem=25
+            MirInst::AtomicOp(MirAtomicOp::Swap {
+                dst: 14, ptr_slot: 2, val_reg: 11, width_bytes: 8, ordering: AtomicOrdering::SeqCst,
+            }), // old=25, mem=20
+            MirInst::AtomicOp(MirAtomicOp::Cas {
+                dst_old: 15, dst_ok: 16, ptr_slot: 2, expected_reg: 11, new_reg: 14, width_bytes: 8,
+                success_ord: AtomicOrdering::SeqCst, failure_ord: AtomicOrdering::Acquire,
+            }), // old=20, ok=1, mem=25
+            MirInst::AtomicOp(MirAtomicOp::Load {
+                dst: 17, ptr_slot: 2, width_bytes: 1, ordering: AtomicOrdering::Acquire,
+            }), // 25
+            MirInst::AtomicOp(MirAtomicOp::Fence {
+                ordering: AtomicOrdering::SeqCst,
+                compiler_only: false,
+            }),
+            MirInst::InlineAsm { spec_idx: 0 }, // writes 15 into v18
+            MirInst::IntCvt {
+                dst: 19, src: 17, src_bits: 8, dst_bits: 64, signed: false,
+            }, // 25
+            // 25 + 15 + 1 (ok) + 1 (eq min) + 1 (eq stack) + 0 (rem) + 0 (div0) = 43
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 20, lhs: 19, rhs: 18 },
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 21, lhs: 20, rhs: 16 },
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 22, lhs: 21, rhs: 6 },
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 23, lhs: 22, rhs: 9 },
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 24, lhs: 23, rhs: 4 },
+            MirInst::BinOp64 { op: BinaryOp::Add, dst: 25, lhs: 24, rhs: 5 },
+            MirInst::Ret { src: 25 },
+        ],
+        inline_asms: vec![MirAsmSpec {
+            template: "yield; dmb ish\nmrs x9, cntvct_el0; mov {0}, #10; add {0}, {0}, #5".to_string(),
+            operands: vec![MirAsmOperand {
+                dir: AsmDir::Out,
+                fixed_reg: Some("x0".to_string()),
+                vreg: 18,
+            }],
+            options: AsmOptions::default(),
+        }],
+        opt_stats: MirOptStats::default(),
+    };
+
+    let o0_plan = super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms);
+    assert!(o0_plan.has_64bit_vreg);
+    assert!(o0_plan.is_wide_vreg(18));
+
+    for o2 in [false, true] {
+        let obj = emit_object(&mf, o2);
+        assert!(obj.regalloc.has_64bit_vreg);
+        let img = link_a64_objects_with_rodata(&[obj]);
+        let ret = Arm64VerifierVm::execute_at(&img, 0, 0, 0).expect("VM failed");
+        assert_eq!(ret, 43, "o2={}", o2);
+    }
+
+    // Verify VerifierVm clears `exclusive_addr` on an intervening non-exclusive store.
+    let mut code = Vec::new();
+    let insns: [u32; 7] = [
+        0xD100_43FF, // sub sp, sp, #16
+        0x9100_03E9, // mov x9, sp
+        0xC85F_FFE0, // ldaxr x0, [x9]
+        0xF900_013F, // str xzr, [x9] (invalidates exclusive monitor)
+        0xC801_7D3F, // stxr w1, xzr, [x9] -> w1 must be 1 (failed)
+        0x2A01_03E0, // mov w0, w1
+        0x9100_43FF, // add sp, sp, #16
+    ];
+    for inst in insns {
+        code.extend_from_slice(&inst.to_le_bytes());
+    }
+    code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+    assert_eq!(Arm64VerifierVm::execute_at(&code, 0, 0, 0).unwrap(), 1);
+}
+
+#[test]
+#[should_panic(expected = "unsupported AArch64 inline asm")]
+fn test_a64_inline_asm_rejects_unknown_mnemonic() {
+    use crate::core::pod_ast::AsmOptions;
+    use crate::mir::MirAsmSpec;
+
+    let mf = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "bad_a64_asm".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: Vec::new(),
+        insts: vec![
+            MirInst::InlineAsm { spec_idx: 0 },
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::Ret { src: 0 },
+        ],
+        inline_asms: vec![MirAsmSpec {
+            template: "bogus_a64_op x0, x1".to_string(),
+            operands: Vec::new(),
+            options: AsmOptions::default(),
+        }],
+        opt_stats: MirOptStats::default(),
+    };
+    let _ = emit_object(&mf, false);
+}

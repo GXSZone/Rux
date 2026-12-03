@@ -466,10 +466,13 @@ impl StaticLinker {
                         )?;
                     }
 
-                    RelocTarget::RuntimePrintInt64 { .. } => {
-                        return Err(
-                            "RuntimePrintInt64 stub synthesis is not wired in T0".to_string()
-                        );
+                    RelocTarget::RuntimePrintInt64 { signed, newline } => {
+                        Self::patch_call_reloc(
+                            &mut code,
+                            isa,
+                            fn_base + reloc.call_offset,
+                            rt.print_int64(*signed, *newline)?,
+                        )?;
                     }
                 }
             }
@@ -501,6 +504,10 @@ impl StaticLinker {
         let mut print_f32_ln = false;
         let mut print_f64 = false;
         let mut print_f64_ln = false;
+        let mut print_i64 = false;
+        let mut print_i64_ln = false;
+        let mut print_u64 = false;
+        let mut print_u64_ln = false;
         let mut fs_write = false;
         let mut fs_size = false;
         let mut fs_read_byte = false;
@@ -536,12 +543,19 @@ impl StaticLinker {
                     RelocTarget::RuntimeFsReadAll => fs_read_all = true,
                     RelocTarget::RuntimeCliArgs => cli_args = true,
                     RelocTarget::RuntimeAssertFail => assert_fail = true,
+                    RelocTarget::RuntimePrintInt64 { signed, newline } => {
+                        match (signed, newline) {
+                            (true, false) => print_i64 = true,
+                            (true, true) => print_i64_ln = true,
+                            (false, false) => print_u64 = true,
+                            (false, true) => print_u64_ln = true,
+                        }
+                    }
                     RelocTarget::UserFn(_)
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::ImageBaseAddr
-                    | RelocTarget::FloatConst { .. }
-                    | RelocTarget::RuntimePrintInt64 { .. } => {}
+                    | RelocTarget::FloatConst { .. } => {}
                 }
             }
         }
@@ -559,6 +573,7 @@ impl StaticLinker {
             assert_fail,
         )
         .with_float_prints(print_f32, print_f32_ln, print_f64, print_f64_ln)
+        .with_int64_prints(print_i64, print_i64_ln, print_u64, print_u64_ln)
     }
 
     #[inline]

@@ -111,8 +111,9 @@ pub(super) fn arg_regs(abi: AbiKind) -> &'static [PhysReg] {
 }
 
 #[inline]
-pub(super) fn spill_disp(cs_bytes: i32, slot: u16) -> i32 {
-    -(cs_bytes + (slot as i32 + 1) * 4)
+pub(super) fn spill_disp(cs_bytes: i32, slot: u16, wide_frame: bool) -> i32 {
+    let stride = if wide_frame { 8 } else { 4 };
+    -(cs_bytes + (slot as i32 + 1) * stride)
 }
 
 #[inline]
@@ -224,6 +225,42 @@ pub(super) fn emit_mov_rr32(code: &mut Vec<u8>, dst: PhysReg, src: PhysReg) {
 }
 
 #[inline]
+pub(super) fn emit_mov_rr64(code: &mut Vec<u8>, dst: PhysReg, src: PhysReg) {
+    if dst.hw == src.hw && dst.ext == src.ext {
+        return;
+    }
+    let rex = 0x48 | (if src.ext { 0x04 } else { 0 }) | (if dst.ext { 0x01 } else { 0 });
+    code.push(rex);
+    code.push(0x89);
+    code.push(0xC0 | (src.hw << 3) | dst.hw);
+}
+
+pub(super) fn emit_mov_reg_imm64(code: &mut Vec<u8>, dst: PhysReg, imm: u64) {
+    if imm == 0 {
+        if dst.ext {
+            code.push(0x45);
+        }
+        code.push(0x31);
+        code.push(0xC0 | (dst.hw << 3) | dst.hw);
+    } else if imm <= u32::MAX as u64 {
+        if dst.ext {
+            code.push(0x41);
+        }
+        code.push(0xB8 + dst.hw);
+        code.extend_from_slice(&(imm as u32).to_le_bytes());
+    } else if let Ok(s32) = i32::try_from(imm as i64) {
+        let rex = 0x48 | if dst.ext { 0x01 } else { 0 };
+        code.extend_from_slice(&[rex, 0xC7, 0xC0 | dst.hw]);
+        code.extend_from_slice(&s32.to_le_bytes());
+    } else {
+        let rex = 0x48 | if dst.ext { 0x01 } else { 0 };
+        code.push(rex);
+        code.push(0xB8 + dst.hw);
+        code.extend_from_slice(&imm.to_le_bytes());
+    }
+}
+
+#[inline]
 pub(super) fn emit_rbp_disp(code: &mut Vec<u8>, reg_field: u8, disp: i32) {
     if (-128..=127).contains(&disp) {
         code.push(0x45 | (reg_field << 3));
@@ -296,10 +333,31 @@ pub(super) fn emit_store_rbp(code: &mut Vec<u8>, disp: i32, src: PhysReg) {
 }
 
 #[inline]
+pub(super) fn emit_load_rbp64(code: &mut Vec<u8>, dst: PhysReg, disp: i32) {
+    let rex = 0x48 | if dst.ext { 0x04 } else { 0 };
+    code.extend_from_slice(&[rex, 0x8B]);
+    emit_rbp_disp(code, dst.hw, disp);
+}
+
+#[inline]
+pub(super) fn emit_store_rbp64(code: &mut Vec<u8>, disp: i32, src: PhysReg) {
+    let rex = 0x48 | if src.ext { 0x04 } else { 0 };
+    code.extend_from_slice(&[rex, 0x89]);
+    emit_rbp_disp(code, src.hw, disp);
+}
+
+#[inline]
 pub(super) fn emit_store_rbp_imm32(code: &mut Vec<u8>, disp: i32, imm: i32) {
     code.push(0xC7);
     emit_rbp_disp(code, 0, disp);
     code.extend_from_slice(&imm.to_le_bytes());
+}
+
+#[inline]
+pub(super) fn emit_store_rbp64_zero(code: &mut Vec<u8>, disp: i32) {
+    code.extend_from_slice(&[0x48, 0xC7]);
+    emit_rbp_disp(code, 0, disp);
+    code.extend_from_slice(&0u32.to_le_bytes());
 }
 
 #[inline]
@@ -360,7 +418,9 @@ pub(super) fn load_vreg(
 ) {
     match plan.loc_of(vreg) {
         RegLocation::Phys(idx) => emit_mov_rr32(code, dst_phys, pool[idx as usize]),
-        RegLocation::Spill(slot) => emit_load_rbp(code, dst_phys, spill_disp(cs_bytes, slot)),
+        RegLocation::Spill(slot) => {
+            emit_load_rbp(code, dst_phys, spill_disp(cs_bytes, slot, plan.has_64bit_vreg));
+        }
     }
 }
 
@@ -375,7 +435,51 @@ pub(super) fn store_vreg(
 ) {
     match plan.loc_of(dst_vreg) {
         RegLocation::Phys(idx) => emit_mov_rr32(code, pool[idx as usize], src_phys),
-        RegLocation::Spill(slot) => emit_store_rbp(code, spill_disp(cs_bytes, slot), src_phys),
+        RegLocation::Spill(slot) => {
+            emit_store_rbp(code, spill_disp(cs_bytes, slot, plan.has_64bit_vreg), src_phys);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn load_vreg_wide(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    dst_phys: PhysReg,
+    vreg: u16,
+) {
+    if plan.is_wide_vreg(vreg) {
+        match plan.loc_of(vreg) {
+            RegLocation::Phys(idx) => emit_mov_rr64(code, dst_phys, pool[idx as usize]),
+            RegLocation::Spill(slot) => {
+                emit_load_rbp64(code, dst_phys, spill_disp(cs_bytes, slot, plan.has_64bit_vreg));
+            }
+        }
+    } else {
+        load_vreg(code, plan, pool, cs_bytes, dst_phys, vreg);
+    }
+}
+
+#[inline]
+pub(super) fn store_vreg_wide(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[PhysReg],
+    cs_bytes: i32,
+    dst_vreg: u16,
+    src_phys: PhysReg,
+) {
+    if plan.is_wide_vreg(dst_vreg) {
+        match plan.loc_of(dst_vreg) {
+            RegLocation::Phys(idx) => emit_mov_rr64(code, pool[idx as usize], src_phys),
+            RegLocation::Spill(slot) => {
+                emit_store_rbp64(code, spill_disp(cs_bytes, slot, plan.has_64bit_vreg), src_phys);
+            }
+        }
+    } else {
+        store_vreg(code, plan, pool, cs_bytes, dst_vreg, src_phys);
     }
 }
 

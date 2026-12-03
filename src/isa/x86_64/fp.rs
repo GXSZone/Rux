@@ -1,6 +1,9 @@
 //! SSE2 floating-point (`f32`/`f64`) machine-code encoder and ABI layout helpers for `isa::x86_64`.
 
-use super::enc::{emit_call_rel32, emit_rbp_disp, load_vreg, store_vreg, PhysReg, EAX};
+use super::enc::{
+    emit_call_rel32, emit_rbp_disp, load_vreg, load_vreg_wide, store_vreg, store_vreg_wide,
+    PhysReg, EAX,
+};
 use crate::core::AbiKind;
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
@@ -262,6 +265,7 @@ impl ParamAbiTable {
     pub(super) fn has_stack_params(&self, mir: &[MirInst], abi: AbiKind, param_regs: &[PhysReg]) -> bool {
         mir.iter().any(|inst| match *inst {
             MirInst::LoadParam { param_idx, .. }
+            | MirInst::LoadParam64 { param_idx, .. }
             | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. })
             | MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) => {
                 matches!(self.loc_of(abi, param_idx, param_regs), ParamSlotLoc::Stack(_))
@@ -657,6 +661,14 @@ pub(super) fn emit_mixed_call(
             } else if let Some(is_f64) = arg_fp_kinds[i] {
                 load_fp_arg_into(code, plan, layout, call_save_xmms, is_f64, XMM0, args[i]);
                 emit_sse_store_rsp(code, is_f64, out_off, XMM0);
+            } else if plan.is_wide_vreg(args[i]) {
+                load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, args[i]);
+                if out_off <= 127 {
+                    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, out_off as u8]);
+                } else {
+                    code.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
+                    code.extend_from_slice(&(out_off as i32).to_le_bytes());
+                }
             } else {
                 load_vreg(code, plan, pool, layout.cs_bytes, EAX, args[i]);
                 if out_off <= 127 {
@@ -684,7 +696,7 @@ pub(super) fn emit_mixed_call(
                     code.extend_from_slice(&[rex, op]);
                     emit_rbp_disp(code, preg.hw, disp);
                 } else {
-                    load_vreg(code, plan, pool, layout.cs_bytes, preg, args[i]);
+                    load_vreg_wide(code, plan, pool, layout.cs_bytes, preg, args[i]);
                 }
             }
             ParamSlotLoc::FpReg(xmm_arg) => {
@@ -710,7 +722,7 @@ pub(super) fn emit_mixed_call(
     if let Some(is_f64) = plan.vreg_float_kind(dst) {
         store_fp_vreg(code, plan, layout, is_f64, dst, XMM0);
     } else {
-        store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+        store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
     }
 }
 
@@ -1127,11 +1139,8 @@ fn emit_float_cvt(
             );
             store_fp_vreg(code, plan, layout, is_f64, dst, XMM0);
         }
-        FloatCvtKind::U32ToF32
-        | FloatCvtKind::U32ToF64
-        | FloatCvtKind::U64ToF32
-        | FloatCvtKind::U64ToF64 => {
-            let is_f64 = matches!(kind, FloatCvtKind::U32ToF64 | FloatCvtKind::U64ToF64);
+        FloatCvtKind::U32ToF32 | FloatCvtKind::U32ToF64 => {
+            let is_f64 = kind == FloatCvtKind::U32ToF64;
             // 32-bit GP move into EAX zero-extends into RAX.
             load_vreg(code, plan, pool, layout.cs_bytes, EAX, src);
             emit_sse_rr(
@@ -1144,10 +1153,39 @@ fn emit_float_cvt(
             );
             store_fp_vreg(code, plan, layout, is_f64, dst, XMM0);
         }
+        FloatCvtKind::U64ToF32 | FloatCvtKind::U64ToF64 => {
+            let is_f64 = kind == FloatCvtKind::U64ToF64;
+            let prefix = Some(if is_f64 { 0xF2 } else { 0xF3 });
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
+            if plan.is_wide_vreg(src) {
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 0x00]); // test rax, rax; jns .non_neg
+                let jns_pos = code.len();
+                code.extend_from_slice(&[
+                    0x48, 0x89, 0xC1, // mov rcx, rax
+                    0x48, 0xD1, 0xE8, // shr rax, 1
+                    0x83, 0xE1, 0x01, // and ecx, 1
+                    0x48, 0x09, 0xC8, // or rax, rcx
+                ]);
+                emit_sse_rr(code, prefix, 0x2A, XMM0, EAX.hw, true);
+                emit_sse_rr(code, prefix, 0x58, XMM0, XMM0, false); // addss/addsd xmm0, xmm0
+                code.extend_from_slice(&[0xEB, 0x00]); // jmp .done
+                let jmp_done = code.len();
+                let non_neg_pos = code.len();
+                code[jns_pos - 1] = (non_neg_pos - jns_pos) as u8;
+                emit_sse_rr(code, prefix, 0x2A, XMM0, EAX.hw, true);
+                let done_pos = code.len();
+                code[jmp_done - 1] = (done_pos - jmp_done) as u8;
+            } else {
+                emit_sse_rr(code, prefix, 0x2A, XMM0, EAX.hw, true);
+            }
+            store_fp_vreg(code, plan, layout, is_f64, dst, XMM0);
+        }
         FloatCvtKind::I64ToF32 | FloatCvtKind::I64ToF64 => {
             let is_f64 = kind == FloatCvtKind::I64ToF64;
-            load_vreg(code, plan, pool, layout.cs_bytes, EAX, src);
-            code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
+            if !plan.is_wide_vreg(src) {
+                code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+            }
             emit_sse_rr(
                 code,
                 Some(if is_f64 { 0xF2 } else { 0xF3 }),
@@ -1174,13 +1212,13 @@ fn emit_float_cvt(
             let is_f64 = kind == FloatCvtKind::F64ToI64;
             load_fp_vreg(code, plan, layout, is_f64, XMM0, src);
             emit_sat_f_to_i64(code, is_f64);
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         FloatCvtKind::F32ToU64 | FloatCvtKind::F64ToU64 => {
             let is_f64 = kind == FloatCvtKind::F64ToU64;
             load_fp_vreg(code, plan, layout, is_f64, XMM0, src);
             emit_sat_f_to_u64(code, relocs, is_f64);
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         FloatCvtKind::F32ToF64 => {
             load_fp_vreg(code, plan, layout, false, XMM0, src);
@@ -1205,10 +1243,10 @@ fn emit_float_cvt(
         FloatCvtKind::F64ToBits => {
             load_fp_vreg(code, plan, layout, true, XMM0, src);
             emit_sse_rr(code, Some(0x66), 0x7E, EAX.hw, XMM0, true); // movq rax, xmm0
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         FloatCvtKind::F64FromBits => {
-            load_vreg(code, plan, pool, layout.cs_bytes, EAX, src);
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
             emit_sse_rr(code, Some(0x66), 0x6E, XMM0, EAX.hw, true); // movq xmm0, rax
             store_fp_vreg(code, plan, layout, true, dst, XMM0);
         }

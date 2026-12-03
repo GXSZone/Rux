@@ -1,6 +1,6 @@
 //! Byte-accurate raw pointer and aggregate stack-slot lowering for `isa::x86_64`.
 
-use super::enc::{emit_rbp_disp, load_vreg, store_vreg, PhysReg, EAX, EDX};
+use super::enc::{emit_rbp_disp, load_vreg, load_vreg_wide, store_vreg_wide, PhysReg, EAX, EDX};
 use super::fp::{self, FrameLayout};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::MirPtrOp;
@@ -217,7 +217,7 @@ pub(super) fn emit_byte_ptr_op(
         } => {
             let off = emit_load_ptr_plus_uoff(code, layout.agg_slot_disp(ptr_slot), byte_offset);
             emit_mem_load_sized(code, MemBase::Rdx, off, width_bytes, signed);
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         MirPtrOp::StoreToPtrBytes {
             ptr_slot,
@@ -226,7 +226,7 @@ pub(super) fn emit_byte_ptr_op(
             width_bytes,
         } => {
             let off = emit_load_ptr_plus_uoff(code, layout.agg_slot_disp(ptr_slot), byte_offset);
-            load_vreg(code, plan, pool, layout.cs_bytes, EAX, src);
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
             emit_mem_store_sized(code, MemBase::Rdx, off, width_bytes);
         }
         MirPtrOp::LoadFloatFromPtr {
@@ -271,7 +271,7 @@ pub(super) fn emit_byte_ptr_op(
             let (base, disp) =
                 resolve_stack_byte_base(code, layout.agg_slot_disp(base_slot), byte_offset);
             emit_mem_load_sized(code, base, disp, width_bytes, signed);
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         MirPtrOp::StackStoreBytes {
             base_slot,
@@ -281,21 +281,21 @@ pub(super) fn emit_byte_ptr_op(
         } => {
             let (base, disp) =
                 resolve_stack_byte_base(code, layout.agg_slot_disp(base_slot), byte_offset);
-            load_vreg(code, plan, pool, layout.cs_bytes, EAX, src);
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, src);
             emit_mem_store_sized(code, base, disp, width_bytes);
         }
         MirPtrOp::PtrFromInt {
             dst_ptr_slot,
             addr_reg,
         } => {
-            load_vreg(code, plan, pool, layout.cs_bytes, EAX, addr_reg);
+            load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, addr_reg);
             code.extend_from_slice(&[0x48, 0x89]); // mov [rbp + dst_disp], rax
             emit_rbp_disp(code, EAX.hw, layout.agg_slot_disp(dst_ptr_slot));
         }
         MirPtrOp::PtrToInt { dst, ptr_slot } => {
             code.extend_from_slice(&[0x48, 0x8B]); // mov rax, [rbp + ptr_disp]
             emit_rbp_disp(code, EAX.hw, layout.agg_slot_disp(ptr_slot));
-            store_vreg(code, plan, pool, layout.cs_bytes, dst, EAX);
+            store_vreg_wide(code, plan, pool, layout.cs_bytes, dst, EAX);
         }
         MirPtrOp::CopyPtrSlot {
             dst_ptr_slot,

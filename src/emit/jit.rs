@@ -31,6 +31,28 @@ pub extern "C" fn host_jit_print_i32(val: i32, newline: i32) {
     });
 }
 
+/// Host callback for printing a 64-bit signed integer (`newline != 0` appends `\n`).
+pub extern "C" fn host_jit_print_i64(val: i64, newline: i32) {
+    JIT_STDOUT_BUFFER.with(|buf| {
+        let mut out = buf.borrow_mut();
+        let _ = write!(out, "{}", val);
+        if newline != 0 {
+            out.push('\n');
+        }
+    });
+}
+
+/// Host callback for printing a 64-bit unsigned integer (`newline != 0` appends `\n`).
+pub extern "C" fn host_jit_print_u64(val: u64, newline: i32) {
+    JIT_STDOUT_BUFFER.with(|buf| {
+        let mut out = buf.borrow_mut();
+        let _ = write!(out, "{}", val);
+        if newline != 0 {
+            out.push('\n');
+        }
+    });
+}
+
 /// Host callback for printing a 32-bit IEEE-754 float (`newline != 0` appends `\n`).
 pub extern "C" fn host_jit_print_f32(val: f32, newline: i32) {
     JIT_STDOUT_BUFFER.with(|buf| {
@@ -395,6 +417,8 @@ impl JitExecutor {
         let t_fail: extern "C" fn(u32) = host_jit_test_fail;
         let p_f32: extern "C" fn(f32, i32) = host_jit_print_f32;
         let p_f64: extern "C" fn(f64, i32) = host_jit_print_f64;
+        let p_i64: extern "C" fn(i64, i32) = host_jit_print_i64;
+        let p_u64: extern "C" fn(u64, i32) = host_jit_print_u64;
         HostRuntimeCallbacks {
             print_i32_fn: p_i32 as usize,
             print_str_fn: p_str as usize,
@@ -410,8 +434,8 @@ impl JitExecutor {
             test_fail_fn: t_fail as usize,
             print_f32_fn: p_f32 as usize,
             print_f64_fn: p_f64 as usize,
-            print_i64_fn: 0,
-            print_u64_fn: 0,
+            print_i64_fn: p_i64 as usize,
+            print_u64_fn: p_u64 as usize,
         }
     }
 
@@ -1061,5 +1085,70 @@ mod tests {
         let rep = JitExecutor::execute_audited(&img, 0, 0).unwrap();
         assert_eq!(rep.exit_code, 7);
         assert_eq!(rep.stdout, "2.5\n-0");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_host_jit_print_i64_and_u64_live_execution() {
+        let cb = JitExecutor::host_callbacks();
+        assert_ne!(cb.print_i64_fn, 0);
+        assert_ne!(cb.print_u64_fn, 0);
+        let i64_addr = (cb.print_i64_fn as u64).to_le_bytes();
+        let u64_addr = (cb.print_u64_fn as u64).to_le_bytes();
+        let mut code = Vec::new();
+        let min_i64 = (i64::MIN as u64).to_le_bytes();
+        let max_u64 = u64::MAX.to_le_bytes();
+        let neg42 = (-42i64 as u64).to_le_bytes();
+
+        if cfg!(windows) {
+            // sub rsp, 0x28
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+            // print_i64(i64::MIN, newline=1)
+            code.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64
+            code.extend_from_slice(&min_i64);
+            code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0x48, 0xB8]);
+            code.extend_from_slice(&i64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            // print_u64(u64::MAX, newline=1)
+            code.extend_from_slice(&[0x48, 0xB9]);
+            code.extend_from_slice(&max_u64);
+            code.extend_from_slice(&[0xBA, 1, 0, 0, 0, 0x48, 0xB8]);
+            code.extend_from_slice(&u64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            // print_i64(-42, newline=0)
+            code.extend_from_slice(&[0x48, 0xB9]);
+            code.extend_from_slice(&neg42);
+            code.extend_from_slice(&[0x31, 0xD2, 0x48, 0xB8]); // xor edx, edx; mov rax, addr
+            code.extend_from_slice(&i64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            // mov eax, 42; add rsp, 0x28; ret
+            code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        } else {
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
+            code.extend_from_slice(&[0x48, 0xBF]); // mov rdi, imm64
+            code.extend_from_slice(&min_i64);
+            code.extend_from_slice(&[0xBE, 1, 0, 0, 0, 0x48, 0xB8]);
+            code.extend_from_slice(&i64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0x48, 0xBF]);
+            code.extend_from_slice(&max_u64);
+            code.extend_from_slice(&[0xBE, 1, 0, 0, 0, 0x48, 0xB8]);
+            code.extend_from_slice(&u64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0x48, 0xBF]);
+            code.extend_from_slice(&neg42);
+            code.extend_from_slice(&[0x31, 0xF6, 0x48, 0xB8]); // xor esi, esi
+            code.extend_from_slice(&i64_addr);
+            code.extend_from_slice(&[0xFF, 0xD0]);
+            code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0x48, 0x83, 0xC4, 0x08, 0xC3]);
+        }
+
+        let img = make_host_image(code);
+        let rep = JitExecutor::execute_audited(&img, 0, 0).unwrap();
+        assert_eq!(rep.exit_code, 42);
+        assert_eq!(
+            rep.stdout,
+            "-9223372036854775808\n18446744073709551615\n-42"
+        );
     }
 }

@@ -29,6 +29,10 @@ pub(super) struct RuntimeNeeds {
     print_f32_ln: bool,
     print_f64: bool,
     print_f64_ln: bool,
+    print_i64: bool,
+    print_i64_ln: bool,
+    print_u64: bool,
+    print_u64_ln: bool,
     fs_write: bool,
     fs_size: bool,
     fs_read_byte: bool,
@@ -61,6 +65,10 @@ impl RuntimeNeeds {
             print_f32_ln: false,
             print_f64: false,
             print_f64_ln: false,
+            print_i64: false,
+            print_i64_ln: false,
+            print_u64: false,
+            print_u64_ln: false,
             fs_write,
             fs_size,
             fs_read_byte,
@@ -89,13 +97,33 @@ impl RuntimeNeeds {
     }
 
     #[inline]
+    pub(super) const fn with_int64_prints(
+        mut self,
+        print_i64: bool,
+        print_i64_ln: bool,
+        print_u64: bool,
+        print_u64_ln: bool,
+    ) -> Self {
+        self.print_i64 = print_i64;
+        self.print_i64_ln = print_i64_ln;
+        self.print_u64 = print_u64;
+        self.print_u64_ln = print_u64_ln;
+        self
+    }
+
+    #[inline]
     pub(super) const fn has_float_print(self) -> bool {
         self.print_f32 || self.print_f32_ln || self.print_f64 || self.print_f64_ln
     }
 
     #[inline]
+    pub(super) const fn has_int64_print(self) -> bool {
+        self.print_i64 || self.print_i64_ln || self.print_u64 || self.print_u64_ln
+    }
+
+    #[inline]
     pub(super) const fn has_console_io(self) -> bool {
-        self.console_io || self.has_float_print()
+        self.console_io || self.has_float_print() || self.has_int64_print()
     }
 
     #[inline]
@@ -127,6 +155,10 @@ pub(super) struct SynthesizedRuntime {
     print_f32_ln: Option<usize>,
     print_f64: Option<usize>,
     print_f64_ln: Option<usize>,
+    print_i64: Option<usize>,
+    print_i64_ln: Option<usize>,
+    print_u64: Option<usize>,
+    print_u64_ln: Option<usize>,
     fs_write: Option<usize>,
     fs_size: Option<usize>,
     fs_read_byte: Option<usize>,
@@ -278,6 +310,110 @@ impl SynthesizedRuntime {
             }
             if let Some(off) = rt.print_f64_ln {
                 symbol_offsets.insert("__rux_rt_print_f64_ln".to_string(), off);
+            }
+        }
+
+        if needs.has_int64_print() {
+            align_buf(code, fn_align);
+            match kind {
+                RuntimeKind::Standalone => match target.isa() {
+                    IsaKind::X86_64 => {
+                        let print_str_off = if target == TargetTriple::X86_64Windows {
+                            match rt.print_str {
+                                Some(off) => off,
+                                None => {
+                                    let p_str =
+                                        x86_64::emit_win64_print_str(code, win64_iat_patches);
+                                    symbol_offsets.insert("__zg_rt_print_str".to_string(), p_str);
+                                    rt.print_str = Some(p_str);
+                                    p_str
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        let stubs = x86_64::emit_x86_64_int64_prints(
+                            code,
+                            target.abi(),
+                            print_str_off,
+                            needs.print_i64,
+                            needs.print_i64_ln,
+                            needs.print_u64,
+                            needs.print_u64_ln,
+                        );
+                        rt.print_i64 = stubs.print_i64;
+                        rt.print_i64_ln = stubs.print_i64_ln;
+                        rt.print_u64 = stubs.print_u64;
+                        rt.print_u64_ln = stubs.print_u64_ln;
+                    }
+                    IsaKind::AArch64 => {
+                        let is_macos = target == TargetTriple::AArch64MacOS;
+                        let stubs = aarch64::emit_aarch64_int64_prints(
+                            code,
+                            is_macos,
+                            needs.print_i64,
+                            needs.print_i64_ln,
+                            needs.print_u64,
+                            needs.print_u64_ln,
+                        );
+                        rt.print_i64 = stubs.print_i64;
+                        rt.print_i64_ln = stubs.print_i64_ln;
+                        rt.print_u64 = stubs.print_u64;
+                        rt.print_u64_ln = stubs.print_u64_ln;
+                    }
+                },
+                RuntimeKind::HostJit(cb) => {
+                    if needs.print_i64 || needs.print_i64_ln {
+                        require_jit_fn(cb.print_i64_fn, "print_i64_fn")?;
+                    }
+                    if needs.print_u64 || needs.print_u64_ln {
+                        require_jit_fn(cb.print_u64_fn, "print_u64_fn")?;
+                    }
+                    if needs.print_i64 {
+                        rt.print_i64 = Some(emit_jit_print_i32_bridge(
+                            code,
+                            target,
+                            false,
+                            cb.print_i64_fn as u64,
+                        ));
+                    }
+                    if needs.print_i64_ln {
+                        rt.print_i64_ln = Some(emit_jit_print_i32_bridge(
+                            code,
+                            target,
+                            true,
+                            cb.print_i64_fn as u64,
+                        ));
+                    }
+                    if needs.print_u64 {
+                        rt.print_u64 = Some(emit_jit_print_i32_bridge(
+                            code,
+                            target,
+                            false,
+                            cb.print_u64_fn as u64,
+                        ));
+                    }
+                    if needs.print_u64_ln {
+                        rt.print_u64_ln = Some(emit_jit_print_i32_bridge(
+                            code,
+                            target,
+                            true,
+                            cb.print_u64_fn as u64,
+                        ));
+                    }
+                }
+            }
+            if let Some(off) = rt.print_i64 {
+                symbol_offsets.insert("__rux_rt_print_i64".to_string(), off);
+            }
+            if let Some(off) = rt.print_i64_ln {
+                symbol_offsets.insert("__rux_rt_print_i64_ln".to_string(), off);
+            }
+            if let Some(off) = rt.print_u64 {
+                symbol_offsets.insert("__rux_rt_print_u64".to_string(), off);
+            }
+            if let Some(off) = rt.print_u64_ln {
+                symbol_offsets.insert("__rux_rt_print_u64_ln".to_string(), off);
             }
         }
 
@@ -545,6 +681,16 @@ impl SynthesizedRuntime {
             (true, true) => self.print_f64_ln,
         }
         .ok_or_else(|| "Missing runtime print_float stub".to_string())
+    }
+
+    pub(super) fn print_int64(&self, signed: bool, newline: bool) -> Result<usize, String> {
+        match (signed, newline) {
+            (true, false) => self.print_i64,
+            (true, true) => self.print_i64_ln,
+            (false, false) => self.print_u64,
+            (false, true) => self.print_u64_ln,
+        }
+        .ok_or_else(|| "Missing runtime print_int64 stub".to_string())
     }
 }
 

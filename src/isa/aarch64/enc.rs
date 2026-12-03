@@ -78,6 +78,34 @@ pub(super) const fn enc_mov_w(rd: u8, rm: u8) -> u32 {
 }
 
 #[inline(always)]
+pub(super) const fn enc_mov_x(rd: u8, rm: u8) -> u32 {
+    0xAA00_03E0 | (((rm as u32) & 0x1F) << 16) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_and_w_imm1(rd: u8, rn: u8) -> u32 {
+    0x1200_0000 | (((rn as u32) & 0x1F) << 5) | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sbfm_w(rd: u8, rn: u8, immr: u8, imms: u8) -> u32 {
+    0x1300_0000
+        | (((immr as u32) & 0x3F) << 16)
+        | (((imms as u32) & 0x3F) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sbfm_x(rd: u8, rn: u8, immr: u8, imms: u8) -> u32 {
+    0x9340_0000
+        | (((immr as u32) & 0x3F) << 16)
+        | (((imms as u32) & 0x3F) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
 pub(super) const fn enc_ubfm_w(rd: u8, rn: u8, immr: u8, imms: u8) -> u32 {
     0x5300_0000
         | (((immr as u32) & 0x1F) << 16)
@@ -122,6 +150,122 @@ pub(super) const fn enc_sub_w_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
 pub(super) const fn enc_add_x_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
     0x9100_0000
         | (((imm12 as u32) & 0x0FFF) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_add_x_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x8B00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sub_x_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+    0xCB00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_mul_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9B00_7C00
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_sdiv_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9AC0_0C00
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_udiv_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9AC0_0800
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_msub_x(rd: u8, rn: u8, rm: u8, ra: u8) -> u32 {
+    0x9B00_8000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((ra as u32) & 0x1F) << 10)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_and_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x8A00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_orr_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0xAA00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_eor_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0xCA00_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_lslv_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9AC0_2000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_lsrv_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9AC0_2400
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_asrv_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x9AC0_2800
+        | (((rm as u32) & 0x1F) << 16)
+        | (((rn as u32) & 0x1F) << 5)
+        | ((rd as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_cmp_x_reg(rn: u8, rm: u8) -> u32 {
+    0xEB00_001F | (((rm as u32) & 0x1F) << 16) | (((rn as u32) & 0x1F) << 5)
+}
+
+#[inline(always)]
+pub(super) const fn enc_cmp_x_imm12(rn: u8, imm12: u16) -> u32 {
+    0xF100_001F | (((imm12 as u32) & 0x0FFF) << 10) | (((rn as u32) & 0x1F) << 5)
+}
+
+#[inline(always)]
+pub(super) const fn enc_csel_x(rd: u8, rn: u8, rm: u8, cond: u8) -> u32 {
+    0x9A80_0000
+        | (((rm as u32) & 0x1F) << 16)
+        | (((cond as u32) & 0xF) << 12)
         | (((rn as u32) & 0x1F) << 5)
         | ((rd as u32) & 0x1F)
 }
@@ -412,6 +556,18 @@ pub(super) const fn enc_cbz_w(rt: u8, byte_offset: i32) -> u32 {
     0x3400_0000 | (imm19 << 5) | ((rt as u32) & 0x1F)
 }
 
+#[inline(always)]
+pub(super) const fn enc_cbnz_w(rt: u8, byte_offset: i32) -> u32 {
+    let imm19 = ((byte_offset >> 2) as u32) & 0x0007_FFFF;
+    0x3500_0000 | (imm19 << 5) | ((rt as u32) & 0x1F)
+}
+
+#[inline(always)]
+pub(super) const fn enc_cbz_x(rt: u8, byte_offset: i32) -> u32 {
+    let imm19 = ((byte_offset >> 2) as u32) & 0x0007_FFFF;
+    0xB400_0000 | (imm19 << 5) | ((rt as u32) & 0x1F)
+}
+
 // ============================================================================
 // Immediate, Stack-Frame, Register & Branch Emission Primitives
 // ============================================================================
@@ -500,6 +656,7 @@ pub(super) fn emit_agg_addr_x(code: &mut Vec<u8>, rd: u8, agg_word_base: usize, 
 pub(super) enum BranchKind {
     Uncond,
     Cbz { rt: u8 },
+    CbzX { rt: u8 },
     BCond { cond: u8 },
 }
 
@@ -521,6 +678,7 @@ pub(super) fn patch_branches(
             let encoded = match patch.kind {
                 BranchKind::Uncond => enc_b(delta),
                 BranchKind::Cbz { rt } => enc_cbz_w(rt, delta),
+                BranchKind::CbzX { rt } => enc_cbz_x(rt, delta),
                 BranchKind::BCond { cond } => enc_b_cond(cond, delta),
             };
             code[patch.inst_offset..patch.inst_offset + 4]
@@ -532,6 +690,39 @@ pub(super) fn patch_branches(
 #[inline]
 pub(super) fn phys_of(pool: &[(u8, bool)], pool_idx: u8) -> u8 {
     pool.get(pool_idx as usize).map(|&(r, _)| r).unwrap_or(19)
+}
+
+#[inline]
+pub(super) fn spill_word_offset(plan: &RegAllocPlan, spill_word_base: usize, slot: u16) -> usize {
+    let stride = if plan.has_64bit_vreg { 2 } else { 1 };
+    spill_word_base + (slot as usize) * stride
+}
+
+#[inline]
+pub(super) fn spill_slot8_offset(spill_word_base: usize, slot: u16) -> usize {
+    (spill_word_base / 2) + (slot as usize)
+}
+
+pub(super) fn emit_ldr_sp_x(code: &mut Vec<u8>, rt: u8, slot8: usize) {
+    if slot8 < 4096 {
+        push_inst(code, enc_ldr_x_sp(rt, slot8 as u16));
+    } else {
+        emit_load_imm_w(code, 16, (slot8 * 8) as i32);
+        push_inst(code, enc_add_x_from_sp_imm12(17, 0));
+        push_inst(code, enc_add_x_lsl(17, 17, 16, 0));
+        push_inst(code, enc_ldr_x_uoff(rt, 17, 0));
+    }
+}
+
+pub(super) fn emit_str_sp_x(code: &mut Vec<u8>, rt: u8, slot8: usize) {
+    if slot8 < 4096 {
+        push_inst(code, enc_str_x_sp(rt, slot8 as u16));
+    } else {
+        emit_load_imm_w(code, 16, (slot8 * 8) as i32);
+        push_inst(code, enc_add_x_from_sp_imm12(17, 0));
+        push_inst(code, enc_add_x_lsl(17, 17, 16, 0));
+        push_inst(code, enc_str_x_uoff(rt, 17, 0));
+    }
 }
 
 pub(super) fn emit_ldr_sp_word(code: &mut Vec<u8>, rt: u8, word_idx: usize) {
@@ -568,7 +759,7 @@ pub(super) fn read_vreg(
     match plan.loc_of(vreg) {
         RegLocation::Phys(idx) => phys_of(pool, idx),
         RegLocation::Spill(s) => {
-            emit_ldr_sp_word(code, scratch, spill_word_base + (s as usize));
+            emit_ldr_sp_word(code, scratch, spill_word_offset(plan, spill_word_base, s));
             scratch
         }
     }
@@ -591,7 +782,7 @@ pub(super) fn read_vreg_into(
             }
         }
         RegLocation::Spill(s) => {
-            emit_ldr_sp_word(code, dst_phys, spill_word_base + (s as usize));
+            emit_ldr_sp_word(code, dst_phys, spill_word_offset(plan, spill_word_base, s));
         }
     }
 }
@@ -613,8 +804,82 @@ pub(super) fn write_vreg_from(
             }
         }
         RegLocation::Spill(s) => {
-            emit_str_sp_word(code, src_phys, spill_word_base + (s as usize));
+            emit_str_sp_word(code, src_phys, spill_word_offset(plan, spill_word_base, s));
         }
+    }
+}
+
+#[inline]
+pub(super) fn read_vreg_64(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
+    spill_word_base: usize,
+    vreg: u16,
+    scratch: u8,
+) -> u8 {
+    if plan.is_wide_vreg(vreg) {
+        match plan.loc_of(vreg) {
+            RegLocation::Phys(idx) => phys_of(pool, idx),
+            RegLocation::Spill(s) => {
+                emit_ldr_sp_x(code, scratch, spill_slot8_offset(spill_word_base, s));
+                scratch
+            }
+        }
+    } else {
+        read_vreg(code, plan, pool, spill_word_base, vreg, scratch)
+    }
+}
+
+#[inline]
+pub(super) fn read_vreg_into_64(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
+    spill_word_base: usize,
+    vreg: u16,
+    dst_phys: u8,
+) {
+    if plan.is_wide_vreg(vreg) {
+        match plan.loc_of(vreg) {
+            RegLocation::Phys(idx) => {
+                let pr = phys_of(pool, idx);
+                if pr != dst_phys {
+                    push_inst(code, enc_mov_x(dst_phys, pr));
+                }
+            }
+            RegLocation::Spill(s) => {
+                emit_ldr_sp_x(code, dst_phys, spill_slot8_offset(spill_word_base, s));
+            }
+        }
+    } else {
+        read_vreg_into(code, plan, pool, spill_word_base, vreg, dst_phys);
+    }
+}
+
+#[inline]
+pub(super) fn write_vreg_from_64(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
+    spill_word_base: usize,
+    dst_vreg: u16,
+    src_phys: u8,
+) {
+    if plan.is_wide_vreg(dst_vreg) {
+        match plan.loc_of(dst_vreg) {
+            RegLocation::Phys(idx) => {
+                let pr = phys_of(pool, idx);
+                if pr != src_phys {
+                    push_inst(code, enc_mov_x(pr, src_phys));
+                }
+            }
+            RegLocation::Spill(s) => {
+                emit_str_sp_x(code, src_phys, spill_slot8_offset(spill_word_base, s));
+            }
+        }
+    } else {
+        write_vreg_from(code, plan, pool, spill_word_base, dst_vreg, src_phys);
     }
 }
 

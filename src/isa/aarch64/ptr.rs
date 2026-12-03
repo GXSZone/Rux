@@ -1,11 +1,12 @@
 //! Byte-accurate raw pointer and aggregate stack-slot lowering for `isa::aarch64`.
 
 use super::enc::{
-    emit_agg_addr_x, emit_load_imm_w, emit_load_imm_x, emit_str_sp_word, enc_add_x_imm12,
-    enc_add_x_lsl, enc_ldr_w_uoff, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_ldrh_w_uoff,
-    enc_ldrsb_w_uoff, enc_ldrsh_w_uoff, enc_madd_x, enc_movz_w, enc_str_w_uoff, enc_str_x_uoff,
-    enc_strb_w_uoff, enc_strh_w_uoff, enc_sub_x_imm12, enc_sxtw_x, enc_uxtw_x, phys_of,
-    push_inst, read_vreg, read_vreg_into, write_vreg_from, SCRATCH0, SCRATCH1, SCRATCH2,
+    emit_agg_addr_x, emit_load_imm_w, emit_load_imm_x, emit_str_sp_word, emit_str_sp_x,
+    enc_add_x_imm12, enc_add_x_lsl, enc_ldr_w_uoff, enc_ldr_x_uoff, enc_ldrb_w_uoff,
+    enc_ldrh_w_uoff, enc_ldrsb_w_uoff, enc_ldrsh_w_uoff, enc_madd_x, enc_movz_w, enc_str_w_uoff,
+    enc_str_x_uoff, enc_strb_w_uoff, enc_strh_w_uoff, enc_sub_x_imm12, enc_sxtw_x, enc_uxtw_x,
+    phys_of, push_inst, read_vreg_64, read_vreg_into, spill_slot8_offset, spill_word_offset,
+    write_vreg_from_64, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 use super::fp;
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
@@ -160,7 +161,11 @@ pub(super) fn emit_byte_ptr_op(
                 emit_gp_load_sized(code, rd, base_x, uoff, width_bytes, signed);
             }
             if let Some(s) = spill_slot {
-                emit_str_sp_word(code, rd, spill_word_base + s as usize);
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, rd, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, rd, spill_word_offset(plan, spill_word_base, s));
+                }
             }
         }
         MirPtrOp::StoreToPtrBytes {
@@ -170,8 +175,8 @@ pub(super) fn emit_byte_ptr_op(
             width_bytes,
         } => {
             if width_bytes != 0 {
-                let mut rs = read_vreg(code, plan, pool, spill_word_base, src, SCRATCH2);
-                if width_bytes == 8 {
+                let mut rs = read_vreg_64(code, plan, pool, spill_word_base, src, SCRATCH2);
+                if width_bytes == 8 && !plan.is_wide_vreg(src) {
                     push_inst(code, enc_uxtw_x(SCRATCH2, rs));
                     rs = SCRATCH2;
                 }
@@ -249,7 +254,11 @@ pub(super) fn emit_byte_ptr_op(
                 emit_gp_load_sized(code, rd, base_x, uoff, width_bytes, signed);
             }
             if let Some(s) = spill_slot {
-                emit_str_sp_word(code, rd, spill_word_base + s as usize);
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, rd, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, rd, spill_word_offset(plan, spill_word_base, s));
+                }
             }
         }
         MirPtrOp::StackStoreBytes {
@@ -259,8 +268,8 @@ pub(super) fn emit_byte_ptr_op(
             width_bytes,
         } => {
             if width_bytes != 0 {
-                let mut rs = read_vreg(code, plan, pool, spill_word_base, src, SCRATCH2);
-                if width_bytes == 8 {
+                let mut rs = read_vreg_64(code, plan, pool, spill_word_base, src, SCRATCH2);
+                if width_bytes == 8 && !plan.is_wide_vreg(src) {
                     push_inst(code, enc_uxtw_x(SCRATCH2, rs));
                     rs = SCRATCH2;
                 }
@@ -278,15 +287,18 @@ pub(super) fn emit_byte_ptr_op(
             dst_ptr_slot,
             addr_reg,
         } => {
-            let rs = read_vreg(code, plan, pool, spill_word_base, addr_reg, SCRATCH2);
-            push_inst(code, enc_uxtw_x(SCRATCH2, rs));
+            let mut rs = read_vreg_64(code, plan, pool, spill_word_base, addr_reg, SCRATCH2);
+            if !plan.is_wide_vreg(addr_reg) {
+                push_inst(code, enc_uxtw_x(SCRATCH2, rs));
+                rs = SCRATCH2;
+            }
             emit_agg_addr_x(code, SCRATCH0, agg_word_base, dst_ptr_slot);
-            push_inst(code, enc_str_x_uoff(SCRATCH2, SCRATCH0, 0));
+            push_inst(code, enc_str_x_uoff(rs, SCRATCH0, 0));
         }
         MirPtrOp::PtrToInt { dst, ptr_slot } => {
             emit_agg_addr_x(code, SCRATCH0, agg_word_base, ptr_slot);
             push_inst(code, enc_ldr_x_uoff(SCRATCH2, SCRATCH0, 0));
-            write_vreg_from(code, plan, pool, spill_word_base, dst, SCRATCH2);
+            write_vreg_from_64(code, plan, pool, spill_word_base, dst, SCRATCH2);
         }
         MirPtrOp::CopyPtrSlot {
             dst_ptr_slot,

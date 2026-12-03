@@ -483,6 +483,85 @@ pub(super) fn emit_aarch64_vec_free(code: &mut Vec<u8>, is_macos: bool) -> usize
 }
 
 // ============================================================================
+// On-demand 64-bit Integer Decimal Print Stubs (`i64` / `u64`)
+// ============================================================================
+
+pub(super) struct A64Int64PrintStubs {
+    pub(super) print_i64: Option<usize>,
+    pub(super) print_i64_ln: Option<usize>,
+    pub(super) print_u64: Option<usize>,
+    pub(super) print_u64_ln: Option<usize>,
+}
+
+fn emit_aarch64_print_int64_one(
+    code: &mut Vec<u8>,
+    signed: bool,
+    newline: bool,
+    is_macos: bool,
+) -> usize {
+    let mut s = A64Stub::new();
+    s.emit(a64_sub_imm_x(31, 31, 32));
+    s.emit(a64_mov_x(9, 0));
+    s.emit(a64_add_imm_x(12, 31, 32));
+    s.emit(a64_mov_x(11, 12));
+    if newline {
+        s.emit(a64_sub_imm_x(11, 11, 1));
+        s.emit(a64_movz_x(14, b'\n' as u16));
+        s.emit(a64_strb_uoff(14, 11, 0));
+    }
+    if signed {
+        s.emit(a64_movz_x(15, 0));
+        s.emit(a64_cmp_imm_x(9, 0));
+        s.b_cond(A64_COND_GE, 0);
+        s.emit(a64_sub_reg_x(9, 31, 9));
+        s.emit(a64_movz_x(15, 1));
+        s.bind(0);
+    }
+
+    s.emit(a64_movz_x(10, 10));
+    s.bind(1);
+    s.emit(a64_udiv_x(13, 9, 10));
+    s.emit(a64_msub_x(14, 13, 10, 9));
+    s.emit(a64_add_imm_x(14, 14, b'0' as u32));
+    s.emit(a64_sub_imm_x(11, 11, 1));
+    s.emit(a64_strb_uoff(14, 11, 0));
+    s.emit(a64_mov_x(9, 13));
+    s.cbnz_x(9, 1);
+
+    if signed {
+        s.cbz_x(15, 2);
+        s.emit(a64_sub_imm_x(11, 11, 1));
+        s.emit(a64_movz_x(14, b'-' as u16));
+        s.emit(a64_strb_uoff(14, 11, 0));
+        s.bind(2);
+    }
+
+    s.emit(a64_movz_x(0, 1));
+    s.emit(a64_mov_x(1, 11));
+    s.emit(a64_sub_reg_x(2, 12, 11));
+    emit_a64_syscall(&mut s, is_macos, 64, 4);
+    s.emit(a64_add_imm_x(31, 31, 32));
+    s.emit(a64_ret());
+    s.append_to(code)
+}
+
+pub(super) fn emit_aarch64_int64_prints(
+    code: &mut Vec<u8>,
+    is_macos: bool,
+    need_i64: bool,
+    need_i64_ln: bool,
+    need_u64: bool,
+    need_u64_ln: bool,
+) -> A64Int64PrintStubs {
+    A64Int64PrintStubs {
+        print_i64: need_i64.then(|| emit_aarch64_print_int64_one(code, true, false, is_macos)),
+        print_i64_ln: need_i64_ln.then(|| emit_aarch64_print_int64_one(code, true, true, is_macos)),
+        print_u64: need_u64.then(|| emit_aarch64_print_int64_one(code, false, false, is_macos)),
+        print_u64_ln: need_u64_ln.then(|| emit_aarch64_print_int64_one(code, false, true, is_macos)),
+    }
+}
+
+// ============================================================================
 // Host JIT Trampoline (AAPCS64)
 // ============================================================================
 

@@ -28,6 +28,8 @@ struct Arm64Cpu<'a> {
     z: bool,
     c: bool,
     v: bool,
+    exclusive_addr: Option<u64>,
+    steps: u64,
     stack: Vec<u8>,
     mmap_arena: Vec<u8>,
     mmap_cursor: usize,
@@ -62,6 +64,8 @@ impl<'a> Arm64Cpu<'a> {
             z: false,
             c: false,
             v: false,
+            exclusive_addr: None,
+            steps: 0,
             stack: vec![0u8; VM_STACK_SIZE],
             mmap_arena: vec![0u8; VM_MMAP_INIT_SIZE],
             mmap_cursor: 0,
@@ -212,6 +216,7 @@ impl<'a> Arm64Cpu<'a> {
     }
 
     pub(super) fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
+        self.exclusive_addr = None;
         let end = addr.saturating_add(size as u64);
         if addr >= VM_STACK_BASE && end <= VM_STACK_BASE + VM_STACK_SIZE as u64 {
             let off = (addr - VM_STACK_BASE) as usize;
@@ -542,6 +547,7 @@ impl<'a> Arm64Cpu<'a> {
                 self.code[self.pc + 2],
                 self.code[self.pc + 3],
             ]);
+            self.steps += 1;
             if let Some(exit_code) = self.step_inst(inst)? {
                 return Ok(Arm64ExecReport {
                     exit_code,
@@ -558,8 +564,23 @@ impl<'a> Arm64Cpu<'a> {
     }
 
     fn step_inst(&mut self, inst: u32) -> Result<Option<i32>, String> {
-        // 1. NOP & 2. SVC #imm16
-        if inst == 0xD503_201F {
+        // 1. Hints (NOP / YIELD / WFE / WFI / SEV), Barriers (DMB / DSB / ISB / CLREX), MRS & 2. SVC
+        if (inst & 0xFFFF_F01F) == 0xD503_201F {
+            self.pc += 4;
+            return Ok(None);
+        }
+        if (inst & 0xFFFF_F0DF) == 0xD503_309F || (inst & 0xFFFF_F0FF) == 0xD503_30DF {
+            self.pc += 4;
+            return Ok(None);
+        }
+        if (inst & 0xFFFF_F0FF) == 0xD503_305F {
+            self.exclusive_addr = None;
+            self.pc += 4;
+            return Ok(None);
+        }
+        if (inst & 0xFFFF_FFE0) == 0xD53B_E040 || (inst & 0xFFFF_FFE0) == 0xD53B_E020 {
+            let rt = (inst & 0x1F) as u8;
+            self.write_x_zr(rt, self.steps);
             self.pc += 4;
             return Ok(None);
         }
@@ -989,6 +1010,69 @@ impl<'a> Arm64Cpu<'a> {
                         self.pc, inst
                     ));
                 }
+            }
+            self.pc += 4;
+            return Ok(None);
+        }
+
+        // 17b. Load/Store Exclusive & Load-Acquire/Store-Release (LDXR/LDAXR/STXR/STLXR/LDAR/STLR)
+        if (inst & 0x3F00_0000) == 0x0800_0000 {
+            let size_code = (inst >> 30) & 0x3;
+            let byte_size = 1usize << size_code;
+            let o2 = (inst >> 23) & 1;
+            let is_load = ((inst >> 22) & 1) != 0;
+            let o1 = (inst >> 21) & 1;
+            let rs = ((inst >> 16) & 0x1F) as u8;
+            let rn = ((inst >> 5) & 0x1F) as u8;
+            let rt = (inst & 0x1F) as u8;
+            if o1 != 0 {
+                return Err(format!(
+                    "Arm64VerifierVm: unsupported exclusive pair instruction 0x{:08X} at 0x{:X}",
+                    inst, self.pc
+                ));
+            }
+            let addr = self.read_x_sp(rn);
+            match (o2, is_load) {
+                (1, true) => {
+                    let raw = self.mem_read(addr, byte_size)?;
+                    if byte_size == 8 {
+                        self.write_x_zr(rt, raw);
+                    } else {
+                        self.write_w_zr(rt, raw as u32);
+                    }
+                }
+                (1, false) => {
+                    let val = if byte_size == 8 {
+                        self.read_x_zr(rt)
+                    } else {
+                        self.read_w_zr(rt) as u64
+                    };
+                    self.mem_write(addr, byte_size, val)?;
+                }
+                (0, true) => {
+                    let raw = self.mem_read(addr, byte_size)?;
+                    if byte_size == 8 {
+                        self.write_x_zr(rt, raw);
+                    } else {
+                        self.write_w_zr(rt, raw as u32);
+                    }
+                    self.exclusive_addr = Some(addr);
+                }
+                (0, false) => {
+                    if self.exclusive_addr == Some(addr) {
+                        let val = if byte_size == 8 {
+                            self.read_x_zr(rt)
+                        } else {
+                            self.read_w_zr(rt) as u64
+                        };
+                        self.mem_write(addr, byte_size, val)?;
+                        self.write_w_zr(rs, 0);
+                    } else {
+                        self.exclusive_addr = None;
+                        self.write_w_zr(rs, 1);
+                    }
+                }
+                _ => unreachable!(),
             }
             self.pc += 4;
             return Ok(None);

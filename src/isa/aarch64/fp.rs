@@ -1,9 +1,10 @@
 //! AArch64 (ARMv8-A A64) VFP floating-point (`f32`/`f64`) machine-code encoder and AAPCS64 ABI helpers.
 
 use super::enc::{
-    emit_agg_addr_x, emit_load_imm_w, emit_str_sp_word, enc_add_x_from_sp_imm12, enc_add_x_lsl,
-    enc_adr_x, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12, enc_csel_w, enc_cset_w,
-    enc_ldr_x_uoff, enc_str_x_sp, push_inst, read_vreg, read_vreg_into, write_vreg_from, SCRATCH0,
+    emit_agg_addr_x, emit_load_imm_w, emit_str_sp_word, emit_str_sp_x, enc_add_x_from_sp_imm12,
+    enc_add_x_lsl, enc_adr_x, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12, enc_csel_w, enc_cset_w,
+    enc_ldr_x_uoff, enc_str_x_sp, push_inst, read_vreg, read_vreg_64, read_vreg_into,
+    read_vreg_into_64, spill_slot8_offset, spill_word_offset, write_vreg_from_64, SCRATCH0,
     SCRATCH1,
 };
 use crate::isa::{CodeReloc, RelocTarget};
@@ -218,6 +219,7 @@ impl AapcsParamTable {
     pub(super) fn has_stack_params(&self, mir: &[MirInst]) -> bool {
         mir.iter().any(|inst| match *inst {
             MirInst::LoadParam { param_idx, .. }
+            | MirInst::LoadParam64 { param_idx, .. }
             | MirInst::PtrOp(MirPtrOp::LoadParamPtr { param_idx, .. })
             | MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) => {
                 matches!(self.loc_of(param_idx), AapcsParamLoc::Stack(_))
@@ -600,6 +602,9 @@ pub(super) fn emit_mixed_call(
                 } else {
                     push_inst(code, enc_str_s_uoff(rd, 31, (slot8 * 2) as u16));
                 }
+            } else if plan.is_wide_vreg(args[i]) {
+                let r = read_vreg_64(code, plan, pool, spill_word_base, args[i], SCRATCH0);
+                push_inst(code, enc_str_x_sp(r, slot8 as u16));
             } else {
                 let r = read_vreg(code, plan, pool, spill_word_base, args[i], SCRATCH0);
                 push_inst(code, super::enc::enc_str_w_uoff(r, 31, (slot8 * 2) as u16));
@@ -617,7 +622,7 @@ pub(super) fn emit_mixed_call(
                         push_inst(code, enc_ldr_x_uoff(reg, reg, 0));
                     }
                 } else {
-                    read_vreg_into(code, plan, pool, spill_word_base, args[i], reg);
+                    read_vreg_into_64(code, plan, pool, spill_word_base, args[i], reg);
                 }
             }
             AapcsParamLoc::FpReg(freg) => {
@@ -640,7 +645,7 @@ pub(super) fn emit_mixed_call(
     if let Some(is_f64) = plan.vreg_float_kind(dst) {
         write_fp_vreg_from(code, plan, fp_spill_slot8_base, is_f64, dst, 0);
     } else {
-        write_vreg_from(code, plan, pool, spill_word_base, dst, 0);
+        write_vreg_from_64(code, plan, pool, spill_word_base, dst, 0);
     }
 }
 
@@ -835,7 +840,7 @@ pub(super) fn emit_float_op(
             };
             push_inst(code, enc_cset_w(wd, cond));
             if let Some(s) = spill_slot {
-                emit_str_sp_word(code, wd, spill_word_base + s as usize);
+                emit_str_sp_word(code, wd, spill_word_offset(plan, spill_word_base, s));
             }
         }
 
@@ -978,8 +983,8 @@ fn emit_float_cvt(
         | FloatCvtKind::U64ToF32
         | FloatCvtKind::U64ToF64 => {
             let is_f64 = matches!(kind, FloatCvtKind::U32ToF64 | FloatCvtKind::U64ToF64);
-            // Reading a 32-bit GP register zero-extends upper bits when read as Xn.
-            read_vreg_into(code, plan, pool, spill_word_base, src, SCRATCH0);
+            // Reading a 32-bit GP register zero-extends upper bits when read as Xn; wide reads 64-bit.
+            read_vreg_into_64(code, plan, pool, spill_word_base, src, SCRATCH0);
             let sf = if matches!(kind, FloatCvtKind::U64ToF32 | FloatCvtKind::U64ToF64) {
                 1
             } else {
@@ -993,10 +998,15 @@ fn emit_float_cvt(
         }
         FloatCvtKind::I64ToF32 | FloatCvtKind::I64ToF64 => {
             let is_f64 = kind == FloatCvtKind::I64ToF64;
-            let rw = read_vreg(code, plan, pool, spill_word_base, src, SCRATCH0);
-            push_inst(code, enc_sxtw(SCRATCH0, rw));
+            let rs = if plan.is_wide_vreg(src) {
+                read_vreg_64(code, plan, pool, spill_word_base, src, SCRATCH0)
+            } else {
+                let rw = read_vreg(code, plan, pool, spill_word_base, src, SCRATCH0);
+                push_inst(code, enc_sxtw(SCRATCH0, rw));
+                SCRATCH0
+            };
             let (rd, spill) = dst_fp_reg(plan, dst);
-            push_inst(code, enc_fp_int_cvt(1, is_f64, 0, 2, rd, SCRATCH0)); // scvtf s/d, x
+            push_inst(code, enc_fp_int_cvt(1, is_f64, 0, 2, rd, rs)); // scvtf s/d, x
             if let Some(s) = spill {
                 emit_str_d_sp(code, rd, fp_spill_slot8_base + s as usize);
             }
@@ -1006,16 +1016,17 @@ fn emit_float_cvt(
         | FloatCvtKind::F32ToI64
         | FloatCvtKind::F64ToI64 => {
             let is_f64 = matches!(kind, FloatCvtKind::F64ToI32 | FloatCvtKind::F64ToI64);
-            let sf = if matches!(kind, FloatCvtKind::F32ToI64 | FloatCvtKind::F64ToI64) {
-                1
-            } else {
-                0
-            };
+            let is_64 = matches!(kind, FloatCvtKind::F32ToI64 | FloatCvtKind::F64ToI64);
+            let sf = u32::from(is_64);
             let rs = read_fp_vreg(code, plan, fp_spill_slot8_base, src, D_SCRATCH0);
             let (wd, spill) = dst_gp_reg(plan, pool, dst);
             push_inst(code, enc_fp_int_cvt(sf, is_f64, 3, 0, wd, rs)); // fcvtzs w/x, s/d
             if let Some(s) = spill {
-                emit_str_sp_word(code, wd, spill_word_base + s as usize);
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, wd, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, wd, spill_word_offset(plan, spill_word_base, s));
+                }
             }
         }
         FloatCvtKind::F32ToU32
@@ -1023,16 +1034,17 @@ fn emit_float_cvt(
         | FloatCvtKind::F32ToU64
         | FloatCvtKind::F64ToU64 => {
             let is_f64 = matches!(kind, FloatCvtKind::F64ToU32 | FloatCvtKind::F64ToU64);
-            let sf = if matches!(kind, FloatCvtKind::F32ToU64 | FloatCvtKind::F64ToU64) {
-                1
-            } else {
-                0
-            };
+            let is_64 = matches!(kind, FloatCvtKind::F32ToU64 | FloatCvtKind::F64ToU64);
+            let sf = u32::from(is_64);
             let rs = read_fp_vreg(code, plan, fp_spill_slot8_base, src, D_SCRATCH0);
             let (wd, spill) = dst_gp_reg(plan, pool, dst);
             push_inst(code, enc_fp_int_cvt(sf, is_f64, 3, 1, wd, rs)); // fcvtzu w/x, s/d
             if let Some(s) = spill {
-                emit_str_sp_word(code, wd, spill_word_base + s as usize);
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, wd, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, wd, spill_word_offset(plan, spill_word_base, s));
+                }
             }
         }
         FloatCvtKind::F32ToF64 => {
@@ -1056,7 +1068,7 @@ fn emit_float_cvt(
             let (wd, spill) = dst_gp_reg(plan, pool, dst);
             push_inst(code, enc_fmov_w_s(wd, rs));
             if let Some(s) = spill {
-                emit_str_sp_word(code, wd, spill_word_base + s as usize);
+                emit_str_sp_word(code, wd, spill_word_offset(plan, spill_word_base, s));
             }
         }
         FloatCvtKind::F32FromBits => {
@@ -1072,11 +1084,15 @@ fn emit_float_cvt(
             let (xd, spill) = dst_gp_reg(plan, pool, dst);
             push_inst(code, enc_fmov_x_d(xd, rs));
             if let Some(s) = spill {
-                emit_str_sp_word(code, xd, spill_word_base + s as usize);
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, xd, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, xd, spill_word_offset(plan, spill_word_base, s));
+                }
             }
         }
         FloatCvtKind::F64FromBits => {
-            read_vreg_into(code, plan, pool, spill_word_base, src, SCRATCH0);
+            read_vreg_into_64(code, plan, pool, spill_word_base, src, SCRATCH0);
             let (rd, spill) = dst_fp_reg(plan, dst);
             push_inst(code, enc_fmov_d_x(rd, SCRATCH0));
             if let Some(s) = spill {

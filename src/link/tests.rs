@@ -941,3 +941,144 @@ fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
     assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_f32"));
     assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_f64_ln"));
 }
+
+fn link_imm64(dst: u16, val: i64) -> MirInst {
+    let u = val as u64;
+    MirInst::LoadImm64 {
+        dst,
+        lo: u as u32,
+        hi: (u >> 32) as u32,
+    }
+}
+
+#[test]
+fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
+    use crate::core::BinaryOp;
+    use crate::isa::aarch64::Arm64VerifierVm;
+
+    let base_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "main".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: Vec::new(),
+        insts: vec![
+            MirInst::LoadImm { dst: 0, imm: 7 },
+            MirInst::Ret { src: 0 },
+        ],
+        inline_asms: Vec::new(),
+        opt_stats: MirOptStats::default(),
+    };
+    let no_print64_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "main".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: Vec::new(),
+        insts: vec![
+            link_imm64(0, 5),
+            link_imm64(1, 2),
+            MirInst::BinOp64 {
+                op: BinaryOp::Add,
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+            },
+            MirInst::Ret { src: 2 },
+        ],
+        inline_asms: Vec::new(),
+        opt_stats: MirOptStats::default(),
+    };
+    let make_mod = |f: MirFunction| {
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        MirModule {
+            functions: vec![f],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+        }
+    };
+
+    // Zero bloat: using 64-bit arithmetic without PrintInt64 adds 0 bytes of runtime stubs.
+    let mod_base = make_mod(base_fn);
+    let mod_no64_print = make_mod(no_print64_fn);
+    for target in [
+        TargetTriple::X86_64Windows,
+        TargetTriple::X86_64Linux,
+        TargetTriple::AArch64Linux,
+        TargetTriple::AArch64MacOS,
+    ] {
+        let img_base = StaticLinker::link_standalone(&mod_base, target, OptLevel::O0).unwrap();
+        let img_64 = StaticLinker::link_standalone(&mod_no64_print, target, OptLevel::O0).unwrap();
+        assert_eq!(
+            img_64.sections.runtime_stub_bytes, img_base.sections.runtime_stub_bytes,
+            "zero bloat violated for {:?}",
+            target
+        );
+        assert!(!img_64.symbol_offsets.contains_key("__rux_rt_print_i64"));
+        assert!(!img_64.symbol_offsets.contains_key("__rux_rt_print_u64"));
+    }
+
+    // On-demand 64-bit decimal print verification.
+    let print64_fn = MirFunction {
+        name_sym: SymbolId(0),
+        symbol_name: "main".to_string(),
+        agg_slots: 0,
+        strings: Vec::new(),
+        callees: Vec::new(),
+        float_consts: Vec::new(),
+        insts: vec![
+            link_imm64(0, i64::MIN),
+            link_imm64(1, -1), // u64::MAX
+            link_imm64(2, -42),
+            link_imm64(3, 0),
+            MirInst::PrintInt64 { src: 0, signed: true, newline: true },
+            MirInst::PrintInt64 { src: 1, signed: false, newline: false },
+            MirInst::PrintInt64 { src: 2, signed: true, newline: false },
+            MirInst::PrintInt64 { src: 3, signed: false, newline: true },
+            MirInst::LoadImm { dst: 4, imm: 9 },
+            MirInst::Ret { src: 4 },
+        ],
+        inline_asms: Vec::new(),
+        opt_stats: MirOptStats::default(),
+    };
+    let mod_print = make_mod(print64_fn);
+    for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
+        let img = StaticLinker::link_standalone(&mod_print, target, OptLevel::O0).unwrap();
+        assert!(img.has_console_io);
+        let rep = Arm64VerifierVm::execute_with_report(&img.code, img.entry_offset, 0, 0, &[])
+            .unwrap();
+        assert_eq!(rep.exit_code, 9, "target={:?}", target);
+        assert_eq!(
+            rep.stdout,
+            "-9223372036854775808\n18446744073709551615-420\n",
+            "target={:?}",
+            target
+        );
+    }
+
+    for target in [TargetTriple::X86_64Windows, TargetTriple::X86_64Linux] {
+        let img = StaticLinker::link_standalone(&mod_print, target, OptLevel::O0).unwrap();
+        assert!(img.has_console_io);
+        assert!(img.symbol_offsets.contains_key("__rux_rt_print_i64_ln"));
+        assert!(img.symbol_offsets.contains_key("__rux_rt_print_u64"));
+        assert!(img.symbol_offsets.contains_key("__rux_rt_print_i64"));
+        assert!(img.symbol_offsets.contains_key("__rux_rt_print_u64_ln"));
+    }
+
+    let jit_img = StaticLinker::link_host_jit(
+        &mod_print,
+        OptLevel::O0,
+        HostRuntimeCallbacks {
+            print_i64_fn: 0x5000,
+            print_u64_fn: 0x6000,
+            ..HostRuntimeCallbacks::default()
+        },
+    )
+    .unwrap();
+    assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_i64_ln"));
+    assert!(jit_img.symbol_offsets.contains_key("__rux_rt_print_u64"));
+}

@@ -3,22 +3,26 @@
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `x86_64`, `link`, `emit`, and `service`.
 
+mod asm;
+mod atomic;
 mod enc;
 mod fp;
 mod ptr;
 mod sys;
 mod verifier;
 mod verifier_fp;
+mod wide64;
 pub use enc::*;
 pub use verifier::{Arm64ExecReport, Arm64VerifierVm};
 
 use enc::{
     emit_agg_addr_x, emit_binop_alu, emit_ldr_sp_word, emit_load_imm_w, emit_sp_add, emit_sp_sub,
-    emit_str_sp_word, emit_vec_op, enc_add_x_from_sp_imm12, enc_add_x_imm12, enc_add_x_lsl,
-    enc_b, enc_b_cond, enc_cbz_w, enc_cmp_w_imm12, enc_cmp_w_reg, enc_csel_w, enc_ldr_w_uoff,
-    enc_ldr_x_sp, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff, enc_str_x_sp, enc_str_x_uoff,
-    enc_ubfm_w, enc_umaddl, patch_branches, phys_of, push_inst, read_vreg, read_vreg_into,
-    write_vreg_from, BranchKind, BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
+    emit_str_sp_word, emit_str_sp_x, emit_vec_op, enc_add_x_from_sp_imm12, enc_add_x_imm12,
+    enc_add_x_lsl, enc_b, enc_b_cond, enc_cbz_w, enc_cbz_x, enc_cmp_w_imm12, enc_cmp_w_reg,
+    enc_csel_w, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff,
+    enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w, enc_umaddl, patch_branches, phys_of, push_inst,
+    read_vreg, read_vreg_64, read_vreg_into, read_vreg_into_64, spill_slot8_offset,
+    spill_word_offset, write_vreg_from, BranchKind, BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 #[cfg(test)]
 use enc::enc_mov_w;
@@ -27,7 +31,7 @@ use crate::core::{BinaryOp, IsaKind};
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{
-    MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+    MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use std::collections::HashMap;
 
@@ -59,343 +63,9 @@ const NON_LEAF_POOL: [(u8, bool); 6] = [
 // Function-Level AArch64 Code Generator
 // ============================================================================
 
-fn visit_inst_vregs(
-    inst: MirInst,
-    fp_vregs: &HashMap<u16, bool>,
-    mut on_read: impl FnMut(u16),
-    mut on_def: impl FnMut(u16),
-) {
-    match inst {
-        MirInst::LoadImm { dst, .. }
-        | MirInst::LoadParam { dst, .. }
-        | MirInst::LoadByteSlice { dst, .. } => on_def(dst),
-        MirInst::MoveReg { dst, src } => {
-            if !fp_vregs.contains_key(&dst) && !fp_vregs.contains_key(&src) {
-                on_read(src);
-                on_def(dst);
-            }
-        }
-        MirInst::SliceLen { dst, src } => {
-            on_read(src);
-            on_def(dst);
-        }
-        MirInst::SliceLoadByte { dst, slice, index } => {
-            on_read(slice);
-            on_read(index);
-            on_def(dst);
-        }
-        MirInst::BinOp { dst, lhs, rhs, .. } => {
-            on_read(lhs);
-            on_read(rhs);
-            on_def(dst);
-        }
-        MirInst::StackLoad {
-            dst,
-            index_reg,
-            has_index,
-            ..
-        } => {
-            if has_index {
-                on_read(index_reg);
-            }
-            on_def(dst);
-        }
-        MirInst::StackStore {
-            index_reg,
-            has_index,
-            src,
-            ..
-        } => {
-            if has_index {
-                on_read(index_reg);
-            }
-            on_read(src);
-        }
-        MirInst::Call {
-            dst,
-            args,
-            arg_count,
-            ptr_arg_mask,
-            ..
-        } => {
-            for (idx, &a) in args
-                .iter()
-                .take((arg_count as usize).min(MAX_CALL_ARGS))
-                .enumerate()
-            {
-                if (ptr_arg_mask & (1u16 << idx)) == 0 && !fp_vregs.contains_key(&a) {
-                    on_read(a);
-                }
-            }
-            if !fp_vregs.contains_key(&dst) {
-                on_def(dst);
-            }
-        }
-        MirInst::PtrOp(pop) => match pop {
-            MirPtrOp::AddrOfSlot {
-                index_reg,
-                has_index: true,
-                ..
-            }
-            | MirPtrOp::OffsetPtr {
-                index_reg,
-                has_index: true,
-                ..
-            }
-            | MirPtrOp::AddrOfVecElem { index_reg, .. }
-            | MirPtrOp::OffsetBytes {
-                index_reg,
-                has_index: true,
-                ..
-            }
-            | MirPtrOp::StoreToPtrBytes { src: index_reg, .. }
-            | MirPtrOp::StackStoreBytes { src: index_reg, .. }
-            | MirPtrOp::PtrFromInt {
-                addr_reg: index_reg,
-                ..
-            } => on_read(index_reg),
-            MirPtrOp::LoadFromPtrBytes { dst, .. }
-            | MirPtrOp::StackLoadBytes { dst, .. }
-            | MirPtrOp::PtrToInt { dst, .. } => on_def(dst),
-            _ => {}
-        },
-        MirInst::SysCall { dst, op } => {
-            match op {
-                SysIntrinsic::FsReadByte { index_reg, .. } => on_read(index_reg),
-                SysIntrinsic::OsAllocPage { size_reg } => on_read(size_reg),
-                SysIntrinsic::CliArgAt { idx_reg, .. } => on_read(idx_reg),
-                SysIntrinsic::FsWrite { .. }
-                | SysIntrinsic::FsSize { .. }
-                | SysIntrinsic::FsReadAll { .. }
-                | SysIntrinsic::CliArgCount { .. }
-                | SysIntrinsic::AssertFail { .. } => {}
-            }
-            on_def(dst);
-        }
-        MirInst::VecOp(vop) => match vop {
-            MirVecOp::Init { .. }
-            | MirVecOp::InitStaticStr { .. }
-            | MirVecOp::PopOption { .. }
-            | MirVecOp::PushSlots { .. }
-            | MirVecOp::PrintDynStr { .. }
-            | MirVecOp::AllocZero { .. }
-            | MirVecOp::Free { .. } => {}
-            MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
-                on_read(val_reg)
-            }
-            MirVecOp::Get { dst, index_reg, .. } | MirVecOp::GetByte { dst, index_reg, .. } => {
-                on_read(index_reg);
-                on_def(dst);
-            }
-            MirVecOp::Set {
-                index_reg, val_reg, ..
-            } => {
-                on_read(index_reg);
-                on_read(val_reg);
-            }
-            MirVecOp::GetSlots { index_reg, .. } | MirVecOp::SetSlots { index_reg, .. } => {
-                on_read(index_reg);
-            }
-        },
-        MirInst::PrintInt { src, .. } => on_read(src),
-        MirInst::Ret { src } => {
-            if !fp_vregs.contains_key(&src) {
-                on_read(src);
-            }
-        }
-        MirInst::JumpIfZero { cond_reg, .. } => on_read(cond_reg),
-        MirInst::FloatOp(fop) => match fop {
-            MirFloatOp::Cmp { dst, .. } => on_def(dst),
-            MirFloatOp::Cvt { kind, dst, src } => {
-                if !fp::cvt_src_is_float(kind) {
-                    on_read(src);
-                }
-                if fp::cvt_dst_float_kind(kind).is_none() {
-                    on_def(dst);
-                }
-            }
-            MirFloatOp::StackLoad {
-                index_reg,
-                has_index: true,
-                ..
-            }
-            | MirFloatOp::StackStore {
-                index_reg,
-                has_index: true,
-                ..
-            } => on_read(index_reg),
-            _ => {}
-        },
-        MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => {}
-        MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => on_def(dst),
-        MirInst::BinOp64 { dst, lhs, rhs, .. } => { on_read(lhs); on_read(rhs); on_def(dst); }
-        MirInst::IntCvt { dst, src, .. } => { on_read(src); on_def(dst); }
-        MirInst::StackLoad64 { dst, index_reg, has_index, .. } => {
-            if has_index { on_read(index_reg); }
-            on_def(dst);
-        }
-        MirInst::StackStore64 { index_reg, has_index, src, .. } => {
-            if has_index { on_read(index_reg); }
-            on_read(src);
-        }
-        MirInst::PrintInt64 { src, .. } => on_read(src),
-        MirInst::AtomicOp(aop) => match aop {
-            crate::mir::MirAtomicOp::Load { dst, .. } => on_def(dst),
-            crate::mir::MirAtomicOp::Store { val_reg, .. } => on_read(val_reg),
-            crate::mir::MirAtomicOp::Swap { dst, val_reg, .. }
-            | crate::mir::MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
-                on_read(val_reg);
-                on_def(dst);
-            }
-            crate::mir::MirAtomicOp::Cas { dst_old, dst_ok, expected_reg, new_reg, .. } => {
-                on_read(expected_reg);
-                on_read(new_reg);
-                on_def(dst_old);
-                on_def(dst_ok);
-            }
-            crate::mir::MirAtomicOp::Fence { .. } => {}
-        },
-        MirInst::InlineAsm { .. } => {}
-    }
-}
-
-fn max_vreg_in(mir: &[MirInst], fp_vregs: &HashMap<u16, bool>) -> usize {
-    let mut max_r = 0usize;
-    let mut max_w = 0usize;
-    for &inst in mir {
-        visit_inst_vregs(
-            inst,
-            fp_vregs,
-            |r| max_r = max_r.max(r as usize),
-            |d| max_w = max_w.max(d as usize),
-        );
-    }
-    max_r.max(max_w)
-}
-
+#[cfg(test)]
 fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
-    let has_calls = mir.iter().any(|i| {
-        matches!(
-            i,
-            MirInst::Call { .. }
-                | MirInst::SysCall { .. }
-                | MirInst::VecOp(
-                    MirVecOp::Push { .. }
-                        | MirVecOp::PushSlots { .. }
-                        | MirVecOp::PushByte { .. }
-                        | MirVecOp::PrintDynStr { .. }
-                        | MirVecOp::AllocZero { .. }
-                        | MirVecOp::Free { .. }
-                )
-                | MirInst::PrintInt { .. }
-                | MirInst::PrintStr { .. }
-                | MirInst::FloatOp(MirFloatOp::Print { .. })
-        )
-    });
-
-    let fp_vregs = fp::collect_fp_vregs(mir);
-    let mut fp_keys: Vec<u16> = fp_vregs.keys().copied().collect();
-    fp_keys.sort_unstable();
-    let mut fp_locations = HashMap::with_capacity(fp_keys.len());
-    for (slot, vreg) in fp_keys.iter().enumerate() {
-        fp_locations.insert(*vreg, RegLocation::Spill(slot as u16));
-    }
-    let fp_spill_slots = fp_keys.len();
-
-    let max_vreg = max_vreg_in(mir, &fp_vregs);
-    let mut seen_use = vec![false; max_vreg + 1];
-    let mut seen_def = vec![false; max_vreg + 1];
-    for &inst in mir {
-        visit_inst_vregs(
-            inst,
-            &fp_vregs,
-            |r| seen_use[r as usize] = true,
-            |d| seen_def[d as usize] = true,
-        );
-    }
-
-    let mut locations = HashMap::new();
-    let mut count = 0usize;
-    for vreg in 0..=max_vreg {
-        if !fp_vregs.contains_key(&(vreg as u16)) && (seen_use[vreg] || seen_def[vreg]) {
-            locations.insert(vreg as u16, RegLocation::Spill(count as u16));
-            count += 1;
-        }
-    }
-
-    RegAllocPlan {
-        has_calls,
-        locations,
-        used_pool_indices: Vec::new(),
-        spill_slots: count,
-        phys_assigned_count: 0,
-        spilled_count: count,
-        fp_locations,
-        used_fp_pool_indices: Vec::new(),
-        fp_spill_slots,
-        fp_vregs,
-        ..Default::default()
-    }
-}
-
-fn collect_undef_read_vregs(mir: &[MirInst], fp_vregs: &HashMap<u16, bool>) -> Vec<u16> {
-    let max_vreg = max_vreg_in(mir, fp_vregs);
-    let mut defined = vec![false; max_vreg + 1];
-    let mut read = vec![false; max_vreg + 1];
-    for &inst in mir {
-        visit_inst_vregs(
-            inst,
-            fp_vregs,
-            |r| read[r as usize] = true,
-            |d| defined[d as usize] = true,
-        );
-    }
-    (0..=max_vreg)
-        .filter(|&r| !fp_vregs.contains_key(&(r as u16)) && read[r] && !defined[r])
-        .map(|r| r as u16)
-        .collect()
-}
-
-fn ensure_o2_ptr_vregs(mir: &[MirInst], plan: &mut RegAllocPlan) {
-    let full_fp = fp::collect_fp_vregs(mir);
-    let mut fp_missing: Vec<(u16, bool)> = full_fp
-        .into_iter()
-        .filter(|(v, _)| !plan.fp_vregs.contains_key(v))
-        .collect();
-    fp_missing.sort_unstable_by_key(|(v, _)| *v);
-    for (v, is_f64) in fp_missing {
-        plan.fp_vregs.insert(v, is_f64);
-        plan.locations.remove(&v);
-        if !plan.fp_locations.contains_key(&v) {
-            plan.fp_locations
-                .insert(v, RegLocation::Spill(plan.fp_spill_slots as u16));
-            plan.fp_spill_slots += 1;
-        }
-    }
-
-    let max_vreg = max_vreg_in(mir, &plan.fp_vregs);
-    let mut seen_use = vec![false; max_vreg + 1];
-    let mut seen_def = vec![false; max_vreg + 1];
-    for &inst in mir {
-        visit_inst_vregs(
-            inst,
-            &plan.fp_vregs,
-            |r| seen_use[r as usize] = true,
-            |d| seen_def[d as usize] = true,
-        );
-    }
-    for vreg in 0..=max_vreg {
-        let v = vreg as u16;
-        if (seen_use[vreg] || seen_def[vreg])
-            && !plan.fp_vregs.contains_key(&v)
-            && !plan.locations.contains_key(&v)
-        {
-            plan.locations
-                .insert(v, RegLocation::Spill(plan.spill_slots as u16));
-            plan.spill_slots += 1;
-            plan.spilled_count += 1;
-        }
-    }
+    wide64::build_o0_plan(mir, &[])
 }
 
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
@@ -403,10 +73,10 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         LinearScanRegAlloc::allocate(&mf.insts, IsaKind::AArch64)
     } else {
-        build_o0_plan(&mf.insts)
+        wide64::build_o0_plan(&mf.insts, &mf.inline_asms)
     };
     if regalloc_o2 {
-        ensure_o2_ptr_vregs(&mf.insts, &mut plan);
+        wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mut plan);
     }
     emit_object_with_plan(mf, regalloc_o2, plan)
 }
@@ -435,6 +105,16 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             MirInst::StackLoad { base_slot, .. } | MirInst::StackStore { base_slot, .. } => {
                 Some(base_slot as usize + 1)
             }
+            MirInst::StackLoad64 { base_slot, .. } | MirInst::StackStore64 { base_slot, .. } => {
+                Some(base_slot as usize + 2)
+            }
+            MirInst::AtomicOp(
+                MirAtomicOp::Load { ptr_slot, .. }
+                | MirAtomicOp::Store { ptr_slot, .. }
+                | MirAtomicOp::Swap { ptr_slot, .. }
+                | MirAtomicOp::Cas { ptr_slot, .. }
+                | MirAtomicOp::Rmw { ptr_slot, .. },
+            ) => Some(ptr_slot as usize + 2),
             MirInst::FloatOp(
                 MirFloatOp::StackLoad {
                     base_slot, is_f64, ..
@@ -574,7 +254,12 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
     let fp_save_slot8_base = extra_out_slots + saved_reg_count;
     let fp_spill_slot8_base = fp_save_slot8_base + saved_fp_regs.len();
     let spill_word_base = (fp_spill_slot8_base + plan.fp_spill_slots) * 2;
-    let agg_word_base = spill_word_base + plan.spill_slots;
+    let gp_spill_words = if plan.has_64bit_vreg {
+        plan.spill_slots * 2
+    } else {
+        plan.spill_slots
+    };
+    let agg_word_base = spill_word_base + gp_spill_words;
     let raw_frame_bytes = (agg_word_base + agg_slots) * 4;
     let frame_bytes = (raw_frame_bytes + 15) & !15;
 
@@ -599,12 +284,20 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         }
     }
 
-    for vreg in collect_undef_read_vregs(&mf.insts, &plan.fp_vregs) {
+    for vreg in wide64::collect_undef_read_vregs(&mf.insts, &plan.fp_vregs, &mf.inline_asms) {
         match plan.loc_of(vreg) {
             RegLocation::Phys(idx) => push_inst(&mut code, enc_movz_w(phys_of(pool, idx), 0, 0)),
             RegLocation::Spill(s) => {
                 if frame_bytes > 0 {
-                    emit_str_sp_word(&mut code, 31, spill_word_base + (s as usize));
+                    if plan.is_wide_vreg(vreg) {
+                        emit_str_sp_x(&mut code, 31, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(
+                            &mut code,
+                            31,
+                            spill_word_offset(&plan, spill_word_base, s),
+                        );
+                    }
                 }
             }
         }
@@ -628,11 +321,13 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         push_inst(code, enc_ret());
     };
 
-    let mut use_counts = vec![0u16; max_vreg_in(&mf.insts, &plan.fp_vregs) + 1];
+    let mut use_counts =
+        vec![0u16; wide64::max_vreg_in(&mf.insts, &plan.fp_vregs, &mf.inline_asms) + 1];
     for &inst in &mf.insts {
-        visit_inst_vregs(
+        wide64::visit_inst_vregs(
             inst,
             &plan.fp_vregs,
+            &mf.inline_asms,
             |r| use_counts[r as usize] = use_counts[r as usize].saturating_add(1),
             |_| {},
         );
@@ -698,7 +393,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 RegLocation::Phys(idx) => emit_load_imm_w(&mut code, phys_of(pool, idx), imm),
                 RegLocation::Spill(s) => {
                     emit_load_imm_w(&mut code, SCRATCH0, imm);
-                    emit_str_sp_word(&mut code, SCRATCH0, spill_word_base + (s as usize));
+                    emit_str_sp_word(
+                        &mut code,
+                        SCRATCH0,
+                        spill_word_offset(&plan, spill_word_base, s),
+                    );
                 }
             },
 
@@ -712,7 +411,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                             push_inst(&mut code, enc_movz_w(phys_of(pool, idx), 0, 0));
                         }
                         RegLocation::Spill(s) => {
-                            emit_str_sp_word(&mut code, 31, spill_word_base + (s as usize));
+                            emit_str_sp_word(
+                                &mut code,
+                                31,
+                                spill_word_offset(&plan, spill_word_base, s),
+                            );
                         }
                     }
                 }
@@ -724,7 +427,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                         }
                         RegLocation::Spill(s) => {
                             emit_ldr_sp_word(&mut code, SCRATCH2, word_idx);
-                            emit_str_sp_word(&mut code, SCRATCH2, spill_word_base + (s as usize));
+                            emit_str_sp_word(
+                                &mut code,
+                                SCRATCH2,
+                                spill_word_offset(&plan, spill_word_base, s),
+                            );
                         }
                     }
                 }
@@ -778,6 +485,8 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     .or_else(|| plan.vreg_float_kind(src))
                 {
                     fp::emit_fp_move_reg(&mut code, &plan, fp_spill_slot8_base, is_f64, dst, src);
+                } else if plan.is_wide_vreg(dst) || plan.is_wide_vreg(src) {
+                    wide64::emit_wide_move_reg(&mut code, &plan, pool, spill_word_base, dst, src);
                 } else if dst != src {
                     match plan.loc_of(dst) {
                         RegLocation::Phys(idx) => {
@@ -785,7 +494,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                         }
                         RegLocation::Spill(s) => {
                             let rs = read_vreg(&mut code, &plan, pool, spill_word_base, src, SCRATCH0);
-                            emit_str_sp_word(&mut code, rs, spill_word_base + (s as usize));
+                            emit_str_sp_word(
+                                &mut code,
+                                rs,
+                                spill_word_offset(&plan, spill_word_base, s),
+                            );
                         }
                     }
                 }
@@ -811,7 +524,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }
 
                 if let Some(s) = spill_slot {
-                    emit_str_sp_word(&mut code, rd, spill_word_base + (s as usize));
+                    emit_str_sp_word(
+                        &mut code,
+                        rd,
+                        spill_word_offset(&plan, spill_word_base, s),
+                    );
                 }
             }
 
@@ -847,7 +564,11 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }
 
                 if let Some(s) = spill_slot {
-                    emit_str_sp_word(&mut code, rd, spill_word_base + (s as usize));
+                    emit_str_sp_word(
+                        &mut code,
+                        rd,
+                        spill_word_offset(&plan, spill_word_base, s),
+                    );
                 }
             }
 
@@ -1059,21 +780,32 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 cond_reg,
                 target_label,
             } => {
-                let rt = read_vreg(&mut code, &plan, pool, spill_word_base, cond_reg, SCRATCH0);
-                let inst_offset = code.len();
-                push_inst(&mut code, enc_cbz_w(rt, 0));
-                patches.push(BranchPatch {
-                    inst_offset,
-                    target_label,
-                    kind: BranchKind::Cbz { rt },
-                });
+                if plan.is_wide_vreg(cond_reg) {
+                    let rt = read_vreg_64(&mut code, &plan, pool, spill_word_base, cond_reg, SCRATCH0);
+                    let inst_offset = code.len();
+                    push_inst(&mut code, enc_cbz_x(rt, 0));
+                    patches.push(BranchPatch {
+                        inst_offset,
+                        target_label,
+                        kind: BranchKind::CbzX { rt },
+                    });
+                } else {
+                    let rt = read_vreg(&mut code, &plan, pool, spill_word_base, cond_reg, SCRATCH0);
+                    let inst_offset = code.len();
+                    push_inst(&mut code, enc_cbz_w(rt, 0));
+                    patches.push(BranchPatch {
+                        inst_offset,
+                        target_label,
+                        kind: BranchKind::Cbz { rt },
+                    });
+                }
             }
 
             MirInst::Ret { src } => {
                 if let Some(is_f64) = plan.vreg_float_kind(src) {
                     fp::read_fp_vreg_into(&mut code, &plan, fp_spill_slot8_base, is_f64, src, 0);
                 } else {
-                    read_vreg_into(&mut code, &plan, pool, spill_word_base, src, 0);
+                    read_vreg_into_64(&mut code, &plan, pool, spill_word_base, src, 0);
                 }
                 emit_epilogue_and_ret(&mut code);
             }
@@ -1251,16 +983,108 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 &mf.float_consts,
                 fop,
             ),
-            MirInst::LoadImm64 { .. }
-            | MirInst::BinOp64 { .. }
-            | MirInst::IntCvt { .. }
-            | MirInst::LoadParam64 { .. }
-            | MirInst::StackLoad64 { .. }
-            | MirInst::StackStore64 { .. }
-            | MirInst::PrintInt64 { .. }
-            | MirInst::AtomicOp(_)
-            | MirInst::InlineAsm { .. } => {
-                unreachable!("Wave A3 AArch64 lowering is not wired in T0");
+            MirInst::LoadImm64 { dst, lo, hi } => {
+                wide64::emit_load_imm64(&mut code, &plan, pool, spill_word_base, dst, lo, hi);
+            }
+            MirInst::BinOp64 { op, dst, lhs, rhs } => {
+                wide64::emit_binop64(&mut code, &plan, pool, spill_word_base, op, dst, lhs, rhs);
+            }
+            MirInst::IntCvt {
+                dst,
+                src,
+                src_bits,
+                dst_bits,
+                signed,
+            } => {
+                wide64::emit_int_cvt(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    dst,
+                    src,
+                    src_bits,
+                    dst_bits,
+                    signed,
+                );
+            }
+            MirInst::LoadParam64 { dst, param_idx } => {
+                wide64::emit_load_param64(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    frame_bytes,
+                    &param_table,
+                    dst,
+                    param_idx,
+                );
+            }
+            MirInst::StackLoad64 {
+                dst,
+                base_slot,
+                index_reg,
+                has_index,
+            } => {
+                wide64::emit_stack_load64(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    dst,
+                    base_slot,
+                    index_reg,
+                    has_index,
+                );
+            }
+            MirInst::StackStore64 {
+                base_slot,
+                index_reg,
+                has_index,
+                src,
+            } => {
+                wide64::emit_stack_store64(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    base_slot,
+                    index_reg,
+                    has_index,
+                    src,
+                );
+            }
+            MirInst::PrintInt64 {
+                src,
+                signed,
+                newline,
+            } => {
+                wide64::emit_print_int64(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    src,
+                    signed,
+                    newline,
+                );
+            }
+            MirInst::AtomicOp(aop) => {
+                atomic::emit_atomic_op(
+                    &mut code,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    aop,
+                );
+            }
+            MirInst::InlineAsm { spec_idx } => {
+                let spec = &mf.inline_asms[spec_idx as usize];
+                asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
         }
         pc += 1;

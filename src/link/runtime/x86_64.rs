@@ -820,6 +820,109 @@ pub(super) fn emit_linux_x64_vec_free(code: &mut Vec<u8>) -> usize {
 // Host JIT Trampolines (Win64 / SysV64)
 // ============================================================================
 
+pub(super) struct X64Int64PrintStubs {
+    pub(super) print_i64: Option<usize>,
+    pub(super) print_i64_ln: Option<usize>,
+    pub(super) print_u64: Option<usize>,
+    pub(super) print_u64_ln: Option<usize>,
+}
+
+/// On-demand 64-bit integer decimal formatter sharing one compact core (`rax = val`, `r10b` flags).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_x86_64_int64_prints(
+    code: &mut Vec<u8>,
+    abi: AbiKind,
+    print_str_offset: usize,
+    need_i64: bool,
+    need_i64_ln: bool,
+    need_u64: bool,
+    need_u64_ln: bool,
+) -> X64Int64PrintStubs {
+    let mut dummy = Vec::new();
+    let mut s = X64Stub::new();
+    // sub rsp, 0x48; lea r8, [rsp + 0x40]
+    s.emit(&[0x48, 0x83, 0xEC, 0x48, 0x4C, 0x8D, 0x44, 0x24, 0x40]);
+    // test r10b, 1; jz .no_nl
+    s.emit(&[0x41, 0xF6, 0xC2, 0x01]);
+    s.jcc8(0x74, 0);
+    s.emit(&[0x49, 0xFF, 0xC8, 0x41, 0xC6, 0x00, b'\n']);
+    s.bind(0);
+
+    // xor r9d, r9d; test r10b, 2; jz .non_neg
+    s.emit(&[0x45, 0x31, 0xC9, 0x41, 0xF6, 0xC2, 0x02]);
+    s.jcc8(0x74, 1);
+    // test rax, rax; jns .non_neg
+    s.emit(&[0x48, 0x85, 0xC0]);
+    s.jcc8(0x79, 1);
+    // neg rax; inc r9d
+    s.emit(&[0x48, 0xF7, 0xD8, 0x41, 0xFF, 0xC1]);
+    s.bind(1);
+
+    // push 10; pop rcx
+    s.emit(&[0x6A, 0x0A, 0x59]);
+    s.bind(2);
+    s.emit(&[
+        0x31, 0xD2, // xor edx, edx
+        0x48, 0xF7, 0xF1, // div rcx
+        0x80, 0xC2, b'0', // add dl, '0'
+        0x49, 0xFF, 0xC8, // dec r8
+        0x41, 0x88, 0x10, // mov [r8], dl
+        0x48, 0x85, 0xC0, // test rax, rax
+    ]);
+    s.jcc8(0x75, 2);
+
+    // test r9d, r9d; jz .after_sign
+    s.emit(&[0x45, 0x85, 0xC9]);
+    s.jcc8(0x74, 3);
+    s.emit(&[0x49, 0xFF, 0xC8, 0x41, 0xC6, 0x00, b'-']);
+    s.bind(3);
+
+    // lea rax, [rsp + 0x40]; sub rax, r8
+    s.emit(&[0x48, 0x8D, 0x44, 0x24, 0x40, 0x4C, 0x29, 0xC0]);
+    match abi {
+        AbiKind::Win64 => {
+            s.emit(&[0x4C, 0x89, 0xC1, 0x48, 0x89, 0xC2]); // mov rcx, r8; mov rdx, rax
+            s.call_rel32_to_image(code.len(), print_str_offset);
+        }
+        _ => {
+            s.emit(&[
+                0x48, 0x89, 0xC2, // mov rdx, rax
+                0x4C, 0x89, 0xC6, // mov rsi, r8
+                0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1
+                0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                0x0F, 0x05, // syscall
+            ]);
+        }
+    }
+    s.emit(&[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+    let core_off = s.append_to(code, &mut dummy);
+
+    let emit_wrapper = |code: &mut Vec<u8>, flags: u8| -> usize {
+        let start = code.len();
+        match abi {
+            AbiKind::Win64 => code.extend_from_slice(&[0x48, 0x89, 0xC8]), // mov rax, rcx
+            _ => code.extend_from_slice(&[0x48, 0x89, 0xF8]),              // mov rax, rdi
+        }
+        if flags == 0 {
+            code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+        } else {
+            code.extend_from_slice(&[0x41, 0xBA, flags, 0, 0, 0]); // mov r10d, flags
+        }
+        let next_ip = (code.len() + 5) as i64;
+        let rel32 = (core_off as i64 - next_ip) as i32;
+        code.push(0xE9);
+        code.extend_from_slice(&rel32.to_le_bytes());
+        start
+    };
+
+    X64Int64PrintStubs {
+        print_u64: need_u64.then(|| emit_wrapper(code, 0)),
+        print_u64_ln: need_u64_ln.then(|| emit_wrapper(code, 1)),
+        print_i64: need_i64.then(|| emit_wrapper(code, 2)),
+        print_i64_ln: need_i64_ln.then(|| emit_wrapper(code, 3)),
+    }
+}
+
 pub(super) fn emit_x86_64_jit_direct_bridge(code: &mut Vec<u8>, fn_addr: u64) -> usize {
     let start = code.len();
     // sub rsp, 0x28 (16B stack alignment + 32B Win64 shadow space)
