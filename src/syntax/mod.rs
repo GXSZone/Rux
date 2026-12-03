@@ -4,17 +4,20 @@
 //! into `core::pod_ast::AstTable` with zero-overhead compile-time `println!` macro expansion.
 
 mod expr;
-mod generics;
 mod items;
+mod items_trait;
 pub mod lexer;
 mod macro_exp;
 pub mod parser;
-mod state;
 mod stmt;
-mod sugar;
 #[cfg(test)]
 mod tests;
-mod types;
+pub(in crate::syntax) mod ty;
+
+pub(in crate::syntax) use parser::state;
+pub(in crate::syntax) use parser::sugar;
+pub(in crate::syntax) use ty as types;
+pub(in crate::syntax) use ty::generics;
 
 pub use lexer::{SwarLexer, Token, TokenKind};
-pub use state::{ParseError, PodParser};
+pub use parser::state::{ParseError, PodParser};

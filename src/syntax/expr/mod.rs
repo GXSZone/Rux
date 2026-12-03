@@ -5,6 +5,7 @@
 //! (never referencing `stmt` or `items`).
 
 mod asm_parse;
+mod composite;
 mod iter_chain;
 pub(super) mod iter_fuse;
 mod postfix;

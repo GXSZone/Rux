@@ -8,10 +8,11 @@ use crate::core::layout::{
     resolve_type_size_align, ComputedLayout, FieldLayoutInput, LayoutEngine, LayoutOptions,
     ReprKind, ReprSpec,
 };
-use crate::core::pod_ast::{StructDef, StructFieldDef};
+use crate::core::pod_ast::{EnumDef, EnumVariantDef, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::Token;
 use crate::syntax::state::{ParseError, PodParser};
+use crate::syntax::sugar::ensure_builtin_enum;
 
 pub(in crate::syntax) struct ParsedStructField {
     pub(in crate::syntax) tok: Token,
@@ -311,4 +312,328 @@ impl<'a> PodParser<'a> {
             .map(|l| l.total_slots.max(1))
             .unwrap_or(fallback_slots)
     }
+
+    pub(in crate::syntax) fn format_type_mangle(&self, ty: TypeId) -> String {
+        let stripped = ty.strip_ref();
+        if stripped != ty {
+            let pfx = match ty.borrow_kind() {
+                Some(BorrowKind::Mutable) => "MutRef_",
+                _ => "Ref_",
+            };
+            return format!("{}{}", pfx, self.format_type_mangle(stripped));
+        }
+        match ty.classify() {
+            TypeKind::Primitive(_) => {
+                if ty == TypeId::STRING {
+                    "String".to_string()
+                } else if ty == TypeId::BYTES {
+                    "Bytes".to_string()
+                } else if ty == TypeId::STR {
+                    "Str".to_string()
+                } else if ty == TypeId::BOOL {
+                    "bool".to_string()
+                } else if ty == TypeId::UNIT {
+                    "unit".to_string()
+                } else if ty == TypeId::I64 {
+                    "i64".to_string()
+                } else if ty == TypeId::I8 {
+                    "i8".to_string()
+                } else if ty == TypeId::I16 {
+                    "i16".to_string()
+                } else if ty == TypeId::U8 {
+                    "u8".to_string()
+                } else if ty == TypeId::U16 {
+                    "u16".to_string()
+                } else if ty == TypeId::U32 {
+                    "u32".to_string()
+                } else if ty == TypeId::U64 {
+                    "u64".to_string()
+                } else if ty == TypeId::USIZE {
+                    "usize".to_string()
+                } else if ty == TypeId::ISIZE {
+                    "isize".to_string()
+                } else if ty == TypeId::F32 {
+                    "f32".to_string()
+                } else if ty == TypeId::F64 {
+                    "f64".to_string()
+                } else if ty == TypeId::ATOMIC_BOOL {
+                    "AtomicBool".to_string()
+                } else if ty == TypeId::ATOMIC_I32 {
+                    "AtomicI32".to_string()
+                } else if ty == TypeId::ATOMIC_U32 {
+                    "AtomicU32".to_string()
+                } else if ty == TypeId::ATOMIC_I64 {
+                    "AtomicI64".to_string()
+                } else if ty == TypeId::ATOMIC_U64 {
+                    "AtomicU64".to_string()
+                } else if ty == TypeId::ATOMIC_ISIZE {
+                    "AtomicIsize".to_string()
+                } else if ty == TypeId::ATOMIC_USIZE {
+                    "AtomicUsize".to_string()
+                } else if ty == TypeId::ORDERING {
+                    "Ordering".to_string()
+                } else if let Some((ptr_ty, _)) = ty.atomic_info() {
+                    let inner = ptr_ty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(TypeId::UNIT);
+                    format!("AtomicPtr_{}", self.format_type_mangle(inner))
+                } else if ty == TypeId::REF_I32 {
+                    "Ref_i32".to_string()
+                } else if ty == TypeId::MUT_REF_I32 {
+                    "MutRef_i32".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            TypeKind::Vec(elem) => format!("Vec_{}", self.format_type_mangle(elem)),
+            TypeKind::Map(k, v) => {
+                format!("Map_{}_{}", self.format_type_mangle(k), self.format_type_mangle(v))
+            }
+            TypeKind::ArrayI32(n) => format!("Arr_{}", n),
+            TypeKind::Array(elem, n) => format!("Arr_{}_{}", self.format_type_mangle(elem), n),
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|sd| {
+                    self.table
+                        .symbols
+                        .resolve(sd.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("S{}", sidx)),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|ed| {
+                    self.table
+                        .symbols
+                        .resolve(ed.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("E{}", eidx)),
+            TypeKind::Union(uidx) => self
+                .table
+                .cold
+                .union_def(uidx)
+                .map(|ud| {
+                    self.table
+                        .symbols
+                        .resolve(ud.name)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect()
+                })
+                .unwrap_or_else(|| format!("U{}", uidx)),
+            TypeKind::RawPtr { inner, mutable } => format!(
+                "{}_{}",
+                if mutable { "MutPtr" } else { "Ptr" },
+                self.format_type_mangle(inner)
+            ),
+        }
+    }
+
+    pub(in crate::syntax) fn is_copy_type_syntax(&self, ty: TypeId) -> bool {
+        self.is_copy_type_syntax_depth(ty, 0)
+    }
+
+    fn is_copy_type_syntax_depth(&self, ty: TypeId, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some(bk) = ty.borrow_kind() {
+            return bk == BorrowKind::Shared;
+        }
+        if ty.atomic_info().is_some() {
+            return false;
+        }
+        if ty.is_integer()
+            || ty.is_float()
+            || matches!(
+                ty,
+                TypeId::BOOL
+                    | TypeId::UNIT
+                    | TypeId::STR
+                    | TypeId::BYTES
+                    | TypeId::REF_I32
+                    | TypeId::UNKNOWN
+                    | TypeId::GENERIC_T
+            )
+        {
+            return true;
+        }
+        match ty.classify() {
+            TypeKind::ArrayI32(_) => true,
+            TypeKind::Array(elem, _) => self.is_copy_type_syntax_depth(elem, depth + 1),
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|s| s.is_copy && !self.table.struct_has_drop(sidx))
+                .unwrap_or(false),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|e| {
+                    e.variants.iter().all(|v| {
+                        v.payload_types
+                            .iter()
+                            .all(|&pty| self.is_copy_type_syntax_depth(pty, depth + 1))
+                    })
+                })
+                .unwrap_or(true),
+            TypeKind::Primitive(_) => ty != TypeId::STRING && ty != TypeId::MUT_REF_I32,
+            TypeKind::RawPtr { .. } => true,
+            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
+        }
+    }
+
+    pub(in crate::syntax) fn type_slots(&self, ty: TypeId) -> u32 {
+        if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            return 2;
+        }
+        match ty.classify() {
+            TypeKind::Struct(sidx) => self
+                .table
+                .structs
+                .get(sidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::Enum(eidx) => self
+                .table
+                .enums
+                .get(eidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::Union(uidx) => self
+                .table
+                .cold
+                .union_def(uidx)
+                .map(|d| d.total_slots.max(1))
+                .unwrap_or(1),
+            TypeKind::RawPtr { .. } => 2,
+            TypeKind::ArrayI32(alen) => (alen as u32).max(1),
+            TypeKind::Array(elem, alen) => (alen as u32).max(1).saturating_mul(self.type_slots(elem)),
+            TypeKind::Vec(_) => 4,
+            TypeKind::Map(_, _) => 6,
+            TypeKind::Primitive(_)
+                if matches!(ty.strip_ref(), TypeId::STRING | TypeId::STR | TypeId::BYTES) =>
+            {
+                4
+            }
+            TypeKind::Primitive(_) if ty == TypeId::F64 || Self::is_64bit_int_ty(ty) => 2,
+            TypeKind::Primitive(_) if ty.atomic_info().is_some() => {
+                if ty.atomic_info().is_some_and(|(_, w)| w >= 8) {
+                    2
+                } else {
+                    1
+                }
+            }
+            TypeKind::Primitive(_) => 1,
+        }
+    }
+
+    pub(in crate::syntax) fn ensure_option_enum(&mut self, inner_ty: TypeId) -> usize {
+        if inner_ty == TypeId::I32 || inner_ty == TypeId::UNKNOWN {
+            return ensure_builtin_enum(&mut self.table, "Option");
+        }
+        let name_str = format!("__Option_{}", self.format_type_mangle(inner_ty));
+        let sym = self.table.symbols.intern(&name_str);
+        if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            return idx;
+        }
+        let zsp = Span::new(0, 0);
+        let none_s = self.table.symbols.intern("None");
+        let some_s = self.table.symbols.intern("Some");
+        let p_slots = self.type_slots(inner_ty).max(1);
+        let idx = self.table.enums.len();
+        self.table.enums.push(EnumDef {
+            name: sym,
+            name_span: zsp,
+            variants: vec![
+                EnumVariantDef {
+                    name: none_s,
+                    name_span: zsp,
+                    discriminant: 0,
+                    payload_types: Vec::new(),
+                    span: zsp,
+                },
+                EnumVariantDef {
+                    name: some_s,
+                    name_span: zsp,
+                    discriminant: 1,
+                    payload_types: vec![inner_ty],
+                    span: zsp,
+                },
+            ],
+            max_payload_slots: p_slots,
+            total_slots: 1 + p_slots,
+            span: zsp,
+        });
+        idx
+    }
+
+    pub(in crate::syntax) fn ensure_result_enum(&mut self, ok_ty: TypeId, err_ty: TypeId) -> usize {
+        let eff_ok = if ok_ty == TypeId::UNKNOWN {
+            TypeId::I32
+        } else {
+            ok_ty
+        };
+        let eff_err = if err_ty == TypeId::UNKNOWN {
+            TypeId::I32
+        } else {
+            err_ty
+        };
+        if eff_ok == TypeId::I32 && eff_err == TypeId::I32 {
+            return ensure_builtin_enum(&mut self.table, "Result");
+        }
+        let name_str = format!(
+            "__Result_{}_{}",
+            self.format_type_mangle(eff_ok),
+            self.format_type_mangle(eff_err)
+        );
+        let sym = self.table.symbols.intern(&name_str);
+        if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            return idx;
+        }
+        let zsp = Span::new(0, 0);
+        let err_s = self.table.symbols.intern("Err");
+        let ok_s = self.table.symbols.intern("Ok");
+        let err_slots = self.type_slots(eff_err);
+        let ok_slots = self.type_slots(eff_ok);
+        let max_payload_slots = err_slots.max(ok_slots).max(1);
+        let idx = self.table.enums.len();
+        self.table.enums.push(EnumDef {
+            name: sym,
+            name_span: zsp,
+            variants: vec![
+                EnumVariantDef {
+                    name: err_s,
+                    name_span: zsp,
+                    discriminant: 0,
+                    payload_types: vec![eff_err],
+                    span: zsp,
+                },
+                EnumVariantDef {
+                    name: ok_s,
+                    name_span: zsp,
+                    discriminant: 1,
+                    payload_types: vec![eff_ok],
+                    span: zsp,
+                },
+            ],
+            max_payload_slots,
+            total_slots: 1 + max_payload_slots,
+            span: zsp,
+        });
+        idx
+    }
+
 }

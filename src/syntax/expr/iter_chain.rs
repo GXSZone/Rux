@@ -6,7 +6,7 @@
 
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-use crate::syntax::generics::ClosureBinding;
+use crate::syntax::state::ClosureBinding;
 use super::iter_fuse::{
     emit_fused_iter_plan, IterFusionPlan, IterSourceKind, IterStage, IterTerminal,
 };

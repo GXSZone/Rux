@@ -1,0 +1,679 @@
+//! On-demand generic monomorphization, tuple struct synthesis, and type-source rendering.
+//!
+//! Boundary invariant: depends strictly one-way on `state`, `ty::generics`, `sugar`, and `lexer`.
+
+use crate::core::pod_ast::{ExprView, StructDef, StructFieldDef};
+use crate::core::{BorrowKind, ExprId, Span, TypeId, TypeKind};
+use crate::syntax::generics::{
+    build_monomorphized_fn_source, build_monomorphized_source, canonicalize_type_str,
+    mangle_generic_name, unify_generic_type_args,
+};
+use crate::syntax::lexer::SwarLexer;
+use crate::syntax::state::PodParser;
+use std::collections::HashMap;
+
+impl<'a> PodParser<'a> {
+    fn effective_tuple_field_borrow(ty: TypeId, bor: Option<BorrowKind>) -> Option<BorrowKind> {
+        bor.or_else(|| ty.borrow_kind())
+    }
+
+    fn format_tuple_elem_mangle(&self, ty: TypeId, bor: Option<BorrowKind>) -> String {
+        let base = self.format_type_mangle(ty);
+        if matches!(ty, TypeId::STR | TypeId::BYTES) && bor == Some(BorrowKind::Shared) {
+            return base;
+        }
+        match bor {
+            Some(BorrowKind::Shared) => format!("Ref_{}", base),
+            Some(BorrowKind::Mutable) => format!("MutRef_{}", base),
+            _ => base,
+        }
+    }
+
+    pub(in crate::syntax) fn ensure_tuple2_struct_with_borrows(
+        &mut self,
+        ty_a: TypeId,
+        bor_a: Option<BorrowKind>,
+        ty_b: TypeId,
+        bor_b: Option<BorrowKind>,
+    ) -> usize {
+        let eff_bor_a = Self::effective_tuple_field_borrow(ty_a, bor_a);
+        let eff_bor_b = Self::effective_tuple_field_borrow(ty_b, bor_b);
+        let field_ty_a = if bor_a.is_none() && eff_bor_a.is_some() && ty_a.is_explicit_ref() {
+            ty_a.strip_one_ref()
+        } else {
+            ty_a
+        };
+        let field_ty_b = if bor_b.is_none() && eff_bor_b.is_some() && ty_b.is_explicit_ref() {
+            ty_b.strip_one_ref()
+        } else {
+            ty_b
+        };
+        let name_str = format!(
+            "__Tuple2_{}_{}",
+            self.format_tuple_elem_mangle(field_ty_a, eff_bor_a),
+            self.format_tuple_elem_mangle(field_ty_b, eff_bor_b)
+        );
+        if let Some((idx, _)) = self.lookup_struct_by_name(&name_str) {
+            return idx;
+        }
+        let name = self.table.symbols.intern(&name_str);
+        let f0 = self.table.symbols.intern("_0");
+        let f1 = self.table.symbols.intern("_1");
+        let slots_a = if eff_bor_a == Some(BorrowKind::Mutable) {
+            2
+        } else {
+            self.type_slots(field_ty_a)
+        };
+        let slots_b = if eff_bor_b == Some(BorrowKind::Mutable) {
+            2
+        } else {
+            self.type_slots(field_ty_b)
+        };
+        let total_slots = (slots_a + slots_b).max(1);
+        let is_copy = self.is_copy_type_syntax(field_ty_a)
+            && eff_bor_a != Some(BorrowKind::Mutable)
+            && self.is_copy_type_syntax(field_ty_b)
+            && eff_bor_b != Some(BorrowKind::Mutable);
+        let zsp = Span::new(0, 0);
+        let sidx = self.table.structs.len();
+        self.table.structs.push(StructDef {
+            name,
+            name_span: zsp,
+            fields: vec![
+                StructFieldDef {
+                    name: f0,
+                    ty: field_ty_a,
+                    offset_bytes: 0,
+                    slot_index: 0,
+                    span: zsp,
+                },
+                StructFieldDef {
+                    name: f1,
+                    ty: field_ty_b,
+                    offset_bytes: slots_a * 4,
+                    slot_index: slots_a,
+                    span: zsp,
+                },
+            ],
+            size_bytes: total_slots * 4,
+            align_bytes: 4,
+            total_slots,
+            is_copy,
+            span: zsp,
+        });
+        if eff_bor_a.is_some() || eff_bor_b.is_some() {
+            self.table
+                .set_struct_field_borrows(sidx, vec![eff_bor_a, eff_bor_b]);
+        }
+        sidx
+    }
+
+    pub(in crate::syntax) fn ensure_monomorphized(
+        &mut self,
+        tmpl_name: &str,
+        type_args: &[String],
+    ) -> Option<String> {
+        if !self.active_generic_params.is_empty()
+            && type_args
+                .iter()
+                .any(|t| self.active_generic_params.contains(t.trim()))
+        {
+            return None;
+        }
+        let tmpl = self.generic_templates.get(tmpl_name)?.clone();
+        let canon_args: Vec<String> = type_args.iter().map(|s| canonicalize_type_str(s)).collect();
+        let mangled = mangle_generic_name(tmpl_name, &canon_args);
+        if self.monomorphized_types.contains(&mangled) {
+            return Some(mangled);
+        }
+        self.monomorphized_types.insert(mangled.clone());
+        self.monomorphized_origins
+            .insert(mangled.clone(), (tmpl_name.to_string(), canon_args.clone()));
+        let mono_src = build_monomorphized_source(&tmpl, &canon_args, &mangled);
+        let tokens = SwarLexer::tokenize(&mono_src);
+        let hook = self.parse_mono_items;
+        let stmt_hook = self.parse_stmt_block;
+        let expr_hook = self.parse_expr_hook;
+        let mut sub = PodParser::new(&mono_src, tokens, hook, stmt_hook, expr_hook);
+        sub.table = std::mem::take(&mut self.table);
+        sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
+        sub.std_fn_aliases = self.std_fn_aliases.clone();
+        sub.use_aliases = self.use_aliases.clone();
+        sub.inline_mods = self.inline_mods.clone();
+        sub.mod_stack = self.mod_stack.clone();
+        sub.mod_local_fns = self.mod_local_fns.clone();
+        sub.mod_local_structs = self.mod_local_structs.clone();
+        sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
+        sub.generic_templates = self.generic_templates.clone();
+        sub.generic_fn_templates = self.generic_fn_templates.clone();
+        sub.monomorphized_types = self.monomorphized_types.clone();
+        sub.monomorphized_fns = self.monomorphized_fns.clone();
+        sub.monomorphized_origins = self.monomorphized_origins.clone();
+
+        (hook)(&mut sub);
+
+        self.table = sub.table;
+        self.generic_templates = sub.generic_templates;
+        self.generic_fn_templates = sub.generic_fn_templates;
+        self.monomorphized_types = sub.monomorphized_types;
+        self.monomorphized_fns = sub.monomorphized_fns;
+        self.monomorphized_origins = sub.monomorphized_origins;
+        self.errors.extend(sub.errors);
+        Some(mangled)
+    }
+
+    pub(in crate::syntax) fn type_id_to_rust_src(&self, ty: TypeId) -> String {
+        let stripped = ty.strip_ref();
+        if stripped != ty {
+            let pfx = match ty.borrow_kind() {
+                Some(BorrowKind::Mutable) => "&mut ",
+                _ => "&",
+            };
+            return format!("{}{}", pfx, self.type_id_to_rust_src(stripped));
+        }
+        if ty == TypeId::STRING {
+            return "String".to_string();
+        }
+        if ty == TypeId::STR {
+            return "&str".to_string();
+        }
+        if ty == TypeId::BYTES {
+            return "&[u8]".to_string();
+        }
+        if ty == TypeId::BOOL {
+            return "bool".to_string();
+        }
+        if ty == TypeId::UNIT {
+            return "()".to_string();
+        }
+        if ty == TypeId::REF_I32 {
+            return "&i32".to_string();
+        }
+        if ty == TypeId::MUT_REF_I32 {
+            return "&mut i32".to_string();
+        }
+        match ty.classify() {
+            TypeKind::Primitive(lbl) => {
+                if lbl == "?" || lbl == "Custom" || lbl == "T" {
+                    "i32".to_string()
+                } else {
+                    lbl.to_string()
+                }
+            }
+            TypeKind::Vec(elem) => format!("Vec<{}>", self.type_id_to_rust_src(elem)),
+            TypeKind::Map(k, v) => format!(
+                "HashMap<{}, {}>",
+                self.type_id_to_rust_src(k),
+                self.type_id_to_rust_src(v)
+            ),
+            TypeKind::ArrayI32(n) => format!("[i32; {}]", n),
+            TypeKind::Array(elem, n) => format!("[{}; {}]", self.type_id_to_rust_src(elem), n),
+            TypeKind::Struct(sidx) => {
+                if let Some(sd) = self.table.structs.get(sidx) {
+                    let sname = self.table.symbols.resolve(sd.name);
+                    if let Some((base, args)) = self.monomorphized_origins.get(sname) {
+                        return format!("{}<{}>", base, args.join(", "));
+                    }
+                    if sname.starts_with("__Tuple2_") && sd.fields.len() == 2 {
+                        let fmt_elem = |fi: usize, fty: TypeId| {
+                            let s = self.type_id_to_rust_src(fty);
+                            if fty.is_explicit_ref()
+                                || matches!(
+                                    fty,
+                                    TypeId::STR | TypeId::BYTES | TypeId::REF_I32 | TypeId::MUT_REF_I32
+                                )
+                            {
+                                return s;
+                            }
+                            match self.table.struct_field_borrow(sidx, fi) {
+                                Some(BorrowKind::Shared) => format!("&{}", s),
+                                Some(BorrowKind::Mutable) => format!("&mut {}", s),
+                                None => s,
+                            }
+                        };
+                        return format!(
+                            "({}, {})",
+                            fmt_elem(0, sd.fields[0].ty),
+                            fmt_elem(1, sd.fields[1].ty)
+                        );
+                    }
+                    sname.to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            TypeKind::Enum(eidx) => {
+                if let Some(ed) = self.table.enums.get(eidx) {
+                    let ename = self.table.symbols.resolve(ed.name);
+                    if ename == "Option" {
+                        return "Option<i32>".to_string();
+                    }
+                    if ename.starts_with("__Option_") {
+                        let inner = ed
+                            .variants
+                            .iter()
+                            .find(|v| self.table.symbols.resolve(v.name) == "Some")
+                            .and_then(|v| v.payload_types.first().copied())
+                            .unwrap_or(TypeId::I32);
+                        return format!("Option<{}>", self.type_id_to_rust_src(inner));
+                    }
+                    if ename == "Result" {
+                        return "Result<i32, i32>".to_string();
+                    }
+                    if ename.starts_with("__Result_") {
+                        let ok = ed
+                            .variants
+                            .iter()
+                            .find(|v| self.table.symbols.resolve(v.name) == "Ok")
+                            .and_then(|v| v.payload_types.first().copied())
+                            .unwrap_or(TypeId::I32);
+                        let err = ed
+                            .variants
+                            .iter()
+                            .find(|v| self.table.symbols.resolve(v.name) == "Err")
+                            .and_then(|v| v.payload_types.first().copied())
+                            .unwrap_or(TypeId::I32);
+                        return format!(
+                            "Result<{}, {}>",
+                            self.type_id_to_rust_src(ok),
+                            self.type_id_to_rust_src(err)
+                        );
+                    }
+                    if let Some((base, args)) = self.monomorphized_origins.get(ename) {
+                        return format!("{}<{}>", base, args.join(", "));
+                    }
+                    ename.to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            TypeKind::Union(uidx) => self
+                .table
+                .cold
+                .union_def(uidx)
+                .map(|u| self.table.symbols.resolve(u.name).to_string())
+                .unwrap_or_else(|| "i32".to_string()),
+            TypeKind::RawPtr { inner, mutable } => format!(
+                "{}{}",
+                if mutable { "*mut " } else { "*const " },
+                self.type_id_to_rust_src(inner)
+            ),
+        }
+    }
+
+    pub(in crate::syntax) fn infer_expr_type_src(&self, expr: ExprId) -> String {
+        if expr == ExprId::NONE {
+            return "i32".to_string();
+        }
+        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+            Some(ExprView::Borrow { kind, target }) => {
+                let empty_ov = HashMap::new();
+                let inner = self
+                    .resolve_sym_type_with_overrides(target, &empty_ov)
+                    .map(|t| self.type_id_to_rust_src(t))
+                    .unwrap_or_else(|| "i32".to_string());
+                return if kind == BorrowKind::Mutable {
+                    format!("&mut {}", inner)
+                } else {
+                    format!("&{}", inner)
+                };
+            }
+            Some(ExprView::BorrowField { kind, base, field }) => {
+                let empty_ov = HashMap::new();
+                let f_ty = self
+                    .resolve_sym_type_with_overrides(base, &empty_ov)
+                    .and_then(|t| match t.classify() {
+                        TypeKind::Struct(sidx) => self.table.structs.get(sidx),
+                        _ => None,
+                    })
+                    .and_then(|sd| sd.fields.iter().find(|f| f.name == field))
+                    .map(|f| self.type_id_to_rust_src(f.ty))
+                    .unwrap_or_else(|| "i32".to_string());
+                return if kind == BorrowKind::Mutable {
+                    format!("&mut {}", f_ty)
+                } else {
+                    format!("&{}", f_ty)
+                };
+            }
+            Some(ExprView::Call { callee, .. })
+                if matches!(
+                    self.table.symbols.resolve(callee),
+                    "HashMap::get" | "HashMap::remove" | "HashMap::insert" | "Vec::pop"
+                ) =>
+            {
+                if let Some((vty, _)) = self.infer_pattern_payload_info(expr) {
+                    return format!("Option<{}>", self.type_id_to_rust_src(vty));
+                }
+            }
+            _ => {}
+        }
+        if let Some(ty) = self.resolve_expr_type(expr) {
+            if ty != TypeId::UNKNOWN && ty != TypeId::GENERIC_T {
+                return self.type_id_to_rust_src(ty);
+            }
+        }
+        "i32".to_string()
+    }
+
+    pub(in crate::syntax) fn ensure_fn_monomorphized(
+        &mut self,
+        tmpl_key: &str,
+        type_args: &[String],
+    ) -> Option<String> {
+        let tmpl = self.generic_fn_templates.get(tmpl_key)?.clone();
+        let canon_args: Vec<String> = type_args.iter().map(|s| canonicalize_type_str(s)).collect();
+        let mangled_short = mangle_generic_name(&format!("{}__mono", tmpl.name), &canon_args);
+        let mangled_full = if let Some((_, ref sname)) = tmpl.impl_struct {
+            format!("{}::{}", sname, mangled_short)
+        } else if let Some(ref mp) = tmpl.mod_prefix {
+            format!("{}::{}", mp, mangled_short)
+        } else {
+            mangled_short.clone()
+        };
+        if self.monomorphized_fns.contains(&mangled_full) {
+            return Some(mangled_full);
+        }
+        self.monomorphized_fns.insert(mangled_full.clone());
+
+        let mono_src = build_monomorphized_fn_source(&tmpl, &canon_args, &mangled_short);
+        let tokens = SwarLexer::tokenize(&mono_src);
+        let hook = self.parse_mono_items;
+        let stmt_hook = self.parse_stmt_block;
+        let expr_hook = self.parse_expr_hook;
+        let mut sub = PodParser::new(&mono_src, tokens, hook, stmt_hook, expr_hook);
+        sub.table = std::mem::take(&mut self.table);
+        sub.const_values = self.const_values.clone();
+        sub.const_int64_values = self.const_int64_values.clone();
+        sub.std_fn_aliases = self.std_fn_aliases.clone();
+        sub.use_aliases = self.use_aliases.clone();
+        sub.inline_mods = self.inline_mods.clone();
+        sub.mod_stack = tmpl
+            .mod_prefix
+            .as_ref()
+            .map(|m| m.split("::").map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        sub.mod_local_fns = self.mod_local_fns.clone();
+        sub.mod_local_structs = self.mod_local_structs.clone();
+        sub.mod_local_enums = self.mod_local_enums.clone();
+        sub.mod_local_unions = self.mod_local_unions.clone();
+        if let Some(ref mp) = tmpl.mod_prefix {
+            let pfx = format!("{}::", mp);
+            for f in &sub.table.functions {
+                let full = sub.table.symbols.resolve(f.name).to_string();
+                if let Some(short) = full.strip_prefix(&pfx) {
+                    sub.mod_local_fns.entry(short.to_string()).or_insert(full);
+                }
+            }
+            for (k, _) in &self.generic_fn_templates {
+                if let Some(short) = k.strip_prefix(&pfx) {
+                    sub.mod_local_fns
+                        .entry(short.to_string())
+                        .or_insert_with(|| k.clone());
+                }
+            }
+            for (idx, sd) in sub.table.structs.iter().enumerate() {
+                let full = sub.table.symbols.resolve(sd.name);
+                if let Some(short) = full.strip_prefix(&pfx) {
+                    sub.mod_local_structs.entry(short.to_string()).or_insert(idx);
+                }
+            }
+            for (idx, ed) in sub.table.enums.iter().enumerate() {
+                let full = sub.table.symbols.resolve(ed.name);
+                if let Some(short) = full.strip_prefix(&pfx) {
+                    sub.mod_local_enums.entry(short.to_string()).or_insert(idx);
+                }
+            }
+        }
+        sub.current_impl = tmpl.impl_struct.as_ref().map(|(sidx, sname)| {
+            let sym = sub.table.symbols.intern(sname);
+            (*sidx, sym, sname.clone())
+        });
+        sub.generic_templates = self.generic_templates.clone();
+        sub.generic_fn_templates = self.generic_fn_templates.clone();
+        sub.monomorphized_types = self.monomorphized_types.clone();
+        sub.monomorphized_fns = self.monomorphized_fns.clone();
+        sub.monomorphized_origins = self.monomorphized_origins.clone();
+
+        (hook)(&mut sub);
+
+        self.table = sub.table;
+        self.generic_templates = sub.generic_templates;
+        self.generic_fn_templates = sub.generic_fn_templates;
+        self.monomorphized_types = sub.monomorphized_types;
+        self.monomorphized_fns = sub.monomorphized_fns;
+        self.monomorphized_origins = sub.monomorphized_origins;
+        self.errors.extend(sub.errors);
+        Some(mangled_full)
+    }
+
+    pub(in crate::syntax) fn try_monomorphize_fn_call(
+        &mut self,
+        fn_key: &str,
+        explicit_targs: &[String],
+        args: &[ExprId],
+    ) -> Option<String> {
+        if !self.active_generic_params.is_empty() {
+            return None;
+        }
+        let resolved_key = if self.generic_fn_templates.contains_key(fn_key) {
+            fn_key.to_string()
+        } else if !self.mod_stack.is_empty() {
+            let qual = self.qualify_in_mod(fn_key);
+            if self.generic_fn_templates.contains_key(&qual) {
+                qual
+            } else {
+                return None;
+            }
+        } else if let Some(al) = self.use_aliases.get(fn_key) {
+            if self.generic_fn_templates.contains_key(al) {
+                al.clone()
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        let tmpl = self.generic_fn_templates.get(&resolved_key)?.clone();
+        let arg_srcs: Vec<String> = args.iter().map(|&a| self.infer_expr_type_src(a)).collect();
+        let canon_explicit: Vec<String> = explicit_targs
+            .iter()
+            .map(|t| canonicalize_type_str(t))
+            .collect();
+        let type_args = unify_generic_type_args(&tmpl, &canon_explicit, &arg_srcs);
+        self.ensure_fn_monomorphized(&resolved_key, &type_args)
+    }
+
+    pub(in crate::syntax) fn unify_array_lit_enum_elems(&mut self, items: &mut [ExprId]) {
+        if items.len() < 2 {
+            return;
+        }
+        let mut family: Option<&'static str> = None;
+        let mut opt_ty: Option<TypeId> = None;
+        let mut res_ok: Option<TypeId> = None;
+        let mut res_err: Option<TypeId> = None;
+        let mut has_enum_init = false;
+
+        for &eid in items.iter() {
+            let Some((view, _)) = self.table.pod.expr_node(eid) else {
+                continue;
+            };
+            if let ExprView::EnumInit {
+                enum_name,
+                variant,
+                list_start,
+                payload_len,
+            } = view
+            {
+                has_enum_init = true;
+                let ename = self.table.symbols.resolve(enum_name).to_string();
+                let vname = self.table.symbols.resolve(variant).to_string();
+                let f = if ename == "Option" || ename.starts_with("__Option_") {
+                    "Option"
+                } else if ename == "Result" || ename.starts_with("__Result_") {
+                    "Result"
+                } else {
+                    return;
+                };
+                if let Some(prev_f) = family {
+                    if prev_f != f {
+                        return;
+                    }
+                } else {
+                    family = Some(f);
+                }
+                if payload_len == 1 {
+                    let arg0 = self.table.pod.expr_list(list_start, 1)[0];
+                    let pty = self
+                        .resolve_elem_expr_type_preserving_borrow(arg0)
+                        .filter(|&t| t != TypeId::UNKNOWN)
+                        .unwrap_or(TypeId::I32);
+                    if f == "Option" && vname == "Some" {
+                        if let Some(prev) = opt_ty {
+                            if prev != pty {
+                                return;
+                            }
+                        } else {
+                            opt_ty = Some(pty);
+                        }
+                    } else if f == "Result" && vname == "Ok" {
+                        if let Some(prev) = res_ok {
+                            if prev != pty {
+                                return;
+                            }
+                        } else {
+                            res_ok = Some(pty);
+                        }
+                    } else if f == "Result" && vname == "Err" {
+                        if let Some(prev) = res_err {
+                            if prev != pty {
+                                return;
+                            }
+                        } else {
+                            res_err = Some(pty);
+                        }
+                    }
+                }
+            } else if let Some(ty) = self.resolve_expr_type(eid) {
+                if let TypeKind::Enum(eidx) = ty.classify() {
+                    if let Some(edef) = self.table.enums.get(eidx) {
+                        let ename = self.table.symbols.resolve(edef.name);
+                        let f = if ename == "Option" || ename.starts_with("__Option_") {
+                            "Option"
+                        } else if ename == "Result" || ename.starts_with("__Result_") {
+                            "Result"
+                        } else {
+                            return;
+                        };
+                        if let Some(prev_f) = family {
+                            if prev_f != f {
+                                return;
+                            }
+                        } else {
+                            family = Some(f);
+                        }
+                        if f == "Option" && ename.starts_with("__Option_") {
+                            if let Some(pty) = edef
+                                .variants
+                                .iter()
+                                .find(|v| self.table.symbols.resolve(v.name) == "Some")
+                                .and_then(|v| v.payload_types.first().copied())
+                            {
+                                if let Some(prev) = opt_ty {
+                                    if prev != pty {
+                                        return;
+                                    }
+                                } else {
+                                    opt_ty = Some(pty);
+                                }
+                            }
+                        } else if f == "Result" && ename.starts_with("__Result_") {
+                            if let Some(ok_t) = edef
+                                .variants
+                                .iter()
+                                .find(|v| self.table.symbols.resolve(v.name) == "Ok")
+                                .and_then(|v| v.payload_types.first().copied())
+                            {
+                                if ok_t != TypeId::I32 {
+                                    if let Some(prev) = res_ok {
+                                        if prev != ok_t {
+                                            return;
+                                        }
+                                    } else {
+                                        res_ok = Some(ok_t);
+                                    }
+                                }
+                            }
+                            if let Some(err_t) = edef
+                                .variants
+                                .iter()
+                                .find(|v| self.table.symbols.resolve(v.name) == "Err")
+                                .and_then(|v| v.payload_types.first().copied())
+                            {
+                                if err_t != TypeId::I32 {
+                                    if let Some(prev) = res_err {
+                                        if prev != err_t {
+                                            return;
+                                        }
+                                    } else {
+                                        res_err = Some(err_t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !has_enum_init {
+            return;
+        }
+        let target_sym = match family {
+            Some("Option") => {
+                let inner = opt_ty.unwrap_or(TypeId::I32);
+                if inner == TypeId::I32 {
+                    return;
+                }
+                let idx = self.ensure_option_enum(inner);
+                self.table.enums[idx].name
+            }
+            Some("Result") => {
+                let ok = res_ok.unwrap_or(TypeId::I32);
+                let err = res_err.unwrap_or(TypeId::I32);
+                if ok == TypeId::I32 && err == TypeId::I32 {
+                    return;
+                }
+                let idx = self.ensure_result_enum(ok, err);
+                self.table.enums[idx].name
+            }
+            _ => return,
+        };
+
+        for eid in items.iter_mut() {
+            if let Some((
+                ExprView::EnumInit {
+                    enum_name,
+                    variant,
+                    list_start,
+                    payload_len,
+                },
+                sp,
+            )) = self.table.pod.expr_node(*eid)
+            {
+                if enum_name != target_sym {
+                    *eid = self.table.pod.push_expr(
+                        ExprView::EnumInit {
+                            enum_name: target_sym,
+                            variant,
+                            list_start,
+                            payload_len,
+                        },
+                        sp,
+                    );
+                }
+            }
+        }
+    }
+}

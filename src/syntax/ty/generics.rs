@@ -5,48 +5,11 @@ use crate::core::cold_meta::InlineHint;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
+use crate::syntax::state::{ClosureBinding, GenericFnTemplate, GenericTemplate};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone)]
-pub(super) struct GenericFnTemplate {
-    pub(super) name: String,
-    pub(super) mod_prefix: Option<String>,
-    pub(super) impl_struct: Option<(usize, String)>,
-    pub(super) is_cfg_test: bool,
-    pub(super) is_unsafe: bool,
-    pub(super) inline_hint: InlineHint,
-    pub(super) is_cold: bool,
-    pub(super) is_intrinsic: bool,
-    pub(super) type_params: Vec<String>,
-    pub(super) param_type_tokens: Vec<Vec<(bool, String)>>,
-    pub(super) fn_tokens: Vec<(bool, String)>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct GenericImplTemplate {
-    pub(super) trait_prefix: Option<String>,
-    pub(super) impl_type_params: Vec<String>,
-    pub(super) body_tokens: Vec<(bool, String)>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct GenericTemplate {
-    pub(super) name: String,
-    pub(super) is_copy: bool,
-    pub(super) is_enum: bool,
-    pub(super) type_params: Vec<String>,
-    pub(super) body_tokens: Vec<(bool, String)>,
-    pub(super) impl_blocks: Vec<GenericImplTemplate>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ClosureBinding {
-    pub(super) fn_name: String,
-    pub(super) env_struct_idx: Option<usize>,
-}
-
 /// Captures raw token lexemes and whether each token is a substitutable type identifier.
-pub(super) fn snapshot_body_tokens(
+pub(in crate::syntax) fn snapshot_body_tokens(
     source: &str,
     tokens: &[Token],
     token_lexemes: Option<&[String]>,
@@ -96,7 +59,7 @@ pub(super) fn snapshot_body_tokens(
 }
 
 /// Sanitizes a concrete Rust type string into a valid monomorphized identifier suffix.
-pub(super) fn mangle_generic_name(base: &str, type_args: &[String]) -> String {
+pub(in crate::syntax) fn mangle_generic_name(base: &str, type_args: &[String]) -> String {
     let mut out = String::from(base);
     for arg in type_args {
         out.push_str("__");
@@ -113,7 +76,7 @@ pub(super) fn mangle_generic_name(base: &str, type_args: &[String]) -> String {
 
 /// Rewrites a generic `struct`/`enum` definition and its attached `impl<...>` blocks into
 /// monomorphized standard Rust source ready for `SwarLexer` + `PodParser`.
-pub(super) fn build_monomorphized_source(
+pub(in crate::syntax) fn build_monomorphized_source(
     tmpl: &GenericTemplate,
     type_args: &[String],
     mangled: &str,
@@ -216,7 +179,7 @@ fn skip_balanced_angles_lexeme(tokens: &[(bool, String)], lt_idx: usize) -> usiz
     i
 }
 
-pub(super) fn canonicalize_type_str(raw: &str) -> String {
+pub(in crate::syntax) fn canonicalize_type_str(raw: &str) -> String {
     let toks = tokenize_type_str_raw(raw);
     if toks.is_empty() {
         return raw.trim().to_string();
@@ -461,7 +424,7 @@ fn unify_pattern(
     }
 }
 
-pub(super) fn unify_generic_type_args(
+pub(in crate::syntax) fn unify_generic_type_args(
     tmpl: &GenericFnTemplate,
     explicit_targs: &[String],
     arg_type_srcs: &[String],
@@ -487,7 +450,7 @@ pub(super) fn unify_generic_type_args(
         .collect()
 }
 
-pub(super) fn build_monomorphized_fn_source(
+pub(in crate::syntax) fn build_monomorphized_fn_source(
     tmpl: &GenericFnTemplate,
     type_args: &[String],
     mangled_short: &str,
@@ -549,7 +512,7 @@ pub(super) fn build_monomorphized_fn_source(
 }
 
 /// Scans closure AST statements for free scalar variables declared in the enclosing function.
-pub(super) fn collect_closure_free_vars(
+pub(in crate::syntax) fn collect_closure_free_vars(
     table: &AstTable,
     stmts: &[(StmtView, crate::core::Span)],
     params: &[(SymbolId, crate::core::TypeId)],
@@ -782,7 +745,7 @@ fn scan_expr_free(
 /// Synthesizes either a free top-level closure function (when `free_vars` is empty)
 /// or a stack-allocated `#[derive(Copy)]` environment struct + `&self` method (`__ClosureEnv_N::call`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_closure_items(
+pub(in crate::syntax) fn build_closure_items(
     table: &mut AstTable,
     closure_id: u32,
     params: Vec<(SymbolId, TypeId)>,

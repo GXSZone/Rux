@@ -13,7 +13,7 @@ use std::collections::HashMap;
 ///
 /// Discriminant invariant: failure/empty (`None` / `Err`) is always `0`, and success
 /// (`Some` / `Ok`) is always `1`, enabling uniform single-branch `?` (`ExprView::Try`) lowering.
-pub(super) fn ensure_builtin_enum(table: &mut AstTable, name: &str) -> usize {
+pub(in crate::syntax) fn ensure_builtin_enum(table: &mut AstTable, name: &str) -> usize {
     let sym = table.symbols.intern(name);
     if let Some(idx) = table.enums.iter().position(|e| e.name == sym) {
         return idx;
@@ -72,7 +72,7 @@ pub(super) fn ensure_builtin_enum(table: &mut AstTable, name: &str) -> usize {
 }
 
 /// Maps unqualified Rust Prelude constructors (`Some`, `None`, `Ok`, `Err`) to `(enum_name, variant_name, has_payload)`.
-pub(super) fn resolve_prelude_variant(ident: &str) -> Option<(&'static str, &'static str, bool)> {
+pub(in crate::syntax) fn resolve_prelude_variant(ident: &str) -> Option<(&'static str, &'static str, bool)> {
     match ident {
         "Some" => Some(("Option", "Some", true)),
         "None" => Some(("Option", "None", false)),
@@ -84,7 +84,7 @@ pub(super) fn resolve_prelude_variant(ident: &str) -> Option<(&'static str, &'st
 
 /// Desugars standard `Option` / `Result` combinator methods (`is_some`, `is_none`, `is_ok`,
 /// `is_err`, `unwrap`, `unwrap_or`) directly into exhaustive `ExprView::Match` nodes.
-pub(super) fn lower_adt_method_sugar(
+pub(in crate::syntax) fn lower_adt_method_sugar(
     table: &mut AstTable,
     receiver: ExprId,
     method: &str,
@@ -171,7 +171,7 @@ pub(super) fn lower_adt_method_sugar(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_for_range_loop(
+pub(in crate::syntax) fn emit_for_range_loop(
     table: &mut AstTable,
     var_sym: SymbolId,
     cur_sym: SymbolId,
@@ -255,7 +255,7 @@ pub(super) fn emit_for_range_loop(
     ));
 }
 
-pub(super) fn token_binop_prec(kind: TokenKind) -> Option<(BinaryOp, u8)> {
+pub(in crate::syntax) fn token_binop_prec(kind: TokenKind) -> Option<(BinaryOp, u8)> {
     match kind {
         TokenKind::Pipe => Some((BinaryOp::BitOr, 3)),
         TokenKind::Caret => Some((BinaryOp::BitXor, 4)),
@@ -277,7 +277,7 @@ pub(super) fn token_binop_prec(kind: TokenKind) -> Option<(BinaryOp, u8)> {
     }
 }
 
-pub(super) fn normalize_std_path(path: &str, aliases: &HashMap<String, &'static str>) -> String {
+pub(in crate::syntax) fn normalize_std_path(path: &str, aliases: &HashMap<String, &'static str>) -> String {
     match path {
         "std::fs::write" | "fs::write" => "fs_write".to_string(),
         "std::fs::metadata_len" | "fs::metadata_len" => "fs_size".to_string(),
@@ -292,7 +292,7 @@ pub(super) fn normalize_std_path(path: &str, aliases: &HashMap<String, &'static 
     }
 }
 
-pub(super) fn ensure_bool_pod_expr(table: &mut AstTable, expr: ExprId) -> ExprId {
+pub(in crate::syntax) fn ensure_bool_pod_expr(table: &mut AstTable, expr: ExprId) -> ExprId {
     match table.pod.expr_node(expr) {
         Some((
             ExprView::BoolLit(_)
@@ -324,7 +324,7 @@ pub(super) fn ensure_bool_pod_expr(table: &mut AstTable, expr: ExprId) -> ExprId
     }
 }
 
-pub(super) fn build_short_circuit_expr(
+pub(in crate::syntax) fn build_short_circuit_expr(
     table: &mut AstTable,
     is_or: bool,
     lhs: ExprId,
@@ -388,7 +388,7 @@ fn build_assert_cond_stmt(
     )
 }
 
-pub(super) fn build_assert_stmt(
+pub(in crate::syntax) fn build_assert_stmt(
     table: &mut AstTable,
     cond_expr: ExprId,
     line: i32,
@@ -407,7 +407,7 @@ pub(super) fn build_assert_stmt(
     build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
-pub(super) fn build_assert_eq_stmt(
+pub(in crate::syntax) fn build_assert_eq_stmt(
     table: &mut AstTable,
     lhs: ExprId,
     rhs: ExprId,
@@ -421,7 +421,7 @@ pub(super) fn build_assert_eq_stmt(
     build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
-pub(super) fn build_assert_ne_stmt(
+pub(in crate::syntax) fn build_assert_ne_stmt(
     table: &mut AstTable,
     lhs: ExprId,
     rhs: ExprId,
@@ -435,7 +435,7 @@ pub(super) fn build_assert_ne_stmt(
     build_assert_cond_stmt(table, fail_cond, line, kw_span, full_span)
 }
 
-pub(super) fn build_ordered_struct_init(
+pub(in crate::syntax) fn build_ordered_struct_init(
     table: &mut AstTable,
     struct_name: SymbolId,
     expected: &[SymbolId],
@@ -462,7 +462,7 @@ pub(super) fn build_ordered_struct_init(
     )
 }
 
-pub(super) fn build_elem_borrow_expr(
+pub(in crate::syntax) fn build_elem_borrow_expr(
     table: &mut AstTable,
     kind: BorrowKind,
     target: SymbolId,
@@ -483,7 +483,7 @@ pub(super) fn build_elem_borrow_expr(
     )
 }
 
-pub(super) fn emit_vec_push_stmt(
+pub(in crate::syntax) fn emit_vec_push_stmt(
     table: &mut AstTable,
     vec_sym: SymbolId,
     elem: ExprId,
@@ -504,7 +504,7 @@ pub(super) fn emit_vec_push_stmt(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_while_let_loop(
+pub(in crate::syntax) fn emit_while_let_loop(
     table: &mut AstTable,
     cont_sym: SymbolId,
     scrut_pending: Vec<(StmtView, Span)>,
@@ -614,7 +614,7 @@ pub(super) fn emit_while_let_loop(
     ));
 }
 
-pub(super) fn emit_cli_args_collect(
+pub(in crate::syntax) fn emit_cli_args_collect(
     table: &mut AstTable,
     pending_stmts: &mut Vec<(StmtView, Span)>,
     vec_vars: &mut HashMap<SymbolId, TypeId>,

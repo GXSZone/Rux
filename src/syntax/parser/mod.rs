@@ -4,8 +4,11 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, `sugar`,
 //! `state`, and `expr_infer` (never referencing `types`, `expr`, `stmt`, or `items`).
 
+mod attrs;
 mod expr_infer;
 pub(in crate::syntax) mod layout;
+pub(in crate::syntax) mod state;
+pub(in crate::syntax) mod sugar;
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
