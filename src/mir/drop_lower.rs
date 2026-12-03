@@ -431,6 +431,13 @@ fn scan_expr_for_reassigned(
                 scan_expr_for_reassigned(table, e, out, depth + 1);
             }
         }
+        ExprView::UnsafeBlock(value)
+        | ExprView::UnionInit { value, .. }
+        | ExprView::RawAddrOf { target: value, .. }
+        | ExprView::Cast { expr: value, .. }
+        | ExprView::Deref(value) => {
+            scan_expr_for_reassigned(table, value, out, depth + 1);
+        }
         _ => {}
     }
 }
@@ -691,6 +698,72 @@ fn scan_expr_mut_capture(
                 depth + 1,
             );
         }
+        ExprView::UnsafeBlock(inner) => {
+            scan_expr_mut_capture(
+                table,
+                inner,
+                in_value_ctx,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
+        ExprView::RawAddrOf { target, .. } => {
+            let mut cur = target;
+            for _ in 0..16 {
+                match table.pod.expr_node(cur).map(|(v, _)| v) {
+                    Some(ExprView::Var(sym)) => {
+                        captured.insert(sym);
+                        break;
+                    }
+                    Some(ExprView::FieldAccess { base, .. } | ExprView::Deref(base)) => {
+                        cur = base;
+                    }
+                    _ => break,
+                }
+            }
+            scan_expr_mut_capture(
+                table,
+                target,
+                false,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
+        ExprView::Cast { expr, ty } => {
+            if ty.is_raw_ptr() {
+                if let Some((
+                    ExprView::Borrow { target, .. } | ExprView::BorrowField { base: target, .. },
+                    _,
+                )) = table.pod.expr_node(expr)
+                {
+                    captured.insert(target);
+                }
+            }
+            scan_expr_mut_capture(
+                table,
+                expr,
+                in_value_ctx,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
+        ExprView::UnionInit { value, .. } => {
+            scan_expr_mut_capture(
+                table,
+                value,
+                true,
+                include_bare_var,
+                reassigned,
+                captured,
+                depth + 1,
+            );
+        }
         ExprView::Call {
             callee,
             list_start,
@@ -824,6 +897,26 @@ fn scan_stmts_mut_capture(
             StmtView::FieldAssign { value, .. }
             | StmtView::PathFieldAssign { value, .. }
             | StmtView::IndexAssign { value, .. } => {
+                scan_expr_mut_capture(
+                    table,
+                    value,
+                    true,
+                    include_bare_var,
+                    reassigned,
+                    captured,
+                    depth + 1,
+                );
+            }
+            StmtView::RawDerefAssign { ptr_expr, value } => {
+                scan_expr_mut_capture(
+                    table,
+                    ptr_expr,
+                    false,
+                    include_bare_var,
+                    reassigned,
+                    captured,
+                    depth + 1,
+                );
                 scan_expr_mut_capture(
                     table,
                     value,

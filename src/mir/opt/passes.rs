@@ -376,8 +376,25 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                         has_index: true,
                         ..
                     }
+                    | crate::mir::MirPtrOp::OffsetBytes {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
                     | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                         *index_reg = canon(*index_reg, &alias);
+                    }
+                    crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                    | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                        kill_reg(*dst, &mut expr_map, &mut alias);
+                    }
+                    crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                    | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                    | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                    | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                        *src = canon(*src, &alias);
                     }
                     _ => {}
                 }
@@ -647,8 +664,25 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
                         has_index: true,
                         ..
                     }
+                    | crate::mir::MirPtrOp::OffsetBytes {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
                     | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                         *index_reg = map_v(*index_reg);
+                    }
+                    crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                    | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                        *dst = map_v(*dst);
+                    }
+                    crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                    | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                    | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                    | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                        *src = map_v(*src);
                     }
                     _ => {}
                 }

@@ -4,18 +4,28 @@
 
 mod infer;
 
+use crate::core::cold_meta::UnionDef;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};
-use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
+use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use super::agg_help::{
     agg_type_slots as help_agg_type_slots, elem_stride as help_elem_stride,
     fn_effective_return_ty, fn_uses_str_sret, is_option_enum_name, is_result_enum_name,
     is_str_like_ty, map_callee_agg_type, resolve_ast_callee,
-    resolve_enum_discriminant as help_resolve_enum_disc, resolve_nested_agg_slot,
-    resolve_struct_field_layout, resolve_struct_field_slot,
-    resolve_vec_slot_and_elem as help_resolve_vec_slot, ty_is_agg as help_ty_is_agg,
+    resolve_composite_field_layout, resolve_enum_discriminant as help_resolve_enum_disc,
+    resolve_nested_agg_slot, resolve_struct_field_layout, resolve_struct_field_slot,
+    resolve_type_layout_mir, resolve_vec_slot_and_elem as help_resolve_vec_slot,
+    ty_byte_width_and_signed, ty_is_agg as help_ty_is_agg,
 };
 use super::drop_lower::{DropResource, DropScopeTracker};
-use super::ir::{MirFloatOp, MirInst};
+use super::ir::{MirFloatOp, MirInst, MirPtrOp};
+
+#[inline]
+pub(in crate::mir) fn strip_ptr_callee_prefix(cname: &str) -> Option<&str> {
+    cname
+        .strip_prefix("core::ptr::")
+        .or_else(|| cname.strip_prefix("std::ptr::"))
+        .or_else(|| cname.strip_prefix("ptr::"))
+}
 use super::rt::{
     resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapEmitOp, MapLayout,
     MirEmitView, RtEmitOp,
@@ -226,6 +236,192 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    pub(in crate::mir) fn emit_stack_load_bytes_exact(
+        &mut self,
+        base_slot: u16,
+        offset_bytes: u32,
+        ty: TypeId,
+        force_bytes: bool,
+    ) -> u16 {
+        let bare = ty.strip_ref();
+        if bare.is_float() {
+            if !force_bytes && offset_bytes.is_multiple_of(4) {
+                return self.emit_scalar_stack_load(
+                    base_slot + (offset_bytes / 4) as u16,
+                    0,
+                    false,
+                    bare,
+                );
+            }
+            let ptr_slot = self.alloc_agg(2);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot,
+                base_slot,
+                index_reg: 0,
+                has_index: false,
+            }));
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr {
+                dst,
+                ptr_slot,
+                byte_offset: offset_bytes,
+                is_f64: bare.is_f64(),
+            }));
+            return dst;
+        }
+        if let Some((width_bytes, signed)) = ty_byte_width_and_signed(bare) {
+            if width_bytes < 4 || !offset_bytes.is_multiple_of(4) || force_bytes {
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::PtrOp(MirPtrOp::StackLoadBytes {
+                    dst,
+                    base_slot,
+                    byte_offset: offset_bytes,
+                    width_bytes,
+                    signed,
+                }));
+                return dst;
+            }
+        }
+        self.emit_scalar_stack_load(base_slot + (offset_bytes / 4) as u16, 0, false, bare)
+    }
+
+    pub(in crate::mir) fn emit_stack_store_bytes_exact(
+        &mut self,
+        base_slot: u16,
+        offset_bytes: u32,
+        src: u16,
+        ty: TypeId,
+        force_bytes: bool,
+    ) {
+        let bare = ty.strip_ref();
+        if bare.is_float() {
+            if !force_bytes && offset_bytes.is_multiple_of(4) {
+                self.emit_scalar_stack_store(
+                    base_slot + (offset_bytes / 4) as u16,
+                    0,
+                    false,
+                    src,
+                    bare,
+                );
+                return;
+            }
+            let ptr_slot = self.alloc_agg(2);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot,
+                base_slot,
+                index_reg: 0,
+                has_index: false,
+            }));
+            self.insts.push(MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                ptr_slot,
+                byte_offset: offset_bytes,
+                src,
+                is_f64: bare.is_f64(),
+            }));
+            return;
+        }
+        if let Some((width_bytes, _)) = ty_byte_width_and_signed(bare) {
+            if width_bytes < 4 || !offset_bytes.is_multiple_of(4) || force_bytes {
+                self.insts.push(MirInst::PtrOp(MirPtrOp::StackStoreBytes {
+                    base_slot,
+                    byte_offset: offset_bytes,
+                    src,
+                    width_bytes,
+                }));
+                return;
+            }
+        }
+        self.emit_scalar_stack_store(base_slot + (offset_bytes / 4) as u16, 0, false, src, bare);
+    }
+
+    pub(in crate::mir) fn emit_ptr_load_bytes_exact(
+        &mut self,
+        ptr_slot: u16,
+        byte_offset: u32,
+        ty: TypeId,
+    ) -> u16 {
+        let bare = ty.strip_ref();
+        let dst = self.alloc_reg();
+        if bare.is_float() {
+            self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFloatFromPtr {
+                dst,
+                ptr_slot,
+                byte_offset,
+                is_f64: bare.is_f64(),
+            }));
+        } else {
+            let (width_bytes, signed) = ty_byte_width_and_signed(bare).unwrap_or((4, true));
+            self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
+                dst,
+                ptr_slot,
+                byte_offset,
+                width_bytes,
+                signed,
+            }));
+        }
+        dst
+    }
+
+    pub(in crate::mir) fn emit_ptr_store_bytes_exact(
+        &mut self,
+        ptr_slot: u16,
+        byte_offset: u32,
+        src: u16,
+        ty: TypeId,
+    ) {
+        let bare = ty.strip_ref();
+        if bare.is_float() {
+            self.insts.push(MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                ptr_slot,
+                byte_offset,
+                src,
+                is_f64: bare.is_f64(),
+            }));
+        } else {
+            let (width_bytes, _) = ty_byte_width_and_signed(bare).unwrap_or((4, true));
+            self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+                ptr_slot,
+                byte_offset,
+                src,
+                width_bytes,
+            }));
+        }
+    }
+
+    pub(in crate::mir) fn emit_ptr_is_null_64(&mut self, ptr_slot: u16) -> u16 {
+        let lo = self.alloc_reg();
+        let hi = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: lo,
+            base_slot: ptr_slot,
+            index_reg: 0,
+            has_index: false,
+        });
+        self.insts.push(MirInst::StackLoad {
+            dst: hi,
+            base_slot: ptr_slot + 1,
+            index_reg: 0,
+            has_index: false,
+        });
+        let combined = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::BitOr,
+            dst: combined,
+            lhs: lo,
+            rhs: hi,
+        });
+        let zero = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zero, imm: 0 });
+        let res = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Eq,
+            dst: res,
+            lhs: combined,
+            rhs: zero,
+        });
+        res
+    }
+
     #[inline(always)]
     pub(in crate::mir) fn alloc_agg(&mut self, slots: u16) -> u16 {
         let b = self.next_agg;
@@ -333,6 +529,28 @@ impl<'a> FnLowerer<'a> {
             .iter()
             .enumerate()
             .find(|(_, d)| d.name == name)
+    }
+
+    pub(in crate::mir) fn find_union_by_name(&self, name: SymbolId) -> Option<(usize, &'a UnionDef)> {
+        if let Some(idx) = self.table.cold.find_union_index(name) {
+            if let Some(d) = self.table.union_def(idx) {
+                return Some((idx, d));
+            }
+        }
+        let nstr = self.table.symbols.resolve(name);
+        let mut uidx = 0usize;
+        while let Some(d) = self.table.union_def(uidx) {
+            if d.name == name || self.table.symbols.resolve(d.name) == nstr {
+                return Some((uidx, d));
+            }
+            uidx += 1;
+        }
+        None
+    }
+
+    #[inline]
+    pub(in crate::mir) fn resolve_type_layout(&self, ty: TypeId) -> (u32, u32) {
+        resolve_type_layout_mir(self.table, self.all_modules, ty)
     }
 
     pub(in crate::mir) fn resolve_field_slot(&self, sty: TypeId, field: SymbolId) -> u16 {

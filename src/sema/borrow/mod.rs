@@ -44,6 +44,8 @@ pub(in crate::sema) enum FlowOp<'a> {
     ClearExprMutOrigins(ExprId),
     SetExprMutOrigins(ExprId, Vec<MutBorrowOrigin>),
     ExtendExprMutOrigins(ExprId, &'a [MutBorrowOrigin]),
+    EnterUnsafe,
+    ExitUnsafe,
 }
 
 /// Output produced by [`BorrowChecker::flow`].
@@ -262,6 +264,7 @@ pub(in crate::sema) enum BorrowQuery<'a> {
     MutOriginsOf(SymbolId),
     GetExprMutOrigins(ExprId),
     MakeMutOrigin(SymbolId),
+    IsInUnsafe,
 }
 
 /// Output produced by [`BorrowChecker::query`].
@@ -363,6 +366,14 @@ impl BorrowChecker {
             }
             FlowOp::ExtendExprMutOrigins(eid, origins) => {
                 self.extend_expr_mut_origins(eid, origins);
+                FlowResult::None
+            }
+            FlowOp::EnterUnsafe => {
+                self.enter_unsafe();
+                FlowResult::None
+            }
+            FlowOp::ExitUnsafe => {
+                self.exit_unsafe();
                 FlowResult::None
             }
         }
@@ -668,6 +679,7 @@ impl BorrowChecker {
                 BorrowQueryResult::Origins(self.get_expr_mut_origins(eid))
             }
             BorrowQuery::MakeMutOrigin(sym) => BorrowQueryResult::Origin(self.make_mut_origin(sym)),
+            BorrowQuery::IsInUnsafe => BorrowQueryResult::Bool(self.is_in_unsafe()),
         }
     }
 

@@ -67,6 +67,45 @@ pub(super) fn is_builtin_callee(cname: &str) -> bool {
                 | "f64::sqrt"
                 | "f64::to_bits"
                 | "f64::from_bits"
+                | "ptr::null"
+                | "ptr::null_mut"
+                | "ptr::read"
+                | "ptr::write"
+                | "ptr::add"
+                | "ptr::sub"
+                | "ptr::offset"
+                | "ptr::byte_add"
+                | "ptr::byte_sub"
+                | "ptr::is_null"
+                | "ptr::cast"
+                | "core::ptr::null"
+                | "core::ptr::null_mut"
+                | "core::ptr::read"
+                | "core::ptr::write"
+                | "core::ptr::add"
+                | "core::ptr::sub"
+                | "core::ptr::offset"
+                | "core::ptr::byte_add"
+                | "core::ptr::byte_sub"
+                | "core::ptr::is_null"
+                | "std::ptr::null"
+                | "std::ptr::null_mut"
+                | "std::ptr::read"
+                | "std::ptr::write"
+                | "std::ptr::add"
+                | "std::ptr::sub"
+                | "std::ptr::offset"
+                | "std::ptr::byte_add"
+                | "std::ptr::byte_sub"
+                | "std::ptr::is_null"
+                | "size_of"
+                | "align_of"
+                | "mem::size_of"
+                | "mem::align_of"
+                | "core::mem::size_of"
+                | "core::mem::align_of"
+                | "std::mem::size_of"
+                | "std::mem::align_of"
         )
 }
 
@@ -227,6 +266,9 @@ fn scan_expr(
         }
         ExprView::Deref(t)
         | ExprView::UnaryNeg(t)
+        | ExprView::UnsafeBlock(t)
+        | ExprView::RawAddrOf { target: t, .. }
+        | ExprView::UnionInit { value: t, .. }
         | ExprView::FieldAccess { base: t, .. }
         | ExprView::SliceLen(t)
         | ExprView::Try(t)

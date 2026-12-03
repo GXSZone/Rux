@@ -66,6 +66,21 @@ impl BorrowChecker {
             return;
         }
         let fname = table.symbols.resolve(field);
+        if let TypeKind::Union(uidx) = ty.classify() {
+            let Some(udef) = table.union_def(uidx) else {
+                return;
+            };
+            if udef.fields.iter().any(|f| f.name == field) {
+                return;
+            }
+            let uname = table.symbols.resolve(udef.name);
+            report.push_simple(
+                "E0609",
+                format!("No field `{}` on union `{}`", fname, uname),
+                span,
+            );
+            return;
+        }
         if let TypeKind::Struct(sidx) = ty.classify() {
             let Some(sdef) = table.structs.get(sidx) else {
                 return;
@@ -611,6 +626,10 @@ impl BorrowChecker {
                         .get(sidx)
                         .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
                         .map(|f| f.ty),
+                    TypeKind::Union(uidx) => table
+                        .union_def(uidx)
+                        .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
+                        .map(|f| f.ty),
                     _ => None,
                 };
             }
@@ -762,6 +781,10 @@ impl BorrowChecker {
                             .structs
                             .get(sidx)
                             .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
+                            .map(|f| f.ty),
+                        TypeKind::Union(uidx) => table
+                            .union_def(uidx)
+                            .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
                             .map(|f| f.ty),
                         _ => None,
                     };

@@ -4,10 +4,10 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use super::super::agg_help::{
     call_exprs_pass_agg, fn_effective_return_ty, fn_uses_str_sret, is_str_like_ty,
-    resolve_nested_agg_slot, resolve_struct_field_layout,
+    resolve_composite_field_layout, resolve_nested_agg_slot,
 };
 use super::super::drop_lower::DropScopeTracker;
-use super::super::fn_ctx::{FnLowerer, PtrOrigin};
+use super::super::fn_ctx::{strip_ptr_callee_prefix, FnLowerer, PtrOrigin};
 use super::super::ir::{FloatBinOp, FloatCmpOp, MirFloatOp, MirInst, MirVecOp};
 use std::collections::HashMap;
 
@@ -201,14 +201,49 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::BorrowField { base, field, .. } => {
                 if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
-                    let (fslot, fty) =
-                        resolve_struct_field_layout(self.table, self.all_modules, sty, field);
-                    self.emit_scalar_stack_load(bslot + fslot, 0, false, fty)
+                    let layout =
+                        resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    self.emit_stack_load_bytes_exact(
+                        bslot,
+                        layout.offset_bytes,
+                        layout.ty,
+                        layout.is_packed_or_union,
+                    )
                 } else {
                     0
                 }
             }
+            ExprView::SizeOf(ty) => {
+                let (sz, _) = self.resolve_type_layout(ty);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst: d,
+                    imm: sz as i32,
+                });
+                d
+            }
+            ExprView::AlignOf(ty) => {
+                let (_, al) = self.resolve_type_layout(ty);
+                let d = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst: d,
+                    imm: al as i32,
+                });
+                d
+            }
             ExprView::Deref(t) => {
+                if self
+                    .infer_expr_agg_info(t)
+                    .is_some_and(|(pty, _)| pty.is_raw_ptr())
+                {
+                    let ptr_slot = self.alloc_agg(2);
+                    let pty = self.lower_raw_ptr_into_slot(t, ptr_slot);
+                    let elem_ty = pty
+                        .and_then(|pt| pt.strip_one_raw_ptr())
+                        .map(|(et, _)| et)
+                        .unwrap_or(TypeId::I32);
+                    return self.emit_ptr_load_bytes_exact(ptr_slot, 0, elem_ty);
+                }
                 if let Some(d) = self.lower_indirect_scalar_deref(t) {
                     return d;
                 }
@@ -228,10 +263,71 @@ impl<'a> FnLowerer<'a> {
                 if let Some(d) = self.lower_indirect_scalar_field(base, field) {
                     return d;
                 }
+                let mut chain = vec![field];
+                let mut root = base;
+                for _ in 0..16 {
+                    match self.table.pod.expr_node(root).map(|(v, _)| v) {
+                        Some(ExprView::FieldAccess { base: inner, field: f }) => {
+                            chain.push(f);
+                            root = inner;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some((ptr_slot, mut cur_ty)) = self.resolve_raw_deref_base_ptr(root) {
+                    let mut total_bytes = 0u32;
+                    for &fname in chain.iter().rev() {
+                        let layout = resolve_composite_field_layout(
+                            self.table,
+                            self.all_modules,
+                            cur_ty,
+                            fname,
+                        );
+                        total_bytes = total_bytes.saturating_add(layout.offset_bytes);
+                        cur_ty = layout.ty;
+                    }
+                    return self.emit_ptr_load_bytes_exact(ptr_slot, total_bytes, cur_ty);
+                }
+                if let Some((bslot, mut cur_ty)) =
+                    resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, root)
+                {
+                    let mut total_bytes = 0u32;
+                    let mut force_bytes = false;
+                    for &fname in chain.iter().rev() {
+                        let layout = resolve_composite_field_layout(
+                            self.table,
+                            self.all_modules,
+                            cur_ty,
+                            fname,
+                        );
+                        total_bytes = total_bytes.saturating_add(layout.offset_bytes);
+                        force_bytes |= layout.is_packed_or_union;
+                        cur_ty = layout.ty;
+                    }
+                    return self.emit_stack_load_bytes_exact(bslot, total_bytes, cur_ty, force_bytes);
+                }
                 if let Some((bslot, sty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
-                    let (fslot, fty) =
-                        resolve_struct_field_layout(self.table, self.all_modules, sty, field);
-                    return self.emit_scalar_stack_load(bslot + fslot, 0, false, fty);
+                    let layout =
+                        resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    return self.emit_stack_load_bytes_exact(
+                        bslot,
+                        layout.offset_bytes,
+                        layout.ty,
+                        layout.is_packed_or_union,
+                    );
+                }
+                if let Some((sty, slots)) = self.infer_expr_agg_info(base) {
+                    let tmp = self.alloc_agg(slots);
+                    let owned = self.expr_owns_temp_agg(base);
+                    let _ = self.lower_temp_agg_with_ownership(base, tmp, sty, owned);
+                    let layout =
+                        resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                    return self.emit_stack_load_bytes_exact(
+                        tmp,
+                        layout.offset_bytes,
+                        layout.ty,
+                        layout.is_packed_or_union,
+                    );
                 }
                 self.lower_expr(base)
             }
@@ -295,6 +391,35 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Cast { expr, ty } => self.lower_cast_expr(expr, ty),
             ExprView::Binary { op, lhs, rhs } => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && (self
+                        .infer_expr_agg_info(lhs)
+                        .is_some_and(|(t, _)| t.is_raw_ptr())
+                        || self
+                            .infer_expr_agg_info(rhs)
+                            .is_some_and(|(t, _)| t.is_raw_ptr()))
+                {
+                    let p1 = self.alloc_agg(2);
+                    let p2 = self.alloc_agg(2);
+                    let _ = self.lower_raw_ptr_into_slot(lhs, p1);
+                    let _ = self.lower_raw_ptr_into_slot(rhs, p2);
+                    let lo1 = self.alloc_reg();
+                    let hi1 = self.alloc_reg();
+                    let lo2 = self.alloc_reg();
+                    let hi2 = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad { dst: lo1, base_slot: p1, index_reg: 0, has_index: false });
+                    self.insts.push(MirInst::StackLoad { dst: hi1, base_slot: p1 + 1, index_reg: 0, has_index: false });
+                    self.insts.push(MirInst::StackLoad { dst: lo2, base_slot: p2, index_reg: 0, has_index: false });
+                    self.insts.push(MirInst::StackLoad { dst: hi2, base_slot: p2 + 1, index_reg: 0, has_index: false });
+                    let c_lo = self.alloc_reg();
+                    let c_hi = self.alloc_reg();
+                    self.insts.push(MirInst::BinOp { op, dst: c_lo, lhs: lo1, rhs: lo2 });
+                    self.insts.push(MirInst::BinOp { op, dst: c_hi, lhs: hi1, rhs: hi2 });
+                    let res = self.alloc_reg();
+                    let comb_op = if op == BinaryOp::Eq { BinaryOp::BitAnd } else { BinaryOp::BitOr };
+                    self.insts.push(MirInst::BinOp { op: comb_op, dst: res, lhs: c_lo, rhs: c_hi });
+                    return res;
+                }
                 let float_ty = self
                     .infer_expr_scalar_ty(lhs, 0)
                     .or_else(|| self.infer_expr_scalar_ty(rhs, 0))
@@ -563,6 +688,36 @@ impl<'a> FnLowerer<'a> {
                     }
                     return 0;
                 }
+                if let Some(pm) = strip_ptr_callee_prefix(callee_name) {
+                    match pm {
+                        "is_null" if !exprs.is_empty() => {
+                            let ptr_slot = self.alloc_agg(2);
+                            let _ = self.lower_raw_ptr_into_slot(exprs[0], ptr_slot);
+                            return self.emit_ptr_is_null_64(ptr_slot);
+                        }
+                        "read" if !exprs.is_empty() => {
+                            let ptr_slot = self.alloc_agg(2);
+                            let pty = self.lower_raw_ptr_into_slot(exprs[0], ptr_slot);
+                            let elem_ty = pty
+                                .and_then(|t| t.strip_one_raw_ptr())
+                                .map(|(et, _)| et)
+                                .unwrap_or(TypeId::I32);
+                            return self.emit_ptr_load_bytes_exact(ptr_slot, 0, elem_ty);
+                        }
+                        "write" if exprs.len() >= 2 => {
+                            let ptr_slot = self.alloc_agg(2);
+                            let pty = self.lower_raw_ptr_into_slot(exprs[0], ptr_slot);
+                            let elem_ty = pty
+                                .and_then(|t| t.strip_one_raw_ptr())
+                                .map(|(et, _)| et)
+                                .unwrap_or(TypeId::I32);
+                            return self.assign_indirect_slot_at_offset(
+                                ptr_slot, 0, elem_ty, exprs[1],
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 if callee_name.starts_with("HashMap::") {
                     if let Some(r) = self.lower_hashmap_call(callee_name, &exprs, None) {
                         return r;
@@ -629,6 +784,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 return self.lower_noninline_call(callee_name, callee, &exprs, None);
             }
+            ExprView::UnsafeBlock(inner) => self.lower_expr(inner),
             ExprView::Block {
                 stmt_start,
                 stmt_len,

@@ -198,8 +198,25 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
                     has_index: true,
                     ..
                 }
+                | crate::mir::MirPtrOp::OffsetBytes {
+                    index_reg,
+                    has_index: true,
+                    ..
+                }
                 | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                     max_r = max_r.max(index_reg);
+                }
+                crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                    max_r = max_r.max(dst);
+                }
+                crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                    max_r = max_r.max(src);
                 }
                 _ => {}
             },

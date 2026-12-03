@@ -4,10 +4,14 @@
 //! arithmetic, packed 32-bit byte slices, and zero-libc OS intrinsics.
 
 mod float_vm;
+mod ptr_vm;
 
 use crate::core::BinaryOp;
 use crate::mir::{MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use float_vm::{float_max_vreg, VmRegFile};
+use ptr_vm::{
+    exec_byte_ptr_op, is_stack_ptr_tag, stack_ptr_abs_bytes, stack_read_byte, stack_write_byte,
+};
 use std::collections::HashMap;
 use std::fs;
 
@@ -117,6 +121,33 @@ impl VmHeapState {
                 let off = byte_off + k * 4;
                 hv[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
+        }
+    }
+
+    fn read_heap_bytes(&mut self, hi: i32, byte_off: usize, dst: &mut [u8]) {
+        if !self.check_live(hi) {
+            dst.fill(0);
+            return;
+        }
+        if let Some(hv) = self.vecs.get((hi - 1) as usize) {
+            for (k, b) in dst.iter_mut().enumerate() {
+                *b = hv.get(byte_off + k).copied().unwrap_or(0);
+            }
+        } else {
+            dst.fill(0);
+        }
+    }
+
+    fn write_heap_bytes(&mut self, hi: i32, byte_off: usize, src: &[u8]) {
+        if !self.check_live(hi) {
+            return;
+        }
+        if let Some(hv) = self.vecs.get_mut((hi - 1) as usize) {
+            let need = byte_off + src.len();
+            if hv.len() < need {
+                hv.resize(need, 0);
+            }
+            hv[byte_off..need].copy_from_slice(src);
         }
     }
 
@@ -841,7 +872,20 @@ impl MirVm {
                         has_index: true,
                         ..
                     }
+                    | MirPtrOp::OffsetBytes {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
                     | MirPtrOp::AddrOfVecElem { index_reg, .. } => m.max(index_reg as usize),
+                    MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | MirPtrOp::StackLoadBytes { dst, .. }
+                    | MirPtrOp::PtrToInt { dst, .. } => m.max(dst as usize),
+                    MirPtrOp::StoreToPtrBytes { src, .. }
+                    | MirPtrOp::StoreFloatToPtr { src, .. }
+                    | MirPtrOp::StackStoreBytes { src, .. }
+                    | MirPtrOp::PtrFromInt { addr_reg: src, .. } => m.max(src as usize),
                     _ => m,
                 },
                 MirInst::VecOp(vop) => match vop {
@@ -1045,6 +1089,13 @@ impl MirVm {
                             if remote + n <= vm_stack.len() && dst_abs + n <= vm_stack.len() {
                                 vm_stack.copy_within(remote..remote + n, dst_abs);
                             }
+                        } else if is_stack_ptr_tag(hi) {
+                            let src_b = stack_ptr_abs_bytes(lo, hi);
+                            let dst_b = (dst_abs as isize) * 4;
+                            for k in 0..(n * 4) as isize {
+                                let b = stack_read_byte(vm_stack, src_b + k);
+                                stack_write_byte(vm_stack, dst_b + k, b);
+                            }
                         } else if hi > 0 {
                             if dst_abs + n <= vm_stack.len() {
                                 heap.copy_from_heap_ptr(
@@ -1071,6 +1122,13 @@ impl MirVm {
                             let remote = lo.max(0) as usize;
                             if remote + n <= vm_stack.len() && src_abs + n <= vm_stack.len() {
                                 vm_stack.copy_within(src_abs..src_abs + n, remote);
+                            }
+                        } else if is_stack_ptr_tag(hi) {
+                            let dst_b = stack_ptr_abs_bytes(lo, hi);
+                            let src_b = (src_abs as isize) * 4;
+                            for k in 0..(n * 4) as isize {
+                                let b = stack_read_byte(vm_stack, src_b + k);
+                                stack_write_byte(vm_stack, dst_b + k, b);
                             }
                         } else if hi > 0 {
                             if src_abs + n <= vm_stack.len() {
@@ -1158,7 +1216,9 @@ impl MirVm {
                     | MirPtrOp::StackStoreBytes { .. }
                     | MirPtrOp::PtrFromInt { .. }
                     | MirPtrOp::PtrToInt { .. }
-                    | MirPtrOp::CopyPtrSlot { .. } => {}
+                    | MirPtrOp::CopyPtrSlot { .. } => {
+                        exec_byte_ptr_op(pop, &mut rf, vm_stack, heap, frame_base, stack_cap);
+                    }
                 },
                 MirInst::VecOp(vop) => {
                     let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];

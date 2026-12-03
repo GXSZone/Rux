@@ -19,6 +19,11 @@ use super::ownership::{
     extract_field_path, extract_index_root, is_builtin_callee, verify_call_target,
 };
 use super::type_info::{describe_type, is_type_copy};
+use super::unsafe_check::{
+    check_raw_addr_of, check_raw_ptr_binary, check_raw_ptr_cast, check_raw_ptr_pair_compat,
+    check_union_borrow_field, check_union_field_read, check_union_init, check_unsafe_and_ptr_call,
+    check_unsafe_deref, effective_expr_ty_with_ref,
+};
 use super::view_mask::MethodViewSummary;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -75,7 +80,11 @@ fn ty_needs_agg_sret(table: &AstTable, ty: TypeId, depth: usize) -> bool {
         return true;
     }
     match ty.classify() {
-        TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
+        TypeKind::Vec(_)
+        | TypeKind::Map(_, _)
+        | TypeKind::Struct(_)
+        | TypeKind::Union(_)
+        | TypeKind::RawPtr { .. } => true,
         TypeKind::Enum(eidx) => table
             .enums
             .get(eidx)
@@ -402,6 +411,7 @@ pub(super) fn check_expr_ctx(
                     let _ = checker.check(table, BorrowCheckOp::CheckNestedFieldPathRead { base: root_sym, fields: &fields, allow_partial_base: allow_partial_base, span: sp }, report);
                 }
             }
+            check_union_field_read(table, checker, base, field, sp, report);
         }
         ExprView::ArrayIndex { base, index } => {
             checker.check(table, BorrowCheckOp::CheckIndexRead { base: base, span: sp }, report);
@@ -411,8 +421,10 @@ pub(super) fn check_expr_ctx(
             check_expr(table, view_masks, inner, None, check_stmts, checker, report);
         }
         ExprView::Cast { expr: inner, ty } => {
-            check_expr(table, view_masks, inner, None, check_stmts, checker, report);
+            let inner_assigned = if ty.is_raw_ptr() { None } else { assigned_to };
+            check_expr(table, view_masks, inner, inner_assigned, check_stmts, checker, report);
             check_float_cast(table, checker, inner, ty, sp, report);
+            check_raw_ptr_cast(table, checker, inner, ty, sp, report);
         }
         ExprView::FloatLit { .. } => {}
         ExprView::UnaryNeg(inner) => {
@@ -443,20 +455,42 @@ pub(super) fn check_expr_ctx(
             checker.check(table, BorrowCheckOp::AcquireVarLoan { kind: kind, target: target, holder: assigned_to, span: sp }, report);
         }
         ExprView::BorrowField { kind, base, field } => {
+            check_union_borrow_field(table, checker, base, field, sp, report);
             checker.check(table, BorrowCheckOp::AcquireFieldLoan { kind: kind, base: base, field: field, holder: assigned_to, span: sp }, report);
         }
-        ExprView::Deref(t) => check_expr_ctx(
-            table,
-            view_masks,
-            t,
-            ctx,
-            checker,
-            report,
-        ),
+        ExprView::Deref(t) => {
+            check_expr_ctx(
+                table,
+                view_masks,
+                t,
+                ctx,
+                checker,
+                report,
+            );
+            check_unsafe_deref(table, checker, t, sp, report);
+        }
+        ExprView::UnsafeBlock(inner) => {
+            checker.flow(FlowOp::EnterUnsafe);
+            check_expr_ctx(table, view_masks, inner, ctx, checker, report);
+            checker.flow(FlowOp::ExitUnsafe);
+        }
+        ExprView::RawAddrOf { is_mut, target } => {
+            check_raw_addr_of(table, checker, is_mut, target, sp, report);
+        }
+        ExprView::UnionInit {
+            union_name,
+            field,
+            value,
+        } => {
+            check_expr(table, view_masks, value, None, check_stmts, checker, report);
+            check_union_init(table, checker, union_name, field, value, sp, report);
+        }
+        ExprView::SizeOf(_) | ExprView::AlignOf(_) => {}
         ExprView::Binary { op, lhs, rhs } => {
             check_expr(table, view_masks, lhs, None, check_stmts, checker, report);
             check_expr(table, view_masks, rhs, None, check_stmts, checker, report);
             check_float_binary(table, checker, op, lhs, rhs, sp, report);
+            check_raw_ptr_binary(table, checker, op, lhs, rhs, sp, report);
         }
         ExprView::StructInit {
             struct_name,
@@ -477,6 +511,18 @@ pub(super) fn check_expr_ctx(
                 }
             }
             check_float_struct_init(table, checker, struct_name, list_start, list_len, sp, report);
+            if let Some(sdef) = table.structs.iter().find(|s| s.name == struct_name) {
+                let sname = table.symbols.resolve(struct_name);
+                for (fdef, &item) in sdef
+                    .fields
+                    .iter()
+                    .zip(table.pod.expr_list(list_start, list_len).iter())
+                {
+                    if let Some(item_ty) = effective_expr_ty_with_ref(table, checker, item) {
+                        check_raw_ptr_pair_compat(table, fdef.ty, item_ty, sp, sname, report);
+                    }
+                }
+            }
         }
         ExprView::ArrayLit {
             list_start,
@@ -764,6 +810,7 @@ pub(super) fn check_expr_ctx(
                         );
                     }
                     check_float_call(table, checker, callee, cname, call_args, sp, report);
+                    check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
                     return;
                 } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
                     for (off, &item) in call_args[1..].iter().enumerate() {
@@ -787,6 +834,7 @@ pub(super) fn check_expr_ctx(
                         in_loop,
                         check_stmts, checker, report, 0);
                     check_float_call(table, checker, callee, cname, call_args, sp, report);
+                    check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
                     return;
                 }
             }
@@ -805,6 +853,7 @@ pub(super) fn check_expr_ctx(
                 }
             }
             check_float_call(table, checker, callee, cname, call_args, sp, report);
+            check_unsafe_and_ptr_call(table, checker, callee, cname, call_args, sp, report);
         }
         ExprView::EnumInit {
             list_start,

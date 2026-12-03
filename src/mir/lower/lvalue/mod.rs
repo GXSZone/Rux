@@ -2,6 +2,7 @@
 //! methods for [super::super::super::fn_ctx::FnLowerer].
 
 mod assign;
+mod raw_ptr;
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};

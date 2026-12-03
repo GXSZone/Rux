@@ -185,8 +185,8 @@ impl LinearScanRegAlloc {
     fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
         let mut fp_vregs = HashMap::new();
         for &inst in mir {
-            if let MirInst::FloatOp(fop) = inst {
-                match fop {
+            match inst {
+                MirInst::FloatOp(fop) => match fop {
                     MirFloatOp::LoadConst { dst, is_f64, .. }
                     | MirFloatOp::LoadParam { dst, is_f64, .. }
                     | MirFloatOp::StackLoad { dst, is_f64, .. } => {
@@ -225,7 +225,16 @@ impl LinearScanRegAlloc {
                             fp_vregs.entry(src).or_insert(is_f64);
                         }
                     }
+                },
+                MirInst::PtrOp(
+                    crate::mir::MirPtrOp::LoadFloatFromPtr { dst, is_f64, .. }
+                    | crate::mir::MirPtrOp::StoreFloatToPtr {
+                        src: dst, is_f64, ..
+                    },
+                ) => {
+                    fp_vregs.entry(dst).or_insert(is_f64);
                 }
+                _ => {}
             }
         }
         fp_vregs
@@ -432,8 +441,25 @@ impl LinearScanRegAlloc {
                         has_index: true,
                         ..
                     }
+                    | crate::mir::MirPtrOp::OffsetBytes {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
                     | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                         touch(index_reg, i);
+                    }
+                    crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                    | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                        touch(dst, i);
+                    }
+                    crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                    | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                    | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                    | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                        touch(src, i);
                     }
                     _ => {}
                 },

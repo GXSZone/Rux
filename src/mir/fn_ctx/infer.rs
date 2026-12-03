@@ -40,6 +40,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     return None;
                 }
+                ExprView::UnsafeBlock(inner) => return self.unwrap_block_tail_var(inner),
                 _ => return None,
             }
         }
@@ -148,6 +149,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.infer_expr_is_borrowed_agg(tail)
             }
+            ExprView::UnsafeBlock(inner) => self.infer_expr_is_borrowed_agg(inner),
             _ => false,
         }
     }
@@ -158,6 +160,7 @@ impl<'a> FnLowerer<'a> {
         };
         match view {
             ExprView::StructInit { .. }
+            | ExprView::UnionInit { .. }
             | ExprView::EnumInit { .. }
             | ExprView::ArrayLit { .. }
             | ExprView::Try(_) => true,
@@ -201,6 +204,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.expr_owns_temp_agg(tail)
             }
+            ExprView::UnsafeBlock(inner) => self.expr_owns_temp_agg(inner),
             ExprView::Match {
                 scrutinee,
                 arm_start,
@@ -247,6 +251,7 @@ impl<'a> FnLowerer<'a> {
             ExprView::Block { tail, .. } => {
                 tail != ExprId::NONE && self.expr_has_mixed_agg_ownership(tail)
             }
+            ExprView::UnsafeBlock(inner) => self.expr_has_mixed_agg_ownership(inner),
             ExprView::Match {
                 scrutinee,
                 arm_start,
@@ -403,6 +408,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.infer_init_enum_payload_ty(tail)
             }
+            ExprView::UnsafeBlock(inner) => self.infer_init_enum_payload_ty(inner),
             _ => None,
         }
     }
@@ -478,28 +484,74 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 let &(_, base_ty) = self.agg_vars.get(&base)?;
-                let (_, fty) =
-                    resolve_struct_field_layout(self.table, self.all_modules, base_ty, field);
-                if self.is_agg_ty(fty) {
-                    Some((fty, self.agg_type_slots(fty)))
+                let layout =
+                    resolve_composite_field_layout(self.table, self.all_modules, base_ty, field);
+                if self.is_agg_ty(layout.ty) {
+                    Some((layout.ty, self.agg_type_slots(layout.ty)))
                 } else {
                     None
                 }
             }
-            ExprView::Deref(inner) => self.infer_expr_agg_info_masked(inner, masked, depth + 1),
+            ExprView::Deref(inner) => {
+                let (inner_ty, inner_slots) =
+                    self.infer_expr_agg_info_masked(inner, masked, depth + 1)?;
+                if inner_ty.is_raw_ptr() {
+                    let elem = inner_ty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(TypeId::I32);
+                    if self.is_agg_ty(elem) {
+                        Some((elem, self.agg_type_slots(elem)))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((inner_ty, inner_slots))
+                }
+            }
             ExprView::FieldAccess { base, field } => {
                 let (base_ty, _) = self.infer_expr_agg_info_masked(base, masked, depth + 1)?;
-                let (_, fty) =
-                    resolve_struct_field_layout(self.table, self.all_modules, base_ty, field);
-                if self.is_agg_ty(fty) {
-                    Some((fty, self.agg_type_slots(fty)))
+                let deref_base = if base_ty.is_raw_ptr() {
+                    base_ty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(base_ty)
+                } else {
+                    base_ty
+                };
+                let layout =
+                    resolve_composite_field_layout(self.table, self.all_modules, deref_base, field);
+                if self.is_agg_ty(layout.ty) {
+                    Some((layout.ty, self.agg_type_slots(layout.ty)))
                 } else {
                     None
                 }
             }
             ExprView::StructInit { struct_name, .. } => {
-                let (sidx, sdef) = self.find_struct_by_name(struct_name)?;
-                Some((TypeId::struct_type(sidx as u32), sdef.total_slots as u16))
+                let (sidx, _) = self.find_struct_by_name(struct_name)?;
+                let sty = TypeId::struct_type(sidx as u32);
+                Some((sty, self.agg_type_slots(sty)))
+            }
+            ExprView::UnionInit { union_name, .. } => {
+                let (uidx, _) = self.find_union_by_name(union_name)?;
+                let uty = TypeId::union_type(uidx as u32);
+                Some((uty, self.agg_type_slots(uty)))
+            }
+            ExprView::RawAddrOf { target, is_mut } => {
+                let inner_ty = self
+                    .infer_expr_agg_info_masked(target, masked, depth + 1)
+                    .map(|(t, _)| t)
+                    .or_else(|| self.infer_expr_scalar_ty(target, 0))
+                    .unwrap_or(TypeId::I32)
+                    .strip_ref();
+                Some((TypeId::raw_ptr_of(inner_ty, is_mut), 2))
+            }
+            ExprView::Cast { ty, .. } => {
+                if ty.is_raw_ptr() {
+                    Some((ty, 2))
+                } else {
+                    None
+                }
             }
             ExprView::EnumInit {
                 enum_name,
@@ -607,6 +659,41 @@ impl<'a> FnLowerer<'a> {
                 arg_count,
             } => {
                 let cname = self.table.symbols.resolve(callee);
+                if let Some(pm) = strip_ptr_callee_prefix(cname) {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count);
+                    match pm {
+                        "null" => return Some((TypeId::raw_ptr_of(TypeId::I32, false), 2)),
+                        "null_mut" => return Some((TypeId::raw_ptr_of(TypeId::I32, true), 2)),
+                        "add" | "sub" | "offset" | "byte_add" | "byte_sub" | "cast" => {
+                            if let Some(&arg0) = exprs.first() {
+                                if let Some((pty, _)) =
+                                    self.infer_expr_agg_info_masked(arg0, masked, depth + 1)
+                                {
+                                    if pty.is_raw_ptr() {
+                                        return Some((pty, 2));
+                                    }
+                                }
+                            }
+                            return Some((TypeId::raw_ptr_of(TypeId::I32, false), 2));
+                        }
+                        "read" => {
+                            if let Some(&arg0) = exprs.first() {
+                                if let Some((pty, _)) =
+                                    self.infer_expr_agg_info_masked(arg0, masked, depth + 1)
+                                {
+                                    if let Some((elem, _)) = pty.strip_one_raw_ptr() {
+                                        if self.is_agg_ty(elem) {
+                                            return Some((elem, self.agg_type_slots(elem)));
+                                        }
+                                    }
+                                }
+                            }
+                            return None;
+                        }
+                        "write" | "is_null" => return None,
+                        _ => {}
+                    }
+                }
                 if cname == "__elem_borrow" {
                     let exprs = self.table.pod.expr_list(list_start, arg_count);
                     return exprs
@@ -772,6 +859,9 @@ impl<'a> FnLowerer<'a> {
             ExprView::SubSlice { .. } if self.is_dyn_subslice_expr(expr_id) => {
                 Some((TypeId::STR, 4))
             }
+            ExprView::UnsafeBlock(inner) => {
+                self.infer_expr_agg_info_masked(inner, masked, depth + 1)
+            }
             ExprView::Block {
                 stmt_start,
                 stmt_len,
@@ -936,6 +1026,7 @@ impl<'a> FnLowerer<'a> {
                 let arms = self.table.pod.match_arms(arm_start, arm_count);
                 arms.iter().any(|arm| self.is_slice_handle_expr(arm.body))
             }
+            ExprView::UnsafeBlock(inner) => self.is_slice_handle_expr(inner),
             ExprView::Block {
                 stmt_start,
                 stmt_len,
@@ -1002,6 +1093,7 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
             }
+            ExprView::UnsafeBlock(inner) => return self.infer_scrutinee_payload_agg_ty(inner),
             ExprView::Block {
                 stmt_start,
                 stmt_len,
@@ -1056,7 +1148,16 @@ impl<'a> FnLowerer<'a> {
         match ty.classify() {
             TypeKind::Primitive(_) | TypeKind::ArrayI32(_) | TypeKind::RawPtr { .. } => true,
             TypeKind::Array(elem, _) => self.is_type_copy_mir_depth(elem, depth + 1),
-            TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Union(_) => false,
+            TypeKind::Vec(_) | TypeKind::Map(_, _) => false,
+            TypeKind::Union(uidx) => self
+                .table
+                .union_def(uidx)
+                .map(|u| {
+                    u.fields
+                        .iter()
+                        .all(|f| self.is_type_copy_mir_depth(f.ty, depth + 1))
+                })
+                .unwrap_or(true),
             TypeKind::Struct(sidx) => {
                 if self.struct_has_direct_drop(sidx) {
                     return false;
@@ -1144,12 +1245,28 @@ impl<'a> FnLowerer<'a> {
                 .or_else(|| self.agg_vars.get(&sym).map(|&(_, t)| t))
                 .or_else(|| self.mut_ptr_vars.get(&sym).map(|&(_, t)| t))
                 .or_else(|| self.enum_payload_tys.get(&sym).copied()),
-            ExprView::Deref(inner) => self
-                .infer_expr_scalar_ty(inner, depth + 1)
-                .map(|t| t.strip_ref()),
+            ExprView::Deref(inner) => {
+                if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
+                    if let Some((elem, _)) = pty.strip_one_raw_ptr() {
+                        return Some(elem);
+                    }
+                }
+                self.infer_expr_scalar_ty(inner, depth + 1)
+                    .map(|t| t.strip_ref())
+            }
             ExprView::FieldAccess { base, field } => {
-                let bty = self.infer_expr_scalar_ty(base, depth + 1)?.strip_ref();
-                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
+                let raw_bty = self
+                    .infer_expr_scalar_ty(base, depth + 1)
+                    .or_else(|| self.infer_expr_agg_info(base).map(|(t, _)| t))?;
+                let bty = if raw_bty.is_raw_ptr() {
+                    raw_bty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(raw_bty)
+                } else {
+                    raw_bty.strip_ref()
+                };
+                Some(resolve_composite_field_layout(self.table, self.all_modules, bty, field).ty)
             }
             ExprView::BorrowField { base, field, .. } => {
                 let bty = self
@@ -1158,8 +1275,9 @@ impl<'a> FnLowerer<'a> {
                     .copied()
                     .or_else(|| self.agg_vars.get(&base).map(|&(_, t)| t))?
                     .strip_ref();
-                Some(resolve_struct_field_layout(self.table, self.all_modules, bty, field).1)
+                Some(resolve_composite_field_layout(self.table, self.all_modules, bty, field).ty)
             }
+            ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
             ExprView::ArrayIndex { base, .. } => {
                 let bty = self
                     .var_tys
@@ -1185,15 +1303,40 @@ impl<'a> FnLowerer<'a> {
                     _ => None,
                 }
             }
-            ExprView::Call { callee, .. } => match self.table.symbols.resolve(callee) {
-                "f32::abs" | "f32::sqrt" | "f32::from_bits" => Some(TypeId::F32),
-                "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
-                "f32::to_bits" => Some(TypeId::U32),
-                "f64::to_bits" => Some(TypeId::U64),
-                _ => self
-                    .resolve_ast_callee(callee)
-                    .map(|(ctable, _, f)| fn_effective_return_ty(ctable, f)),
-            },
+            ExprView::Call {
+                callee,
+                list_start,
+                ..
+            } => {
+                let cname = self.table.symbols.resolve(callee);
+                match cname {
+                    "f32::abs" | "f32::sqrt" | "f32::from_bits" => Some(TypeId::F32),
+                    "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
+                    "f32::to_bits" => Some(TypeId::U32),
+                    "f64::to_bits" => Some(TypeId::U64),
+                    "size_of" | "core::mem::size_of" | "std::mem::size_of" | "align_of"
+                    | "core::mem::align_of" | "std::mem::align_of" => Some(TypeId::USIZE),
+                    _ => {
+                        if let Some(pm) = strip_ptr_callee_prefix(cname) {
+                            match pm {
+                                "is_null" => return Some(TypeId::BOOL),
+                                "read" => {
+                                    let exprs = self.table.pod.expr_list(list_start, 1);
+                                    if let Some(&arg0) = exprs.first() {
+                                        if let Some((pty, _)) = self.infer_expr_agg_info(arg0) {
+                                            return pty.strip_one_raw_ptr().map(|(t, _)| t);
+                                        }
+                                    }
+                                    return Some(TypeId::I32);
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.resolve_ast_callee(callee)
+                            .map(|(ctable, _, f)| fn_effective_return_ty(ctable, f))
+                    }
+                }
+            }
             ExprView::Binary { op, lhs, rhs } => {
                 if matches!(
                     op,
@@ -1215,6 +1358,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::Block { tail, .. } => self.infer_expr_scalar_ty(tail, depth + 1),
+            ExprView::UnsafeBlock(inner) => self.infer_expr_scalar_ty(inner, depth + 1),
             ExprView::If {
                 then_expr,
                 else_expr,

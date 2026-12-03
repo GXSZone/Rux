@@ -353,6 +353,9 @@ fn scan_expr_for_self(
         }
         ExprView::Deref(t)
         | ExprView::UnaryNeg(t)
+        | ExprView::UnsafeBlock(t)
+        | ExprView::RawAddrOf { target: t, .. }
+        | ExprView::UnionInit { value: t, .. }
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
         | ExprView::Cast { expr: t, .. } => {

@@ -1003,7 +1003,7 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 StmtView::RawDerefAssign { ptr_expr, value } => {
-                    let _ = (self.lower_expr(ptr_expr), self.lower_expr(value));
+                    last = self.lower_raw_deref_lvalue_assign(ptr_expr, value);
                 }
             }
             if matches!(stmt, StmtView::Return(_)) {

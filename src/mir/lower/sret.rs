@@ -308,6 +308,18 @@ impl<'a> FnLowerer<'a> {
             } else {
                 pty
             };
+            if eff_pty.is_raw_ptr() {
+                let ptr_slot = self.alloc_agg(2);
+                if i < MAX_CALL_ARGS {
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                        ptr_slot,
+                        param_idx: i as u8,
+                    }));
+                }
+                self.agg_vars.insert(psym, (ptr_slot, eff_pty));
+                self.agg_var_slots.insert(psym, 2);
+                continue;
+            }
             if self.is_agg_ty(eff_pty) {
                 let slots = self.agg_type_slots(eff_pty).max(1);
                 let base = if i < MAX_CALL_ARGS {
@@ -597,6 +609,32 @@ impl<'a> FnLowerer<'a> {
                             args[i] = ptr_slot;
                             continue;
                         }
+                    }
+
+                    if pty.is_raw_ptr() {
+                        let ptr_slot = if let Some(ExprView::Var(sym)) = arg_view {
+                            if let Some(&(s, st)) = self.agg_vars.get(&sym) {
+                                if st.is_raw_ptr() {
+                                    s
+                                } else {
+                                    let p = self.alloc_agg(2);
+                                    let _ = self.lower_raw_ptr_into_slot(arg_eid, p);
+                                    p
+                                }
+                            } else {
+                                let p = self.alloc_agg(2);
+                                let _ = self.lower_raw_ptr_into_slot(arg_eid, p);
+                                p
+                            }
+                        } else {
+                            let p = self.alloc_agg(2);
+                            let _ = self.lower_raw_ptr_into_slot(arg_eid, p);
+                            p
+                        };
+                        ptr_arg_mask |= 1u16 << i;
+                        deref_arg_mask |= 1u16 << i;
+                        args[i] = ptr_slot;
+                        continue;
                     }
 
                     if raw_pty.borrow_kind() == Some(BorrowKind::Mutable)

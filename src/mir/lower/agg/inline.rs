@@ -104,6 +104,8 @@ impl<'a> FnLowerer<'a> {
                     } else if matches!(
                         pty.classify(),
                         TypeKind::Struct(_)
+                            | TypeKind::Union(_)
+                            | TypeKind::RawPtr { .. }
                             | TypeKind::Enum(_)
                             | TypeKind::Vec(_)
                             | TypeKind::Map(_, _)
@@ -196,6 +198,8 @@ impl<'a> FnLowerer<'a> {
                         } else if matches!(
                             pty.classify(),
                             TypeKind::Struct(_)
+                                | TypeKind::Union(_)
+                                | TypeKind::RawPtr { .. }
                                 | TypeKind::Enum(_)
                                 | TypeKind::Vec(_)
                                 | TypeKind::Map(_, _)

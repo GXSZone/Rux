@@ -6,7 +6,7 @@ use crate::core::{BinaryOp, ExprId, TypeId};
 use super::super::agg_help::is_str_like_ty;
 use super::super::fn_ctx::FnLowerer;
 use super::super::ir::{
-    FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirVecOp, SysIntrinsic,
+    FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use super::super::rt::RtEmitOp;
 
@@ -485,6 +485,40 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers `ExprView::Cast`, covering scalar integer/float conversions and `U8`/`U16` masks.
     pub(super) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
+        if self
+            .infer_expr_agg_info(expr)
+            .is_some_and(|(st, _)| st.is_raw_ptr())
+        {
+            if ty.is_raw_ptr() {
+                return 0;
+            }
+            let ptr_slot = self.alloc_agg(2);
+            let _ = self.lower_raw_ptr_into_slot(expr, ptr_slot);
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                dst,
+                ptr_slot,
+            }));
+            if let Some(imm) = if ty == TypeId::U8 {
+                Some(0xFF)
+            } else if ty == TypeId::U16 {
+                Some(0xFFFF)
+            } else {
+                None
+            } {
+                let mask_reg = self.alloc_reg();
+                let masked = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: mask_reg, imm });
+                self.insts.push(MirInst::BinOp {
+                    op: BinaryOp::BitAnd,
+                    dst: masked,
+                    lhs: dst,
+                    rhs: mask_reg,
+                });
+                return masked;
+            }
+            return dst;
+        }
         let src_ty = self.infer_expr_scalar_ty(expr, 0).map(|t| t.strip_ref());
         let src = (self.eval_expr_cb)(self, expr);
         if ty.is_float() || src_ty.is_some_and(|t| t.is_float()) {

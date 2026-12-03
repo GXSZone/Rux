@@ -4,7 +4,7 @@
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    resolve_agg_path_with_ancestors, resolve_nested_agg_slot, resolve_struct_field_layout,
+    resolve_agg_path_with_ancestors, resolve_composite_field_layout, resolve_nested_agg_slot,
     strip_mut_ref_target,
 };
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
@@ -213,47 +213,110 @@ impl<'a> FnLowerer<'a> {
         value: ExprId,
     ) -> u16 {
         if let Some(&(ptr_slot, sty)) = self.mut_ptr_vars.get(&base) {
-            let (fslot, fty) =
-                resolve_struct_field_layout(self.table, self.all_modules, sty, field);
-            let f_ptr = if fslot == 0 {
-                ptr_slot
-            } else {
-                let np = self.alloc_agg(2);
-                self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetPtr {
-                    dst_ptr_slot: np,
-                    src_ptr_slot: ptr_slot,
-                    word_offset: fslot,
-                    index_reg: 0,
-                    has_index: false,
-                }));
-                np
-            };
-            return self.assign_indirect_slot(f_ptr, fty, value);
+            let layout =
+                resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+            return self.assign_indirect_slot_at_offset(
+                ptr_slot,
+                layout.offset_bytes,
+                layout.ty,
+                value,
+            );
         }
         if let Some(&(bslot, sty)) = self.agg_vars.get(&base) {
-            let (fslot, fty) =
-                resolve_struct_field_layout(self.table, self.all_modules, sty, field);
-            let is_mut_field = self.field_is_mut_borrow(sty, field, fty);
+            let layout =
+                resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+            let is_mut_field = self.field_is_mut_borrow(sty, field, layout.ty);
             let has_ancestor_user_drop = match sty.classify() {
                 TypeKind::Struct(sidx) => self.struct_has_direct_drop(sidx),
                 _ => false,
             };
             let is_ref = self.ref_agg_vars.contains(&base);
-            return self.assign_resolved_field(
+            if !layout.is_packed_or_union
+                && layout.offset_bytes.is_multiple_of(4)
+                && !layout.ty.is_raw_ptr()
+                && (self.is_agg_ty(layout.ty) || !matches!(layout.ty.strip_ref(), TypeId::I8 | TypeId::U8 | TypeId::I16 | TypeId::U16 | TypeId::BOOL))
+            {
+                let fslot = layout.slot_index;
+                return self.assign_resolved_field(
+                    base,
+                    bslot + fslot,
+                    fslot,
+                    layout.ty,
+                    is_mut_field,
+                    has_ancestor_user_drop,
+                    is_ref,
+                    value,
+                );
+            }
+            return self.assign_resolved_field_bytes(
                 base,
-                bslot + fslot,
-                fslot,
-                fty,
-                is_mut_field,
-                has_ancestor_user_drop,
-                is_ref,
+                bslot,
+                layout.offset_bytes,
+                layout.ty,
+                layout.is_packed_or_union,
                 value,
             );
         }
         (self.eval_expr_cb)(self, value)
     }
 
-    fn assign_indirect_slot(&mut self, ptr_slot: u16, fty: TypeId, value: ExprId) -> u16 {
+    fn assign_resolved_field_bytes(
+        &mut self,
+        root_sym: SymbolId,
+        root_base: u16,
+        offset_bytes: u32,
+        fty: TypeId,
+        force_bytes: bool,
+        value: ExprId,
+    ) -> u16 {
+        if fty.is_raw_ptr() {
+            if offset_bytes.is_multiple_of(4) {
+                let _ = self.lower_raw_ptr_into_slot(value, root_base + (offset_bytes / 4) as u16);
+            } else {
+                let tmp_p = self.alloc_agg(2);
+                let _ = self.lower_raw_ptr_into_slot(value, tmp_p);
+                let addr_r = self.alloc_reg();
+                self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                    dst: addr_r,
+                    ptr_slot: tmp_p,
+                }));
+                self.emit_stack_store_bytes_exact(root_base, offset_bytes, addr_r, fty, true);
+            }
+            if self.elem_borrow_origins.contains_key(&root_sym) {
+                self.emit_elem_borrow_writeback_for_sym(root_sym);
+            }
+            return 0;
+        }
+        if self.is_agg_ty(fty) {
+            let fslots = self.agg_type_slots(fty).max(1);
+            let tmp = self.alloc_agg(fslots);
+            let last = self.lower_owned_agg_into_slots(value, tmp, fty);
+            if offset_bytes.is_multiple_of(4) {
+                let _ = self.copy_agg_slots(tmp, root_base + (offset_bytes / 4) as u16, fslots);
+            } else {
+                let base_p = self.alloc_agg(2);
+                self.emit_addr_of_slot(base_p, root_base);
+                let off_p = self.offset_ptr_slot_by_bytes(base_p, offset_bytes);
+                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                    ptr_slot: off_p,
+                    src_slot: tmp,
+                    slot_count: fslots,
+                }));
+            }
+            if self.elem_borrow_origins.contains_key(&root_sym) {
+                self.emit_elem_borrow_writeback_for_sym(root_sym);
+            }
+            return last;
+        }
+        let vr = (self.eval_expr_cb)(self, value);
+        self.emit_stack_store_bytes_exact(root_base, offset_bytes, vr, fty, force_bytes);
+        if self.elem_borrow_origins.contains_key(&root_sym) {
+            self.emit_elem_borrow_writeback_for_sym(root_sym);
+        }
+        vr
+    }
+
+    pub(super) fn assign_indirect_slot(&mut self, ptr_slot: u16, fty: TypeId, value: ExprId) -> u16 {
         if fty.borrow_kind() == Some(BorrowKind::Mutable) {
             let tmp_p = self.alloc_agg(2);
             self.emit_store_mut_ptr(value, tmp_p);
@@ -304,6 +367,68 @@ impl<'a> FnLowerer<'a> {
         target_expr: ExprId,
         value: ExprId,
     ) -> u16 {
+        let mut chain = Vec::new();
+        let mut cur = target_expr;
+        for _ in 0..16 {
+            match self.table.pod.expr_node(cur).map(|(v, _)| v) {
+                Some(ExprView::FieldAccess { base, field }) => {
+                    chain.push(field);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        if !chain.is_empty() {
+            if let Some((ptr_slot, mut cur_ty)) = self.resolve_raw_deref_base_ptr(cur) {
+                let mut total_bytes = 0u32;
+                for &fname in chain.iter().rev() {
+                    let layout = resolve_composite_field_layout(
+                        self.table,
+                        self.all_modules,
+                        cur_ty,
+                        fname,
+                    );
+                    total_bytes = total_bytes.saturating_add(layout.offset_bytes);
+                    cur_ty = layout.ty;
+                }
+                return self.assign_indirect_slot_at_offset(ptr_slot, total_bytes, cur_ty, value);
+            }
+            if let Some((ExprView::Var(root_sym), _)) = self.table.pod.expr_node(cur) {
+                if let Some(&(root_base, mut cur_ty)) = self.agg_vars.get(&root_sym) {
+                    let mut total_bytes = 0u32;
+                    let mut force_bytes = false;
+                    for &fname in chain.iter().rev() {
+                        let layout = resolve_composite_field_layout(
+                            self.table,
+                            self.all_modules,
+                            cur_ty,
+                            fname,
+                        );
+                        total_bytes = total_bytes.saturating_add(layout.offset_bytes);
+                        force_bytes |= layout.is_packed_or_union;
+                        cur_ty = layout.ty;
+                    }
+                    if force_bytes
+                        || !total_bytes.is_multiple_of(4)
+                        || cur_ty.is_raw_ptr()
+                        || (!self.is_agg_ty(cur_ty)
+                            && matches!(
+                                cur_ty.strip_ref(),
+                                TypeId::I8 | TypeId::U8 | TypeId::I16 | TypeId::U16 | TypeId::BOOL
+                            ))
+                    {
+                        return self.assign_resolved_field_bytes(
+                            root_sym,
+                            root_base,
+                            total_bytes,
+                            cur_ty,
+                            force_bytes,
+                            value,
+                        );
+                    }
+                }
+            }
+        }
         if let Some((ptr_slot, bare_ty)) = self.resolve_indirect_target(target_expr) {
             return self.assign_indirect_slot(ptr_slot, bare_ty, value);
         }
@@ -767,28 +892,8 @@ impl<'a> FnLowerer<'a> {
         field: SymbolId,
     ) -> Option<u16> {
         let (ptr_slot, sty) = self.resolve_indirect_target(base)?;
-        let (fslot, fty) = resolve_struct_field_layout(self.table, self.all_modules, sty, field);
-        let eff_ptr = if fslot > 0 {
-            let p = self.alloc_agg(2);
-            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetPtr {
-                dst_ptr_slot: p,
-                src_ptr_slot: ptr_slot,
-                word_offset: fslot,
-                index_reg: 0,
-                has_index: false,
-            }));
-            p
-        } else {
-            ptr_slot
-        };
-        let fslots = self.scalar_slot_count(fty);
-        let tmp = self.alloc_agg(fslots);
-        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
-            dst_slot: tmp,
-            ptr_slot: eff_ptr,
-            slot_count: fslots,
-        }));
-        Some(self.emit_scalar_stack_load(tmp, 0, false, fty))
+        let layout = resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+        Some(self.emit_ptr_load_bytes_exact(ptr_slot, layout.offset_bytes, layout.ty))
     }
 
     pub(in crate::mir::lower) fn lower_indirect_scalar_index(
@@ -860,13 +965,101 @@ impl<'a> FnLowerer<'a> {
             ptr_slot = deref_p;
             target_ty = strip_mut_ref_target(target_ty);
         }
-        let tslots = self.scalar_slot_count(target_ty);
-        let tmp = self.alloc_agg(tslots);
-        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
-            dst_slot: tmp,
-            ptr_slot,
-            slot_count: tslots,
-        }));
-        Some(self.emit_scalar_stack_load(tmp, 0, false, target_ty))
+        Some(self.emit_ptr_load_bytes_exact(ptr_slot, 0, target_ty))
+    }
+
+    pub(in crate::mir::lower) fn assign_indirect_slot_at_offset(
+        &mut self,
+        ptr_slot: u16,
+        offset_bytes: u32,
+        fty: TypeId,
+        value: ExprId,
+    ) -> u16 {
+        if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+            let eff_ptr = self.offset_ptr_slot_by_bytes(ptr_slot, offset_bytes);
+            return self.assign_indirect_slot(eff_ptr, fty, value);
+        }
+        if fty.is_raw_ptr() {
+            let tmp_p = self.alloc_agg(2);
+            let _ = self.lower_raw_ptr_into_slot(value, tmp_p);
+            let eff_ptr = self.offset_ptr_slot_by_bytes(ptr_slot, offset_bytes);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: eff_ptr,
+                src_slot: tmp_p,
+                slot_count: 2,
+            }));
+            return 0;
+        }
+        if self.is_agg_ty(fty) {
+            let eff_ptr = self.offset_ptr_slot_by_bytes(ptr_slot, offset_bytes);
+            return self.assign_indirect_slot(eff_ptr, fty, value);
+        }
+        let vr = (self.eval_expr_cb)(self, value);
+        self.emit_ptr_store_bytes_exact(ptr_slot, offset_bytes, vr, fty);
+        vr
+    }
+
+    pub(in crate::mir::lower) fn lower_raw_deref_lvalue_assign(
+        &mut self,
+        lhs: ExprId,
+        value: ExprId,
+    ) -> u16 {
+        let mut fields = Vec::new();
+        let mut cur = lhs;
+        for _ in 0..16 {
+            match self.table.pod.expr_node(cur).map(|(v, _)| v) {
+                Some(ExprView::FieldAccess { base, field }) => {
+                    fields.push(field);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        if !fields.is_empty() {
+            if let Some((ptr_slot, mut cur_ty)) = self.resolve_raw_deref_base_ptr(cur) {
+                let mut total_bytes = 0u32;
+                for &fname in fields.iter().rev() {
+                    let layout = resolve_composite_field_layout(
+                        self.table,
+                        self.all_modules,
+                        cur_ty,
+                        fname,
+                    );
+                    total_bytes = total_bytes.saturating_add(layout.offset_bytes);
+                    cur_ty = layout.ty;
+                }
+                return self.assign_indirect_slot_at_offset(ptr_slot, total_bytes, cur_ty, value);
+            }
+        }
+        if let Some((ExprView::Deref(ptr_expr), _)) = self.table.pod.expr_node(lhs) {
+            if self
+                .infer_expr_agg_info(ptr_expr)
+                .is_some_and(|(t, _)| t.is_raw_ptr())
+            {
+                let ptr_slot = self.alloc_agg(2);
+                if let Some(pty) = self.lower_raw_ptr_into_slot(ptr_expr, ptr_slot) {
+                    let elem_ty = pty
+                        .strip_one_raw_ptr()
+                        .map(|(t, _)| t)
+                        .unwrap_or(TypeId::I32);
+                    return self.assign_indirect_slot_at_offset(ptr_slot, 0, elem_ty, value);
+                }
+            }
+            return self.lower_path_field_assign_stmt(lhs, value);
+        }
+        if self
+            .infer_expr_agg_info(lhs)
+            .is_some_and(|(t, _)| t.is_raw_ptr())
+        {
+            let ptr_slot = self.alloc_agg(2);
+            if let Some(pty) = self.lower_raw_ptr_into_slot(lhs, ptr_slot) {
+                let elem_ty = pty
+                    .strip_one_raw_ptr()
+                    .map(|(t, _)| t)
+                    .unwrap_or(TypeId::I32);
+                return self.assign_indirect_slot_at_offset(ptr_slot, 0, elem_ty, value);
+            }
+        }
+        self.lower_path_field_assign_stmt(lhs, value)
     }
 }

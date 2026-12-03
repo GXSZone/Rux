@@ -162,8 +162,25 @@ impl MirOptimizer {
                         has_index: true,
                         ..
                     }
+                    | crate::mir::MirPtrOp::OffsetBytes {
+                        index_reg,
+                        has_index: true,
+                        ..
+                    }
                     | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                         max_r = max_r.max(index_reg);
+                    }
+                    crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                    | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                        max_r = max_r.max(dst);
+                    }
+                    crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                    | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                    | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                    | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                        max_r = max_r.max(src);
                     }
                     _ => {}
                 },
@@ -612,20 +629,39 @@ impl MirOptimizer {
                             *index_reg = resolve(*index_reg, &copies);
                             invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
-                        crate::mir::MirPtrOp::OffsetBytes { .. }
-                        | crate::mir::MirPtrOp::LoadFromPtrBytes { .. }
-                        | crate::mir::MirPtrOp::StoreToPtrBytes { .. }
-                        | crate::mir::MirPtrOp::LoadFloatFromPtr { .. }
-                        | crate::mir::MirPtrOp::StoreFloatToPtr { .. }
-                        | crate::mir::MirPtrOp::StackLoadBytes { .. }
-                        | crate::mir::MirPtrOp::StackStoreBytes { .. }
-                        | crate::mir::MirPtrOp::PtrFromInt { .. }
-                        | crate::mir::MirPtrOp::PtrToInt { .. }
-                        | crate::mir::MirPtrOp::CopyPtrSlot { .. } => {
+                        crate::mir::MirPtrOp::OffsetBytes {
+                            dst_ptr_slot, index_reg, has_index: true, ..
+                        }
+                        | crate::mir::MirPtrOp::PtrFromInt {
+                            dst_ptr_slot, addr_reg: index_reg,
+                        } => {
+                            *index_reg = resolve(*index_reg, &copies);
+                            invalidate_slot_range(*dst_ptr_slot, 2, &mut slot_regs, &mut slot_consts);
+                        }
+                        crate::mir::MirPtrOp::OffsetBytes { dst_ptr_slot, has_index: false, .. }
+                        | crate::mir::MirPtrOp::CopyPtrSlot { dst_ptr_slot, .. } => {
+                            invalidate_slot_range(*dst_ptr_slot, 2, &mut slot_regs, &mut slot_consts);
+                        }
+                        crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                        | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                        | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                        | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                            invalidate(*dst, &mut consts, &mut copies, &mut slot_regs);
+                        }
+                        crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                        | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. } => {
+                            *src = resolve(*src, &copies);
                             slot_regs.clear();
                             slot_consts.clear();
-                            consts.clear();
-                            copies.clear();
+                        }
+                        crate::mir::MirPtrOp::StackStoreBytes {
+                            base_slot, byte_offset, src, width_bytes,
+                        } => {
+                            *src = resolve(*src, &copies);
+                            let s0 = base_slot.saturating_add((*byte_offset / 4) as u16);
+                            let eb = byte_offset.saturating_add((*width_bytes as u32).max(1));
+                            let s1 = base_slot.saturating_add(eb.div_ceil(4) as u16);
+                            invalidate_slot_range(s0, s1.saturating_sub(s0).max(1), &mut slot_regs, &mut slot_consts);
                         }
                     }
                     out.push(MirInst::PtrOp(pop));
@@ -959,8 +995,25 @@ impl MirOptimizer {
                             has_index: true,
                             ..
                         }
+                        | crate::mir::MirPtrOp::OffsetBytes {
+                            index_reg,
+                            has_index: true,
+                            ..
+                        }
                         | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                             im.insert(index_reg);
+                        }
+                        crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
+                        | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
+                        | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
+                        | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                            im.remove(dst);
+                        }
+                        crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
+                        | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
+                        | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
+                        | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                            im.insert(src);
                         }
                         _ => {}
                     },

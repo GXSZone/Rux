@@ -235,21 +235,34 @@ fn infer_expr_type_depth(
         }
         ExprView::BorrowField { base, field, .. } => {
             let bty = lookup_var_type_maps(var_types, var_structs, var_enums, base)?;
-            let TypeKind::Struct(sidx) = bty.classify() else {
-                return None;
-            };
-            table
-                .structs
-                .get(sidx)?
-                .fields
-                .iter()
-                .find(|f| f.name == field)
-                .map(|f| f.ty)
+            lookup_composite_field_ty(table, bty, field)
         }
         ExprView::Deref(inner) => {
             infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
-                .map(|t| t.strip_ref())
+                .map(|t| {
+                    t.strip_one_raw_ptr()
+                        .map(|(pointee, _)| pointee)
+                        .unwrap_or_else(|| t.strip_ref())
+                })
         }
+        ExprView::UnsafeBlock(inner) => {
+            infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
+        }
+        ExprView::RawAddrOf { is_mut, target } => {
+            let t = infer_expr_type_depth(
+                table,
+                var_types,
+                var_structs,
+                var_enums,
+                target,
+                depth + 1,
+            )?;
+            Some(TypeId::raw_ptr_of(t, is_mut))
+        }
+        ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
+        ExprView::UnionInit { union_name, .. } => table
+            .find_union_by_name(union_name)
+            .map(|uidx| TypeId::union_type(uidx as u32)),
         ExprView::Cast { ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
         ExprView::FloatLit { is_f64, .. } => {
@@ -369,16 +382,7 @@ fn infer_expr_type_depth(
         ExprView::FieldAccess { base, field } => {
             let bty =
                 infer_expr_type_depth(table, var_types, var_structs, var_enums, base, depth + 1)?;
-            let TypeKind::Struct(sidx) = bty.classify() else {
-                return None;
-            };
-            table
-                .structs
-                .get(sidx)?
-                .fields
-                .iter()
-                .find(|f| f.name == field)
-                .map(|f| f.ty)
+            lookup_composite_field_ty(table, bty, field)
         }
         ExprView::Call {
             callee,
@@ -400,6 +404,61 @@ fn infer_expr_type_depth(
                 "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
                 "f32::to_bits" => Some(TypeId::U32),
                 "f64::to_bits" => Some(TypeId::U64),
+                "ptr::null" | "core::ptr::null" | "std::ptr::null" => {
+                    Some(TypeId::raw_ptr_of(TypeId::UNKNOWN, false))
+                }
+                "ptr::null_mut" | "core::ptr::null_mut" | "std::ptr::null_mut" => {
+                    Some(TypeId::raw_ptr_of(TypeId::UNKNOWN, true))
+                }
+                "ptr::is_null" | "core::ptr::is_null" | "std::ptr::is_null" => {
+                    Some(TypeId::BOOL)
+                }
+                "ptr::write" | "core::ptr::write" | "std::ptr::write" => Some(TypeId::UNIT),
+                "ptr::read" | "core::ptr::read" | "std::ptr::read" => {
+                    let arg0 = *table.pod.expr_list(list_start, arg_count).first()?;
+                    let pty = infer_expr_type_depth(
+                        table,
+                        var_types,
+                        var_structs,
+                        var_enums,
+                        arg0,
+                        depth + 1,
+                    )?;
+                    pty.strip_one_raw_ptr().map(|(inner, _)| inner)
+                }
+                "ptr::add"
+                | "ptr::sub"
+                | "ptr::offset"
+                | "ptr::byte_add"
+                | "ptr::byte_sub"
+                | "core::ptr::add"
+                | "core::ptr::sub"
+                | "core::ptr::offset"
+                | "core::ptr::byte_add"
+                | "core::ptr::byte_sub"
+                | "std::ptr::add"
+                | "std::ptr::sub"
+                | "std::ptr::offset"
+                | "std::ptr::byte_add"
+                | "std::ptr::byte_sub" => {
+                    let arg0 = *table.pod.expr_list(list_start, arg_count).first()?;
+                    infer_expr_type_depth(
+                        table,
+                        var_types,
+                        var_structs,
+                        var_enums,
+                        arg0,
+                        depth + 1,
+                    )
+                }
+                "size_of"
+                | "mem::size_of"
+                | "core::mem::size_of"
+                | "std::mem::size_of"
+                | "align_of"
+                | "mem::align_of"
+                | "core::mem::align_of"
+                | "std::mem::align_of" => Some(TypeId::USIZE),
                 "__rux_str_trim" => {
                     let args = table.pod.expr_list(list_start, arg_count);
                     if let Some(&arg0) = args.first() {
@@ -915,6 +974,25 @@ fn infer_expr_type_depth(
             }
             fallback
         }
+        _ => None,
+    }
+}
+
+fn lookup_composite_field_ty(table: &AstTable, bty: TypeId, field: SymbolId) -> Option<TypeId> {
+    match bty.classify() {
+        TypeKind::Struct(sidx) => table
+            .structs
+            .get(sidx)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty),
+        TypeKind::Union(uidx) => table
+            .union_def(uidx)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty),
         _ => None,
     }
 }

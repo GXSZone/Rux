@@ -2,9 +2,114 @@
 //!
 //! Boundary invariant: depends solely on `crate::core` (never referencing `super::FnLowerer`).
 
+use crate::core::layout::{
+    primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind,
+};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, MatchArm, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::mir) struct CompositeFieldLayout {
+    pub slot_index: u16,
+    pub offset_bytes: u32,
+    pub ty: TypeId,
+    pub is_packed_or_union: bool,
+}
+
+#[inline]
+pub(in crate::mir) fn ty_byte_width_and_signed(ty: TypeId) -> Option<(u8, bool)> {
+    let bare = ty.strip_ref();
+    if bare.is_raw_ptr() {
+        return Some((8, false));
+    }
+    match bare {
+        TypeId::I8 => Some((1, true)),
+        TypeId::U8 | TypeId::BOOL => Some((1, false)),
+        TypeId::I16 => Some((2, true)),
+        TypeId::U16 => Some((2, false)),
+        TypeId::I32 => Some((4, true)),
+        TypeId::U32 | TypeId::CHAR => Some((4, false)),
+        TypeId::I64 | TypeId::ISIZE => Some((8, true)),
+        TypeId::U64 | TypeId::USIZE => Some((8, false)),
+        _ => None,
+    }
+}
+
+fn resolve_type_layout_mir_depth(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    ty: TypeId,
+    depth: usize,
+) -> Option<(u32, u32)> {
+    if depth > 16 {
+        return None;
+    }
+    if let Some(pair) = primitive_size_align(ty) {
+        return Some(pair);
+    }
+    match ty.classify() {
+        TypeKind::Array(elem, len) => {
+            let (es, ea) = resolve_type_layout_mir_depth(table, all_modules, elem, depth + 1)?;
+            let count = u32::try_from(len).ok()?;
+            Some((es.checked_mul(count)?, ea))
+        }
+        TypeKind::Struct(sidx) => {
+            let sdef = table.structs.get(sidx)?;
+            let repr = table.cold.struct_repr(sidx);
+            let mut inputs = Vec::with_capacity(sdef.fields.len());
+            for f in &sdef.fields {
+                let (sz, al) = resolve_type_layout_mir_depth(table, all_modules, f.ty, depth + 1)?;
+                inputs.push(FieldLayoutInput::new(f.ty, sz, al));
+            }
+            let opts = LayoutOptions {
+                preserve_decl_order: repr.kind == ReprKind::C,
+            };
+            LayoutEngine::compute_struct_layout_with_options(repr, &inputs, opts)
+                .ok()
+                .map(|c| (c.size_bytes, c.align_bytes))
+        }
+        TypeKind::Union(uidx) => {
+            let udef = table.union_def(uidx)?;
+            let mut inputs = Vec::with_capacity(udef.fields.len());
+            for f in &udef.fields {
+                let (sz, al) = resolve_type_layout_mir_depth(table, all_modules, f.ty, depth + 1)?;
+                inputs.push(FieldLayoutInput::new(f.ty, sz, al));
+            }
+            LayoutEngine::compute_union_layout(udef.repr, &inputs)
+                .ok()
+                .map(|c| (c.size_bytes, c.align_bytes))
+        }
+        TypeKind::Enum(eidx) => {
+            let edef = table.enums.get(eidx)?;
+            let repr = table.cold.enum_repr(eidx);
+            let mut var_inputs = Vec::with_capacity(edef.variants.len());
+            for v in &edef.variants {
+                let mut fields = Vec::with_capacity(v.payload_types.len());
+                for &pty in &v.payload_types {
+                    let (sz, al) =
+                        resolve_type_layout_mir_depth(table, all_modules, pty, depth + 1)?;
+                    fields.push(FieldLayoutInput::new(pty, sz, al));
+                }
+                var_inputs.push(fields);
+            }
+            let slices: Vec<&[FieldLayoutInput]> =
+                var_inputs.iter().map(|v| v.as_slice()).collect();
+            LayoutEngine::compute_enum_layout(repr, &slices)
+                .ok()
+                .map(|c| (c.size_bytes, c.align_bytes))
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::mir) fn resolve_type_layout_mir(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    ty: TypeId,
+) -> (u32, u32) {
+    resolve_type_layout_mir_depth(table, all_modules, ty, 0).unwrap_or((4, 4))
+}
 
 #[inline]
 pub(super) fn is_str_like_ty(ty: TypeId) -> bool {
@@ -24,34 +129,132 @@ pub(super) fn build_import_aliases(table: &AstTable) -> HashMap<String, String> 
     import_aliases
 }
 
+pub(in crate::mir) fn resolve_composite_field_layout(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    sty: TypeId,
+    field: SymbolId,
+) -> CompositeFieldLayout {
+    let bare = sty.strip_ref();
+    let fname = table.symbols.resolve(field);
+    match bare.classify() {
+        TypeKind::Union(uidx) => {
+            if let Some(udef) = table.union_def(uidx) {
+                if let Some(fd) = udef.fields.iter().find(|f| f.name == field) {
+                    return CompositeFieldLayout {
+                        slot_index: 0,
+                        offset_bytes: 0,
+                        ty: fd.ty,
+                        is_packed_or_union: true,
+                    };
+                }
+            }
+            for (_, mtable) in all_modules {
+                let mut uidx = 0usize;
+                while let Some(udef) = mtable.union_def(uidx) {
+                    uidx += 1;
+                    if let Some(fd) = udef
+                        .fields
+                        .iter()
+                        .find(|f| mtable.symbols.resolve(f.name) == fname)
+                    {
+                        return CompositeFieldLayout {
+                            slot_index: 0,
+                            offset_bytes: 0,
+                            ty: fd.ty,
+                            is_packed_or_union: true,
+                        };
+                    }
+                }
+            }
+        }
+        TypeKind::Struct(sidx) => {
+            let found = table
+                .structs
+                .get(sidx)
+                .and_then(|d| {
+                    d.fields
+                        .iter()
+                        .position(|f| f.name == field)
+                        .map(|fi| (table, sidx, d, fi))
+                })
+                .or_else(|| {
+                    for (_, mtable) in all_modules {
+                        for (mi, sdef) in mtable.structs.iter().enumerate() {
+                            if let Some(fi) = sdef
+                                .fields
+                                .iter()
+                                .position(|f| mtable.symbols.resolve(f.name) == fname)
+                            {
+                                return Some((mtable, mi, sdef, fi));
+                            }
+                        }
+                    }
+                    None
+                });
+            if let Some((ftable, fsidx, sdef, fi)) = found {
+                let fd = &sdef.fields[fi];
+                let repr = ftable.cold.struct_repr(fsidx);
+                let is_packed = repr.packed.is_some();
+                let has_explicit_byte_offsets = sdef.fields.iter().any(|f| {
+                    f.offset_bytes > 0 && f.offset_bytes != f.slot_index.saturating_mul(4)
+                });
+                let offset_bytes =
+                    if has_explicit_byte_offsets && !(fd.offset_bytes == 0 && fd.slot_index > 0) {
+                        fd.offset_bytes
+                    } else if is_packed
+                        || repr.kind == ReprKind::C
+                        || repr.kind == ReprKind::Transparent
+                    {
+                        let mut inputs = Vec::with_capacity(sdef.fields.len());
+                        let mut ok = true;
+                        for f in &sdef.fields {
+                            if let Some((sz, al)) =
+                                resolve_type_layout_mir_depth(ftable, all_modules, f.ty, 0)
+                            {
+                                inputs.push(FieldLayoutInput::new(f.ty, sz, al));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            LayoutEngine::compute_struct_layout(repr, &inputs)
+                                .ok()
+                                .and_then(|c| c.field_offsets.get(fi).copied())
+                                .unwrap_or_else(|| fd.slot_index.saturating_mul(4))
+                        } else {
+                            fd.slot_index.saturating_mul(4)
+                        }
+                    } else {
+                        fd.slot_index.saturating_mul(4)
+                    };
+                return CompositeFieldLayout {
+                    slot_index: (offset_bytes / 4) as u16,
+                    offset_bytes,
+                    ty: fd.ty,
+                    is_packed_or_union: is_packed,
+                };
+            }
+        }
+        _ => {}
+    }
+    CompositeFieldLayout {
+        slot_index: 0,
+        offset_bytes: 0,
+        ty: TypeId::I32,
+        is_packed_or_union: false,
+    }
+}
+
 pub(super) fn resolve_struct_field_layout(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     sty: TypeId,
     field: SymbolId,
 ) -> (u16, TypeId) {
-    if let TypeKind::Struct(i) = sty.classify() {
-        if let Some(fd) = table
-            .structs
-            .get(i)
-            .and_then(|d| d.fields.iter().find(|f| f.name == field))
-        {
-            return (fd.slot_index as u16, fd.ty);
-        }
-        let fname = table.symbols.resolve(field);
-        for (_, mtable) in all_modules {
-            for sdef in &mtable.structs {
-                if let Some(fd) = sdef
-                    .fields
-                    .iter()
-                    .find(|f| mtable.symbols.resolve(f.name) == fname)
-                {
-                    return (fd.slot_index as u16, fd.ty);
-                }
-            }
-        }
-    }
-    (0, TypeId::I32)
+    let layout = resolve_composite_field_layout(table, all_modules, sty, field);
+    (layout.slot_index, layout.ty)
 }
 
 pub(super) fn resolve_nested_agg_slot(
@@ -367,6 +570,26 @@ pub(super) fn map_callee_agg_type(
             Some((TypeId::enum_type(local_idx as u32), cdef.total_slots as u16))
         }
         TypeKind::ArrayI32(n) if n > 1 => Some((TypeId::array_i32(n as u32), n as u16)),
+        TypeKind::Union(cuidx) => {
+            let cdef = ctable.union_def(cuidx)?;
+            let cname = ctable.symbols.resolve(cdef.name);
+            let mut local_idx = cuidx;
+            let mut uidx = 0usize;
+            while let Some(udef) = local_table.union_def(uidx) {
+                if local_table.symbols.resolve(udef.name) == cname {
+                    local_idx = uidx;
+                    break;
+                }
+                uidx += 1;
+            }
+            Some((TypeId::union_type(local_idx as u32), cdef.total_slots.max(1) as u16))
+        }
+        TypeKind::RawPtr { inner, mutable } => {
+            let local_inner = map_callee_agg_type(local_table, ctable, inner)
+                .map(|(t, _)| t)
+                .unwrap_or(inner);
+            Some((TypeId::raw_ptr_of(local_inner, mutable), 2))
+        }
         TypeKind::Array(elem, n) => {
             let local_elem = map_callee_agg_type(local_table, ctable, elem)
                 .map(|(t, _)| t)
@@ -415,7 +638,11 @@ pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
         return true;
     }
     match ty.classify() {
-        TypeKind::Vec(_) | TypeKind::Map(_, _) | TypeKind::Struct(_) => true,
+        TypeKind::Vec(_)
+        | TypeKind::Map(_, _)
+        | TypeKind::Struct(_)
+        | TypeKind::Union(_)
+        | TypeKind::RawPtr { .. } => true,
         TypeKind::Enum(eidx) => table
             .enums
             .get(eidx)
@@ -459,17 +686,31 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
         TypeKind::Struct(sidx) => table
             .structs
             .get(sidx)
-            .map(|s| s.total_slots as u16)
+            .map(|s| {
+                if s.total_slots > 0 {
+                    s.total_slots as u16
+                } else {
+                    resolve_type_layout_mir_depth(table, &[], ty, 0)
+                        .map(|(sz, _)| sz.div_ceil(4).max(1) as u16)
+                        .unwrap_or(1)
+                }
+            })
             .unwrap_or(2),
         TypeKind::Enum(eidx) => table
             .enums
             .get(eidx)
             .map(|e| e.total_slots as u16)
             .unwrap_or(2),
-        TypeKind::Union(uidx) => table
-            .union_def(uidx)
-            .map(|u| u.total_slots as u16)
-            .unwrap_or(2),
+        TypeKind::Union(uidx) => {
+            let def_slots = table
+                .union_def(uidx)
+                .map(|u| u.total_slots.max(1) as u16)
+                .unwrap_or(2);
+            let layout_slots = resolve_type_layout_mir_depth(table, &[], ty, 0)
+                .map(|(sz, _)| sz.div_ceil(4).max(1) as u16)
+                .unwrap_or(def_slots);
+            def_slots.max(layout_slots)
+        }
         TypeKind::ArrayI32(n) => n.max(1) as u16,
         TypeKind::Array(elem, n) => (n.max(1) as u16).saturating_mul(elem_stride(table, elem)),
         TypeKind::Primitive(_) if ty.strip_ref().is_f64() => 2,

@@ -130,6 +130,7 @@ pub(in crate::sema) struct BorrowChecker {
     pub(super) loop_continue_snaps: Vec<Vec<BranchStateSnapshot>>,
     pub(super) loop_break_snaps: Vec<Vec<BranchStateSnapshot>>,
     pub(super) next_loan_bit: u32,
+    pub(super) in_unsafe_depth: usize,
 }
 
 impl BorrowChecker {
@@ -170,7 +171,23 @@ impl BorrowChecker {
             loop_continue_snaps: Vec::new(),
             loop_break_snaps: Vec::new(),
             next_loan_bit: 0,
+            in_unsafe_depth: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn enter_unsafe(&mut self) {
+        self.in_unsafe_depth = self.in_unsafe_depth.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn exit_unsafe(&mut self) {
+        self.in_unsafe_depth = self.in_unsafe_depth.saturating_sub(1);
+    }
+
+    #[inline]
+    pub(super) fn is_in_unsafe(&self) -> bool {
+        self.in_unsafe_depth > 0
     }
 
     #[inline]
