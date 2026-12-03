@@ -836,6 +836,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some(builtin_dst) = self.try_lower_builtin_call(callee_name, &exprs, None) {
                     return builtin_dst;
                 }
+                if Self::is_pin_passthrough_callee(callee_name) && !exprs.is_empty() {
+                    return self.lower_expr(exprs[0]);
+                }
                 if self.inline_ret_stack.len() < 8 {
                     if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
                         if !self.is_async_poll_fn_def(ctable, f) {

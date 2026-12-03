@@ -1008,6 +1008,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some(res) = self.try_lower_collection_agg_call(cname, &exprs, dest_base, dest_ty) {
                     return res;
                 }
+                if Self::is_pin_passthrough_callee(cname) && !exprs.is_empty() {
+                    return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
+                }
                 if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
                     if self.inline_ret_stack.len() < 8 && !self.is_async_poll_fn_def(ctable, func)
                     {

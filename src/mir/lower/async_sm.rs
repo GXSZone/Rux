@@ -292,6 +292,8 @@ impl<'a> FnLowerer<'a> {
             resume_labels: resume_labels.clone(),
         });
 
+        self.load_async_entry_captures(self_ptr_slot, sidx, &state_fields, false);
+
         let state_reg = self.emit_ptr_read_scalar(self_ptr_slot, 0, TypeId::I32);
         self.emit_jump_if_eq_imm(state_reg, 0, stage_0_lbl);
         for (sid, &rlbl) in resume_labels.iter().enumerate() {
@@ -300,7 +302,7 @@ impl<'a> FnLowerer<'a> {
         self.insts.push(MirInst::Jump(trap_lbl));
 
         self.insts.push(MirInst::Label(stage_0_lbl));
-        self.load_async_entry_captures(self_ptr_slot, sidx, &state_fields);
+        self.load_async_entry_captures(self_ptr_slot, sidx, &state_fields, true);
 
         let tail_expr_opt = if func.stmt_len > 0 {
             match self
@@ -343,6 +345,7 @@ impl<'a> FnLowerer<'a> {
         self_ptr_slot: u16,
         state_struct_idx: usize,
         fields: &[crate::core::pod_ast::StructFieldDef],
+        stage0_only: bool,
     ) {
         for (fi, f) in fields.iter().enumerate() {
             let fname = self.table.symbols.resolve(f.name);
@@ -355,8 +358,25 @@ impl<'a> FnLowerer<'a> {
                 (Some(bk), None) => TypeId::ref_of_elem(raw_fty, bk),
                 _ => raw_fty,
             };
-            self.var_tys.insert(f.name, fty);
             let is_mut_ref = fty.borrow_kind() == Some(BorrowKind::Mutable) && !fty.is_dyn_fat_ptr();
+            let is_ptr_or_fn = (fty.is_raw_ptr() && !fty.is_dyn_fat_ptr()) || fty.is_fn_ptr();
+            let is_borrowed_agg = !is_mut_ref
+                && !is_ptr_or_fn
+                && self.is_agg_ty(fty)
+                && fty.borrow_kind() == Some(BorrowKind::Shared)
+                && !fty.is_dyn_fat_ptr();
+            let needs_stage0_state = if is_mut_ref || is_ptr_or_fn || is_borrowed_agg {
+                false
+            } else if self.is_agg_ty(fty) {
+                self.drop_resource_for_ty(0, fty).is_some() || self.reassigned_vars.contains(&f.name)
+            } else {
+                self.addr_taken_scalars.contains(&f.name)
+                    || self.reassigned_vars.contains(&f.name)
+            };
+            if needs_stage0_state != stage0_only {
+                continue;
+            }
+            self.var_tys.insert(f.name, fty);
             if is_mut_ref {
                 let ptr_slot = self.alloc_agg(2);
                 self.emit_ptr_copy_agg_from_offset(ptr_slot, self_ptr_slot, f.offset_bytes, 2);
@@ -364,7 +384,7 @@ impl<'a> FnLowerer<'a> {
                     .insert(f.name, (ptr_slot, strip_mut_ref_target(fty)));
                 continue;
             }
-            if (fty.is_raw_ptr() && !fty.is_dyn_fat_ptr()) || fty.is_fn_ptr() {
+            if is_ptr_or_fn {
                 let ptr_slot = self.alloc_agg(2);
                 self.emit_ptr_copy_agg_from_offset(ptr_slot, self_ptr_slot, f.offset_bytes, 2);
                 self.agg_vars.insert(f.name, (ptr_slot, fty));
@@ -377,8 +397,7 @@ impl<'a> FnLowerer<'a> {
                 self.emit_ptr_copy_agg_from_offset(local_slot, self_ptr_slot, f.offset_bytes, slots);
                 self.agg_vars.insert(f.name, (local_slot, fty));
                 self.agg_var_slots.insert(f.name, slots);
-                let is_borrowed = fty.borrow_kind() == Some(BorrowKind::Shared) && !fty.is_dyn_fat_ptr();
-                if is_borrowed {
+                if is_borrowed_agg {
                     self.ref_agg_vars.insert(f.name);
                 } else {
                     self.var_scope_depths.insert(f.name, 0);

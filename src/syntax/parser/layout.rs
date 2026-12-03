@@ -175,11 +175,16 @@ impl<'a> PodParser<'a> {
                     FieldLayoutInput::new(f.ty, sz, al)
                 })
                 .collect();
+            let preserve_order = self
+                .table
+                .symbols
+                .resolve(name)
+                .starts_with("__AsyncState_");
             let layout = match LayoutEngine::compute_struct_layout(
                 repr,
                 &inputs,
                 LayoutOptions {
-                    preserve_decl_order: false,
+                    preserve_decl_order: preserve_order,
                 },
             ) {
                 Ok(l) => l,
@@ -270,7 +275,7 @@ impl<'a> PodParser<'a> {
         };
         let eff_is_copy =
             is_copy && !field_borrows.iter().any(|b| *b == Some(BorrowKind::Mutable));
-        self.table.structs.push(StructDef {
+        let def = StructDef {
             name,
             name_span,
             fields,
@@ -279,7 +284,12 @@ impl<'a> PodParser<'a> {
             total_slots,
             is_copy: eff_is_copy,
             span: full_span,
-        });
+        };
+        if sidx < self.table.structs.len() {
+            self.table.structs[sidx] = def;
+        } else {
+            self.table.structs.push(def);
+        }
         if repr != ReprSpec::of(ReprKind::Rust) {
             self.table.cold.set_repr(ColdReprTarget::Struct(sidx), repr);
         }

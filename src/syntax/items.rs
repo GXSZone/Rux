@@ -516,7 +516,12 @@ impl<'a> PodParser<'a> {
         if let Some(lang) = lang_item {
             self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
-        let sidx = self.table.structs.len();
+        let sidx = self
+            .table
+            .structs
+            .iter()
+            .position(|s| s.name == name && s.fields.is_empty() && s.total_slots == 0)
+            .unwrap_or(self.table.structs.len());
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
         }

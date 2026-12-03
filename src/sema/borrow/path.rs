@@ -218,7 +218,7 @@ impl BorrowChecker {
                     self.ref_kinds.get(&sym).copied()
                 }
             }
-            ExprView::Deref(inner) => {
+            ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
                 self.expr_borrowed_kind_masked(table, inner, masked, depth + 1)
             }
             ExprView::FieldAccess { base, .. } => {
@@ -576,7 +576,7 @@ impl BorrowChecker {
             | ExprView::ArrayIndex { .. }
             | ExprView::SliceIndex { .. } => true,
             ExprView::Var(sym) => !masked.contains(&sym) && self.ref_kinds.contains_key(&sym),
-            ExprView::Deref(inner) => {
+            ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
                 self.expr_is_borrowed_place_masked(table, inner, masked, depth + 1)
             }
             ExprView::FieldAccess { base: inner, field } => {

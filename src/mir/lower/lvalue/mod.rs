@@ -411,13 +411,16 @@ impl<'a> FnLowerer<'a> {
                 }
                 None
             }
-            ExprView::Block { tail, .. } => self.expr_yields_mut_ptr(tail, depth + 1),
+            ExprView::Block { tail, .. } | ExprView::UnsafeBlock(tail) => {
+                self.expr_yields_mut_ptr(tail, depth + 1)
+            }
             ExprView::Call {
                 callee,
                 list_start,
                 arg_count,
             } => {
-                if self.table.symbols.resolve(callee) == "__elem_borrow" && arg_count >= 1 {
+                let cname = self.table.symbols.resolve(callee);
+                if cname == "__elem_borrow" && arg_count >= 1 {
                     let args = self.table.pod.expr_list(list_start, arg_count);
                     let last = *args.last()?;
                     if let Some(t) = self.expr_yields_mut_ptr(last, depth + 1) {
@@ -430,6 +433,10 @@ impl<'a> FnLowerer<'a> {
                     }
                     return None;
                 }
+                if Self::is_pin_passthrough_callee(cname) && arg_count >= 1 {
+                    let first = self.table.pod.expr_list(list_start, arg_count)[0];
+                    return self.expr_yields_mut_ptr(first, depth + 1);
+                }
                 if let Some((ctable, _, f)) = self.resolve_ast_callee(callee) {
                     let eff_ret = fn_effective_return_ty(ctable, f);
                     let mapped = self
@@ -438,12 +445,6 @@ impl<'a> FnLowerer<'a> {
                         .unwrap_or(eff_ret);
                     return (mapped.borrow_kind() == Some(BorrowKind::Mutable))
                         .then(|| strip_mut_ref_target(mapped));
-                }
-                if Self::is_pin_passthrough_callee(self.table.symbols.resolve(callee))
-                    && arg_count >= 1
-                {
-                    let first = self.table.pod.expr_list(list_start, arg_count)[0];
-                    return self.expr_yields_mut_ptr(first, depth + 1);
                 }
                 None
             }
@@ -646,13 +647,13 @@ impl<'a> FnLowerer<'a> {
                 callee,
                 list_start,
                 arg_count,
-            } if self.resolve_ast_callee(callee).is_none()
-                && Self::is_pin_passthrough_callee(self.table.symbols.resolve(callee))
+            } if Self::is_pin_passthrough_callee(self.table.symbols.resolve(callee))
                 && arg_count >= 1 =>
             {
                 let first_arg = self.table.pod.expr_list(list_start, arg_count)[0];
                 self.resolve_place_loc(first_arg)
             }
+            ExprView::UnsafeBlock(inner) => self.resolve_place_loc(inner),
             ExprView::FieldAccess { base, field } => {
                 let loc = self.resolve_place_loc(base)?;
                 let bty = match loc {
@@ -843,6 +844,9 @@ impl<'a> FnLowerer<'a> {
             return;
         };
         match view {
+            ExprView::UnsafeBlock(inner) => {
+                self.emit_store_mut_ptr(inner, dst_ptr_slot);
+            }
             ExprView::If { .. } | ExprView::Match { .. } | ExprView::Block { .. } => {
                 let sent = TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Mutable);
                 let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, sent);

@@ -716,7 +716,9 @@ fn scan_expr_mut_capture(
                     depth + 1,
                 );
             } else {
-                let mut_ctx_base = matches!(cname, "__elem_borrow") && in_value_ctx;
+                let mut_ctx_base = (cname == "__elem_borrow"
+                    || super::b2_meta::is_pin_passthrough_callee_name(cname))
+                    && in_value_ctx;
                 let callee_fn_opt = if !include_bare_var {
                     table
                         .functions

@@ -31,6 +31,7 @@ pub(in crate::syntax::ty) struct AsyncSlotGroup {
 pub(in crate::syntax::ty) struct AsyncLivenessPlan {
     pub(in crate::syntax::ty) live_vars: Vec<AsyncLiveVar>,
     pub(in crate::syntax::ty) slot_groups: Vec<AsyncSlotGroup>,
+    pub(in crate::syntax::ty) entry_last_uses: HashMap<SymbolId, u16>,
 }
 
 struct DeclRecord {
@@ -48,6 +49,8 @@ struct LivenessWalker<'a> {
     param_set: HashSet<SymbolId>,
     decls: Vec<DeclRecord>,
     active_decl: HashMap<SymbolId, usize>,
+    entry_last_uses: HashMap<SymbolId, u16>,
+    entry_use_trace: Vec<SymbolId>,
     cur_stage: u16,
 }
 
@@ -57,6 +60,11 @@ impl<'a> LivenessWalker<'a> {
             if self.cur_stage > self.decls[idx].last_use_stage {
                 self.decls[idx].last_use_stage = self.cur_stage;
             }
+        } else if let Some(last) = self.entry_last_uses.get_mut(&sym) {
+            if self.cur_stage > *last {
+                *last = self.cur_stage;
+            }
+            self.entry_use_trace.push(sym);
         }
     }
 
@@ -122,16 +130,16 @@ impl<'a> LivenessWalker<'a> {
                 self.walk_expr(value, used_in_scope);
                 if let Some(&idx) = self.active_decl.get(&target) {
                     used_in_scope.insert(idx);
-                    self.record_use(target);
                 }
+                self.record_use(target);
             }
             StmtView::IndexAssign { base, index, value } => {
                 self.walk_expr(index, used_in_scope);
                 self.walk_expr(value, used_in_scope);
                 if let Some(&idx) = self.active_decl.get(&base) {
                     used_in_scope.insert(idx);
-                    self.record_use(base);
                 }
+                self.record_use(base);
             }
             StmtView::PathFieldAssign { target_expr, value }
             | StmtView::RawDerefAssign {
@@ -147,12 +155,12 @@ impl<'a> LivenessWalker<'a> {
             StmtView::Move { source, dest } => {
                 if let Some(&idx) = self.active_decl.get(&source) {
                     used_in_scope.insert(idx);
-                    self.record_use(source);
                 }
+                self.record_use(source);
                 if let Some(&idx) = self.active_decl.get(&dest) {
                     used_in_scope.insert(idx);
-                    self.record_use(dest);
                 }
+                self.record_use(dest);
             }
             StmtView::While {
                 cond,
@@ -161,6 +169,7 @@ impl<'a> LivenessWalker<'a> {
             } => {
                 let entry_stage = self.cur_stage;
                 let decl_len_before_loop = self.decls.len();
+                let entry_trace_mark = self.entry_use_trace.len();
                 let mut loop_used = HashSet::new();
                 self.walk_expr(cond, &mut loop_used);
                 self.walk_stmt_slice(body_start, body_len as usize, &mut loop_used);
@@ -171,6 +180,13 @@ impl<'a> LivenessWalker<'a> {
                             && exit_stage > self.decls[idx].last_use_stage
                         {
                             self.decls[idx].last_use_stage = exit_stage;
+                        }
+                    }
+                    for &sym in &self.entry_use_trace[entry_trace_mark..] {
+                        if let Some(last) = self.entry_last_uses.get_mut(&sym) {
+                            if exit_stage > *last {
+                                *last = exit_stage;
+                            }
                         }
                     }
                 }
@@ -212,14 +228,14 @@ impl<'a> LivenessWalker<'a> {
             | ExprView::BorrowField { base: sym, .. } => {
                 if let Some(&idx) = self.active_decl.get(&sym) {
                     used_in_scope.insert(idx);
-                    self.record_use(sym);
                 }
+                self.record_use(sym);
             }
             ExprView::ArrayIndex { base, index } => {
                 if let Some(&idx) = self.active_decl.get(&base) {
                     used_in_scope.insert(idx);
-                    self.record_use(base);
                 }
+                self.record_use(base);
                 self.walk_expr(index, used_in_scope);
             }
             ExprView::Deref(inner)
@@ -406,12 +422,20 @@ pub(in crate::syntax::ty) fn analyze_async_liveness(
     table: &AstTable,
     stmts: &[(StmtView, Span)],
     params: &[(SymbolId, TypeId)],
+    extra_entries: &[SymbolId],
     local_var_types: &HashMap<SymbolId, TypeId>,
     resolve_expr_ty: &dyn Fn(ExprId) -> Option<TypeId>,
     resolve_size_align: &dyn Fn(TypeId) -> (u32, u32),
     needs_drop: &dyn Fn(TypeId) -> bool,
 ) -> AsyncLivenessPlan {
     let param_set: HashSet<SymbolId> = params.iter().map(|&(s, _)| s).collect();
+    let mut entry_last_uses = HashMap::new();
+    for &(s, _) in params {
+        entry_last_uses.insert(s, 0);
+    }
+    for &s in extra_entries {
+        entry_last_uses.insert(s, 0);
+    }
     let mut walker = LivenessWalker {
         table,
         local_var_types,
@@ -419,10 +443,13 @@ pub(in crate::syntax::ty) fn analyze_async_liveness(
         param_set,
         decls: Vec::new(),
         active_decl: HashMap::new(),
+        entry_last_uses,
+        entry_use_trace: Vec::new(),
         cur_stage: 0,
     };
     let mut used = HashSet::new();
     walker.walk_stmt_list(stmts, &mut used);
+    let entry_last_uses = walker.entry_last_uses;
 
     // Exclude variables whose entire lifetime [def_stage, last_use_stage] fits inside a single stage.
     let mut candidates: Vec<(usize, DeclRecord, u32, u32, bool)> = walker
@@ -511,5 +538,6 @@ pub(in crate::syntax::ty) fn analyze_async_liveness(
     AsyncLivenessPlan {
         live_vars,
         slot_groups,
+        entry_last_uses,
     }
 }

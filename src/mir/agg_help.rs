@@ -438,7 +438,9 @@ pub(in crate::mir) fn resolve_nested_agg_slot(
             let (fslot, fty) = resolve_struct_field_layout(table, all_modules, sty, field);
             Some((bslot + fslot, fty))
         }
-        ExprView::Deref(inner) => resolve_nested_agg_slot(table, all_modules, agg_vars, inner),
+        ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
+            resolve_nested_agg_slot(table, all_modules, agg_vars, inner)
+        }
         ExprView::FieldAccess { base, field } => {
             let (bslot, sty) = resolve_nested_agg_slot(table, all_modules, agg_vars, base)?;
             if super::b2_meta::is_pin_pointer_field_for_ty(table, resolve_mir_type(table, sty), field) {
@@ -882,7 +884,20 @@ pub(in crate::mir) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId
             {
                 return true;
             }
-            Some(ExprView::FieldAccess { base, .. } | ExprView::Deref(base)) => {
+            Some(ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            }) if super::b2_meta::is_pin_passthrough_callee_name(table.symbols.resolve(callee))
+                && arg_count >= 1 =>
+            {
+                expr_id = table.pod.expr_list(list_start, arg_count)[0];
+            }
+            Some(
+                ExprView::FieldAccess { base, .. }
+                | ExprView::Deref(base)
+                | ExprView::UnsafeBlock(base),
+            ) => {
                 expr_id = base;
             }
             _ => return false,

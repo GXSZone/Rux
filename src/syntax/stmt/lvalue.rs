@@ -316,6 +316,8 @@ impl<'a> PodParser<'a> {
             }
         } else {
             let inner = self.build_lvalue_expr(target, ptr_tok.span, &segs);
+            let inner_ty = self.resolve_expr_type(inner);
+            let is_raw_expr = inner_ty.is_some_and(|t| t.is_raw_ptr());
             let lspan = Span::new(st.span.start, self.span_of(inner).end);
             let target_expr = self.table.pod.push_expr(ExprView::Deref(inner), lspan);
             let value = if Self::compound_binop_for_token(assign_op.kind).is_some() {
@@ -327,7 +329,7 @@ impl<'a> PodParser<'a> {
             };
             let semi = self.expect(TokenKind::Semi, "`;`");
             let full_sp = Span::new(st.span.start, semi.span.end);
-            if is_raw_ptr {
+            if is_raw_expr {
                 out.push((
                     StmtView::RawDerefAssign {
                         ptr_expr: target_expr,

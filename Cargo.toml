@@ -37,6 +37,10 @@ path = "tests/parity/macro_rules_parity_test.rs"
 name = "dyn_trait_vtable_test"
 path = "tests/parity/dyn_trait_vtable_test.rs"
 
+[[test]]
+name = "async_await_parity_test"
+path = "tests/parity/async_await_parity_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

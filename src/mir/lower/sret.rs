@@ -230,7 +230,10 @@ impl<'a> FnLowerer<'a> {
                     || (i == 0
                         && func.receiver_struct.is_some()
                         && (func.receiver_borrow.is_some() || is_drop_fn)));
-            if is_mut_borrow && i < 255 && self.escaping_mut_params.contains(&psym) {
+            if is_mut_borrow
+                && i < 255
+                && (self.escaping_mut_params.contains(&psym) || raw_pty.is_pin())
+            {
                 let ptr_slot = self.alloc_agg(2);
                 self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                     ptr_slot,

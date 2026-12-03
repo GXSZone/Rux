@@ -557,6 +557,10 @@ pub(in crate::mir) fn resolve_arm_discriminant(
 }
 
 pub(in crate::mir) fn is_pin_passthrough_callee_name(cname: &str) -> bool {
+    if cname.starts_with("__pin_new_unchecked_") || cname.starts_with("__pin_get_unchecked_mut_")
+    {
+        return true;
+    }
     let method = if let Some(rest) = cname
         .strip_prefix("core::pin::Pin::")
         .or_else(|| cname.strip_prefix("std::pin::Pin::"))

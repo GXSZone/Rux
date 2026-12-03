@@ -584,6 +584,20 @@ fn check_orphan_rules(
             continue;
         }
         let trait_str = table.symbols.resolve(imp.trait_name);
+        if !imp.is_negative
+            && matches!(trait_str, "Send" | "Sync")
+            && imp.target_name != SymbolId::NONE
+            && table.symbols.resolve(imp.target_name) == "Waker"
+            && table.structs.iter().any(|s| s.name == imp.target_name)
+            && table
+                .cold
+                .pools()
+                .trait_impl_exts
+                .iter()
+                .any(|e| e.is_unsafe && e.target_name == imp.target_name && e.trait_name == imp.trait_name)
+        {
+            continue;
+        }
         let generic_names: HashSet<SymbolId> = imp
             .generic_params
             .iter()

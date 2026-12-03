@@ -151,6 +151,33 @@ impl<'a> PodParser<'a> {
             }
             let (body, arm_end) = if self.peek().kind == TokenKind::LBrace {
                 self.parse_brace_block_expr()
+            } else if self.peek().kind == TokenKind::KwReturn {
+                let rtok = self.advance();
+                let (val, end) = if matches!(
+                    self.peek().kind,
+                    TokenKind::Comma | TokenKind::RBrace | TokenKind::Semi
+                ) {
+                    (
+                        self.table.pod.push_expr(ExprView::IntLit(0), rtok.span),
+                        rtok.span.end,
+                    )
+                } else {
+                    let e = self.parse_sub_expr(0);
+                    let end = self.span_of(e).end;
+                    (e, end)
+                };
+                let sp = Span::new(rtok.span.start, end);
+                let (stmt_start, stmt_len) =
+                    self.table.pod.push_stmts(&[(StmtView::Return(val), sp)]);
+                let blk = self.table.pod.push_expr(
+                    ExprView::Block {
+                        stmt_start,
+                        stmt_len: stmt_len as u16,
+                        tail: ExprId::NONE,
+                    },
+                    sp,
+                );
+                (blk, end)
             } else {
                 let e = self.parse_sub_expr(0);
                 let end = self.span_of(e).end;

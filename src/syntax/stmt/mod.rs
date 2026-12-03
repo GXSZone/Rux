@@ -63,7 +63,7 @@ impl<'a> PodParser<'a> {
                 self.advance();
             }
             TokenKind::LBrace => {
-                let (items, blk_span) = self.parse_stmt_vec();
+                let (items, blk_span) = self.parse_non_tail_stmt_vec();
                 let then_len = items.len() as u16;
                 let (then_start, _) = self.table.pod.push_stmts(&items);
                 let cond = self.table.pod.push_expr(ExprView::BoolLit(true), blk_span);
@@ -85,7 +85,7 @@ impl<'a> PodParser<'a> {
             TokenKind::KwLoop => {
                 let kw = self.advance();
                 let cond = self.table.pod.push_expr(ExprView::BoolLit(true), kw.span);
-                let (items, blk_span) = self.parse_stmt_vec();
+                let (items, blk_span) = self.parse_non_tail_stmt_vec();
                 let (body_start, body_len) = self.table.pod.push_stmts(&items);
                 out.push((
                     StmtView::While {
@@ -742,6 +742,14 @@ impl<'a> PodParser<'a> {
         false
     }
 
+
+    pub(super) fn parse_non_tail_stmt_vec(&mut self) -> (Vec<(StmtView, Span)>, Span) {
+        let prev = self.in_expr_block;
+        self.in_expr_block = true;
+        let res = self.parse_stmt_vec();
+        self.in_expr_block = prev;
+        res
+    }
 
     pub(in crate::syntax) fn parse_stmt_vec(&mut self) -> (Vec<(StmtView, Span)>, Span) {
         let lb = self.expect(TokenKind::LBrace, "`{`");

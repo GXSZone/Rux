@@ -208,10 +208,12 @@ impl<'a> PodParser<'a> {
         let poll_name = format!("{}::poll", state_name);
         let poll_sym = self.table.symbols.intern(&poll_name);
 
+        let cap_syms: Vec<SymbolId> = spec.captures.iter().map(|&(s, _, _)| s).collect();
         let liveness = analyze_async_liveness(
             &self.table,
             &spec.body_stmts,
             &spec.params,
+            &cap_syms,
             &spec.local_var_types,
             &|eid| self.resolve_expr_type(eid),
             &|ty| self.resolve_field_size_align(ty, None),
@@ -393,8 +395,37 @@ impl<'a> PodParser<'a> {
             field_borrows,
         );
 
-        let mut suspend_vars = Vec::with_capacity(liveness.live_vars.len());
+        let entry_field_count = spec.params.len() + spec.captures.len();
+        let mut suspend_vars = Vec::with_capacity(entry_field_count + liveness.live_vars.len());
         if let Some(sdef) = self.table.structs.get(sidx) {
+            for fi in 1..=entry_field_count {
+                let Some(pf) = parsed_fields.get(fi) else {
+                    continue;
+                };
+                let Some(sf) = sdef.fields.get(fi) else {
+                    continue;
+                };
+                let fbor = pf.borrow;
+                let is_ref_or_ptr = fbor.is_some()
+                    || pf.raw_ty.is_explicit_ref()
+                    || pf.raw_ty.is_raw_ptr()
+                    || pf.raw_ty.is_fn_ptr();
+                if is_ref_or_ptr {
+                    continue;
+                }
+                let last_use = liveness.entry_last_uses.get(&sf.name).copied().unwrap_or(0);
+                if last_use > 0 {
+                    suspend_vars.push(AsyncSuspendVarSpec {
+                        name: sf.name,
+                        ty: pf.raw_ty,
+                        def_stage: 0,
+                        last_use_stage: last_use,
+                        slot_offset: sf.offset_bytes,
+                        field_idx: fi as u32,
+                        span: spec.span,
+                    });
+                }
+            }
             for lv in &liveness.live_vars {
                 if !self.is_marker_auto_trait_syntax(lv.ty, false, 0) {
                     is_send = false;

@@ -236,6 +236,22 @@ impl<'a> PodParser<'a> {
         if has_user_waker {
             return;
         }
+        let zsp = Span::new(0, 0);
+        for pre_name in ["RawWakerVTable", "RawWaker"] {
+            if self.lookup_struct_by_name(pre_name).is_none() {
+                let sym = self.table.symbols.intern(pre_name);
+                self.table.structs.push(crate::core::pod_ast::StructDef {
+                    name: sym,
+                    name_span: zsp,
+                    fields: Vec::new(),
+                    size_bytes: 0,
+                    align_bytes: 1,
+                    total_slots: 0,
+                    is_copy: true,
+                    span: zsp,
+                });
+            }
+        }
         self.parse_prim_source_block(WAKER_PRIM_SRC);
     }
 

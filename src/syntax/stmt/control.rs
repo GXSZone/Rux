@@ -102,7 +102,7 @@ impl<'a> PodParser<'a> {
                     saved.push(self.save_and_bind_iter_var(user_idx, TypeId::I32));
                 }
 
-                let (user_body, blk_span) = self.parse_stmt_vec();
+                let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
                 self.restore_iter_var_bindings(saved);
 
                 let source_kind = if chain.is_slice {
@@ -198,7 +198,7 @@ impl<'a> PodParser<'a> {
                 let v_borrowed = !self.is_copy_type_syntax(val_ty);
                 saved.push(self.save_and_bind_iter_var_borrowed(v_sym, val_ty, v_borrowed));
             }
-            let (user_body, blk_span) = self.parse_stmt_vec();
+            let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
             self.restore_iter_var_bindings(saved);
             let cur_sym = self.fresh_synth_sym("hm_cur");
             let cap_sym = self.fresh_synth_sym("hm_cap");
@@ -288,7 +288,7 @@ impl<'a> PodParser<'a> {
             };
             let var_borrowed = !is_slice && !self.is_copy_type_syntax(elem_ty);
             let saved = vec![self.save_and_bind_iter_var_borrowed(var_sym, elem_ty, var_borrowed)];
-            let (user_body, blk_span) = self.parse_stmt_vec();
+            let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
             self.restore_iter_var_bindings(saved);
             emit_for_collection_loop(
                 &mut self.table,
@@ -317,7 +317,7 @@ impl<'a> PodParser<'a> {
         out.extend(self.pending_stmts.drain(..));
         let cur_sym = self.fresh_synth_sym("for_cur");
         let end_sym = self.fresh_synth_sym("for_end");
-        let (user_body, blk_span) = self.parse_stmt_vec();
+        let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
         emit_for_range_loop(
             &mut self.table,
             single_sym,
@@ -357,7 +357,7 @@ impl<'a> PodParser<'a> {
                 }
             }
             let saved_scope = self.save_lexical_scope();
-            let (user_body, blk_span) = self.parse_stmt_vec();
+            let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
             self.restore_lexical_scope(saved_scope);
             self.restore_iter_var_bindings(saved);
             let cont_sym = self.fresh_synth_sym("wlet_cont");
@@ -383,7 +383,7 @@ impl<'a> PodParser<'a> {
         }
         let cond = self.parse_expr(0);
         out.extend(self.pending_stmts.drain(..));
-        let (items, blk_span) = self.parse_stmt_vec();
+        let (items, blk_span) = self.parse_non_tail_stmt_vec();
         let (body_start, body_len) = self.table.pod.push_stmts(&items);
         out.push((
             StmtView::While {

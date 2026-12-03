@@ -201,7 +201,9 @@ impl BorrowChecker {
             } else {
                 BorrowKind::Shared
             }),
-            ExprView::Deref(inner) => self.expr_borrowed_kind_with_env(table, inner, env, depth + 1),
+            ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
+                self.expr_borrowed_kind_with_env(table, inner, env, depth + 1)
+            }
             ExprView::FieldAccess { base, .. } => {
                 if let Some((root, fields)) = extract_field_access_chain(table, expr_id) {
                     if let Some((ExprView::Var(root_sym), _)) = table.pod.expr_node(root) {
@@ -765,7 +767,7 @@ impl BorrowChecker {
                     }
                 }
             }
-            ExprView::Deref(inner) => {
+            ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
                 self.collect_expr_field_borrows_with_env(table, inner, env, prefix, out, depth + 1);
             }
             ExprView::If {
