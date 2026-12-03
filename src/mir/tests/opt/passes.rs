@@ -1,9 +1,9 @@
-use super::*;
-use crate::core::{IsaKind, SymbolId};
+use crate::core::{BinaryOp, IsaKind, SymbolId};
 use crate::mir::opt::MirOptimizer;
 use crate::mir::regalloc::LinearScanRegAlloc;
 use crate::mir::vm::MirVm;
-use crate::mir::{MirFunction, MirModule};
+use crate::mir::{MirFunction, MirInst, MirModule, MirOptStats};
+use std::collections::HashMap;
 
 fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i32, String) {
     let mf = MirFunction {
