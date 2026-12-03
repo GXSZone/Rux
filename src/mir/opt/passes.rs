@@ -2,21 +2,28 @@
 //! renumbering passes for [`super::opt::MirOptimizer`].
 
 use crate::core::BinaryOp;
+use super::flat::FlatEpochTable;
 use super::float_fold::{
     float_op_dst, float_op_gp_dst, remap_float_op_vregs, rewrite_float_op_gp_uses,
 };
-use crate::mir::{MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{
+    call_args_slice_mut, CallArgEntry, MirAsmSpec, MirInst, MirOptStats, MirVecOp, SysIntrinsic,
+};
 use std::collections::HashMap;
 
 /// Threads jumps directly through trivial boolean join labels (`Label(L); JumpIfZero(r, L_false)`
 /// or `Label(L); Jump(L_next)`), collapsing short-circuit `&&`/`||` and inlined predicate diamonds.
-pub(super) fn pass_jump_threading(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
-    let mut label_pos: HashMap<u16, usize> = HashMap::new();
+pub(super) fn pass_jump_threading_into(
+    mir: &[MirInst],
+    out: &mut Vec<MirInst>,
+    stats: &mut MirOptStats,
+) {
     let mut max_lbl = 0u16;
-    for (idx, &inst) in mir.iter().enumerate() {
+    let mut has_any_lbl = false;
+    for &inst in mir {
         match inst {
             MirInst::Label(l) => {
-                label_pos.insert(l, idx);
+                has_any_lbl = true;
                 max_lbl = max_lbl.max(l);
             }
             MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
@@ -25,62 +32,83 @@ pub(super) fn pass_jump_threading(mir: &[MirInst], stats: &mut MirOptStats) -> V
             _ => {}
         }
     }
+    if !has_any_lbl {
+        out.clear();
+        out.extend_from_slice(mir);
+        return;
+    }
+
+    let lbl_cap = max_lbl as usize + 1;
+    let mut label_pos = vec![usize::MAX; lbl_cap];
+    for (idx, &inst) in mir.iter().enumerate() {
+        if let MirInst::Label(l) = inst {
+            label_pos[l as usize] = idx;
+        }
+    }
 
     // 1. Thread trivial empty forwarding blocks: `Label(A); Jump(B)` -> redirect jumps to `A` straight to `B`.
-    let mut forward_lbl: HashMap<u16, u16> = HashMap::new();
-    for (&lbl, &pos) in &label_pos {
-        if let Some(&MirInst::Jump(next_lbl)) = mir.get(pos + 1) {
-            if next_lbl != lbl {
-                forward_lbl.insert(lbl, next_lbl);
-            }
-        }
-    }
-
+    let mut forward_lbl: Vec<Option<u16>> = vec![None; lbl_cap];
     // 2. Identify join blocks starting with `Label(L_join); JumpIfZero { cond_reg, target_label: L_false }`.
-    let mut cond_joins: HashMap<u16, (u16, u16, usize)> = HashMap::new();
-    for (&lbl, &pos) in &label_pos {
-        if let Some(&MirInst::JumpIfZero {
-            cond_reg,
-            target_label,
-        }) = mir.get(pos + 1)
-        {
-            if target_label != lbl {
-                cond_joins.insert(lbl, (cond_reg, target_label, pos + 2));
+    let mut cond_joins: Vec<Option<(u16, u16, usize)>> = vec![None; lbl_cap];
+    for (lbl_usize, &pos) in label_pos.iter().enumerate() {
+        if pos == usize::MAX {
+            continue;
+        }
+        let lbl = lbl_usize as u16;
+        match mir.get(pos + 1) {
+            Some(&MirInst::Jump(next_lbl)) if next_lbl != lbl => {
+                forward_lbl[lbl_usize] = Some(next_lbl);
             }
+            Some(&MirInst::JumpIfZero {
+                cond_reg,
+                target_label,
+            }) if target_label != lbl => {
+                cond_joins[lbl_usize] = Some((cond_reg, target_label, pos + 2));
+            }
+            _ => {}
         }
     }
 
-    let mut fallthrough_labels: HashMap<usize, u16> = HashMap::new();
-    let mut out = mir.to_vec();
+    let mut fallthrough_labels: Vec<Option<u16>> = vec![None; mir.len() + 1];
+    let mut has_fallthrough = false;
+    out.clear();
+    out.extend_from_slice(mir);
 
     for i in 0..out.len() {
         match out[i] {
             MirInst::Jump(target) => {
-                if let Some(&fwd) = forward_lbl.get(&target) {
+                if let Some(&Some(fwd)) = forward_lbl.get(target as usize) {
                     out[i] = MirInst::Jump(fwd);
                     stats.branches_folded += 1;
                     continue;
                 }
                 if i > 0 {
-                    if let Some(&(cond_reg, false_lbl, fallthrough_idx)) = cond_joins.get(&target) {
+                    if let Some(&Some((cond_reg, false_lbl, fallthrough_idx))) =
+                        cond_joins.get(target as usize)
+                    {
                         if let MirInst::LoadImm { dst, imm } = out[i - 1] {
                             if dst == cond_reg {
                                 if imm == 0 {
                                     out[i] = MirInst::Jump(false_lbl);
                                     stats.branches_folded += 1;
                                 } else if fallthrough_idx <= mir.len() {
-                                    let ft_lbl = *fallthrough_labels
-                                        .entry(fallthrough_idx)
-                                        .or_insert_with(|| {
-                                            if let Some(&MirInst::Label(existing)) =
-                                                mir.get(fallthrough_idx)
-                                            {
-                                                existing
-                                            } else {
-                                                max_lbl = max_lbl.saturating_add(1);
-                                                max_lbl
-                                            }
-                                        });
+                                    let ft_lbl = if let Some(existing) =
+                                        fallthrough_labels[fallthrough_idx]
+                                    {
+                                        existing
+                                    } else {
+                                        let assigned = if let Some(&MirInst::Label(existing)) =
+                                            mir.get(fallthrough_idx)
+                                        {
+                                            existing
+                                        } else {
+                                            max_lbl = max_lbl.saturating_add(1);
+                                            max_lbl
+                                        };
+                                        fallthrough_labels[fallthrough_idx] = Some(assigned);
+                                        has_fallthrough = true;
+                                        assigned
+                                    };
                                     if ft_lbl != target {
                                         out[i] = MirInst::Jump(ft_lbl);
                                         stats.branches_folded += 1;
@@ -95,7 +123,7 @@ pub(super) fn pass_jump_threading(mir: &[MirInst], stats: &mut MirOptStats) -> V
                 cond_reg,
                 target_label,
             } => {
-                if let Some(&fwd) = forward_lbl.get(&target_label) {
+                if let Some(&Some(fwd)) = forward_lbl.get(target_label as usize) {
                     out[i] = MirInst::JumpIfZero {
                         cond_reg,
                         target_label: fwd,
@@ -107,26 +135,31 @@ pub(super) fn pass_jump_threading(mir: &[MirInst], stats: &mut MirOptStats) -> V
         }
     }
 
-    if fallthrough_labels.is_empty() {
-        return out;
+    if !has_fallthrough {
+        return;
     }
 
-    let mut spliced = Vec::with_capacity(out.len() + fallthrough_labels.len());
-    for (idx, inst) in out.into_iter().enumerate() {
-        if let Some(&new_lbl) = fallthrough_labels.get(&idx) {
+    let mut spliced = Vec::with_capacity(out.len() + 8);
+    for (idx, inst) in out.drain(..).enumerate() {
+        if let Some(new_lbl) = fallthrough_labels[idx] {
             if !matches!(mir.get(idx), Some(MirInst::Label(l)) if *l == new_lbl) {
                 spliced.push(MirInst::Label(new_lbl));
             }
         }
         spliced.push(inst);
     }
-    if let Some(&end_lbl) = fallthrough_labels.get(&mir.len()) {
+    if let Some(end_lbl) = fallthrough_labels[mir.len()] {
         spliced.push(MirInst::Label(end_lbl));
     }
-    spliced
+    *out = spliced;
 }
 
-pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
+pub(super) fn pass_local_cse_into(
+    mir: &[MirInst],
+    out: &mut Vec<MirInst>,
+    call_args_pool: &mut [CallArgEntry],
+    stats: &mut MirOptStats,
+) {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum CseKey {
         Imm(i32),
@@ -135,13 +168,16 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
         BinOp(u8, u16, u16),
     }
 
-    let mut out = Vec::with_capacity(mir.len());
+    out.clear();
+    if out.capacity() < mir.len() {
+        out.reserve(mir.len() - out.capacity());
+    }
     let mut expr_map: HashMap<CseKey, u16> = HashMap::new();
-    let mut alias: HashMap<u16, u16> = HashMap::new();
+    let mut alias = FlatEpochTable::<u16>::with_capacity(128);
 
-    let canon = |mut r: u16, al: &HashMap<u16, u16>| -> u16 {
+    let canon = |mut r: u16, al: &FlatEpochTable<u16>| -> u16 {
         for _ in 0..16 {
-            let Some(&next) = al.get(&r) else {
+            let Some(next) = al.get(r) else {
                 break;
             };
             if next == r {
@@ -152,9 +188,9 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
         r
     };
 
-    let kill_reg = |d: u16, em: &mut HashMap<CseKey, u16>, al: &mut HashMap<u16, u16>| {
-        al.remove(&d);
-        al.retain(|_, &mut v| v != d);
+    let kill_reg = |d: u16, em: &mut HashMap<CseKey, u16>, al: &mut FlatEpochTable<u16>| {
+        al.remove(d);
+        al.remove_if_val_eq(d);
         em.retain(|k, &mut v| {
             if v == d {
                 return false;
@@ -340,28 +376,20 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
             MirInst::Call {
                 dst,
                 callee_idx,
-                mut args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
-                deref_arg_mask,
+                ret_flags,
             } => {
-                for (idx, a) in args
-                    .iter_mut()
-                    .take((arg_count as usize).min(MAX_CALL_ARGS))
-                    .enumerate()
-                {
-                    if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                        *a = canon(*a, &alias);
-                    }
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(|r| canon(r, &alias));
                 }
                 kill_reg(dst, &mut expr_map, &mut alias);
                 out.push(MirInst::Call {
                     dst,
                     callee_idx,
-                    args,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    ret_flags,
                 });
             }
             MirInst::PtrOp(mut pop) => {
@@ -560,37 +588,53 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
             }
         }
     }
-    out
 }
 
 /// Densely renumbers virtual registers (`0..N`) and basic-block labels (`0..M`) in order of
 /// first appearance so structurally isomorphic monomorphized functions emit identical MIR/ISA bytes.
 pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
-    pass_canonical_renumber_with_asms(mir, None)
+    pass_canonical_renumber_with_pools(mir, None, &mut [])
 }
 
-pub(super) fn pass_canonical_renumber_with_asms(
+pub(super) fn pass_canonical_renumber_with_pools(
     mir: &[MirInst],
-    mut inline_asms: Option<&mut [crate::mir::MirAsmSpec]>,
+    mut inline_asms: Option<&mut [MirAsmSpec]>,
+    call_args_pool: &mut [CallArgEntry],
 ) -> Vec<MirInst> {
-    let mut vreg_map: HashMap<u16, u16> = HashMap::new();
-    let mut lbl_map: HashMap<u16, u16> = HashMap::new();
+    let mut vreg_map: Vec<u32> = Vec::with_capacity(64);
+    let mut lbl_map: Vec<u32> = Vec::with_capacity(32);
     let mut next_v = 0u16;
     let mut next_l = 0u16;
 
     let mut map_v = |v: u16| -> u16 {
-        *vreg_map.entry(v).or_insert_with(|| {
+        let idx = v as usize;
+        if idx >= vreg_map.len() {
+            vreg_map.resize(idx + 1, u32::MAX);
+        }
+        let existing = vreg_map[idx];
+        if existing != u32::MAX {
+            existing as u16
+        } else {
             let id = next_v;
             next_v = next_v.saturating_add(1);
+            vreg_map[idx] = id as u32;
             id
-        })
+        }
     };
     let mut map_l = |l: u16| -> u16 {
-        *lbl_map.entry(l).or_insert_with(|| {
+        let idx = l as usize;
+        if idx >= lbl_map.len() {
+            lbl_map.resize(idx + 1, u32::MAX);
+        }
+        let existing = lbl_map[idx];
+        if existing != u32::MAX {
+            existing as u16
+        } else {
             let id = next_l;
             next_l = next_l.saturating_add(1);
+            lbl_map[idx] = id as u32;
             id
-        })
+        }
     };
 
     let mut out = Vec::with_capacity(mir.len());
@@ -672,27 +716,20 @@ pub(super) fn pass_canonical_renumber_with_asms(
             MirInst::Call {
                 dst,
                 callee_idx,
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
-                deref_arg_mask,
+                ret_flags,
             } => {
-                let mut new_args = [0u16; MAX_CALL_ARGS];
-                for i in 0..(arg_count as usize).min(MAX_CALL_ARGS) {
-                    new_args[i] = if (ptr_arg_mask & (1u16 << i)) == 0 {
-                        map_v(args[i])
-                    } else {
-                        args[i]
-                    };
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(&mut map_v);
                 }
                 let d = map_v(dst);
                 MirInst::Call {
                     dst: d,
                     callee_idx,
-                    args: new_args,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    ret_flags,
                 }
             }
             MirInst::PtrOp(mut pop) => {
@@ -911,6 +948,8 @@ mod tests {
             callees: Vec::new(),
             float_consts: Vec::new(),
             inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: Vec::new(),
             insts,
             opt_stats: MirOptStats::default(),
         };

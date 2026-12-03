@@ -12,6 +12,8 @@
             float_consts: Vec::new(),
             insts,
             inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
         };
         let mut name_to_fn = HashMap::new();
@@ -541,8 +543,7 @@ fn test_a3_vm_atomics_cas_rmw_and_opt_barrier() {
             expected_reg: 5,
             new_reg: 6,
             width_bytes: 4,
-            success_ord: AtomicOrdering::AcqRel,
-            failure_ord: AtomicOrdering::Acquire,
+            ord_pair: MirAtomicOp::pack_cas_ord(AtomicOrdering::AcqRel, AtomicOrdering::Acquire),
         }),
         MirInst::AtomicOp(MirAtomicOp::Fence {
             ordering: AtomicOrdering::SeqCst,

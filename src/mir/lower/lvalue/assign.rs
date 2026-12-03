@@ -501,14 +501,7 @@ impl<'a> FnLowerer<'a> {
                         if self.lower_lvalue_addr_into_slot(base, base_p).is_some() {
                             let ir = (self.eval_expr_cb)(self, index);
                             let elem_p = self.alloc_agg(2);
-                            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                                dst_ptr_slot: elem_p,
-                                src_ptr_slot: base_p,
-                                static_bytes: 0,
-                                index_reg: ir,
-                                elem_bytes: w as u32,
-                                has_index: true,
-                            }));
+                            self.emit_offset_bytes(elem_p, base_p, 0, ir, w as u32, true);
                             let vr = (self.eval_expr_cb)(self, value);
                             self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
                                 ptr_slot: elem_p,
@@ -745,14 +738,7 @@ impl<'a> FnLowerer<'a> {
             let base_p = self.alloc_agg(2);
             self.emit_addr_of_slot(base_p, arr_slot);
             let elem_p = self.alloc_agg(2);
-            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                dst_ptr_slot: elem_p,
-                src_ptr_slot: base_p,
-                static_bytes: 0,
-                index_reg,
-                elem_bytes: w as u32,
-                has_index: true,
-            }));
+            self.emit_offset_bytes(elem_p, base_p, 0, index_reg, w as u32, true);
             let vr = (self.eval_expr_cb)(self, value);
             self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
                 ptr_slot: elem_p,

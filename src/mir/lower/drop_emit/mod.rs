@@ -9,7 +9,7 @@ use crate::mir::drop_lower::{
     emit_primitive_drop_resource, emit_set_drop_flag, DropEntry, DropResource,
 };
 use crate::mir::fn_ctx::{FnLowerer, InlineBoundParam};
-use crate::mir::ir::{MirInst, MirVecOp, MAX_CALL_ARGS};
+use crate::mir::ir::{CallArgEntry, MirInst, MirVecOp};
 use crate::mir::rt::{RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
@@ -657,16 +657,12 @@ impl<'a> FnLowerer<'a> {
                         };
                         let callee_idx = self.intern_callee(&callee_sym_name);
                         let dst = self.alloc_reg();
-                        let mut args = [0u16; MAX_CALL_ARGS];
-                        args[0] = base_slot;
-                        self.insts.push(MirInst::Call {
-                            dst,
-                            callee_idx,
-                            args,
-                            arg_count: 1,
-                            ptr_arg_mask: 1,
-                            deref_arg_mask: 0,
-                        });
+                        let entry = CallArgEntry::new(
+                            base_slot,
+                            CallArgEntry::IS_PTR,
+                            CallArgEntry::KIND_PTR,
+                        );
+                        self.emit_call_with_entries(dst, callee_idx, &[entry], 0);
                     }
                 }
                 self.emit_struct_fields_drop(base_slot, struct_idx, depth);

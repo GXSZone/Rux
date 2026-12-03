@@ -154,13 +154,11 @@ pub enum MirPtrOp {
         index_reg: u16,
         stride_slots: u16,
     },
-    /// Computes `dst_ptr = src_ptr + static_bytes + (has_index ? (regs[index_reg] as i64) * elem_bytes : 0)`.
+    /// Computes `dst_ptr = src_ptr + static_bytes + (has_index ? (regs[index_reg] as i64) * elem_bytes : 0)`
+    /// using out-of-line [`MirPtrOffsetSpec`] stored in `MirFunction::ptr_offsets[spec_idx]`.
     OffsetBytes {
-        dst_ptr_slot: u16,
-        src_ptr_slot: u16,
-        static_bytes: i32,
+        spec_idx: u32,
         index_reg: u16,
-        elem_bytes: u32,
         has_index: bool,
     },
     /// Byte-accurate scalar integer load from `*(ptr_slot + byte_offset)` for 1/2/4/8-byte widths.
@@ -332,12 +330,26 @@ pub enum MirFloatOp {
 
 /// Memory ordering constraint for native `core::sync::atomic` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum AtomicOrdering {
-    Relaxed,
-    Acquire,
-    Release,
-    AcqRel,
-    SeqCst,
+    Relaxed = 0,
+    Acquire = 1,
+    Release = 2,
+    AcqRel = 3,
+    SeqCst = 4,
+}
+
+impl AtomicOrdering {
+    #[inline]
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Acquire,
+            2 => Self::Release,
+            3 => Self::AcqRel,
+            4 => Self::SeqCst,
+            _ => Self::Relaxed,
+        }
+    }
 }
 
 /// Read-modify-write arithmetic/bitwise opcode for `MirAtomicOp::Rmw`.
@@ -379,8 +391,7 @@ pub enum MirAtomicOp {
         expected_reg: u16,
         new_reg: u16,
         width_bytes: u8,
-        success_ord: AtomicOrdering,
-        failure_ord: AtomicOrdering,
+        ord_pair: u8,
     },
     Rmw {
         op: AtomicRmwOp,
@@ -394,6 +405,89 @@ pub enum MirAtomicOp {
         ordering: AtomicOrdering,
         compiler_only: bool,
     },
+}
+
+impl MirAtomicOp {
+    #[inline]
+    pub const fn pack_cas_ord(succ: AtomicOrdering, fail: AtomicOrdering) -> u8 {
+        ((succ as u8) << 4) | ((fail as u8) & 0x0F)
+    }
+
+    #[inline]
+    pub const fn unpack_cas_ord(ord_pair: u8) -> (AtomicOrdering, AtomicOrdering) {
+        (
+            AtomicOrdering::from_u8((ord_pair >> 4) & 0x0F),
+            AtomicOrdering::from_u8(ord_pair & 0x0F),
+        )
+    }
+}
+
+/// Compact 4-byte call-argument descriptor stored in `MirFunction::call_args_pool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CallArgEntry {
+    pub reg_or_slot: u16,
+    pub flags: u8,
+    pub kind: u8,
+}
+
+impl CallArgEntry {
+    pub const IS_PTR: u8 = 1 << 0;
+    pub const IS_DEREF: u8 = 1 << 1;
+    pub const IS_FP: u8 = 1 << 2;
+    pub const IS_WIDE64: u8 = 1 << 3;
+
+    pub const KIND_GP32: u8 = 0;
+    pub const KIND_GP64: u8 = 1;
+    pub const KIND_F32: u8 = 2;
+    pub const KIND_F64: u8 = 3;
+    pub const KIND_PTR: u8 = 4;
+
+    #[inline]
+    pub const fn new(reg_or_slot: u16, flags: u8, kind: u8) -> Self {
+        Self {
+            reg_or_slot,
+            flags,
+            kind,
+        }
+    }
+
+    #[inline]
+    pub const fn is_ptr(self) -> bool {
+        (self.flags & Self::IS_PTR) != 0
+    }
+
+    #[inline]
+    pub const fn is_deref(self) -> bool {
+        (self.flags & Self::IS_DEREF) != 0
+    }
+
+    #[inline]
+    pub const fn is_fp(self) -> bool {
+        (self.flags & Self::IS_FP) != 0
+    }
+
+    #[inline]
+    pub const fn is_wide64(self) -> bool {
+        (self.flags & Self::IS_WIDE64) != 0
+    }
+
+    #[inline(always)]
+    pub fn rewrite_vreg<F: FnOnce(u16) -> u16>(&mut self, f: F) {
+        if !self.is_ptr() {
+            self.reg_or_slot = f(self.reg_or_slot);
+        }
+    }
+}
+
+/// Out-of-line byte-offset descriptor for `MirPtrOp::OffsetBytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct MirPtrOffsetSpec {
+    pub dst_ptr_slot: u16,
+    pub src_ptr_slot: u16,
+    pub static_bytes: i32,
+    pub elem_bytes: u32,
 }
 
 /// Single lowered operand binding for `MirInst::InlineAsm`.
@@ -411,8 +505,6 @@ pub struct MirAsmSpec {
     pub operands: Vec<MirAsmOperand>,
     pub options: AsmOptions,
 }
-
-pub const MAX_CALL_ARGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirInst {
@@ -465,10 +557,9 @@ pub enum MirInst {
     Call {
         dst: u16,
         callee_idx: u16,
-        args: [u16; MAX_CALL_ARGS],
-        arg_count: u8,
-        ptr_arg_mask: u16,
-        deref_arg_mask: u16,
+        arg_start: u32,
+        arg_count: u16,
+        ret_flags: u8,
     },
     PtrOp(MirPtrOp),
     SysCall {
@@ -539,6 +630,9 @@ pub enum MirInst {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<MirInst>() <= 16);
+const _: () = assert!(std::mem::size_of::<CallArgEntry>() == 4);
+
 #[derive(Debug, Clone)]
 pub struct MirFunction {
     pub name_sym: SymbolId,
@@ -548,8 +642,47 @@ pub struct MirFunction {
     pub callees: Vec<String>,
     pub float_consts: Vec<u64>,
     pub inline_asms: Vec<MirAsmSpec>,
+    pub call_args_pool: Vec<CallArgEntry>,
+    pub ptr_offsets: Vec<MirPtrOffsetSpec>,
     pub insts: Vec<MirInst>,
     pub opt_stats: MirOptStats,
+}
+
+impl MirFunction {
+    #[inline]
+    pub fn call_args(&self, arg_start: u32, arg_count: u16) -> &[CallArgEntry] {
+        call_args_slice(&self.call_args_pool, arg_start, arg_count)
+    }
+}
+
+#[inline]
+pub fn call_args_slice(pool: &[CallArgEntry], arg_start: u32, arg_count: u16) -> &[CallArgEntry] {
+    let start = arg_start as usize;
+    let end = start.saturating_add(arg_count as usize);
+    if start <= pool.len() && end <= pool.len() {
+        &pool[start..end]
+    } else if start < pool.len() {
+        &pool[start..]
+    } else {
+        &[]
+    }
+}
+
+#[inline]
+pub fn call_args_slice_mut(
+    pool: &mut [CallArgEntry],
+    arg_start: u32,
+    arg_count: u16,
+) -> &mut [CallArgEntry] {
+    let start = arg_start as usize;
+    let end = start.saturating_add(arg_count as usize);
+    if start <= pool.len() && end <= pool.len() {
+        &mut pool[start..end]
+    } else if start < pool.len() {
+        &mut pool[start..]
+    } else {
+        &mut []
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -575,15 +708,20 @@ mod tests {
         assert_copy::<AtomicOrdering>();
         assert_copy::<AtomicRmwOp>();
         assert_copy::<MirAtomicOp>();
+        assert_copy::<CallArgEntry>();
+        assert_copy::<MirPtrOffsetSpec>();
         assert_copy::<MirInst>();
+        assert!(
+            std::mem::size_of::<MirInst>() <= 16,
+            "MirInst size {} exceeds 16 bytes",
+            std::mem::size_of::<MirInst>()
+        );
+        assert_eq!(std::mem::size_of::<CallArgEntry>(), 4);
 
         let ptr_ops = [
             MirPtrOp::OffsetBytes {
-                dst_ptr_slot: 0,
-                src_ptr_slot: 2,
-                static_bytes: -4,
+                spec_idx: 0,
                 index_reg: 1,
-                elem_bytes: 8,
                 has_index: true,
             },
             MirPtrOp::LoadFromPtrBytes {
@@ -691,8 +829,10 @@ mod tests {
                 expected_reg: 6,
                 new_reg: 7,
                 width_bytes: 8,
-                success_ord: AtomicOrdering::AcqRel,
-                failure_ord: AtomicOrdering::Acquire,
+                ord_pair: MirAtomicOp::pack_cas_ord(
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ),
             }),
             MirInst::AtomicOp(MirAtomicOp::Rmw {
                 op: AtomicRmwOp::Xor,

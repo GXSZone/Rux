@@ -3,7 +3,7 @@
 use super::enc::{emit_rbp_disp, load_vreg, load_vreg_wide, store_vreg_wide, PhysReg, EAX, EDX};
 use super::fp::{self, FrameLayout};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
-use crate::mir::MirPtrOp;
+use crate::mir::{MirPtrOffsetSpec, MirPtrOp};
 
 #[derive(Clone, Copy)]
 enum MemBase {
@@ -186,28 +186,36 @@ pub(super) fn emit_byte_ptr_op(
     plan: &RegAllocPlan,
     pool: &[PhysReg],
     layout: &FrameLayout,
+    ptr_offsets: &[MirPtrOffsetSpec],
     pop: MirPtrOp,
 ) {
     match pop {
         MirPtrOp::OffsetBytes {
-            dst_ptr_slot,
-            src_ptr_slot,
-            static_bytes,
+            spec_idx,
             index_reg,
-            elem_bytes,
             has_index,
-        } => emit_offset_bytes(
-            code,
-            plan,
-            pool,
-            layout,
-            dst_ptr_slot,
-            src_ptr_slot,
-            static_bytes,
-            index_reg,
-            elem_bytes,
-            has_index,
-        ),
+        } => {
+            if let Some(&MirPtrOffsetSpec {
+                dst_ptr_slot,
+                src_ptr_slot,
+                static_bytes,
+                elem_bytes,
+            }) = ptr_offsets.get(spec_idx as usize)
+            {
+                emit_offset_bytes(
+                    code,
+                    plan,
+                    pool,
+                    layout,
+                    dst_ptr_slot,
+                    src_ptr_slot,
+                    static_bytes,
+                    index_reg,
+                    elem_bytes,
+                    has_index,
+                );
+            }
+        }
         MirPtrOp::LoadFromPtrBytes {
             dst,
             ptr_slot,

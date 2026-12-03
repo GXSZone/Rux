@@ -226,9 +226,9 @@ pub(super) fn emit_atomic_op(
             expected_reg,
             new_reg,
             width_bytes,
-            success_ord,
-            failure_ord,
+            ord_pair,
         } => {
+            let (success_ord, failure_ord) = MirAtomicOp::unpack_cas_ord(ord_pair);
             read_vreg_into_64(code, plan, pool, spill_word_base, expected_reg, TMP_VAL);
             if width_bytes == 1 {
                 push_inst(code, enc_ubfm_w(TMP_VAL, TMP_VAL, 0, 7));

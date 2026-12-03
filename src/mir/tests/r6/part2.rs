@@ -369,12 +369,14 @@ fn test_r6_2_10_and_16_arg_noninline_recursive_mixed_ptr_and_scalar_zero_leak() 
         let rec10_fn = m.functions.iter().find(|f| f.symbol_name == "rec10").unwrap();
         assert!(rec10_fn.insts.iter().any(|i| matches!(
             i,
-            MirInst::Call { arg_count: 10, ptr_arg_mask, .. } if *ptr_arg_mask == ((1 << 8) | (1 << 9))
+            MirInst::Call { arg_start, arg_count: 10, .. }
+                if rec10_fn.call_args(*arg_start, 10).iter().enumerate().all(|(idx, e)| e.is_ptr() == (idx == 8 || idx == 9))
         )));
         let rec16_fn = m.functions.iter().find(|f| f.symbol_name == "rec16").unwrap();
         assert!(rec16_fn.insts.iter().any(|i| matches!(
             i,
-            MirInst::Call { arg_count: 16, ptr_arg_mask, .. } if *ptr_arg_mask == (1 << 14)
+            MirInst::Call { arg_start, arg_count: 16, .. }
+                if rec16_fn.call_args(*arg_start, 16).iter().enumerate().all(|(idx, e)| e.is_ptr() == (idx == 14))
         )));
         let (ret, out, audit) = MirVm::execute_audited(&m, &[]).expect("10/16-arg recursion failed");
         assert_eq!(ret, 227);

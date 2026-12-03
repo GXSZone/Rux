@@ -6,15 +6,22 @@
 
 use crate::core::BinaryOp;
 use super::a3_opt::{inline_asm_in_vregs, inline_asm_out_vregs, rewrite_a3_inst_uses, wave_a3_barrier_flags, wave_a3_max_vreg};
+use super::flat::FlatEpochTable;
 use super::float_fold::{
     float_op_dst, float_op_gp_dst, float_op_has_side_effect, float_op_max_vreg, float_op_uses,
     pass_float_const_fold, rewrite_float_op_gp_uses,
 };
-use super::passes::{pass_canonical_renumber, pass_canonical_renumber_with_asms, pass_jump_threading, pass_local_cse};
+use super::passes::{
+    pass_canonical_renumber, pass_canonical_renumber_with_pools, pass_jump_threading_into,
+    pass_local_cse_into,
+};
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
-use crate::mir::{MirAsmSpec, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
-use std::collections::{HashMap, HashSet};
+use crate::mir::{
+    call_args_slice, call_args_slice_mut, CallArgEntry, MirAsmSpec, MirInst, MirPtrOffsetSpec,
+    MirPtrOp, MirVecOp, SysIntrinsic,
+};
+use std::collections::HashSet;
 
 #[derive(Clone, PartialEq, Eq)]
 struct RegBitSet {
@@ -68,37 +75,74 @@ pub struct MirOptimizer;
 impl MirOptimizer {
     /// Runs intraprocedural fixed-point optimization over a single function's MIR stream.
     pub fn optimize(mir: &[MirInst]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, None, None)
+        Self::optimize_impl(mir, None, None, &mut [], &[])
     }
 
     /// Runs fixed-point optimization including IEEE-754 constant folding against `float_consts`.
     pub fn optimize_with_floats(mir: &[MirInst], float_consts: &mut Vec<u64>) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), None)
+        Self::optimize_impl(mir, Some(float_consts), None, &mut [], &[])
     }
 
     pub fn optimize_with_asms(mir: &[MirInst], float_consts: &mut Vec<u64>, inline_asms: &mut [MirAsmSpec]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms))
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), &mut [], &[])
     }
 
-    fn optimize_impl(mir: &[MirInst], mut float_consts: Option<&mut Vec<u64>>, inline_asms: Option<&mut [MirAsmSpec]>) -> (Vec<MirInst>, MirOptStats) {
+    pub fn optimize_with_pools(
+        mir: &[MirInst],
+        float_consts: &mut Vec<u64>,
+        inline_asms: &mut [MirAsmSpec],
+        call_args_pool: &mut [CallArgEntry],
+        ptr_offsets: &[MirPtrOffsetSpec],
+    ) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets)
+    }
+
+    fn optimize_impl(
+        mir: &[MirInst],
+        mut float_consts: Option<&mut Vec<u64>>,
+        mut inline_asms: Option<&mut [MirAsmSpec]>,
+        call_args_pool: &mut [CallArgEntry],
+        ptr_offsets: &[MirPtrOffsetSpec],
+    ) -> (Vec<MirInst>, MirOptStats) {
         let mut stats = MirOptStats { raw_inst_count: mir.len(), ..Default::default() };
         let mut cur = mir.to_vec();
+        let mut prev = Vec::with_capacity(mir.len() + 16);
+        let mut scratch = Vec::with_capacity(mir.len() + 16);
         for _ in 0..8 {
             stats.passes_run += 1;
-            let prev = cur.clone();
-            cur = Self::pass_const_copy_algebraic(&cur, inline_asms.as_deref(), &mut stats);
+            prev.clear();
+            prev.extend_from_slice(&cur);
+            Self::pass_const_copy_algebraic_into(
+                &cur,
+                &mut scratch,
+                inline_asms.as_deref(),
+                call_args_pool,
+                ptr_offsets,
+                &mut stats,
+            );
+            std::mem::swap(&mut cur, &mut scratch);
             if let Some(fc) = float_consts.as_deref_mut() {
                 cur = pass_float_const_fold(&cur, fc, &mut stats);
             }
-            cur = pass_local_cse(&cur, &mut stats);
-            cur = pass_jump_threading(&cur, &mut stats);
-            cur = Self::pass_unreachable_and_labels(&cur, &mut stats);
-            cur = Self::pass_liveness_dce(&cur, inline_asms.as_deref(), &mut stats);
+            pass_local_cse_into(&cur, &mut scratch, call_args_pool, &mut stats);
+            std::mem::swap(&mut cur, &mut scratch);
+            pass_jump_threading_into(&cur, &mut scratch, &mut stats);
+            std::mem::swap(&mut cur, &mut scratch);
+            Self::pass_unreachable_and_labels_into(&cur, &mut scratch, &mut stats);
+            std::mem::swap(&mut cur, &mut scratch);
+            Self::pass_liveness_dce_into(
+                &cur,
+                &mut scratch,
+                inline_asms.as_deref(),
+                call_args_pool,
+                &mut stats,
+            );
+            std::mem::swap(&mut cur, &mut scratch);
             if cur == prev {
                 break;
             }
         }
-        cur = pass_canonical_renumber_with_asms(&cur, inline_asms);
+        cur = pass_canonical_renumber_with_pools(&cur, inline_asms.as_deref_mut(), call_args_pool);
         stats.opt_inst_count = cur.len();
         (cur, stats)
     }
@@ -107,7 +151,7 @@ impl MirOptimizer {
         pass_canonical_renumber(mir)
     }
 
-    fn find_max_vreg(mir: &[MirInst]) -> u16 {
+    fn find_max_vreg(mir: &[MirInst], call_args_pool: &[CallArgEntry]) -> u16 {
         let mut max_r = 0u16;
         for &inst in mir {
             match inst {
@@ -128,19 +172,14 @@ impl MirOptimizer {
                 MirInst::StackStore { index_reg, src, .. } => max_r = max_r.max(index_reg).max(src),
                 MirInst::Call {
                     dst,
-                    args,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
                     ..
                 } => {
                     max_r = max_r.max(dst);
-                    for (idx, &a) in args
-                        .iter()
-                        .take((arg_count as usize).min(MAX_CALL_ARGS))
-                        .enumerate()
-                    {
-                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                            max_r = max_r.max(a);
+                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                        if !entry.is_ptr() {
+                            max_r = max_r.max(entry.reg_or_slot);
                         }
                     }
                 }
@@ -148,34 +187,34 @@ impl MirOptimizer {
                 | MirInst::Ret { src }
                 | MirInst::JumpIfZero { cond_reg: src, .. } => max_r = max_r.max(src),
                 MirInst::PtrOp(pop) => match pop {
-                    crate::mir::MirPtrOp::AddrOfSlot {
+                    MirPtrOp::AddrOfSlot {
                         index_reg,
                         has_index: true,
                         ..
                     }
-                    | crate::mir::MirPtrOp::OffsetPtr {
+                    | MirPtrOp::OffsetPtr {
                         index_reg,
                         has_index: true,
                         ..
                     }
-                    | crate::mir::MirPtrOp::OffsetBytes {
+                    | MirPtrOp::OffsetBytes {
                         index_reg,
                         has_index: true,
                         ..
                     }
-                    | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                    | MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                         max_r = max_r.max(index_reg);
                     }
-                    crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
-                    | crate::mir::MirPtrOp::LoadFloatFromPtr { dst, .. }
-                    | crate::mir::MirPtrOp::StackLoadBytes { dst, .. }
-                    | crate::mir::MirPtrOp::PtrToInt { dst, .. } => {
+                    MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | MirPtrOp::StackLoadBytes { dst, .. }
+                    | MirPtrOp::PtrToInt { dst, .. } => {
                         max_r = max_r.max(dst);
                     }
-                    crate::mir::MirPtrOp::StoreToPtrBytes { src, .. }
-                    | crate::mir::MirPtrOp::StoreFloatToPtr { src, .. }
-                    | crate::mir::MirPtrOp::StackStoreBytes { src, .. }
-                    | crate::mir::MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
+                    MirPtrOp::StoreToPtrBytes { src, .. }
+                    | MirPtrOp::StoreFloatToPtr { src, .. }
+                    | MirPtrOp::StackStoreBytes { src, .. }
+                    | MirPtrOp::PtrFromInt { addr_reg: src, .. } => {
                         max_r = max_r.max(src);
                     }
                     _ => {}
@@ -208,32 +247,43 @@ impl MirOptimizer {
         max_r
     }
 
-    fn pass_const_copy_algebraic(mir: &[MirInst], inline_asms: Option<&[MirAsmSpec]>, stats: &mut MirOptStats) -> Vec<MirInst> {
-        let mut out = Vec::with_capacity(mir.len() + 8);
-        let mut consts: HashMap<u16, i32> = HashMap::new();
-        let mut copies: HashMap<u16, u16> = HashMap::new();
-        let mut slot_regs: HashMap<u16, u16> = HashMap::new();
-        let mut slot_consts: HashMap<u16, i32> = HashMap::new();
-        let mut next_synth_reg = Self::find_max_vreg(mir).saturating_add(1);
+    fn pass_const_copy_algebraic_into(
+        mir: &[MirInst],
+        out: &mut Vec<MirInst>,
+        inline_asms: Option<&[MirAsmSpec]>,
+        call_args_pool: &mut [CallArgEntry],
+        ptr_offsets: &[MirPtrOffsetSpec],
+        stats: &mut MirOptStats,
+    ) {
+        out.clear();
+        if out.capacity() < mir.len() + 8 {
+            out.reserve((mir.len() + 8) - out.capacity());
+        }
+        let max_r = Self::find_max_vreg(mir, call_args_pool);
+        let reg_cap = (max_r as usize).saturating_add(64);
+        let mut consts = FlatEpochTable::<i32>::with_capacity(reg_cap);
+        let mut copies = FlatEpochTable::<u16>::with_capacity(reg_cap);
+        let mut slot_regs = FlatEpochTable::<u16>::with_capacity(64);
+        let mut slot_consts = FlatEpochTable::<i32>::with_capacity(64);
+        let mut next_synth_reg = max_r.saturating_add(1);
 
         let invalidate = |r: u16,
-                          c: &mut HashMap<u16, i32>,
-                          cp: &mut HashMap<u16, u16>,
-                          sr: &mut HashMap<u16, u16>| {
-            c.remove(&r);
-            cp.remove(&r);
-            cp.retain(|_, &mut s| s != r);
-            sr.retain(|_, &mut reg| reg != r);
+                          c: &mut FlatEpochTable<i32>,
+                          cp: &mut FlatEpochTable<u16>,
+                          sr: &mut FlatEpochTable<u16>| {
+            c.remove(r);
+            cp.remove(r);
+            cp.remove_if_val_eq(r);
+            sr.remove_if_val_eq(r);
         };
         let invalidate_slot_range =
-            |base: u16, len: u16, sr: &mut HashMap<u16, u16>, sc: &mut HashMap<u16, i32>| {
-                let end = base.saturating_add(len);
-                sr.retain(|&slot, _| slot < base || slot >= end);
-                sc.retain(|&slot, _| slot < base || slot >= end);
+            |base: u16, len: u16, sr: &mut FlatEpochTable<u16>, sc: &mut FlatEpochTable<i32>| {
+                sr.remove_range(base, len);
+                sc.remove_range(base, len);
             };
-        let resolve = |mut r: u16, cp: &HashMap<u16, u16>| -> u16 {
+        let resolve = |mut r: u16, cp: &FlatEpochTable<u16>| -> u16 {
             let mut hops = 0;
-            while let Some(&s) = cp.get(&r) {
+            while let Some(s) = cp.get(r) {
                 if s == r || hops >= 16 {
                     break;
                 }
@@ -298,7 +348,7 @@ impl MirOptimizer {
                         stats.dead_insts_removed += 1;
                         continue;
                     }
-                    if let Some(&imm) = consts.get(&s) {
+                    if let Some(imm) = consts.get(s) {
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                         consts.insert(dst, imm);
                         stats.constants_folded += 1;
@@ -318,8 +368,8 @@ impl MirOptimizer {
                     if r != rhs {
                         stats.copies_propagated += 1;
                     }
-                    let cl = consts.get(&l).copied();
-                    let cr = consts.get(&r).copied();
+                    let cl = consts.get(l);
+                    let cr = consts.get(r);
                     if let (Some(lv), Some(rv)) = (cl, cr) {
                         let v = MirVm::eval_binop(op, lv, rv);
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
@@ -461,7 +511,7 @@ impl MirOptimizer {
                     has_index,
                 } => {
                     if !has_index {
-                        if let Some(imm) = slot_consts.get(&base_slot).copied() {
+                        if let Some(imm) = slot_consts.get(base_slot) {
                             invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                             consts.insert(dst, imm);
                             slot_regs.insert(base_slot, dst);
@@ -469,7 +519,7 @@ impl MirOptimizer {
                             out.push(MirInst::LoadImm { dst, imm });
                             continue;
                         }
-                        if let Some(cached_r) = slot_regs.get(&base_slot).copied() {
+                        if let Some(cached_r) = slot_regs.get(base_slot) {
                             let resolved_r = resolve(cached_r, &copies);
                             if dst == resolved_r {
                                 stats.dead_insts_removed += 1;
@@ -516,10 +566,10 @@ impl MirOptimizer {
                     }
                     if !has_index {
                         slot_regs.insert(base_slot, sr);
-                        if let Some(&imm) = consts.get(&sr) {
+                        if let Some(imm) = consts.get(sr) {
                             slot_consts.insert(base_slot, imm);
                         } else {
-                            slot_consts.remove(&base_slot);
+                            slot_consts.remove(base_slot);
                         }
                         out.push(MirInst::StackStore {
                             base_slot,
@@ -542,19 +592,12 @@ impl MirOptimizer {
                 MirInst::Call {
                     dst,
                     callee_idx,
-                    mut args,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    ret_flags,
                 } => {
-                    for (idx, a) in args
-                        .iter_mut()
-                        .take((arg_count as usize).min(MAX_CALL_ARGS))
-                        .enumerate()
-                    {
-                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                            *a = resolve(*a, &copies);
-                        }
+                    for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                        entry.rewrite_vreg(|r| resolve(r, &copies));
                     }
                     slot_regs.clear();
                     slot_consts.clear();
@@ -562,18 +605,17 @@ impl MirOptimizer {
                     out.push(MirInst::Call {
                         dst,
                         callee_idx,
-                        args,
+                        arg_start,
                         arg_count,
-                        ptr_arg_mask,
-                        deref_arg_mask,
+                        ret_flags,
                     });
                 }
                 MirInst::PtrOp(mut pop) => {
                     match &mut pop {
-                        crate::mir::MirPtrOp::LoadParamPtr { ptr_slot, .. } => {
+                        MirPtrOp::LoadParamPtr { ptr_slot, .. } => {
                             invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
-                        crate::mir::MirPtrOp::CopyFromPtr {
+                        MirPtrOp::CopyFromPtr {
                             dst_slot,
                             slot_count,
                             ..
@@ -585,11 +627,11 @@ impl MirOptimizer {
                                 &mut slot_consts,
                             );
                         }
-                        crate::mir::MirPtrOp::CopyToPtr { .. } => {
+                        MirPtrOp::CopyToPtr { .. } => {
                             slot_regs.clear();
                             slot_consts.clear();
                         }
-                        crate::mir::MirPtrOp::AddrOfSlot {
+                        MirPtrOp::AddrOfSlot {
                             ptr_slot,
                             index_reg,
                             has_index,
@@ -600,7 +642,7 @@ impl MirOptimizer {
                             }
                             invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
-                        crate::mir::MirPtrOp::OffsetPtr {
+                        MirPtrOp::OffsetPtr {
                             dst_ptr_slot,
                             index_reg,
                             has_index,
@@ -616,7 +658,7 @@ impl MirOptimizer {
                                 &mut slot_consts,
                             );
                         }
-                        crate::mir::MirPtrOp::AddrOfVecElem {
+                        MirPtrOp::AddrOfVecElem {
                             ptr_slot,
                             index_reg,
                             ..
@@ -624,17 +666,34 @@ impl MirOptimizer {
                             *index_reg = resolve(*index_reg, &copies);
                             invalidate_slot_range(*ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
-                        crate::mir::MirPtrOp::OffsetBytes {
-                            dst_ptr_slot, index_reg, has_index: true, ..
-                        }
-                        | crate::mir::MirPtrOp::PtrFromInt {
-                            dst_ptr_slot, addr_reg: index_reg,
+                        MirPtrOp::OffsetBytes {
+                            spec_idx,
+                            index_reg,
+                            has_index,
                         } => {
-                            *index_reg = resolve(*index_reg, &copies);
+                            if *has_index {
+                                *index_reg = resolve(*index_reg, &copies);
+                            }
+                            if let Some(spec) = ptr_offsets.get(*spec_idx as usize) {
+                                invalidate_slot_range(
+                                    spec.dst_ptr_slot,
+                                    2,
+                                    &mut slot_regs,
+                                    &mut slot_consts,
+                                );
+                            } else {
+                                slot_regs.clear();
+                                slot_consts.clear();
+                            }
+                        }
+                        MirPtrOp::PtrFromInt {
+                            dst_ptr_slot,
+                            addr_reg,
+                        } => {
+                            *addr_reg = resolve(*addr_reg, &copies);
                             invalidate_slot_range(*dst_ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
-                        crate::mir::MirPtrOp::OffsetBytes { dst_ptr_slot, has_index: false, .. }
-                        | crate::mir::MirPtrOp::CopyPtrSlot { dst_ptr_slot, .. } => {
+                        MirPtrOp::CopyPtrSlot { dst_ptr_slot, .. } => {
                             invalidate_slot_range(*dst_ptr_slot, 2, &mut slot_regs, &mut slot_consts);
                         }
                         crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
@@ -796,7 +855,7 @@ impl MirOptimizer {
                     target_label,
                 } => {
                     let c = resolve(cond_reg, &copies);
-                    if let Some(&v) = consts.get(&c) {
+                    if let Some(v) = consts.get(c) {
                         stats.branches_folded += 1;
                         if v == 0 {
                             consts.clear();
@@ -846,10 +905,13 @@ impl MirOptimizer {
                 }
             }
         }
-        out
     }
 
-    fn pass_unreachable_and_labels(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
+    fn pass_unreachable_and_labels_into(
+        mir: &[MirInst],
+        out: &mut Vec<MirInst>,
+        stats: &mut MirOptStats,
+    ) {
         let mut reach = Vec::with_capacity(mir.len());
         let mut dead = false;
         for &inst in mir {
@@ -876,7 +938,10 @@ impl MirOptimizer {
                 _ => {}
             }
         }
-        let mut out = Vec::with_capacity(reach.len());
+        out.clear();
+        if out.capacity() < reach.len() {
+            out.reserve(reach.len() - out.capacity());
+        }
         for (i, &inst) in reach.iter().enumerate() {
             match inst {
                 MirInst::Label(l) if !refs.contains(&l) => stats.dead_insts_removed += 1,
@@ -889,22 +954,37 @@ impl MirOptimizer {
                 _ => out.push(inst),
             }
         }
-        out
     }
 
-    fn pass_liveness_dce(mir: &[MirInst], inline_asms: Option<&[MirAsmSpec]>, stats: &mut MirOptStats) -> Vec<MirInst> {
+    fn pass_liveness_dce_into(
+        mir: &[MirInst],
+        out: &mut Vec<MirInst>,
+        inline_asms: Option<&[MirAsmSpec]>,
+        call_args_pool: &[CallArgEntry],
+        stats: &mut MirOptStats,
+    ) {
         let opaque_asm = inline_asms.is_none() && mir.iter().any(|i| matches!(i, MirInst::InlineAsm { .. }));
         let n = mir.len();
+        out.clear();
         if n == 0 {
-            return Vec::new();
+            return;
         }
-        let mut lbl_idx = HashMap::new();
-        for (i, &inst) in mir.iter().enumerate() {
-            if let MirInst::Label(l) = inst {
-                lbl_idx.insert(l, i);
+        let mut max_lbl = 0u16;
+        for &inst in mir {
+            match inst {
+                MirInst::Label(l) | MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
+                    max_lbl = max_lbl.max(l);
+                }
+                _ => {}
             }
         }
-        let word_len = (Self::find_max_vreg(mir) as usize / 64) + 1;
+        let mut lbl_idx = vec![usize::MAX; max_lbl as usize + 1];
+        for (i, &inst) in mir.iter().enumerate() {
+            if let MirInst::Label(l) = inst {
+                lbl_idx[l as usize] = i;
+            }
+        }
+        let word_len = (Self::find_max_vreg(mir, call_args_pool) as usize / 64) + 1;
         let mut live_in = vec![RegBitSet::new(word_len); n];
         let mut live_out = vec![RegBitSet::new(word_len); n];
         let mut om = RegBitSet::new(word_len);
@@ -917,12 +997,14 @@ impl MirOptimizer {
                 match mir[i] {
                     MirInst::Ret { .. } => {}
                     MirInst::Jump(l) => {
-                        if let Some(&t) = lbl_idx.get(&l) {
+                        let t = lbl_idx[l as usize];
+                        if t != usize::MAX {
                             om.or_from(&live_in[t]);
                         }
                     }
                     MirInst::JumpIfZero { target_label, .. } => {
-                        if let Some(&t) = lbl_idx.get(&target_label) {
+                        let t = lbl_idx[target_label as usize];
+                        if t != usize::MAX {
                             om.or_from(&live_in[t]);
                         }
                         if i + 1 < n {
@@ -979,19 +1061,14 @@ impl MirOptimizer {
                     }
                     MirInst::Call {
                         dst,
-                        args,
+                        arg_start,
                         arg_count,
-                        ptr_arg_mask,
                         ..
                     } => {
                         im.remove(dst);
-                        for (idx, a) in args
-                            .iter()
-                            .take((arg_count as usize).min(MAX_CALL_ARGS))
-                            .enumerate()
-                        {
-                            if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                                im.insert(*a);
+                        for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                            if !entry.is_ptr() {
+                                im.insert(entry.reg_or_slot);
                             }
                         }
                     }
@@ -1103,7 +1180,9 @@ impl MirOptimizer {
             }
         }
 
-        let mut out = Vec::with_capacity(n);
+        if out.capacity() < n {
+            out.reserve(n - out.capacity());
+        }
         for (i, &inst) in mir.iter().enumerate() {
             let dead = match inst {
                 MirInst::LoadImm { dst, .. }
@@ -1132,314 +1211,5 @@ impl MirOptimizer {
                 out.push(inst);
             }
         }
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::SymbolId;
-    use crate::mir::{MirFunction, MirModule};
-
-    fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i32, String) {
-        let mf = MirFunction {
-            name_sym: SymbolId(1),
-            symbol_name: "main".to_string(),
-            agg_slots: 16,
-            strings,
-            callees: Vec::new(),
-            float_consts: Vec::new(),
-            inline_asms: Vec::new(),
-            insts,
-            opt_stats: MirOptStats::default(),
-        };
-        let mut name_to_fn = HashMap::new();
-        name_to_fn.insert("main".to_string(), 0);
-        let module = MirModule {
-            functions: vec![mf],
-            entry_index: 0,
-            sym_to_fn: HashMap::new(),
-            name_to_fn,
-        };
-        MirVm::execute(&module, args)
-    }
-
-    #[test]
-    fn test_opt_eliminates_redundant_stack_loads_and_preserves_invalidation() {
-        let raw = vec![
-            MirInst::LoadParam { dst: 1, param_idx: 0 },
-            // Store-to-load forwarding (non-constant)
-            MirInst::StackStore {
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-                src: 1,
-            },
-            MirInst::StackLoad {
-                dst: 2,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            },
-            // Redundant second load from slot 0
-            MirInst::StackLoad {
-                dst: 3,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            },
-            // Load-load forwarding on slot 1 (no preceding store)
-            MirInst::StackLoad {
-                dst: 4,
-                base_slot: 1,
-                index_reg: 0,
-                has_index: false,
-            },
-            MirInst::StackLoad {
-                dst: 5,
-                base_slot: 1,
-                index_reg: 0,
-                has_index: false,
-            },
-            // Dynamic indexed store must invalidate slot 0 & slot 1
-            MirInst::LoadImm { dst: 6, imm: 0 },
-            MirInst::LoadImm { dst: 7, imm: 99 },
-            MirInst::StackStore {
-                base_slot: 0,
-                index_reg: 6,
-                has_index: true,
-                src: 7,
-            },
-            // Must reload slot 0 after dynamic indexed store
-            MirInst::StackLoad {
-                dst: 8,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 9,
-                lhs: 2,
-                rhs: 3,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 10,
-                lhs: 4,
-                rhs: 5,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 11,
-                lhs: 9,
-                rhs: 10,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 12,
-                lhs: 11,
-                rhs: 8,
-            },
-            MirInst::Ret { src: 12 },
-        ];
-
-        let (opt, _stats) = MirOptimizer::optimize(&raw);
-        let raw_loads = raw
-            .iter()
-            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
-            .count();
-        let opt_loads = opt
-            .iter()
-            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
-            .count();
-        assert_eq!(raw_loads, 5);
-        // Only slot 1 initial load and slot 0 post-indexed-store reload remain.
-        assert_eq!(opt_loads, 2, "optimized MIR: {:?}", opt);
-
-        let r0 = run_single_fn(raw, vec![], &[15]);
-        let r2 = run_single_fn(opt, vec![], &[15]);
-        assert_eq!(r0, r2);
-        // 15 + 15 + 0 + 0 + 99 = 129
-        assert_eq!(r0.0, 129);
-    }
-
-    #[test]
-    fn test_opt_stack_load_invalidated_across_call_and_label_join() {
-        let raw = vec![
-            MirInst::LoadParam { dst: 0, param_idx: 0 },
-            MirInst::StackStore {
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-                src: 0,
-            },
-            MirInst::Call {
-                dst: 1,
-                callee_idx: 0,
-                args: [0; MAX_CALL_ARGS],
-                arg_count: 1,
-                ptr_arg_mask: 0,
-                deref_arg_mask: 0,
-            },
-            // Must NOT forward slot 0 across a Call boundary
-            MirInst::StackLoad {
-                dst: 2,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            },
-            MirInst::JumpIfZero {
-                cond_reg: 1,
-                target_label: 5,
-            },
-            MirInst::Label(5),
-            // Must NOT forward slot 0 across a Label join
-            MirInst::StackLoad {
-                dst: 3,
-                base_slot: 0,
-                index_reg: 0,
-                has_index: false,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 4,
-                lhs: 2,
-                rhs: 3,
-            },
-            MirInst::Ret { src: 4 },
-        ];
-        let (opt, _) = MirOptimizer::optimize(&raw);
-        let load_cnt = opt
-            .iter()
-            .filter(|i| matches!(i, MirInst::StackLoad { .. }))
-            .count();
-        assert_eq!(load_cnt, 2, "Both StackLoads after Call and Label must remain: {:?}", opt);
-    }
-
-    #[test]
-    fn test_opt_lowered_isomorphic_generic_instances_converge_to_identical_mir() {
-        use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
-        use crate::core::{OptLevel, Span, TypeId};
-        use crate::mir::MirLowerer;
-
-        let sp = Span::new(0, 1);
-        let mut t = AstTable::default();
-        // Two isomorphic structs with different type params/fields (`BoxI32 { v: i32 }` and `BoxU32 { v: u32 }`)
-        let s1 = t.symbols.intern("BoxI32");
-        let s2 = t.symbols.intern("BoxU32");
-        let fv = t.symbols.intern("v");
-        t.structs.push(StructDef {
-            name: s1,
-            name_span: sp,
-            fields: vec![StructFieldDef {
-                name: fv,
-                ty: TypeId::I32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: sp,
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: true,
-            span: sp,
-        });
-        t.structs.push(StructDef {
-            name: s2,
-            name_span: sp,
-            fields: vec![StructFieldDef {
-                name: fv,
-                ty: TypeId::U32,
-                offset_bytes: 0,
-                slot_index: 0,
-                span: sp,
-            }],
-            size_bytes: 4,
-            align_bytes: 4,
-            total_slots: 1,
-            is_copy: true,
-            span: sp,
-        });
-
-        // Build two functions doing identical stack struct init + field load + arithmetic,
-        // offset by different unused dummy locals so pre-opt vreg/label IDs differ.
-        let build_fn = |t: &mut AstTable, fn_name: &str, sname: SymbolId, sty: TypeId, dummy: usize| {
-            let p_sym = t.symbols.intern("x");
-            let b_sym = t.symbols.intern("b");
-            let mut stmts = Vec::new();
-            for d in 0..dummy {
-                let d_sym = t.symbols.intern(&format!("d_{}_{}", fn_name, d));
-                let dv = t.pod.push_expr(ExprView::IntLit(100 + d as i32), sp);
-                stmts.push((StmtView::Let { name: d_sym, mutable: false, ty: TypeId::I32, init: dv }, sp));
-            }
-            let pv = t.pod.push_expr(ExprView::Var(p_sym), sp);
-            let (ls, ll) = t.pod.push_expr_list(&[pv]);
-            let sinit = t.pod.push_expr(ExprView::StructInit { struct_name: sname, list_start: ls, list_len: ll }, sp);
-            stmts.push((StmtView::Let { name: b_sym, mutable: false, ty: sty, init: sinit }, sp));
-            let bv = t.pod.push_expr(ExprView::Var(b_sym), sp);
-            let fa = t.pod.push_expr(ExprView::FieldAccess { base: bv, field: fv }, sp);
-            let c3 = t.pod.push_expr(ExprView::IntLit(3), sp);
-            let sum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: fa, rhs: c3 }, sp);
-            stmts.push((StmtView::Return(sum), sp));
-            let (ss, sl) = t.pod.push_stmts(&stmts);
-            let f_sym = t.symbols.intern(fn_name);
-            t.functions.push(FunctionDef {
-                name: f_sym, name_span: sp, params: vec![(p_sym, TypeId::I32)],
-                return_ty: TypeId::I32, is_generic: false, receiver_struct: None, receiver_borrow: None,
-                self_read_mask: 0, self_write_mask: 0, stmt_start: ss, stmt_len: sl, span: sp,
-            });
-        };
-
-        build_fn(&mut t, "read_i32", s1, TypeId::struct_type(0), 0);
-        build_fn(&mut t, "read_u32", s2, TypeId::struct_type(1), 5);
-
-        let m2 = MirLowerer::lower_module(&t, OptLevel::O2);
-        assert_eq!(m2.functions[0].insts, m2.functions[1].insts);
-    }
-
-    #[test]
-    fn test_a1_opt_folds_float_consts_preserves_neg_zero_nan_and_side_effects() {
-        use crate::mir::{FloatBinOp, FloatCmpOp, MirFloatOp};
-        let neg_zero_bits = (-0.0f64).to_bits();
-        let nan_bits = f64::NAN.to_bits();
-        let two_bits = 2.0f64.to_bits();
-        let mut pool = vec![neg_zero_bits, nan_bits, two_bits];
-
-        // 1) Pure constant expressions: -0.0 + (-0.0) == -0.0, NaN != NaN == 1, Print/StackStore kept, dead bin removed
-        let mir = vec![
-            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 10, pool_idx: 0, is_f64: true }),
-            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 11, pool_idx: 0, is_f64: true }),
-            MirInst::FloatOp(MirFloatOp::Bin { op: FloatBinOp::Add, is_f64: true, dst: 12, lhs: 10, rhs: 11 }),
-            // Dead op (should be DCE'd)
-            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 13, pool_idx: 2, is_f64: true }),
-            MirInst::FloatOp(MirFloatOp::Bin { op: FloatBinOp::Mul, is_f64: true, dst: 14, lhs: 13, rhs: 13 }),
-            // NaN comparison
-            MirInst::FloatOp(MirFloatOp::LoadConst { dst: 15, pool_idx: 1, is_f64: true }),
-            MirInst::FloatOp(MirFloatOp::Cmp { op: FloatCmpOp::Ne, is_f64: true, dst: 16, lhs: 15, rhs: 15 }),
-            // Side effects preserved
-            MirInst::FloatOp(MirFloatOp::Print { src: 12, is_f64: true, newline: false }),
-            MirInst::FloatOp(MirFloatOp::StackStore { base_slot: 0, index_reg: 0, has_index: false, src: 12, is_f64: true }),
-            MirInst::Ret { src: 16 },
-        ];
-
-        let (opt, stats) = MirOptimizer::optimize_with_floats(&mir, &mut pool);
-        assert!(stats.constants_folded >= 2);
-        assert!(stats.dead_insts_removed >= 2);
-        // Must contain Print, StackStore, Ret with LoadImm 1 (NaN != NaN) and LoadConst for -0.0
-        assert!(opt.iter().any(|i| matches!(i, MirInst::FloatOp(MirFloatOp::Print { .. }))));
-        assert!(opt.iter().any(|i| matches!(i, MirInst::FloatOp(MirFloatOp::StackStore { .. }))));
-        assert!(opt.iter().any(|i| matches!(i, MirInst::LoadImm { imm: 1, .. })));
-        let loaded_neg_zero = opt.iter().find_map(|i| match *i {
-            MirInst::FloatOp(MirFloatOp::LoadConst { pool_idx, is_f64: true, .. }) => Some(pool[pool_idx as usize]),
-            _ => None,
-        });
-        assert_eq!(loaded_neg_zero, Some(neg_zero_bits));
-        // Canonical renumbering starts at vreg 0.
-        assert!(opt.iter().all(|i| match *i {
-            MirInst::FloatOp(MirFloatOp::LoadConst { dst, .. }) => dst < 5,
-            _ => true,
-        }));
     }
 }

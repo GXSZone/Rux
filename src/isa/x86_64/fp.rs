@@ -8,7 +8,8 @@ use crate::core::AbiKind;
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{
-    FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp, MAX_CALL_ARGS,
+    call_args_slice, CallArgEntry, FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst,
+    MirPtrOp,
 };
 use std::collections::HashMap;
 
@@ -192,7 +193,7 @@ pub(super) fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
 /// Ordered parameter signature pre-scanned from `LoadParam` / `LoadParamPtr` / `MirFloatOp::LoadParam`.
 #[derive(Debug, Clone)]
 pub(super) struct ParamAbiTable {
-    is_float: [bool; MAX_CALL_ARGS],
+    is_float: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,12 +205,16 @@ pub(super) enum ParamSlotLoc {
 
 impl ParamAbiTable {
     pub(super) fn scan(mir: &[MirInst]) -> Self {
-        let mut is_float = [false; MAX_CALL_ARGS];
+        let mut max_idx = 0usize;
         for &inst in mir {
             if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
-                if (param_idx as usize) < MAX_CALL_ARGS {
-                    is_float[param_idx as usize] = true;
-                }
+                max_idx = max_idx.max(param_idx as usize + 1);
+            }
+        }
+        let mut is_float = vec![false; max_idx];
+        for &inst in mir {
+            if let MirInst::FloatOp(MirFloatOp::LoadParam { param_idx, .. }) = inst {
+                is_float[param_idx as usize] = true;
             }
         }
         Self { is_float }
@@ -217,7 +222,7 @@ impl ParamAbiTable {
 
     pub(super) fn loc_of(&self, abi: AbiKind, param_idx: u8, param_regs: &[PhysReg]) -> ParamSlotLoc {
         let idx = param_idx as usize;
-        let is_fp = idx < MAX_CALL_ARGS && self.is_float[idx];
+        let is_fp = idx < self.is_float.len() && self.is_float[idx];
         match abi {
             AbiKind::Win64 => {
                 if idx < param_regs.len() {
@@ -234,8 +239,8 @@ impl ParamAbiTable {
                 let mut gp_rank = 0usize;
                 let mut fp_rank = 0usize;
                 let mut stack_slot = 0usize;
-                for j in 0..idx.min(MAX_CALL_ARGS) {
-                    if self.is_float[j] {
+                for j in 0..idx {
+                    if j < self.is_float.len() && self.is_float[j] {
                         if fp_rank >= 8 {
                             stack_slot += 1;
                         }
@@ -574,25 +579,24 @@ pub(super) fn emit_mixed_call(
     call_save_xmms: &[(u8, u8)],
     callee_name: String,
     dst: u16,
-    args: &[u16; MAX_CALL_ARGS],
-    arg_count: u8,
-    ptr_arg_mask: u16,
-    deref_arg_mask: u16,
+    call_args: &[CallArgEntry],
 ) {
-    let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
-    let mut destinations: [ParamSlotLoc; MAX_CALL_ARGS] = [ParamSlotLoc::Stack(0); MAX_CALL_ARGS];
-    let mut arg_fp_kinds: [Option<bool>; MAX_CALL_ARGS] = [None; MAX_CALL_ARGS];
+    let cnt = call_args.len();
+    let mut destinations = vec![ParamSlotLoc::Stack(0); cnt];
+    let mut arg_fp_kinds = vec![None; cnt];
 
     let mut gp_rank = 0usize;
     let mut fp_rank = 0usize;
     let mut stack_slot = 0usize;
 
-    for i in 0..cnt {
-        let is_ptr = (ptr_arg_mask & (1u16 << i)) != 0;
+    for (i, &entry) in call_args.iter().enumerate() {
+        let is_ptr = entry.is_ptr();
         let fp_kind = if is_ptr {
             None
+        } else if entry.is_fp() {
+            Some(entry.is_wide64())
         } else {
-            plan.vreg_float_kind(args[i])
+            plan.vreg_float_kind(entry.reg_or_slot)
         };
         arg_fp_kinds[i] = fp_kind;
 
@@ -640,16 +644,12 @@ pub(super) fn emit_mixed_call(
     }
 
     // 1. Store all stack-passed arguments first.
-    for i in 0..cnt {
+    for (i, &entry) in call_args.iter().enumerate() {
         if let ParamSlotLoc::Stack(slot) = destinations[i] {
             let out_off = shadow + slot * 8;
-            if (ptr_arg_mask & (1u16 << i)) != 0 {
-                let disp = layout.agg_slot_disp(args[i]);
-                let op = if (deref_arg_mask & (1u16 << i)) != 0 {
-                    0x8B
-                } else {
-                    0x8D
-                };
+            if entry.is_ptr() {
+                let disp = layout.agg_slot_disp(entry.reg_or_slot);
+                let op = if entry.is_deref() { 0x8B } else { 0x8D };
                 code.extend_from_slice(&[0x48, op]);
                 emit_rbp_disp(code, EAX.hw, disp);
                 if out_off <= 127 {
@@ -659,10 +659,18 @@ pub(super) fn emit_mixed_call(
                     code.extend_from_slice(&(out_off as i32).to_le_bytes());
                 }
             } else if let Some(is_f64) = arg_fp_kinds[i] {
-                load_fp_arg_into(code, plan, layout, call_save_xmms, is_f64, XMM0, args[i]);
+                load_fp_arg_into(
+                    code,
+                    plan,
+                    layout,
+                    call_save_xmms,
+                    is_f64,
+                    XMM0,
+                    entry.reg_or_slot,
+                );
                 emit_sse_store_rsp(code, is_f64, out_off, XMM0);
-            } else if plan.is_wide_vreg(args[i]) {
-                load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, args[i]);
+            } else if entry.is_wide64() || plan.is_wide_vreg(entry.reg_or_slot) {
+                load_vreg_wide(code, plan, pool, layout.cs_bytes, EAX, entry.reg_or_slot);
                 if out_off <= 127 {
                     code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, out_off as u8]);
                 } else {
@@ -670,7 +678,7 @@ pub(super) fn emit_mixed_call(
                     code.extend_from_slice(&(out_off as i32).to_le_bytes());
                 }
             } else {
-                load_vreg(code, plan, pool, layout.cs_bytes, EAX, args[i]);
+                load_vreg(code, plan, pool, layout.cs_bytes, EAX, entry.reg_or_slot);
                 if out_off <= 127 {
                     code.extend_from_slice(&[0x89, 0x44, 0x24, out_off as u8]);
                 } else {
@@ -682,26 +690,30 @@ pub(super) fn emit_mixed_call(
     }
 
     // 2. Load all register-passed arguments.
-    for i in 0..cnt {
+    for (i, &entry) in call_args.iter().enumerate() {
         match destinations[i] {
             ParamSlotLoc::GpReg(preg) => {
-                if (ptr_arg_mask & (1u16 << i)) != 0 {
-                    let disp = layout.agg_slot_disp(args[i]);
+                if entry.is_ptr() {
+                    let disp = layout.agg_slot_disp(entry.reg_or_slot);
                     let rex = 0x48 | if preg.ext { 0x04 } else { 0 };
-                    let op = if (deref_arg_mask & (1u16 << i)) != 0 {
-                        0x8B
-                    } else {
-                        0x8D
-                    };
+                    let op = if entry.is_deref() { 0x8B } else { 0x8D };
                     code.extend_from_slice(&[rex, op]);
                     emit_rbp_disp(code, preg.hw, disp);
                 } else {
-                    load_vreg_wide(code, plan, pool, layout.cs_bytes, preg, args[i]);
+                    load_vreg_wide(code, plan, pool, layout.cs_bytes, preg, entry.reg_or_slot);
                 }
             }
             ParamSlotLoc::FpReg(xmm_arg) => {
                 let is_f64 = arg_fp_kinds[i].unwrap_or(true);
-                load_fp_arg_into(code, plan, layout, call_save_xmms, is_f64, xmm_arg, args[i]);
+                load_fp_arg_into(
+                    code,
+                    plan,
+                    layout,
+                    call_save_xmms,
+                    is_f64,
+                    xmm_arg,
+                    entry.reg_or_slot,
+                );
             }
             ParamSlotLoc::Stack(_) => {}
         }
@@ -748,25 +760,31 @@ fn load_fp_arg_into(
     load_fp_vreg(code, plan, layout, is_f64, dst_xmm, vreg);
 }
 
-pub(super) fn max_call_extra_out_slots(mir: &[MirInst], abi: AbiKind, param_regs: &[PhysReg], plan: &RegAllocPlan) -> usize {
+pub(super) fn max_call_extra_out_slots(
+    mir: &[MirInst],
+    call_args_pool: &[CallArgEntry],
+    abi: AbiKind,
+    param_regs: &[PhysReg],
+    plan: &RegAllocPlan,
+) -> usize {
     mir.iter()
         .filter_map(|inst| match *inst {
             MirInst::Call {
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
                 ..
             } => {
-                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
+                let entries = call_args_slice(call_args_pool, arg_start, arg_count);
                 if abi == AbiKind::Win64 {
-                    Some(cnt.saturating_sub(param_regs.len()))
+                    Some(entries.len().saturating_sub(param_regs.len()))
                 } else {
                     let mut gp_rank = 0usize;
                     let mut fp_rank = 0usize;
                     let mut stack_cnt = 0usize;
-                    for (i, &arg) in args.iter().take(cnt).enumerate() {
-                        let is_ptr = (ptr_arg_mask & (1u16 << i)) != 0;
-                        if !is_ptr && plan.vreg_float_kind(arg).is_some() {
+                    for entry in entries {
+                        let is_fp = !entry.is_ptr()
+                            && (entry.is_fp() || plan.vreg_float_kind(entry.reg_or_slot).is_some());
+                        if is_fp {
                             if fp_rank >= 8 {
                                 stack_cnt += 1;
                             }

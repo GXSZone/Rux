@@ -8,7 +8,7 @@ use super::super::agg_help::{
     strip_mut_ref_target,
 };
 use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
-use super::super::ir::{MirFloatOp, MirInst, MirPtrOp, MirVecOp, MAX_CALL_ARGS};
+use super::super::ir::{CallArgEntry, MirFloatOp, MirInst, MirPtrOp, MirVecOp};
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn eval_temp_agg_borrowed_slot(
@@ -225,7 +225,7 @@ impl<'a> FnLowerer<'a> {
                 || (i == 0
                     && func.receiver_struct.is_some()
                     && (func.receiver_borrow.is_some() || is_drop_fn));
-            if is_mut_borrow && i < MAX_CALL_ARGS && self.escaping_mut_params.contains(&psym) {
+            if is_mut_borrow && i < 255 && self.escaping_mut_params.contains(&psym) {
                 let ptr_slot = self.alloc_agg(2);
                 self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                     ptr_slot,
@@ -251,7 +251,7 @@ impl<'a> FnLowerer<'a> {
                         .unwrap_or(1)
                         .max(1);
                     let rty = TypeId::struct_type(sidx as u32);
-                    let base = if i < MAX_CALL_ARGS {
+                    let base = if i < 255 {
                         let ptr_slot = self.alloc_agg(2);
                         let local_base = self.alloc_agg(slots);
                         self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
@@ -284,7 +284,7 @@ impl<'a> FnLowerer<'a> {
             }
             if pty.borrow_kind() == Some(BorrowKind::Mutable)
                 && !self.is_agg_ty(strip_mut_ref_target(pty))
-                && i < MAX_CALL_ARGS
+                && i < 255
             {
                 let bare_ty = strip_mut_ref_target(pty);
                 let slots = self.scalar_slot_count(bare_ty);
@@ -310,7 +310,7 @@ impl<'a> FnLowerer<'a> {
             };
             if eff_pty.is_raw_ptr() {
                 let ptr_slot = self.alloc_agg(2);
-                if i < MAX_CALL_ARGS {
+                if i < 255 {
                     self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                         ptr_slot,
                         param_idx: i as u8,
@@ -323,7 +323,7 @@ impl<'a> FnLowerer<'a> {
             if self.is_agg_ty(eff_pty) {
                 if is_borrowed && eff_pty.strip_ref().is_atomic() {
                     let ptr_slot = self.alloc_agg(2);
-                    if i < MAX_CALL_ARGS {
+                    if i < 255 {
                         self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                             ptr_slot,
                             param_idx: i as u8,
@@ -333,7 +333,7 @@ impl<'a> FnLowerer<'a> {
                     continue;
                 }
                 let slots = self.agg_type_slots(eff_pty).max(1);
-                let base = if i < MAX_CALL_ARGS {
+                let base = if i < 255 {
                     let ptr_slot = self.alloc_agg(2);
                     let local_base = self.alloc_agg(slots);
                     self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
@@ -595,22 +595,22 @@ impl<'a> FnLowerer<'a> {
                         .position(|cand| cand.name == f.name && cand.stmt_start == f.stmt_start)
                 })
         });
-        let cnt = exprs.len().min(MAX_CALL_ARGS);
-        let mut args = [0u16; MAX_CALL_ARGS];
-        let mut ptr_arg_mask = 0u16;
-        let mut deref_arg_mask = 0u16;
+        let cnt = exprs.len().min(255);
+        let mut entries = vec![CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32); cnt];
         let mut call_writebacks: Vec<ElemBorrowOrigin> = Vec::new();
         let mut scalar_mut_writebacks: Vec<(SymbolId, u16, Option<PtrOrigin>, TypeId)> = Vec::new();
 
         for i in 0..cnt {
             let arg_eid = exprs[i];
             let arg_view = self.table.pod.expr_node(arg_eid).map(|(v, _)| v);
+            let mut scalar_param_ty: Option<TypeId> = None;
             if let Some((ctable, _, f)) = callee_info {
                 if let Some(&(_, raw_pty)) = f.params.get(i) {
                     let pty = self
                         .map_callee_agg_type(ctable, raw_pty)
                         .map(|(t, _)| t)
                         .unwrap_or(raw_pty);
+                    scalar_param_ty = Some(pty);
                     let param_borrow = callee_fn_idx.and_then(|idx| ctable.param_borrow(idx, i));
                     let param_is_mut_borrow = param_borrow == Some(BorrowKind::Mutable)
                         || pty.borrow_kind() == Some(BorrowKind::Mutable)
@@ -627,9 +627,11 @@ impl<'a> FnLowerer<'a> {
 
                     if param_is_mut_borrow {
                         if let Some((ptr_slot, _)) = self.resolve_indirect_target(arg_eid) {
-                            ptr_arg_mask |= 1u16 << i;
-                            deref_arg_mask |= 1u16 << i;
-                            args[i] = ptr_slot;
+                            entries[i] = CallArgEntry::new(
+                                ptr_slot,
+                                CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+                                CallArgEntry::KIND_PTR,
+                            );
                             continue;
                         }
                     }
@@ -654,9 +656,11 @@ impl<'a> FnLowerer<'a> {
                             let _ = self.lower_raw_ptr_into_slot(arg_eid, p);
                             p
                         };
-                        ptr_arg_mask |= 1u16 << i;
-                        deref_arg_mask |= 1u16 << i;
-                        args[i] = ptr_slot;
+                        entries[i] = CallArgEntry::new(
+                            ptr_slot,
+                            CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+                            CallArgEntry::KIND_PTR,
+                        );
                         continue;
                     }
 
@@ -670,8 +674,11 @@ impl<'a> FnLowerer<'a> {
                             if orig.is_mutable || param_is_mut_borrow {
                                 call_writebacks.push(orig);
                             }
-                            ptr_arg_mask |= 1u16 << i;
-                            args[i] = slot;
+                            entries[i] = CallArgEntry::new(
+                                slot,
+                                CallArgEntry::IS_PTR,
+                                CallArgEntry::KIND_PTR,
+                            );
                             continue;
                         }
                         if let Some((slot, _)) = resolve_nested_agg_slot(
@@ -687,8 +694,11 @@ impl<'a> FnLowerer<'a> {
                                     }
                                 }
                             }
-                            ptr_arg_mask |= 1u16 << i;
-                            args[i] = slot;
+                            entries[i] = CallArgEntry::new(
+                                slot,
+                                CallArgEntry::IS_PTR,
+                                CallArgEntry::KIND_PTR,
+                            );
                             continue;
                         }
                         match arg_view {
@@ -700,14 +710,20 @@ impl<'a> FnLowerer<'a> {
                                     }
                                 }
                                 if let Some(&sslot) = self.scalar_addr_slots.get(&target) {
-                                    ptr_arg_mask |= 1u16 << i;
-                                    args[i] = sslot;
+                                    entries[i] = CallArgEntry::new(
+                                        sslot,
+                                        CallArgEntry::IS_PTR,
+                                        CallArgEntry::KIND_PTR,
+                                    );
                                     continue;
                                 }
                                 match self.ptr_origins.get(&target).copied() {
                                     Some(PtrOrigin::AggSlot(slot)) => {
-                                        ptr_arg_mask |= 1u16 << i;
-                                        args[i] = slot;
+                                        entries[i] = CallArgEntry::new(
+                                            slot,
+                                            CallArgEntry::IS_PTR,
+                                            CallArgEntry::KIND_PTR,
+                                        );
                                         continue;
                                     }
                                     po => {
@@ -723,8 +739,11 @@ impl<'a> FnLowerer<'a> {
                                         };
                                         let tmp = self.alloc_agg(pslots);
                                         self.emit_scalar_stack_store(tmp, 0, false, cur_r, bare_pty);
-                                        ptr_arg_mask |= 1u16 << i;
-                                        args[i] = tmp;
+                                        entries[i] = CallArgEntry::new(
+                                            tmp,
+                                            CallArgEntry::IS_PTR,
+                                            CallArgEntry::KIND_PTR,
+                                        );
                                         if !bare_pty.is_float() {
                                             scalar_mut_writebacks.push((target, tmp, po, bare_pty));
                                         }
@@ -736,8 +755,11 @@ impl<'a> FnLowerer<'a> {
                                 let vr = (self.eval_expr_cb)(self, arg_eid);
                                 let tmp = self.alloc_agg(pslots);
                                 self.emit_scalar_stack_store(tmp, 0, false, vr, bare_pty);
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = tmp;
+                                entries[i] = CallArgEntry::new(
+                                    tmp,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                                 continue;
                             }
                         }
@@ -758,8 +780,11 @@ impl<'a> FnLowerer<'a> {
                                         }
                                     }
                                 }
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = src_slot;
+                                entries[i] = CallArgEntry::new(
+                                    src_slot,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                             } else {
                                 let payload_slots = self
                                     .infer_init_enum_payload_ty(arg_eid)
@@ -783,8 +808,11 @@ impl<'a> FnLowerer<'a> {
                                     .max(1);
                                 let tmp = self.alloc_agg(slots);
                                 let _ = self.lower_owned_agg_into_slots(arg_eid, tmp, pty);
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = tmp;
+                                entries[i] = CallArgEntry::new(
+                                    tmp,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                             }
                             continue;
                         }
@@ -795,8 +823,11 @@ impl<'a> FnLowerer<'a> {
                                 if orig.is_mutable || param_is_mut_borrow {
                                     call_writebacks.push(orig);
                                 }
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = slot;
+                                entries[i] = CallArgEntry::new(
+                                    slot,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                             } else {
                                 let slots = self.agg_type_slots(eff_ty).max(1);
                                 let tmp = self.alloc_agg(slots);
@@ -805,15 +836,21 @@ impl<'a> FnLowerer<'a> {
                                 } else {
                                     let _ = self.copy_agg_slots(slot, tmp, slots);
                                 }
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = tmp;
+                                entries[i] = CallArgEntry::new(
+                                    tmp,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                             }
                             continue;
                         }
                         if param_is_borrowed {
                             if let Some((slot, _)) = self.eval_temp_agg_borrowed_slot_arr(arg_eid) {
-                                ptr_arg_mask |= 1u16 << i;
-                                args[i] = slot;
+                                entries[i] = CallArgEntry::new(
+                                    slot,
+                                    CallArgEntry::IS_PTR,
+                                    CallArgEntry::KIND_PTR,
+                                );
                                 continue;
                             }
                         }
@@ -838,38 +875,64 @@ impl<'a> FnLowerer<'a> {
                         if param_is_borrowed && self.expr_owns_temp_agg(arg_eid) {
                             self.push_stmt_temp_drop(tmp, agg_ty, Some(arg_eid));
                         }
-                        ptr_arg_mask |= 1u16 << i;
-                        args[i] = tmp;
+                        entries[i] = CallArgEntry::new(
+                            tmp,
+                            CallArgEntry::IS_PTR,
+                            CallArgEntry::KIND_PTR,
+                        );
                         continue;
                     }
                 }
             }
-            args[i] = (self.eval_expr_cb)(self, arg_eid);
+            let reg = (self.eval_expr_cb)(self, arg_eid);
+            let bare_ty = scalar_param_ty.map(|t| t.strip_ref());
+            let (flags, kind) = match bare_ty {
+                Some(TypeId::F64) => (
+                    CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64,
+                    CallArgEntry::KIND_F64,
+                ),
+                Some(TypeId::F32) => (CallArgEntry::IS_FP, CallArgEntry::KIND_F32),
+                Some(t) if t.is_64bit_int() => (CallArgEntry::IS_WIDE64, CallArgEntry::KIND_GP64),
+                _ => (0, CallArgEntry::KIND_GP32),
+            };
+            entries[i] = CallArgEntry::new(reg, flags, kind);
         }
 
         let sret_call = callee_info.and_then(|(ctable, _, f)| {
             fn_uses_agg_sret(ctable, self.all_modules, f).map(|(callee_ret_ty, ret_slots)| {
                 let sret_idx = f.params.len();
                 let sret_tmp = self.alloc_agg(ret_slots);
-                args[sret_idx] = sret_tmp;
-                ptr_arg_mask |= 1u16 << sret_idx;
+                if entries.len() <= sret_idx {
+                    entries.resize(sret_idx + 1, CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32));
+                }
+                entries[sret_idx] = CallArgEntry::new(
+                    sret_tmp,
+                    CallArgEntry::IS_PTR,
+                    CallArgEntry::KIND_PTR,
+                );
                 (sret_idx, sret_tmp, ctable, callee_ret_ty, ret_slots)
             })
         });
-        let arg_count = sret_call
-            .map(|(sret_idx, _, _, _, _)| cnt.max(sret_idx + 1))
-            .unwrap_or(cnt) as u8;
+        let ret_flags = callee_info
+            .map(|(_, _, f)| {
+                let rty = f.return_ty.strip_ref();
+                if rty == TypeId::F64 {
+                    CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64
+                } else if rty == TypeId::F32 {
+                    CallArgEntry::IS_FP
+                } else if rty.is_64bit_int() {
+                    CallArgEntry::IS_WIDE64
+                } else if rty.is_raw_ptr() {
+                    CallArgEntry::IS_PTR
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
 
         let callee_idx = self.intern_callee(callee_name);
         let d = self.alloc_reg();
-        self.insts.push(MirInst::Call {
-            dst: d,
-            callee_idx,
-            args,
-            arg_count,
-            ptr_arg_mask,
-            deref_arg_mask,
-        });
+        self.emit_call_with_entries(d, callee_idx, &entries, ret_flags);
         for (target, tmp, po, wty) in scalar_mut_writebacks {
             let loaded = self.emit_scalar_stack_load(tmp, 0, false, wty);
             match po {

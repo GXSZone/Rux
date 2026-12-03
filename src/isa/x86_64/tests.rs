@@ -1,6 +1,6 @@
 ﻿use super::*;
 use crate::core::SymbolId;
-use crate::mir::MirOptStats;
+use crate::mir::{CallArgEntry, MirOptStats};
 
 fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
     MirFunction {
@@ -12,6 +12,8 @@ fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
         insts,
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     }
 }
@@ -46,6 +48,7 @@ fn test_o0_spill_only_plan_detects_alloc_zero_and_free_calls() {
 
 #[test]
 fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
+    use crate::mir::CallArgEntry;
     let caller = MirFunction {
         name_sym: SymbolId(0),
         symbol_name: "caller".to_string(),
@@ -59,15 +62,24 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
             MirInst::Call {
                 dst: 3,
                 callee_idx: 0,
-                args: [0, 0, 4, 1, 8, 2, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_start: 0,
                 arg_count: 7,
-                ptr_arg_mask: (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6),
-                deref_arg_mask: 0,
+                ret_flags: 0,
             },
             MirInst::Ret { src: 3 },
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: vec![
+            CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(0, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR),
+            CallArgEntry::new(4, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR),
+            CallArgEntry::new(1, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(8, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR),
+            CallArgEntry::new(2, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(40, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR),
+        ],
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -132,6 +144,8 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -161,6 +175,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
 
 #[test]
 fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
+    use crate::mir::CallArgEntry;
     let multi_param_callee = MirFunction {
         name_sym: SymbolId(1),
         symbol_name: "callee_sysv_p3".to_string(),
@@ -192,10 +207,9 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
             MirInst::Call {
                 dst: 3,
                 callee_idx: 0,
-                args: [2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_start: 0,
                 arg_count: 4,
-                ptr_arg_mask: 0b0001,
-                deref_arg_mask: 0,
+                ret_flags: 0,
             },
             MirInst::PtrOp(MirPtrOp::CopyToPtr {
                 ptr_slot: 0,
@@ -206,6 +220,13 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: vec![
+            CallArgEntry::new(2, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR),
+            CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(1, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(2, 0, CallArgEntry::KIND_GP32),
+        ],
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -269,6 +290,7 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
 fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
     // Mix scalar vregs and stack-slot pointers up to param 15 (16 args total).
     // Ptr args at indices: 0, 8, 9, 14, 15 (slots 10, 11, 12, 13, 14).
+    use crate::mir::CallArgEntry;
     let caller16 = MirFunction {
         name_sym: SymbolId(0),
         symbol_name: "caller16".to_string(),
@@ -282,15 +304,42 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
             MirInst::Call {
                 dst: 3,
                 callee_idx: 0,
-                args: [10, 0, 1, 2, 0, 1, 2, 0, 11, 12, 1, 2, 0, 1, 13, 14],
+                arg_start: 0,
                 arg_count: 16,
-                ptr_arg_mask: (1 << 0) | (1 << 8) | (1 << 9) | (1 << 14) | (1 << 15),
-                deref_arg_mask: 0,
+                ret_flags: 0,
             },
             MirInst::Ret { src: 3 },
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: [
+            (10, true),
+            (0, false),
+            (1, false),
+            (2, false),
+            (0, false),
+            (1, false),
+            (2, false),
+            (0, false),
+            (11, true),
+            (12, true),
+            (1, false),
+            (2, false),
+            (0, false),
+            (1, false),
+            (13, true),
+            (14, true),
+        ]
+        .into_iter()
+        .map(|(v, p)| {
+            if p {
+                CallArgEntry::new(v, CallArgEntry::IS_PTR, CallArgEntry::KIND_PTR)
+            } else {
+                CallArgEntry::new(v, 0, CallArgEntry::KIND_GP32)
+            }
+        })
+        .collect(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -330,6 +379,8 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -373,6 +424,8 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     assert!(!build_spill_only_plan(&leaf_static.insts).has_calls);
@@ -415,6 +468,8 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let obj_io = emit_object(&io_static, AbiKind::Win64, true);
@@ -461,9 +516,12 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
+    use crate::mir::CallArgEntry;
     let caller_fn = MirFunction {
         name_sym: SymbolId(11),
         symbol_name: "caller_ptr_ops".to_string(),
@@ -506,10 +564,9 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
             MirInst::Call {
                 dst: 2,
                 callee_idx: 0,
-                args: [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_start: 0,
                 arg_count: 1,
-                ptr_arg_mask: 1,
-                deref_arg_mask: 1,
+                ret_flags: 0,
             },
             MirInst::VecOp(MirVecOp::Free {
                 base_slot: 8,
@@ -519,6 +576,12 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ],
         float_consts: Vec::new(),
         inline_asms: Vec::new(),
+        call_args_pool: vec![CallArgEntry::new(
+            6,
+            CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+            CallArgEntry::KIND_PTR,
+        )],
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -621,14 +684,19 @@ fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
             MirInst::Call {
                 dst: 17,
                 callee_idx: 0,
-                args: [0, 16, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                arg_start: 0,
                 arg_count: 3,
-                ptr_arg_mask: 0,
-                deref_arg_mask: 0,
+                ret_flags: 0,
             },
             MirInst::Ret { src: 17 },
         ],
         inline_asms: Vec::new(),
+        call_args_pool: vec![
+            CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(16, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(13, CallArgEntry::IS_FP, CallArgEntry::KIND_F32),
+        ],
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -725,19 +793,13 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
                 src_ptr_slot: 4,
             }),
             MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                dst_ptr_slot: 8,
-                src_ptr_slot: 6,
-                static_bytes: 6,
+                spec_idx: 0,
                 index_reg: 1,
-                elem_bytes: 3,
                 has_index: true,
             }),
             MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                dst_ptr_slot: 10,
-                src_ptr_slot: 8,
-                static_bytes: 0,
+                spec_idx: 1,
                 index_reg: 1,
-                elem_bytes: 0,
                 has_index: true,
             }),
             MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
@@ -804,6 +866,21 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
             MirInst::Ret { src: 11 },
         ],
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: vec![
+            crate::mir::MirPtrOffsetSpec {
+                dst_ptr_slot: 8,
+                src_ptr_slot: 6,
+                static_bytes: 6,
+                elem_bytes: 3,
+            },
+            crate::mir::MirPtrOffsetSpec {
+                dst_ptr_slot: 10,
+                src_ptr_slot: 8,
+                static_bytes: 0,
+                elem_bytes: 0,
+            },
+        ],
         opt_stats: MirOptStats::default(),
     };
 
@@ -943,8 +1020,10 @@ fn test_x86_64_wave_a3_64bit_plan_zero_bloat_div_cvt_atomic_and_asm() {
                 expected_reg: 6,
                 new_reg: 7,
                 width_bytes: 8,
-                success_ord: AtomicOrdering::SeqCst,
-                failure_ord: AtomicOrdering::Acquire,
+                ord_pair: MirAtomicOp::pack_cas_ord(
+                    AtomicOrdering::SeqCst,
+                    AtomicOrdering::Acquire,
+                ),
             }),
             MirInst::AtomicOp(MirAtomicOp::Fence {
                 ordering: AtomicOrdering::SeqCst,
@@ -966,10 +1045,12 @@ fn test_x86_64_wave_a3_64bit_plan_zero_bloat_div_cvt_atomic_and_asm() {
             MirInst::Ret { src: 12 },
         ],
         inline_asms: vec![asm_spec],
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
-    let o0 = super::wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms);
+    let o0 = super::wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
     assert!(o0.has_64bit_vreg);
     assert!(o0.is_wide_vreg(0));
     assert!(o0.is_wide_vreg(9));
@@ -1014,6 +1095,8 @@ fn test_x86_64_inline_asm_rejects_unknown_mnemonic() {
             operands: Vec::new(),
             options: AsmOptions::default(),
         }],
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let _ = emit_object(&mf, AbiKind::Win64, false);

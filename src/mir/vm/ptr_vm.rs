@@ -2,7 +2,7 @@
 
 use super::float_vm::VmRegFile;
 use super::{VmHeapState, VM_STACK_PTR_TAG};
-use crate::mir::MirPtrOp;
+use crate::mir::{MirPtrOffsetSpec, MirPtrOp};
 
 const VM_PTR_STACK_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 const VM_PTR_STACK_TAG_BITS: u64 = 0x4000_0000_0000_0000;
@@ -126,6 +126,7 @@ fn write_ptr_bytes(
 
 pub(super) fn exec_byte_ptr_op(
     pop: MirPtrOp,
+    ptr_offsets: &[MirPtrOffsetSpec],
     rf: &mut VmRegFile,
     vm_stack: &mut [i32],
     heap: &mut VmHeapState,
@@ -144,13 +145,19 @@ pub(super) fn exec_byte_ptr_op(
 
     match pop {
         MirPtrOp::OffsetBytes {
-            dst_ptr_slot,
-            src_ptr_slot,
-            static_bytes,
+            spec_idx,
             index_reg,
-            elem_bytes,
             has_index,
         } => {
+            let Some(&MirPtrOffsetSpec {
+                dst_ptr_slot,
+                src_ptr_slot,
+                static_bytes,
+                elem_bytes,
+            }) = ptr_offsets.get(spec_idx as usize)
+            else {
+                return;
+            };
             let (lo, hi) = read_pair(vm_stack, src_ptr_slot);
             let idx = if has_index {
                 rf.read_i64(index_reg)

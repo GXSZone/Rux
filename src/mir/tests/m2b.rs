@@ -1173,11 +1173,8 @@ fn test_a2_mir_opt_and_regalloc_preserves_ptr_float_byte_ops() {
             src_ptr_slot: 2,
         }),
         MirInst::PtrOp(MirPtrOp::OffsetBytes {
-            dst_ptr_slot: 6,
-            src_ptr_slot: 4,
-            static_bytes: 3,
+            spec_idx: 0,
             index_reg: 1,
-            elem_bytes: 1,
             has_index: true,
         }),
         MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
@@ -1250,8 +1247,14 @@ fn test_a2_mir_opt_and_regalloc_preserves_ptr_float_byte_ops() {
         },
         MirInst::Ret { src: 12 },
     ];
+    let ptr_offsets = vec![crate::mir::MirPtrOffsetSpec {
+        dst_ptr_slot: 6,
+        src_ptr_slot: 4,
+        static_bytes: 3,
+        elem_bytes: 1,
+    }];
     let mut fconsts = vec![(10.0f64).to_bits()];
-    let (opt, _) = MirOptimizer::optimize_with_floats(&raw, &mut fconsts);
+    let (opt, _) = MirOptimizer::optimize_with_pools(&raw, &mut fconsts, &mut [], &mut [], &ptr_offsets);
     assert!(opt.iter().any(|i| matches!(i, MirInst::PtrOp(MirPtrOp::StoreFloatToPtr { .. }))));
     assert!(opt.iter().any(|i| matches!(i, MirInst::PtrOp(MirPtrOp::StoreToPtrBytes { .. }))));
     let reg = LinearScanRegAlloc::allocate(&opt, IsaKind::X86_64);
@@ -1269,6 +1272,8 @@ fn test_a2_mir_opt_and_regalloc_preserves_ptr_float_byte_ops() {
             float_consts: fconsts.clone(),
             insts,
             inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: ptr_offsets.clone(),
             opt_stats: Default::default(),
         }],
         entry_index: 0,

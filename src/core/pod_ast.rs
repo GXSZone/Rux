@@ -872,6 +872,7 @@ impl FunctionSignature {
     pub const FN_FLAG_TEST: u16 = 1 << 0;
     pub const FN_FLAG_CFG_TEST: u16 = 1 << 1;
     pub const FN_FLAG_UNSAFE: u16 = 1 << 2;
+    pub const FN_FLAG_VIEW_MASK_OVERFLOW: u16 = 1 << 3;
 
     #[inline(always)]
     pub const fn fn_flags(self) -> u16 {

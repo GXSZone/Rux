@@ -9,7 +9,7 @@ mod ptr_vm;
 
 use crate::core::BinaryOp;
 use crate::mir::{
-    MirAtomicOp, MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+    MirAtomicOp, MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use float_vm::{float_max_vreg, VmRegFile};
 use ptr_vm::{
@@ -851,15 +851,16 @@ impl MirVm {
                 MirInst::StackStore { index_reg, src, .. } => {
                     m.max(index_reg as usize).max(src as usize)
                 }
-                MirInst::Call { dst, args, arg_count, ptr_arg_mask, .. } => {
+                MirInst::Call {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
+                } => {
                     let mut x = m.max(dst as usize);
-                    for (idx, &a) in args
-                        .iter()
-                        .take((arg_count as usize).min(MAX_CALL_ARGS))
-                        .enumerate()
-                    {
-                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                            x = x.max(a as usize);
+                    for entry in mf.call_args(arg_start, arg_count) {
+                        if !entry.is_ptr() {
+                            x = x.max(entry.reg_or_slot as usize);
                         }
                     }
                     x
@@ -1033,33 +1034,32 @@ impl MirVm {
                 MirInst::Call {
                     dst,
                     callee_idx,
-                    args: cargs,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    ..
                 } => {
-                    let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
-                    let mut sub = [0i64; MAX_CALL_ARGS];
-                    for i in 0..cnt {
-                        if (ptr_arg_mask & (1u16 << i)) != 0 {
-                            let slot = (cargs[i] as usize).min(stack_cap - 1);
-                            if (deref_arg_mask & (1u16 << i)) != 0 {
+                    let entries = mf.call_args(arg_start, arg_count);
+                    let mut sub = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        if entry.is_ptr() {
+                            let slot = (entry.reg_or_slot as usize).min(stack_cap - 1);
+                            if entry.is_deref() {
                                 let ps = frame_base + slot.min(stack_cap - 2);
                                 let lo = vm_stack[ps] as u32 as u64;
                                 let hi = vm_stack[ps + 1] as u32 as u64;
-                                sub[i] = (lo | (hi << 32)) as i64;
+                                sub.push((lo | (hi << 32)) as i64);
                             } else {
                                 let lo = (frame_base + slot) as u32 as u64;
                                 let hi = (VM_STACK_PTR_TAG as u32 as u64) << 32;
-                                sub[i] = (lo | hi) as i64;
+                                sub.push((lo | hi) as i64);
                             }
                         } else {
-                            let vr = cargs[i] as usize;
-                            sub[i] = if rf.is_fp[vr] {
+                            let vr = entry.reg_or_slot as usize;
+                            sub.push(if rf.is_fp[vr] {
                                 rf.fp_regs[vr] as i64
                             } else {
-                                rf.read_i64(cargs[i])
-                            };
+                                rf.read_i64(entry.reg_or_slot)
+                            });
                         }
                     }
                     let cname = mf
@@ -1071,7 +1071,7 @@ impl MirVm {
                         let (ri, ru, r_fp, r_64) = Self::eval_fn(
                             module,
                             target_fn_idx,
-                            &sub[..cnt],
+                            &sub,
                             cli_args,
                             rodata,
                             fn_slice_handles,
@@ -1089,7 +1089,7 @@ impl MirVm {
                             rf.set_gp32(dst, ri);
                         }
                     } else {
-                        rf.set_gp32(dst, sub[..cnt].iter().map(|&x| x as i32).sum());
+                        rf.set_gp32(dst, sub.iter().map(|&x| x as i32).sum());
                     }
                 }
                 MirInst::SysCall { dst, op } => {
@@ -1257,7 +1257,15 @@ impl MirVm {
                     | MirPtrOp::PtrFromInt { .. }
                     | MirPtrOp::PtrToInt { .. }
                     | MirPtrOp::CopyPtrSlot { .. } => {
-                        exec_byte_ptr_op(pop, &mut rf, vm_stack, heap, frame_base, stack_cap);
+                        exec_byte_ptr_op(
+                            pop,
+                            &mf.ptr_offsets,
+                            &mut rf,
+                            vm_stack,
+                            heap,
+                            frame_base,
+                            stack_cap,
+                        );
                     }
                 },
                 MirInst::VecOp(vop) => {

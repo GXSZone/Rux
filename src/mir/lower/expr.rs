@@ -23,14 +23,7 @@ impl<'a> FnLowerer<'a> {
         signed: bool,
     ) -> u16 {
         let elem_p = self.alloc_agg(2);
-        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-            dst_ptr_slot: elem_p,
-            src_ptr_slot: base_p,
-            static_bytes: 0,
-            index_reg,
-            elem_bytes: width_bytes as u32,
-            has_index: true,
-        }));
+        self.emit_offset_bytes(elem_p, base_p, 0, index_reg, width_bytes as u32, true);
         let d = self.alloc_reg();
         self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
             dst: d,

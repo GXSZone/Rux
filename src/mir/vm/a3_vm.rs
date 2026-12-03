@@ -348,9 +348,9 @@ fn exec_atomic_op(
             expected_reg,
             new_reg,
             width_bytes,
-            success_ord,
-            failure_ord,
+            ord_pair,
         } => {
+            let (success_ord, failure_ord) = MirAtomicOp::unpack_cas_ord(ord_pair);
             let mask = width_mask(width_bytes);
             let old = read_atomic_ptr_bytes(vm_stack, heap, frame_base, stack_cap, ptr_slot, width_bytes);
             let exp = rf.read_u64(expected_reg) & mask;

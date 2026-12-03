@@ -1254,7 +1254,7 @@ fn fn_uses_str_sret_inner(
     visited: &mut HashSet<usize>,
 ) -> bool {
     if !matches!(func.return_ty, TypeId::STR | TypeId::BYTES)
-        || func.params.len() >= crate::mir::ir::MAX_CALL_ARGS
+        || func.params.len() >= 255
     {
         return false;
     }
@@ -1363,7 +1363,7 @@ pub(super) fn fn_uses_agg_sret(
     all_modules: &[(String, AstTable)],
     func: &FunctionDef,
 ) -> Option<(TypeId, u16)> {
-    if func.params.len() >= crate::mir::ir::MAX_CALL_ARGS {
+    if func.params.len() >= 255 {
         return None;
     }
     let eff_ret = fn_effective_return_ty(table, func);

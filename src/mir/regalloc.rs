@@ -5,8 +5,8 @@
 use crate::core::cold_meta::AsmDir;
 use crate::core::IsaKind;
 use crate::mir::{
-    FloatCvtKind, MirAsmSpec, MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirVecOp,
-    SysIntrinsic, MAX_CALL_ARGS,
+    call_args_slice, CallArgEntry, FloatCvtKind, MirAsmSpec, MirAtomicOp, MirFloatOp,
+    MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -21,6 +21,14 @@ pub struct LiveInterval {
     pub vreg: u16,
     pub start: usize,
     pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WeightedInterval {
+    vreg: u16,
+    start: usize,
+    end: usize,
+    weight: u64,
 }
 
 /// Register allocation output shared across `mir::regalloc` and `isa::{x86_64, aarch64}`.
@@ -95,16 +103,17 @@ impl LinearScanRegAlloc {
     /// - `x86_64`: 7 regs for leaf (`r10d, r11d, ebx, r12d..r15d`), 5 callee-saved for non-leaf (`ebx, r12d..r15d`)
     /// - `AArch64`: 10 regs for leaf (`w12..w15, w19..w24`), 6 callee-saved for non-leaf (`w19..w24`)
     pub fn allocate(mir: &[MirInst], isa: IsaKind) -> RegAllocPlan {
-        Self::allocate_with_asms(mir, &[], isa)
+        Self::allocate_with_pools(mir, &[], &[], isa)
     }
 
     pub fn allocate_fn(mf: &MirFunction, isa: IsaKind) -> RegAllocPlan {
-        Self::allocate_with_asms(&mf.insts, &mf.inline_asms, isa)
+        Self::allocate_with_pools(&mf.insts, &mf.inline_asms, &mf.call_args_pool, isa)
     }
 
-    fn allocate_with_asms(
+    fn allocate_with_pools(
         mir: &[MirInst],
         inline_asms: &[MirAsmSpec],
+        call_args_pool: &[CallArgEntry],
         isa: IsaKind,
     ) -> RegAllocPlan {
         let has_calls = mir.iter().any(|i| {
@@ -139,15 +148,38 @@ impl LinearScanRegAlloc {
             (IsaKind::AArch64, true) => 8,
         };
 
-        let fp_vregs = Self::collect_fp_vregs(mir);
-        let wide_vregs = Self::collect_wide_vregs(mir);
+        let (max_vreg, max_lbl) = Self::scan_bounds(mir, inline_asms, call_args_pool);
+        let reg_cap = (max_vreg as usize) + 1;
+        let fp_kind_vec = Self::collect_fp_vregs_flat(mir, call_args_pool, reg_cap);
+        let wide_vec = Self::collect_wide_vregs_flat(mir, call_args_pool, reg_cap);
+
+        let mut fp_vregs = HashMap::new();
+        for (r, &k) in fp_kind_vec.iter().enumerate() {
+            if let Some(is_f64) = k {
+                fp_vregs.insert(r as u16, is_f64);
+            }
+        }
+        let mut wide_vregs = HashSet::new();
+        for (r, &is_w) in wide_vec.iter().enumerate() {
+            if is_w {
+                wide_vregs.insert(r as u16);
+            }
+        }
         let has_64bit_vreg = !wide_vregs.is_empty();
-        let (gp_intervals, fp_intervals) = Self::live_intervals(mir, inline_asms, &fp_vregs);
+
+        let (gp_intervals, fp_intervals) = Self::live_intervals(
+            mir,
+            inline_asms,
+            call_args_pool,
+            &fp_kind_vec,
+            reg_cap,
+            max_lbl,
+        );
 
         let (locations, used_pool_indices, spill_slots, phys_assigned_count, spilled_count) =
-            Self::scan_pool(gp_intervals, gp_pool_size);
+            Self::scan_pool(gp_intervals, gp_pool_size, reg_cap);
         let (fp_locations, used_fp_pool_indices, fp_spill_slots, _, _) =
-            Self::scan_pool(fp_intervals, fp_pool_size);
+            Self::scan_pool(fp_intervals, fp_pool_size, reg_cap);
 
         RegAllocPlan {
             has_calls,
@@ -219,19 +251,160 @@ impl LinearScanRegAlloc {
         }
     }
 
-    fn collect_fp_vregs(mir: &[MirInst]) -> HashMap<u16, bool> {
-        let mut fp_vregs = HashMap::new();
+    fn scan_bounds(
+        mir: &[MirInst],
+        inline_asms: &[MirAsmSpec],
+        call_args_pool: &[CallArgEntry],
+    ) -> (u16, u16) {
+        let mut max_r = 0u16;
+        let mut max_l = 0u16;
+        for &inst in mir {
+            match inst {
+                MirInst::LoadImm { dst, .. }
+                | MirInst::LoadParam { dst, .. }
+                | MirInst::LoadByteSlice { dst, .. }
+                | MirInst::LoadImm64 { dst, .. }
+                | MirInst::LoadParam64 { dst, .. }
+                | MirInst::SysCall { dst, .. } => max_r = max_r.max(dst),
+                MirInst::MoveReg { dst, src }
+                | MirInst::SliceLen { dst, src }
+                | MirInst::IntCvt { dst, src, .. } => max_r = max_r.max(dst).max(src),
+                MirInst::SliceLoadByte { dst, slice, index } => {
+                    max_r = max_r.max(dst).max(slice).max(index);
+                }
+                MirInst::BinOp { dst, lhs, rhs, .. } | MirInst::BinOp64 { dst, lhs, rhs, .. } => {
+                    max_r = max_r.max(dst).max(lhs).max(rhs);
+                }
+                MirInst::StackLoad { dst, index_reg, .. }
+                | MirInst::StackLoad64 { dst, index_reg, .. } => max_r = max_r.max(dst).max(index_reg),
+                MirInst::StackStore { index_reg, src, .. }
+                | MirInst::StackStore64 { index_reg, src, .. } => {
+                    max_r = max_r.max(index_reg).max(src);
+                }
+                MirInst::Call {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
+                } => {
+                    max_r = max_r.max(dst);
+                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                        if !entry.is_ptr() {
+                            max_r = max_r.max(entry.reg_or_slot);
+                        }
+                    }
+                }
+                MirInst::PtrOp(pop) => match pop {
+                    MirPtrOp::AddrOfSlot { index_reg, .. }
+                    | MirPtrOp::OffsetPtr { index_reg, .. }
+                    | MirPtrOp::OffsetBytes { index_reg, .. }
+                    | MirPtrOp::AddrOfVecElem { index_reg, .. } => max_r = max_r.max(index_reg),
+                    MirPtrOp::LoadFromPtrBytes { dst, .. }
+                    | MirPtrOp::LoadFloatFromPtr { dst, .. }
+                    | MirPtrOp::StackLoadBytes { dst, .. }
+                    | MirPtrOp::PtrToInt { dst, .. } => max_r = max_r.max(dst),
+                    MirPtrOp::StoreToPtrBytes { src, .. }
+                    | MirPtrOp::StoreFloatToPtr { src, .. }
+                    | MirPtrOp::StackStoreBytes { src, .. }
+                    | MirPtrOp::PtrFromInt { addr_reg: src, .. } => max_r = max_r.max(src),
+                    _ => {}
+                },
+                MirInst::VecOp(vop) => match vop {
+                    MirVecOp::Push { val_reg, .. } | MirVecOp::PushByte { byte_reg: val_reg, .. } => {
+                        max_r = max_r.max(val_reg);
+                    }
+                    MirVecOp::Get { dst, index_reg, .. }
+                    | MirVecOp::GetByte { dst, index_reg, .. } => {
+                        max_r = max_r.max(dst).max(index_reg);
+                    }
+                    MirVecOp::Set { index_reg, val_reg, .. } => {
+                        max_r = max_r.max(index_reg).max(val_reg);
+                    }
+                    MirVecOp::GetSlots { index_reg, .. }
+                    | MirVecOp::SetSlots { index_reg, .. } => max_r = max_r.max(index_reg),
+                    _ => {}
+                },
+                MirInst::FloatOp(fop) => match fop {
+                    MirFloatOp::LoadConst { dst, .. } | MirFloatOp::LoadParam { dst, .. } => {
+                        max_r = max_r.max(dst);
+                    }
+                    MirFloatOp::Bin { dst, lhs, rhs, .. } | MirFloatOp::Cmp { dst, lhs, rhs, .. } => {
+                        max_r = max_r.max(dst).max(lhs).max(rhs);
+                    }
+                    MirFloatOp::Neg { dst, src, .. } | MirFloatOp::Cvt { dst, src, .. } => {
+                        max_r = max_r.max(dst).max(src);
+                    }
+                    MirFloatOp::StackLoad { dst, index_reg, .. } => {
+                        max_r = max_r.max(dst).max(index_reg);
+                    }
+                    MirFloatOp::StackStore { index_reg, src, .. } => {
+                        max_r = max_r.max(index_reg).max(src);
+                    }
+                    MirFloatOp::Print { src, .. } => max_r = max_r.max(src),
+                },
+                MirInst::AtomicOp(aop) => match aop {
+                    MirAtomicOp::Load { dst, .. } => max_r = max_r.max(dst),
+                    MirAtomicOp::Store { val_reg, .. } => max_r = max_r.max(val_reg),
+                    MirAtomicOp::Swap { dst, val_reg, .. }
+                    | MirAtomicOp::Rmw { dst_old: dst, val_reg, .. } => {
+                        max_r = max_r.max(dst).max(val_reg);
+                    }
+                    MirAtomicOp::Cas {
+                        dst_old,
+                        dst_ok,
+                        expected_reg,
+                        new_reg,
+                        ..
+                    } => {
+                        max_r = max_r
+                            .max(dst_old)
+                            .max(dst_ok)
+                            .max(expected_reg)
+                            .max(new_reg);
+                    }
+                    MirAtomicOp::Fence { .. } => {}
+                },
+                MirInst::PrintInt { src, .. }
+                | MirInst::PrintInt64 { src, .. }
+                | MirInst::Ret { src } => max_r = max_r.max(src),
+                MirInst::Label(l) | MirInst::Jump(l) => max_l = max_l.max(l),
+                MirInst::JumpIfZero {
+                    cond_reg,
+                    target_label,
+                } => {
+                    max_r = max_r.max(cond_reg);
+                    max_l = max_l.max(target_label);
+                }
+                MirInst::InlineAsm { spec_idx } => {
+                    if let Some(spec) = inline_asms.get(spec_idx as usize) {
+                        for op in &spec.operands {
+                            max_r = max_r.max(op.vreg);
+                        }
+                    }
+                }
+                MirInst::PrintStr { .. } => {}
+            }
+        }
+        (max_r, max_l)
+    }
+
+    fn collect_fp_vregs_flat(
+        mir: &[MirInst],
+        call_args_pool: &[CallArgEntry],
+        reg_cap: usize,
+    ) -> Vec<Option<bool>> {
+        let mut fp_vregs = vec![None; reg_cap];
         for &inst in mir {
             match inst {
                 MirInst::FloatOp(fop) => match fop {
                     MirFloatOp::LoadConst { dst, is_f64, .. }
                     | MirFloatOp::LoadParam { dst, is_f64, .. }
                     | MirFloatOp::StackLoad { dst, is_f64, .. } => {
-                        fp_vregs.entry(dst).or_insert(is_f64);
+                        fp_vregs[dst as usize].get_or_insert(is_f64);
                     }
                     MirFloatOp::Neg { dst, src, is_f64 } => {
-                        fp_vregs.entry(dst).or_insert(is_f64);
-                        fp_vregs.entry(src).or_insert(is_f64);
+                        fp_vregs[dst as usize].get_or_insert(is_f64);
+                        fp_vregs[src as usize].get_or_insert(is_f64);
                     }
                     MirFloatOp::Bin {
                         dst,
@@ -240,36 +413,53 @@ impl LinearScanRegAlloc {
                         is_f64,
                         ..
                     } => {
-                        fp_vregs.entry(dst).or_insert(is_f64);
-                        fp_vregs.entry(lhs).or_insert(is_f64);
-                        fp_vregs.entry(rhs).or_insert(is_f64);
+                        fp_vregs[dst as usize].get_or_insert(is_f64);
+                        fp_vregs[lhs as usize].get_or_insert(is_f64);
+                        fp_vregs[rhs as usize].get_or_insert(is_f64);
                     }
                     MirFloatOp::Cmp {
                         lhs, rhs, is_f64, ..
                     } => {
-                        fp_vregs.entry(lhs).or_insert(is_f64);
-                        fp_vregs.entry(rhs).or_insert(is_f64);
+                        fp_vregs[lhs as usize].get_or_insert(is_f64);
+                        fp_vregs[rhs as usize].get_or_insert(is_f64);
                     }
                     MirFloatOp::StackStore { src, is_f64, .. }
                     | MirFloatOp::Print { src, is_f64, .. } => {
-                        fp_vregs.entry(src).or_insert(is_f64);
+                        fp_vregs[src as usize].get_or_insert(is_f64);
                     }
                     MirFloatOp::Cvt { kind, dst, src } => {
                         if let Some(is_f64) = Self::cvt_dst_float_kind(kind) {
-                            fp_vregs.entry(dst).or_insert(is_f64);
+                            fp_vregs[dst as usize].get_or_insert(is_f64);
                         }
                         if let Some(is_f64) = Self::cvt_src_float_kind(kind) {
-                            fp_vregs.entry(src).or_insert(is_f64);
+                            fp_vregs[src as usize].get_or_insert(is_f64);
                         }
                     }
                 },
                 MirInst::PtrOp(
-                    crate::mir::MirPtrOp::LoadFloatFromPtr { dst, is_f64, .. }
-                    | crate::mir::MirPtrOp::StoreFloatToPtr {
+                    MirPtrOp::LoadFloatFromPtr { dst, is_f64, .. }
+                    | MirPtrOp::StoreFloatToPtr {
                         src: dst, is_f64, ..
                     },
                 ) => {
-                    fp_vregs.entry(dst).or_insert(is_f64);
+                    fp_vregs[dst as usize].get_or_insert(is_f64);
+                }
+                MirInst::Call {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
+                } => {
+                    if (ret_flags & CallArgEntry::IS_FP) != 0 {
+                        fp_vregs[dst as usize]
+                            .get_or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
+                    }
+                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                        if !entry.is_ptr() && entry.is_fp() {
+                            fp_vregs[entry.reg_or_slot as usize].get_or_insert(entry.is_wide64());
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -277,21 +467,29 @@ impl LinearScanRegAlloc {
         fp_vregs
     }
 
-    fn collect_wide_vregs(mir: &[MirInst]) -> HashSet<u16> {
-        let mut wide = HashSet::new();
+    fn collect_wide_vregs_flat(
+        mir: &[MirInst],
+        call_args_pool: &[CallArgEntry],
+        reg_cap: usize,
+    ) -> Vec<bool> {
+        let mut wide = vec![false; reg_cap];
+        let mut any = false;
         for &inst in mir {
             match inst {
                 MirInst::LoadImm64 { dst, .. }
                 | MirInst::LoadParam64 { dst, .. }
                 | MirInst::StackLoad64 { dst, .. } => {
-                    wide.insert(dst);
+                    wide[dst as usize] = true;
+                    any = true;
                 }
                 MirInst::StackStore64 { src, .. } | MirInst::PrintInt64 { src, .. } => {
-                    wide.insert(src);
+                    wide[src as usize] = true;
+                    any = true;
                 }
                 MirInst::BinOp64 { op, dst, lhs, rhs } => {
-                    wide.insert(lhs);
-                    wide.insert(rhs);
+                    wide[lhs as usize] = true;
+                    wide[rhs as usize] = true;
+                    any = true;
                     if !matches!(
                         op,
                         crate::core::BinaryOp::Eq
@@ -305,7 +503,7 @@ impl LinearScanRegAlloc {
                             | crate::core::BinaryOp::UGt
                             | crate::core::BinaryOp::UGe
                     ) {
-                        wide.insert(dst);
+                        wide[dst as usize] = true;
                     }
                 }
                 MirInst::IntCvt {
@@ -316,10 +514,32 @@ impl LinearScanRegAlloc {
                     ..
                 } => {
                     if src_bits == 64 {
-                        wide.insert(src);
+                        wide[src as usize] = true;
+                        any = true;
                     }
                     if dst_bits == 64 {
-                        wide.insert(dst);
+                        wide[dst as usize] = true;
+                        any = true;
+                    }
+                }
+                MirInst::Call {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
+                } => {
+                    if (ret_flags & (CallArgEntry::IS_FP | CallArgEntry::IS_PTR)) == 0
+                        && (ret_flags & CallArgEntry::IS_WIDE64) != 0
+                    {
+                        wide[dst as usize] = true;
+                        any = true;
+                    }
+                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                        if !entry.is_ptr() && !entry.is_fp() && entry.is_wide64() {
+                            wide[entry.reg_or_slot as usize] = true;
+                            any = true;
+                        }
                     }
                 }
                 MirInst::AtomicOp(aop) => match aop {
@@ -328,14 +548,16 @@ impl LinearScanRegAlloc {
                         width_bytes: 8,
                         ..
                     } => {
-                        wide.insert(dst);
+                        wide[dst as usize] = true;
+                        any = true;
                     }
                     MirAtomicOp::Store {
                         val_reg,
                         width_bytes: 8,
                         ..
                     } => {
-                        wide.insert(val_reg);
+                        wide[val_reg as usize] = true;
+                        any = true;
                     }
                     MirAtomicOp::Swap {
                         dst,
@@ -349,8 +571,9 @@ impl LinearScanRegAlloc {
                         width_bytes: 8,
                         ..
                     } => {
-                        wide.insert(dst);
-                        wide.insert(val_reg);
+                        wide[dst as usize] = true;
+                        wide[val_reg as usize] = true;
+                        any = true;
                     }
                     MirAtomicOp::Cas {
                         dst_old,
@@ -359,21 +582,23 @@ impl LinearScanRegAlloc {
                         width_bytes: 8,
                         ..
                     } => {
-                        wide.insert(dst_old);
-                        wide.insert(expected_reg);
-                        wide.insert(new_reg);
+                        wide[dst_old as usize] = true;
+                        wide[expected_reg as usize] = true;
+                        wide[new_reg as usize] = true;
+                        any = true;
                     }
                     _ => {}
                 },
                 _ => {}
             }
         }
-        if !wide.is_empty() {
+        if any {
             loop {
                 let mut changed = false;
                 for &inst in mir {
                     if let MirInst::MoveReg { dst, src } = inst {
-                        if wide.contains(&src) && wide.insert(dst) {
+                        if wide[src as usize] && !wide[dst as usize] {
+                            wide[dst as usize] = true;
                             changed = true;
                         }
                     }
@@ -387,14 +612,15 @@ impl LinearScanRegAlloc {
     }
 
     fn scan_pool(
-        mut intervals: Vec<LiveInterval>,
+        mut intervals: Vec<WeightedInterval>,
         pool_size: usize,
+        reg_cap: usize,
     ) -> (HashMap<u16, RegLocation>, Vec<u8>, usize, usize, usize) {
         intervals.sort_by_key(|iv| (iv.start, iv.vreg));
 
         let mut free_regs: Vec<u8> = (0..pool_size as u8).rev().collect();
-        let mut active: Vec<(LiveInterval, u8)> = Vec::new();
-        let mut locations = HashMap::new();
+        let mut active: Vec<(WeightedInterval, u8)> = Vec::with_capacity(pool_size);
+        let mut loc_vec: Vec<Option<RegLocation>> = vec![None; reg_cap];
         let mut used_mask = 0u32;
         let mut next_spill = 0u16;
         let mut phys_assigned_count = 0usize;
@@ -412,38 +638,48 @@ impl LinearScanRegAlloc {
             free_regs.sort_by(|a, b| b.cmp(a));
 
             if let Some(pr) = free_regs.pop() {
-                locations.insert(cur.vreg, RegLocation::Phys(pr));
+                loc_vec[cur.vreg as usize] = Some(RegLocation::Phys(pr));
                 used_mask |= 1u32 << pr;
                 phys_assigned_count += 1;
                 active.push((*cur, pr));
-                active.sort_by_key(|(iv, _)| iv.end);
-            } else if let Some(&(cand, cpr)) = active.last() {
-                if cand.end > cur.end {
-                    active.pop();
+            } else if let Some((best_idx, &(cand, cpr))) = active
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (iv, _))| (iv.weight, std::cmp::Reverse(iv.end)))
+            {
+                let should_evict = cand.weight < cur.weight
+                    || (cand.weight == cur.weight && cand.end > cur.end);
+                if should_evict {
+                    active.swap_remove(best_idx);
                     let s = next_spill;
                     next_spill = next_spill.saturating_add(1);
-                    locations.insert(cand.vreg, RegLocation::Spill(s));
+                    loc_vec[cand.vreg as usize] = Some(RegLocation::Spill(s));
                     phys_assigned_count = phys_assigned_count.saturating_sub(1);
                     spilled_count += 1;
 
-                    locations.insert(cur.vreg, RegLocation::Phys(cpr));
+                    loc_vec[cur.vreg as usize] = Some(RegLocation::Phys(cpr));
                     phys_assigned_count += 1;
                     active.push((*cur, cpr));
-                    active.sort_by_key(|(iv, _)| iv.end);
                 } else {
                     let s = next_spill;
                     next_spill = next_spill.saturating_add(1);
-                    locations.insert(cur.vreg, RegLocation::Spill(s));
+                    loc_vec[cur.vreg as usize] = Some(RegLocation::Spill(s));
                     spilled_count += 1;
                 }
             } else {
                 let s = next_spill;
                 next_spill = next_spill.saturating_add(1);
-                locations.insert(cur.vreg, RegLocation::Spill(s));
+                loc_vec[cur.vreg as usize] = Some(RegLocation::Spill(s));
                 spilled_count += 1;
             }
         }
 
+        let mut locations = HashMap::with_capacity(intervals.len());
+        for (vreg, loc_opt) in loc_vec.into_iter().enumerate() {
+            if let Some(loc) = loc_opt {
+                locations.insert(vreg as u16, loc);
+            }
+        }
         let used_pool_indices = (0..pool_size as u8)
             .filter(|&i| (used_mask & (1u32 << i)) != 0)
             .collect();
@@ -458,14 +694,21 @@ impl LinearScanRegAlloc {
     }
 
     fn extend_loop_intervals(
-        bounds: HashMap<u16, (usize, usize)>,
+        bounds: &[(usize, usize)],
+        weights: &[u64],
         loops: &[(usize, usize)],
-    ) -> Vec<LiveInterval> {
-        let mut out: Vec<LiveInterval> = bounds
-            .into_iter()
-            .map(|(vreg, (start, end))| LiveInterval { vreg, start, end })
-            .collect();
-        for iv in &mut out {
+    ) -> Vec<WeightedInterval> {
+        let mut out = Vec::new();
+        for (vreg, &(start, end)) in bounds.iter().enumerate() {
+            if start == usize::MAX {
+                continue;
+            }
+            let mut iv = WeightedInterval {
+                vreg: vreg as u16,
+                start,
+                end,
+                weight: weights[vreg].max(1),
+            };
             loop {
                 let mut ext = false;
                 for &(ls, le) in loops {
@@ -478,6 +721,7 @@ impl LinearScanRegAlloc {
                     break;
                 }
             }
+            out.push(iv);
         }
         out
     }
@@ -485,37 +729,75 @@ impl LinearScanRegAlloc {
     fn live_intervals(
         mir: &[MirInst],
         inline_asms: &[MirAsmSpec],
-        fp_vregs: &HashMap<u16, bool>,
-    ) -> (Vec<LiveInterval>, Vec<LiveInterval>) {
-        let mut gp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
-        let mut fp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
-        let mut lbl_pos = HashMap::new();
+        call_args_pool: &[CallArgEntry],
+        fp_kind_vec: &[Option<bool>],
+        reg_cap: usize,
+        max_lbl: u16,
+    ) -> (Vec<WeightedInterval>, Vec<WeightedInterval>) {
+        const POW10: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
+        let mut gp_bounds = vec![(usize::MAX, 0usize); reg_cap];
+        let mut fp_bounds = vec![(usize::MAX, 0usize); reg_cap];
+        let mut gp_weights = vec![0u64; reg_cap];
+        let mut fp_weights = vec![0u64; reg_cap];
+        let mut lbl_pos = vec![usize::MAX; max_lbl as usize + 1];
         let mut loops = Vec::new();
         let mut asm_positions: Vec<(usize, u32)> = Vec::new();
 
         for (i, &inst) in mir.iter().enumerate() {
-            if let MirInst::Label(l) = inst {
-                lbl_pos.insert(l, i);
+            match inst {
+                MirInst::Label(l) => {
+                    lbl_pos[l as usize] = i;
+                }
+                MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
+                    let t = lbl_pos[l as usize];
+                    if t <= i {
+                        loops.push((t, i));
+                    }
+                }
+                _ => {}
             }
         }
 
-        let touch_in = |map: &mut HashMap<u16, (usize, usize)>, r: u16, p: usize| {
-            map.entry(r)
-                .and_modify(|(s, e)| {
-                    if p < *s {
-                        *s = p;
-                    }
-                    if p > *e {
-                        *e = p;
-                    }
-                })
-                .or_insert((p, p));
+        let mut depth_diff = vec![0i32; mir.len() + 1];
+        for &(ls, le) in &loops {
+            depth_diff[ls] += 1;
+            if le + 1 < depth_diff.len() {
+                depth_diff[le + 1] -= 1;
+            }
+        }
+        let mut loop_depth = vec![0u8; mir.len()];
+        let mut cur_depth = 0i32;
+        for i in 0..mir.len() {
+            cur_depth += depth_diff[i];
+            loop_depth[i] = cur_depth.clamp(0, 6) as u8;
+        }
+
+        let touch_in = |bounds: &mut [(usize, usize)],
+                        weights: &mut [u64],
+                        r: u16,
+                        p: usize,
+                        w: u64| {
+            let idx = r as usize;
+            let (s, e) = &mut bounds[idx];
+            if *s == usize::MAX {
+                *s = p;
+                *e = p;
+            } else {
+                if p < *s {
+                    *s = p;
+                }
+                if p > *e {
+                    *e = p;
+                }
+            }
+            weights[idx] = weights[idx].saturating_add(w);
         };
         let mut touch = |r: u16, p: usize| {
-            if fp_vregs.contains_key(&r) {
-                touch_in(&mut fp_bounds, r, p);
+            let w = POW10[loop_depth[p].min(6) as usize];
+            if fp_kind_vec[r as usize].is_some() {
+                touch_in(&mut fp_bounds, &mut fp_weights, r, p, w);
             } else {
-                touch_in(&mut gp_bounds, r, p);
+                touch_in(&mut gp_bounds, &mut gp_weights, r, p, w);
             }
         };
 
@@ -562,18 +844,13 @@ impl LinearScanRegAlloc {
                 }
                 MirInst::Call {
                     dst,
-                    args,
+                    arg_start,
                     arg_count,
-                    ptr_arg_mask,
                     ..
                 } => {
-                    for (idx, a) in args
-                        .iter()
-                        .take((arg_count as usize).min(MAX_CALL_ARGS))
-                        .enumerate()
-                    {
-                        if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                            touch(*a, i);
+                    for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                        if !entry.is_ptr() {
+                            touch(entry.reg_or_slot, i);
                         }
                     }
                     touch(dst, i);
@@ -649,22 +926,16 @@ impl LinearScanRegAlloc {
                 },
                 MirInst::PrintInt { src, .. } | MirInst::Ret { src } => touch(src, i),
                 MirInst::Jump(l) => {
-                    if let Some(&t) = lbl_pos.get(&l) {
-                        if t <= i {
-                            loops.push((t, i));
-                        }
+                    let t = lbl_pos[l as usize];
+                    if t <= i {
+                        // already recorded in pre-scan
                     }
                 }
                 MirInst::JumpIfZero {
                     cond_reg,
-                    target_label,
+                    target_label: _,
                 } => {
                     touch(cond_reg, i);
-                    if let Some(&t) = lbl_pos.get(&target_label) {
-                        if t <= i {
-                            loops.push((t, i));
-                        }
-                    }
                 }
                 MirInst::PrintStr { .. } | MirInst::Label(_) => {}
                 MirInst::FloatOp(fop) => match fop {
@@ -795,7 +1066,10 @@ impl LinearScanRegAlloc {
 
         if inline_asms.is_empty() && !asm_positions.is_empty() {
             for &(asm_i, _) in &asm_positions {
-                for (s, e) in gp_bounds.values_mut() {
+                for (s, e) in gp_bounds.iter_mut() {
+                    if *s == usize::MAX {
+                        continue;
+                    }
                     // Extend unconsumed temporaries defined just before inline asm up to `asm_i`.
                     if *s < asm_i && *e == *s {
                         *e = asm_i;
@@ -809,8 +1083,8 @@ impl LinearScanRegAlloc {
         }
 
         (
-            Self::extend_loop_intervals(gp_bounds, &loops),
-            Self::extend_loop_intervals(fp_bounds, &loops),
+            Self::extend_loop_intervals(&gp_bounds, &gp_weights, &loops),
+            Self::extend_loop_intervals(&fp_bounds, &fp_weights, &loops),
         )
     }
 }
@@ -1006,8 +1280,10 @@ mod tests {
                 expected_reg: 3,
                 new_reg: 5,
                 width_bytes: 8,
-                success_ord: crate::mir::AtomicOrdering::SeqCst,
-                failure_ord: crate::mir::AtomicOrdering::Acquire,
+                ord_pair: MirAtomicOp::pack_cas_ord(
+                    crate::mir::AtomicOrdering::SeqCst,
+                    crate::mir::AtomicOrdering::Acquire,
+                ),
             }),
             MirInst::AtomicOp(MirAtomicOp::Load {
                 dst: 8,
@@ -1030,6 +1306,50 @@ mod tests {
         }
         for narrow_r in [0u16, 4, 7, 8] {
             assert!(!plan_64.is_wide_vreg(narrow_r), "vreg {} should be narrow", narrow_r);
+        }
+    }
+
+    #[test]
+    fn test_a6_loop_depth_weighted_spill_keeps_hot_loop_vars_in_regs() {
+        // 8 cold outer vregs (0..8) stay live across a nested depth-2 hot loop using vregs 8..11.
+        // Non-leaf x86_64 has 5 GP regs; hot loop vregs (weight >= 100) must get Phys regs
+        // while cold outer vregs (weight = 2) are evicted to Spill slots.
+        let mut mir = Vec::new();
+        for c in 0..8u16 {
+            mir.push(MirInst::LoadImm { dst: c, imm: c as i32 });
+        }
+        mir.push(MirInst::LoadImm { dst: 8, imm: 10 });
+        mir.push(MirInst::LoadImm { dst: 9, imm: 20 });
+        mir.push(MirInst::Label(0)); // outer loop
+        mir.push(MirInst::Label(1)); // inner loop (depth 2)
+        mir.push(MirInst::BinOp {
+            op: crate::core::BinaryOp::Add,
+            dst: 10,
+            lhs: 8,
+            rhs: 9,
+        });
+        mir.push(MirInst::BinOp {
+            op: crate::core::BinaryOp::Add,
+            dst: 11,
+            lhs: 10,
+            rhs: 8,
+        });
+        mir.push(MirInst::JumpIfZero { cond_reg: 11, target_label: 1 });
+        mir.push(MirInst::JumpIfZero { cond_reg: 10, target_label: 0 });
+        for c in 0..8u16 {
+            mir.push(MirInst::PrintInt { src: c, newline: false });
+        }
+        mir.push(MirInst::Ret { src: 11 });
+
+        let plan = LinearScanRegAlloc::allocate(&mir, IsaKind::X86_64);
+        assert!(plan.spilled_count >= 3, "expected cold outer vregs to spill");
+        for hot in [8u16, 9, 10, 11] {
+            assert!(
+                matches!(plan.loc_of(hot), RegLocation::Phys(_)),
+                "hot loop vreg {} should remain in Phys reg, got {:?}",
+                hot,
+                plan.loc_of(hot)
+            );
         }
     }
 }

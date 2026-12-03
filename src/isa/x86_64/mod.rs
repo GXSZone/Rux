@@ -23,18 +23,18 @@ use enc::*;
 
 #[cfg(test)]
 fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
-    wide64::build_spill_only_plan(mir, &[])
+    wide64::build_spill_only_plan(mir, &[], &[])
 }
 
 /// Encodes a single `MirFunction` into self-contained x86-64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectCode {
     let mut plan = if regalloc_o2 {
-        LinearScanRegAlloc::allocate(&mf.insts, IsaKind::X86_64)
+        LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64)
     } else {
-        wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms)
+        wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
     };
     if regalloc_o2 {
-        wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mut plan);
+        wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
     emit_object_with_plan(mf, abi, regalloc_o2, plan)
 }
@@ -158,17 +158,14 @@ fn emit_object_with_plan(
                 vec_slot,
                 ..
             }) => Some((ptr_slot as usize + 2).max(vec_slot as usize + 4)),
-            MirInst::PtrOp(
-                MirPtrOp::OffsetBytes {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                    ..
-                }
-                | MirPtrOp::CopyPtrSlot {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                },
-            ) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes { spec_idx, .. }) => mf
+                .ptr_offsets
+                .get(spec_idx as usize)
+                .map(|s| (s.dst_ptr_slot as usize + 2).max(s.src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
+                dst_ptr_slot,
+                src_ptr_slot,
+            }) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
             MirInst::PtrOp(
                 MirPtrOp::LoadFromPtrBytes { ptr_slot, .. }
                 | MirPtrOp::StoreToPtrBytes { ptr_slot, .. }
@@ -206,7 +203,8 @@ fn emit_object_with_plan(
     let param_regs = arg_regs(abi);
     let param_table = fp::ParamAbiTable::scan(&mf.insts);
     let has_stack_params = param_table.has_stack_params(&mf.insts, abi, param_regs);
-    let extra_out_slots = fp::max_call_extra_out_slots(&mf.insts, abi, param_regs, &plan);
+    let extra_out_slots =
+        fp::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, abi, param_regs, &plan);
 
     let pushed_cs = saved_regs.len();
     let spill_slots = plan.spill_slots;
@@ -264,15 +262,22 @@ fn emit_object_with_plan(
         agg_end,
     };
 
-    let undef_vregs =
-        wide64::collect_undef_read_vregs(&mf.insts, &plan.fp_vregs, &mf.inline_asms);
-    let mut use_counts =
-        vec![0u16; wide64::max_vreg_in(&mf.insts, &plan.fp_vregs, &mf.inline_asms) + 1];
+    let undef_vregs = wide64::collect_undef_read_vregs(
+        &mf.insts,
+        &plan.fp_vregs,
+        &mf.inline_asms,
+        &mf.call_args_pool,
+    );
+    let mut use_counts = vec![
+        0u16;
+        wide64::max_vreg_in(&mf.insts, &plan.fp_vregs, &mf.inline_asms, &mf.call_args_pool) + 1
+    ];
     for &inst in &mf.insts {
         wide64::visit_inst_vregs(
             inst,
             &plan.fp_vregs,
             &mf.inline_asms,
+            &mf.call_args_pool,
             |r| use_counts[r as usize] = use_counts[r as usize].saturating_add(1),
             |_| {},
         );
@@ -579,10 +584,9 @@ fn emit_object_with_plan(
             MirInst::Call {
                 dst,
                 callee_idx,
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
-                deref_arg_mask,
+                ..
             } => {
                 let callee_name = mf
                     .callees
@@ -601,10 +605,7 @@ fn emit_object_with_plan(
                     &call_save_xmms,
                     callee_name,
                     dst,
-                    &args,
-                    arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    mf.call_args(arg_start, arg_count),
                 );
             }
 
@@ -1041,7 +1042,7 @@ fn emit_object_with_plan(
                 | MirPtrOp::PtrFromInt { .. }
                 | MirPtrOp::PtrToInt { .. }
                 | MirPtrOp::CopyPtrSlot { .. } => {
-                    ptr::emit_byte_ptr_op(&mut code, &plan, pool, &layout, pop);
+                    ptr::emit_byte_ptr_op(&mut code, &plan, pool, &layout, &mf.ptr_offsets, pop);
                 }
             },
             MirInst::FloatOp(fop) => fp::emit_float_op(

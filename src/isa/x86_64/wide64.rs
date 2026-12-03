@@ -15,7 +15,8 @@ use crate::core::{AbiKind, BinaryOp};
 use crate::isa::{CodeReloc, RelocTarget};
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{
-    MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+    call_args_slice, CallArgEntry, MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst, MirPtrOp,
+    MirVecOp, SysIntrinsic,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +25,7 @@ pub(super) fn visit_inst_vregs(
     inst: MirInst,
     fp_vregs: &HashMap<u16, bool>,
     inline_asms: &[MirAsmSpec],
+    call_args_pool: &[CallArgEntry],
     mut on_read: impl FnMut(u16),
     mut on_def: impl FnMut(u16),
 ) {
@@ -75,18 +77,13 @@ pub(super) fn visit_inst_vregs(
         }
         MirInst::Call {
             dst,
-            args,
+            arg_start,
             arg_count,
-            ptr_arg_mask,
             ..
         } => {
-            for (idx, &a) in args
-                .iter()
-                .take((arg_count as usize).min(MAX_CALL_ARGS))
-                .enumerate()
-            {
-                if (ptr_arg_mask & (1u16 << idx)) == 0 && !fp_vregs.contains_key(&a) {
-                    on_read(a);
+            for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                if !entry.is_ptr() && !fp_vregs.contains_key(&entry.reg_or_slot) {
+                    on_read(entry.reg_or_slot);
                 }
             }
             if !fp_vregs.contains_key(&dst) {
@@ -267,6 +264,7 @@ pub(super) fn max_vreg_in(
     mir: &[MirInst],
     fp_vregs: &HashMap<u16, bool>,
     inline_asms: &[MirAsmSpec],
+    call_args_pool: &[CallArgEntry],
 ) -> usize {
     let mut max_r = 0usize;
     let mut max_w = 0usize;
@@ -275,6 +273,7 @@ pub(super) fn max_vreg_in(
             inst,
             fp_vregs,
             inline_asms,
+            call_args_pool,
             |r| max_r = max_r.max(r as usize),
             |d| max_w = max_w.max(d as usize),
         );
@@ -283,7 +282,11 @@ pub(super) fn max_vreg_in(
 }
 
 /// Builds a direct stack-spill allocation plan for `-O0` compilation.
-pub(super) fn build_spill_only_plan(mir: &[MirInst], inline_asms: &[MirAsmSpec]) -> RegAllocPlan {
+pub(super) fn build_spill_only_plan(
+    mir: &[MirInst],
+    inline_asms: &[MirAsmSpec],
+    call_args_pool: &[CallArgEntry],
+) -> RegAllocPlan {
     let has_calls = mir.iter().any(|inst| {
         matches!(
             inst,
@@ -305,7 +308,7 @@ pub(super) fn build_spill_only_plan(mir: &[MirInst], inline_asms: &[MirAsmSpec])
     });
 
     let fp_vregs = fp::collect_fp_vregs(mir);
-    let wide_vregs = collect_wide_vregs(mir);
+    let wide_vregs = collect_wide_vregs(mir, call_args_pool);
     let has_64bit_vreg = !wide_vregs.is_empty();
     let mut fp_keys: Vec<u16> = fp_vregs.keys().copied().collect();
     fp_keys.sort_unstable();
@@ -315,7 +318,7 @@ pub(super) fn build_spill_only_plan(mir: &[MirInst], inline_asms: &[MirAsmSpec])
     }
     let fp_spill_slots = fp_keys.len();
 
-    let max_vreg = max_vreg_in(mir, &fp_vregs, inline_asms);
+    let max_vreg = max_vreg_in(mir, &fp_vregs, inline_asms, call_args_pool);
     let mut seen_use = vec![false; max_vreg + 1];
     let mut seen_def = vec![false; max_vreg + 1];
     for &inst in mir {
@@ -323,6 +326,7 @@ pub(super) fn build_spill_only_plan(mir: &[MirInst], inline_asms: &[MirAsmSpec])
             inst,
             &fp_vregs,
             inline_asms,
+            call_args_pool,
             |r| seen_use[r as usize] = true,
             |d| seen_def[d as usize] = true,
         );
@@ -358,8 +362,9 @@ pub(super) fn collect_undef_read_vregs(
     mir: &[MirInst],
     fp_vregs: &HashMap<u16, bool>,
     inline_asms: &[MirAsmSpec],
+    call_args_pool: &[CallArgEntry],
 ) -> Vec<u16> {
-    let max_vreg = max_vreg_in(mir, fp_vregs, inline_asms);
+    let max_vreg = max_vreg_in(mir, fp_vregs, inline_asms, call_args_pool);
     let mut defined = vec![false; max_vreg + 1];
     let mut read = vec![false; max_vreg + 1];
     for &inst in mir {
@@ -367,6 +372,7 @@ pub(super) fn collect_undef_read_vregs(
             inst,
             fp_vregs,
             inline_asms,
+            call_args_pool,
             |r| read[r as usize] = true,
             |d| defined[d as usize] = true,
         );
@@ -380,6 +386,7 @@ pub(super) fn collect_undef_read_vregs(
 pub(super) fn ensure_o2_ptr_vregs(
     mir: &[MirInst],
     inline_asms: &[MirAsmSpec],
+    call_args_pool: &[CallArgEntry],
     plan: &mut RegAllocPlan,
 ) {
     let full_fp = fp::collect_fp_vregs(mir);
@@ -398,7 +405,7 @@ pub(super) fn ensure_o2_ptr_vregs(
         }
     }
 
-    let max_vreg = max_vreg_in(mir, &plan.fp_vregs, inline_asms);
+    let max_vreg = max_vreg_in(mir, &plan.fp_vregs, inline_asms, call_args_pool);
     let mut seen_use = vec![false; max_vreg + 1];
     let mut seen_def = vec![false; max_vreg + 1];
     for &inst in mir {
@@ -406,6 +413,7 @@ pub(super) fn ensure_o2_ptr_vregs(
             inst,
             &plan.fp_vregs,
             inline_asms,
+            call_args_pool,
             |r| seen_use[r as usize] = true,
             |d| seen_def[d as usize] = true,
         );
@@ -452,7 +460,7 @@ pub(super) fn ensure_o2_ptr_vregs(
 }
 
 /// Scans `mir` to identify all 64-bit GP virtual registers (matching `LinearScanRegAlloc::collect_wide_vregs`).
-pub(super) fn collect_wide_vregs(mir: &[MirInst]) -> HashSet<u16> {
+pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry]) -> HashSet<u16> {
     let mut wide = HashSet::new();
     for &inst in mir {
         match inst {
@@ -463,6 +471,24 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst]) -> HashSet<u16> {
             }
             MirInst::StackStore64 { src, .. } | MirInst::PrintInt64 { src, .. } => {
                 wide.insert(src);
+            }
+            MirInst::Call {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            } => {
+                if (ret_flags & (CallArgEntry::IS_FP | CallArgEntry::IS_PTR)) == 0
+                    && (ret_flags & CallArgEntry::IS_WIDE64) != 0
+                {
+                    wide.insert(dst);
+                }
+                for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                    if !entry.is_ptr() && !entry.is_fp() && entry.is_wide64() {
+                        wide.insert(entry.reg_or_slot);
+                    }
+                }
             }
             MirInst::BinOp64 { op, dst, lhs, rhs } => {
                 wide.insert(lhs);

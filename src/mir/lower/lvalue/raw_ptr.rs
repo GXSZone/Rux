@@ -29,14 +29,7 @@ impl<'a> FnLowerer<'a> {
             return ptr_slot;
         }
         let np = self.alloc_agg(2);
-        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-            dst_ptr_slot: np,
-            src_ptr_slot: ptr_slot,
-            static_bytes: offset_bytes as i32,
-            index_reg: 0,
-            elem_bytes: 1,
-            has_index: false,
-        }));
+        self.emit_offset_bytes(np, ptr_slot, offset_bytes as i32, 0, 1, false);
         np
     }
 
@@ -97,14 +90,14 @@ impl<'a> FnLowerer<'a> {
                         src_ptr_slot: base_p,
                     }));
                 } else {
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                    self.emit_offset_bytes(
                         dst_ptr_slot,
-                        src_ptr_slot: base_p,
-                        static_bytes: layout.offset_bytes as i32,
-                        index_reg: 0,
-                        elem_bytes: 1,
-                        has_index: false,
-                    }));
+                        base_p,
+                        layout.offset_bytes as i32,
+                        0,
+                        1,
+                        false,
+                    );
                 }
                 Some(layout.ty)
             }
@@ -137,14 +130,14 @@ impl<'a> FnLowerer<'a> {
                         src_ptr_slot: base_p,
                     }));
                 } else {
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                    self.emit_offset_bytes(
                         dst_ptr_slot,
-                        src_ptr_slot: base_p,
-                        static_bytes: layout.offset_bytes as i32,
-                        index_reg: 0,
-                        elem_bytes: 1,
-                        has_index: false,
-                    }));
+                        base_p,
+                        layout.offset_bytes as i32,
+                        0,
+                        1,
+                        false,
+                    );
                 }
                 Some(layout.ty)
             }
@@ -166,27 +159,20 @@ impl<'a> FnLowerer<'a> {
                         let (elem_bytes, _) = self.resolve_type_layout(elem_ty);
                         let base_p = self.alloc_agg(2);
                         self.emit_addr_of_slot(base_p, bslot);
-                        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                        self.emit_offset_bytes(
                             dst_ptr_slot,
-                            src_ptr_slot: base_p,
-                            static_bytes: 0,
-                            index_reg: ir,
-                            elem_bytes: elem_bytes.max(1),
-                            has_index: true,
-                        }));
+                            base_p,
+                            0,
+                            ir,
+                            elem_bytes.max(1),
+                            true,
+                        );
                         Some(elem_ty)
                     }
                     TypeKind::ArrayI32(_) => {
                         let base_p = self.alloc_agg(2);
                         self.emit_addr_of_slot(base_p, bslot);
-                        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                            dst_ptr_slot,
-                            src_ptr_slot: base_p,
-                            static_bytes: 0,
-                            index_reg: ir,
-                            elem_bytes: 4,
-                            has_index: true,
-                        }));
+                        self.emit_offset_bytes(dst_ptr_slot, base_p, 0, ir, 4, true);
                         Some(TypeId::I32)
                     }
                     _ => None,
@@ -324,14 +310,7 @@ impl<'a> FnLowerer<'a> {
                             } else {
                                 cnt
                             };
-                            self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                                dst_ptr_slot,
-                                src_ptr_slot: src_p,
-                                static_bytes: 0,
-                                index_reg: idx,
-                                elem_bytes,
-                                has_index: true,
-                            }));
+                            self.emit_offset_bytes(dst_ptr_slot, src_p, 0, idx, elem_bytes, true);
                             return Some(pty);
                         }
                         "read" if !args.is_empty() => {
@@ -488,14 +467,14 @@ impl<'a> FnLowerer<'a> {
                     resolve_composite_field_layout(self.table, self.all_modules, sty, field);
                 if layout.ty.strip_ref().is_atomic() {
                     let ptr_slot = self.alloc_agg(2);
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
-                        dst_ptr_slot: ptr_slot,
-                        src_ptr_slot: base_p,
-                        static_bytes: layout.offset_bytes as i32,
-                        index_reg: 0,
-                        elem_bytes: 0,
-                        has_index: false,
-                    }));
+                    self.emit_offset_bytes(
+                        ptr_slot,
+                        base_p,
+                        layout.offset_bytes as i32,
+                        0,
+                        0,
+                        false,
+                    );
                     return Some((ptr_slot, layout.ty.strip_ref()));
                 }
             }

@@ -12,6 +12,8 @@ fn make_fp_fn(name: &str, insts: Vec<MirInst>, float_consts: Vec<u64>) -> MirFun
         float_consts,
         insts,
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     }
 }
@@ -603,6 +605,7 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
     callee_plan.fp_locations.insert(10, RegLocation::Phys(0)); // d8
     callee_plan.used_fp_pool_indices = vec![0];
 
+    use crate::mir::CallArgEntry;
     let caller = MirFunction {
         name_sym: SymbolId(1),
         symbol_name: "entry".to_string(),
@@ -631,10 +634,9 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
             MirInst::Call {
                 dst: 5,
                 callee_idx: 0,
-                args: [0, 2, 3, 3, 3, 3, 3, 3, 3, 4, 1, 0, 0, 0, 0, 0],
+                arg_start: 0,
                 arg_count: 11,
-                ptr_arg_mask: 0,
-                deref_arg_mask: 0,
+                ret_flags: CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64,
             },
             MirInst::FloatOp(MirFloatOp::Cvt {
                 kind: FloatCvtKind::F64ToI32,
@@ -644,6 +646,20 @@ fn test_a64_mixed_gp_fp_11_args_and_d8_callee_save_in_verifier_vm() {
             MirInst::Ret { src: 6 },
         ],
         inline_asms: Vec::new(),
+        call_args_pool: vec![
+            CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32),
+            CallArgEntry::new(2, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(3, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(4, CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64, CallArgEntry::KIND_F64),
+            CallArgEntry::new(1, 0, CallArgEntry::KIND_GP32),
+        ],
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -753,6 +769,8 @@ fn test_a64_load_store_float_from_ptr_in_verifier_vm() {
             MirInst::Ret { src: 8 },
         ],
         inline_asms: Vec::new(),
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
@@ -849,7 +867,7 @@ fn test_a64_wave_a3_64bit_zero_bloat_atomics_asm_and_verifier_vm() {
             }), // old=25, mem=20
             MirInst::AtomicOp(MirAtomicOp::Cas {
                 dst_old: 15, dst_ok: 16, ptr_slot: 2, expected_reg: 11, new_reg: 14, width_bytes: 8,
-                success_ord: AtomicOrdering::SeqCst, failure_ord: AtomicOrdering::Acquire,
+                ord_pair: MirAtomicOp::pack_cas_ord(AtomicOrdering::SeqCst, AtomicOrdering::Acquire),
             }), // old=20, ok=1, mem=25
             MirInst::AtomicOp(MirAtomicOp::Load {
                 dst: 17, ptr_slot: 2, width_bytes: 1, ordering: AtomicOrdering::Acquire,
@@ -880,10 +898,12 @@ fn test_a64_wave_a3_64bit_zero_bloat_atomics_asm_and_verifier_vm() {
             }],
             options: AsmOptions::default(),
         }],
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
 
-    let o0_plan = super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms);
+    let o0_plan = super::wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
     assert!(o0_plan.has_64bit_vreg);
     assert!(o0_plan.is_wide_vreg(18));
 
@@ -936,6 +956,8 @@ fn test_a64_inline_asm_rejects_unknown_mnemonic() {
             operands: Vec::new(),
             options: AsmOptions::default(),
         }],
+        call_args_pool: Vec::new(),
+        ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
     };
     let _ = emit_object(&mf, false);

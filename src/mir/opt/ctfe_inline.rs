@@ -4,11 +4,15 @@
 //! on constant-argument call sites (including recursive pure functions such as `fib_rec(10)`),
 //! and register-safe leaf-function inlining before re-running intraprocedural fixed-point optimization.
 
+use super::flat::FlatEpochTable;
 use super::float_fold::{float_op_gp_dst, float_op_max_vreg};
 use crate::mir::opt::{MirOptStats, MirOptimizer};
 use crate::mir::vm::MirVm;
-use crate::mir::{MirFunction, MirInst, MirModule, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
-use std::collections::{HashMap, HashSet};
+use crate::mir::{
+    call_args_slice, CallArgEntry, MirFunction, MirInst, MirModule, MirPtrOp, MirVecOp,
+    SysIntrinsic,
+};
+use std::collections::HashSet;
 
 const CTFE_STEP_BUDGET: usize = 20_000;
 const CTFE_MAX_DEPTH: usize = 64;
@@ -37,12 +41,21 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
             let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
             let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
             let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
-            let (opt_insts, mut new_stats) =
-                MirOptimizer::optimize_with_asms(&new_insts, &mut fconsts, &mut asms);
+            let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
+            let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
+                &new_insts,
+                &mut fconsts,
+                &mut asms,
+                &mut call_pool,
+                &ptr_offs,
+            );
             new_stats.raw_inst_count = prev_raw;
             new_stats.inlined_calls += inlined_count;
             module.functions[caller_idx].float_consts = fconsts;
             module.functions[caller_idx].inline_asms = asms;
+            module.functions[caller_idx].call_args_pool = call_pool;
+            module.functions[caller_idx].ptr_offsets = ptr_offs;
             module.functions[caller_idx].insts = opt_insts;
             module.functions[caller_idx].opt_stats = new_stats;
         }
@@ -63,13 +76,22 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
             let prev_stats: MirOptStats = module.functions[caller_idx].opt_stats.clone();
             let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
             let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
-            let (opt_insts, mut new_stats) =
-                MirOptimizer::optimize_with_asms(&folded_insts, &mut fconsts, &mut asms);
+            let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
+            let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
+                &folded_insts,
+                &mut fconsts,
+                &mut asms,
+                &mut call_pool,
+                &ptr_offs,
+            );
             new_stats.raw_inst_count = prev_stats.raw_inst_count;
             new_stats.inlined_calls = prev_stats.inlined_calls;
             new_stats.const_eval_calls = prev_stats.const_eval_calls + ctfe_hits;
             module.functions[caller_idx].float_consts = fconsts;
             module.functions[caller_idx].inline_asms = asms;
+            module.functions[caller_idx].call_args_pool = call_pool;
+            module.functions[caller_idx].ptr_offsets = ptr_offs;
             module.functions[caller_idx].insts = opt_insts;
             module.functions[caller_idx].opt_stats = new_stats;
         }
@@ -113,10 +135,15 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::InlineAsm { .. } => false,
                 MirInst::Call {
                     callee_idx,
-                    ptr_arg_mask,
+                    arg_start,
+                    arg_count,
                     ..
                 } => {
-                    if *ptr_arg_mask != 0 {
+                    if mf
+                        .call_args(*arg_start, *arg_count)
+                        .iter()
+                        .any(|e| e.is_ptr())
+                    {
                         return false;
                     }
                     mf.callees
@@ -168,7 +195,7 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
     })
 }
 
-fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
+fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEntry]) -> (u16, u16) {
     let mut max_r = 0u16;
     let mut max_l = 0u16;
     for &inst in insts {
@@ -193,39 +220,34 @@ fn max_vreg_and_label(insts: &[MirInst]) -> (u16, u16) {
             }
             MirInst::Call {
                 dst,
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
                 ..
             } => {
                 max_r = max_r.max(dst);
-                for (idx, &a) in args
-                    .iter()
-                    .take((arg_count as usize).min(MAX_CALL_ARGS))
-                    .enumerate()
-                {
-                    if (ptr_arg_mask & (1u16 << idx)) == 0 {
-                        max_r = max_r.max(a);
+                for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
+                    if !entry.is_ptr() {
+                        max_r = max_r.max(entry.reg_or_slot);
                     }
                 }
             }
             MirInst::PtrOp(pop) => match pop {
-                crate::mir::MirPtrOp::AddrOfSlot {
+                MirPtrOp::AddrOfSlot {
                     index_reg,
                     has_index: true,
                     ..
                 }
-                | crate::mir::MirPtrOp::OffsetPtr {
+                | MirPtrOp::OffsetPtr {
                     index_reg,
                     has_index: true,
                     ..
                 }
-                | crate::mir::MirPtrOp::OffsetBytes {
+                | MirPtrOp::OffsetBytes {
                     index_reg,
                     has_index: true,
                     ..
                 }
-                | crate::mir::MirPtrOp::AddrOfVecElem { index_reg, .. } => {
+                | MirPtrOp::AddrOfVecElem { index_reg, .. } => {
                     max_r = max_r.max(index_reg);
                 }
                 crate::mir::MirPtrOp::LoadFromPtrBytes { dst, .. }
@@ -314,23 +336,24 @@ fn try_inline_leaf_calls(
     module: &MirModule,
     inlined_count: &mut usize,
 ) -> Vec<MirInst> {
-    let (mut cur_max_reg, mut cur_max_lbl) = max_vreg_and_label(&caller.insts);
+    let (mut cur_max_reg, mut cur_max_lbl) =
+        max_vreg_and_label(&caller.insts, &caller.call_args_pool);
     let mut out = Vec::with_capacity(caller.insts.len() + 32);
 
     for &inst in &caller.insts {
         let MirInst::Call {
             dst: call_dst,
             callee_idx,
-            args: call_args,
+            arg_start,
             arg_count,
-            ptr_arg_mask,
             ..
         } = inst
         else {
             out.push(inst);
             continue;
         };
-        if ptr_arg_mask != 0 {
+        let call_args = caller.call_args(arg_start, arg_count);
+        if call_args.iter().any(|e| e.is_ptr()) {
             out.push(inst);
             continue;
         }
@@ -349,7 +372,8 @@ fn try_inline_leaf_calls(
         }
 
         let callee = &snapshot[target_idx];
-        let (callee_max_reg, callee_max_lbl) = max_vreg_and_label(&callee.insts);
+        let (callee_max_reg, callee_max_lbl) =
+            max_vreg_and_label(&callee.insts, &callee.call_args_pool);
         let next_reg_ceil = (cur_max_reg as usize) + 1 + (callee_max_reg as usize) + 1;
         if next_reg_ceil > MAX_SAFE_VREG {
             out.push(inst);
@@ -367,10 +391,10 @@ fn try_inline_leaf_calls(
                     imm,
                 }),
                 MirInst::LoadParam { dst, param_idx } => {
-                    if (param_idx as usize) < (arg_count as usize).min(MAX_CALL_ARGS) {
+                    if let Some(entry) = call_args.get(param_idx as usize) {
                         out.push(MirInst::MoveReg {
                             dst: dst + reg_bias,
-                            src: call_args[param_idx as usize],
+                            src: entry.reg_or_slot,
                         });
                     } else {
                         out.push(MirInst::LoadImm {
@@ -438,7 +462,8 @@ fn fold_ctfe_calls(
     pure_fns: &HashSet<usize>,
     ctfe_hits: &mut usize,
 ) -> Vec<MirInst> {
-    let mut consts: HashMap<u16, i32> = HashMap::new();
+    let (max_r, _) = max_vreg_and_label(&caller.insts, &caller.call_args_pool);
+    let mut consts = FlatEpochTable::<i32>::with_capacity((max_r as usize).saturating_add(16));
     let mut out = Vec::with_capacity(caller.insts.len());
 
     for &inst in &caller.insts {
@@ -452,41 +477,42 @@ fn fold_ctfe_calls(
                 out.push(inst);
             }
             MirInst::MoveReg { dst, src } => {
-                if let Some(&v) = consts.get(&src) {
+                if let Some(v) = consts.get(src) {
                     consts.insert(dst, v);
                 } else {
-                    consts.remove(&dst);
+                    consts.remove(dst);
                 }
                 out.push(inst);
             }
             MirInst::BinOp { op, dst, lhs, rhs } => {
-                if let (Some(&lv), Some(&rv)) = (consts.get(&lhs), consts.get(&rhs)) {
+                if let (Some(lv), Some(rv)) = (consts.get(lhs), consts.get(rhs)) {
                     let v = MirVm::eval_binop(op, lv, rv);
                     consts.insert(dst, v);
                 } else {
-                    consts.remove(&dst);
+                    consts.remove(dst);
                 }
                 out.push(inst);
             }
             MirInst::Call {
                 dst,
                 callee_idx,
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
                 ..
             } => {
-                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
-                let mut const_args = [0i32; MAX_CALL_ARGS];
-                let mut all_const = ptr_arg_mask == 0;
-                if all_const {
-                    for i in 0..cnt {
-                        if let Some(&cv) = consts.get(&args[i]) {
-                            const_args[i] = cv;
-                        } else {
-                            all_const = false;
-                            break;
-                        }
+                let entries = caller.call_args(arg_start, arg_count);
+                let mut const_args = Vec::with_capacity(entries.len());
+                let mut all_const = true;
+                for entry in entries {
+                    if entry.is_ptr() {
+                        all_const = false;
+                        break;
+                    }
+                    if let Some(cv) = consts.get(entry.reg_or_slot) {
+                        const_args.push(cv);
+                    } else {
+                        all_const = false;
+                        break;
                     }
                 }
 
@@ -500,7 +526,7 @@ fn fold_ctfe_calls(
                                     module,
                                     pure_fns,
                                     target_idx,
-                                    &const_args[..cnt],
+                                    &const_args,
                                     &mut steps,
                                     0,
                                 ) {
@@ -514,7 +540,7 @@ fn fold_ctfe_calls(
                     }
                 }
 
-                consts.remove(&dst);
+                consts.remove(dst);
                 out.push(inst);
             }
             MirInst::LoadParam { dst, .. }
@@ -524,12 +550,12 @@ fn fold_ctfe_calls(
             | MirInst::StackLoad { dst, .. }
             | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
             | MirInst::SysCall { dst, .. } => {
-                consts.remove(&dst);
+                consts.remove(dst);
                 out.push(inst);
             }
             MirInst::FloatOp(fop) => {
                 if let Some(dst) = float_op_gp_dst(fop) {
-                    consts.remove(&dst);
+                    consts.remove(dst);
                 }
                 out.push(inst);
             }
@@ -539,7 +565,7 @@ fn fold_ctfe_calls(
             }
             other => {
                 for d in super::a3_opt::wave_a3_defs_uses(other).0.into_iter().flatten() {
-                    consts.remove(&d);
+                    consts.remove(d);
                 }
                 out.push(other);
             }
@@ -562,14 +588,14 @@ fn eval_pure_fn_ctfe(
         return None;
     }
     let mf = snapshot.get(fn_idx)?;
-    let (max_r, _) = max_vreg_and_label(&mf.insts);
+    let (max_r, max_l) = max_vreg_and_label(&mf.insts, &mf.call_args_pool);
     let mut regs = vec![0i32; (max_r as usize) + 1];
     let stack_len = mf.agg_slots.max(512);
     let mut stack = vec![0i32; stack_len];
-    let mut labels: HashMap<u16, usize> = HashMap::new();
+    let mut labels = vec![usize::MAX; (max_l as usize) + 1];
     for (i, &inst) in mf.insts.iter().enumerate() {
         if let MirInst::Label(l) = inst {
-            labels.insert(l, i);
+            labels[l as usize] = i;
         }
     }
 
@@ -618,18 +644,17 @@ fn eval_pure_fn_ctfe(
             MirInst::Call {
                 dst,
                 callee_idx,
-                args: cargs,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
                 ..
             } => {
-                if ptr_arg_mask != 0 {
-                    return None;
-                }
-                let cnt = (arg_count as usize).min(MAX_CALL_ARGS);
-                let mut sub = [0i32; MAX_CALL_ARGS];
-                for i in 0..cnt {
-                    sub[i] = regs[cargs[i] as usize];
+                let entries = mf.call_args(arg_start, arg_count);
+                let mut sub = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if entry.is_ptr() {
+                        return None;
+                    }
+                    sub.push(regs[entry.reg_or_slot as usize]);
                 }
                 let cname = mf.callees.get(callee_idx as usize)?;
                 let target_idx = MirVm::resolve_callee_index(module, cname)?;
@@ -641,14 +666,18 @@ fn eval_pure_fn_ctfe(
                     module,
                     pure_fns,
                     target_idx,
-                    &sub[..cnt],
+                    &sub,
                     rem_steps,
                     depth + 1,
                 )?;
             }
             MirInst::Label(_) => {}
             MirInst::Jump(lbl) => {
-                pc = *labels.get(&lbl)?;
+                let t = *labels.get(lbl as usize)?;
+                if t == usize::MAX {
+                    return None;
+                }
+                pc = t;
                 continue;
             }
             MirInst::JumpIfZero {
@@ -656,7 +685,11 @@ fn eval_pure_fn_ctfe(
                 target_label,
             } => {
                 if regs[cond_reg as usize] == 0 {
-                    pc = *labels.get(&target_label)?;
+                    let t = *labels.get(target_label as usize)?;
+                    if t == usize::MAX {
+                        return None;
+                    }
+                    pc = t;
                     continue;
                 }
             }

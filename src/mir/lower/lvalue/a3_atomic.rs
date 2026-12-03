@@ -133,8 +133,7 @@ impl<'a> FnLowerer<'a> {
                 expected_reg,
                 new_reg,
                 width_bytes,
-                success_ord,
-                failure_ord,
+                ord_pair: MirAtomicOp::pack_cas_ord(success_ord, failure_ord),
             }));
             self.write_cas_result_slots(dest_slot, inner_ty, width_bytes, dst_old, dst_ok);
             return Some(dst_ok);
@@ -350,8 +349,7 @@ impl<'a> FnLowerer<'a> {
                     expected_reg,
                     new_reg,
                     width_bytes,
-                    success_ord,
-                    failure_ord,
+                    ord_pair: MirAtomicOp::pack_cas_ord(success_ord, failure_ord),
                 }));
                 let tmp = self.alloc_agg(if width_bytes == 8 { 3 } else { 2 });
                 self.write_cas_result_slots(tmp, inner_ty, width_bytes, dst_old, dst_ok);

@@ -345,7 +345,11 @@ fn test_r5_2_noninline_recursive_mut_vec_and_elem_borrow_ptr_abi() {
     for opt in [OptLevel::O0, OptLevel::O2] {
         let m = MirLowerer::lower_module(&t, opt);
         let rec_bump_fn = m.functions.iter().find(|f| f.symbol_name == "rec_bump").unwrap();
-        assert!(rec_bump_fn.insts.iter().any(|i| matches!(i, MirInst::Call { ptr_arg_mask, .. } if *ptr_arg_mask != 0)));
+        assert!(rec_bump_fn.insts.iter().any(|i| matches!(
+            i,
+            MirInst::Call { arg_start, arg_count, .. }
+                if rec_bump_fn.call_args(*arg_start, *arg_count).iter().any(|e| e.is_ptr())
+        )));
         assert!(rec_bump_fn.insts.iter().any(|i| matches!(i, MirInst::PtrOp(MirPtrOp::LoadParamPtr { .. }))));
         assert!(rec_bump_fn.insts.iter().any(|i| matches!(i, MirInst::PtrOp(MirPtrOp::CopyFromPtr { .. }))));
         assert!(rec_bump_fn.insts.iter().any(|i| matches!(i, MirInst::PtrOp(MirPtrOp::CopyToPtr { .. }))));

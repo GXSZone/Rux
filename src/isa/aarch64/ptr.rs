@@ -10,7 +10,7 @@ use super::enc::{
 };
 use super::fp;
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
-use crate::mir::MirPtrOp;
+use crate::mir::{MirPtrOffsetSpec, MirPtrOp};
 
 #[inline]
 fn emit_add_signed_i64(code: &mut Vec<u8>, rd_x: u8, scratch_x: u8, offset: i64) {
@@ -108,17 +108,24 @@ pub(super) fn emit_byte_ptr_op(
     fp_spill_slot8_base: usize,
     spill_word_base: usize,
     agg_word_base: usize,
+    ptr_offsets: &[MirPtrOffsetSpec],
     pop: MirPtrOp,
 ) {
     match pop {
         MirPtrOp::OffsetBytes {
-            dst_ptr_slot,
-            src_ptr_slot,
-            static_bytes,
+            spec_idx,
             index_reg,
-            elem_bytes,
             has_index,
         } => {
+            let Some(&MirPtrOffsetSpec {
+                dst_ptr_slot,
+                src_ptr_slot,
+                static_bytes,
+                elem_bytes,
+            }) = ptr_offsets.get(spec_idx as usize)
+            else {
+                return;
+            };
             if has_index && elem_bytes != 0 {
                 // Compute signed 64-bit byte delta into `SCRATCH2` before touching `SCRATCH0`/`SCRATCH1`.
                 read_vreg_into(code, plan, pool, spill_word_base, index_reg, SCRATCH2);

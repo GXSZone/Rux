@@ -65,18 +65,18 @@ const NON_LEAF_POOL: [(u8, bool); 6] = [
 
 #[cfg(test)]
 fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
-    wide64::build_o0_plan(mir, &[])
+    wide64::build_o0_plan(mir, &[], &[])
 }
 
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
     let mut plan = if regalloc_o2 {
-        LinearScanRegAlloc::allocate(&mf.insts, IsaKind::AArch64)
+        LinearScanRegAlloc::allocate_fn(mf, IsaKind::AArch64)
     } else {
-        wide64::build_o0_plan(&mf.insts, &mf.inline_asms)
+        wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
     };
     if regalloc_o2 {
-        wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mut plan);
+        wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
     emit_object_with_plan(mf, regalloc_o2, plan)
 }
@@ -199,17 +199,14 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 vec_slot,
                 ..
             }) => Some((ptr_slot as usize + 2).max(vec_slot as usize + 4)),
-            MirInst::PtrOp(
-                MirPtrOp::OffsetBytes {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                    ..
-                }
-                | MirPtrOp::CopyPtrSlot {
-                    dst_ptr_slot,
-                    src_ptr_slot,
-                },
-            ) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes { spec_idx, .. }) => mf
+                .ptr_offsets
+                .get(spec_idx as usize)
+                .map(|s| (s.dst_ptr_slot as usize + 2).max(s.src_ptr_slot as usize + 2)),
+            MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
+                dst_ptr_slot,
+                src_ptr_slot,
+            }) => Some((dst_ptr_slot as usize + 2).max(src_ptr_slot as usize + 2)),
             MirInst::PtrOp(
                 MirPtrOp::LoadFromPtrBytes { ptr_slot, .. }
                 | MirPtrOp::StoreToPtrBytes { ptr_slot, .. }
@@ -246,7 +243,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
 
     let param_table = fp::AapcsParamTable::scan(&mf.insts);
     let has_stack_params = param_table.has_stack_params(&mf.insts);
-    let extra_out_slots = fp::max_call_extra_out_slots(&mf.insts, &plan);
+    let extra_out_slots = fp::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, &plan);
     let _ = has_stack_params;
 
     let save_lr = plan.has_calls;
@@ -284,7 +281,12 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         }
     }
 
-    for vreg in wide64::collect_undef_read_vregs(&mf.insts, &plan.fp_vregs, &mf.inline_asms) {
+    for vreg in wide64::collect_undef_read_vregs(
+        &mf.insts,
+        &plan.fp_vregs,
+        &mf.inline_asms,
+        &mf.call_args_pool,
+    ) {
         match plan.loc_of(vreg) {
             RegLocation::Phys(idx) => push_inst(&mut code, enc_movz_w(phys_of(pool, idx), 0, 0)),
             RegLocation::Spill(s) => {
@@ -321,13 +323,16 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         push_inst(code, enc_ret());
     };
 
-    let mut use_counts =
-        vec![0u16; wide64::max_vreg_in(&mf.insts, &plan.fp_vregs, &mf.inline_asms) + 1];
+    let mut use_counts = vec![
+        0u16;
+        wide64::max_vreg_in(&mf.insts, &plan.fp_vregs, &mf.inline_asms, &mf.call_args_pool) + 1
+    ];
     for &inst in &mf.insts {
         wide64::visit_inst_vregs(
             inst,
             &plan.fp_vregs,
             &mf.inline_asms,
+            &mf.call_args_pool,
             |r| use_counts[r as usize] = use_counts[r as usize].saturating_add(1),
             |_| {},
         );
@@ -635,10 +640,9 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             MirInst::Call {
                 dst,
                 callee_idx,
-                args,
+                arg_start,
                 arg_count,
-                ptr_arg_mask,
-                deref_arg_mask,
+                ..
             } => {
                 let callee_name = mf
                     .callees
@@ -655,10 +659,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     agg_word_base,
                     callee_name,
                     dst,
-                    &args,
-                    arg_count,
-                    ptr_arg_mask,
-                    deref_arg_mask,
+                    mf.call_args(arg_start, arg_count),
                 );
             }
 
@@ -994,6 +995,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                         fp_spill_slot8_base,
                         spill_word_base,
                         agg_word_base,
+                        &mf.ptr_offsets,
                         pop,
                     );
                 }

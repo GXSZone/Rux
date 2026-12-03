@@ -18,7 +18,7 @@ use super::agg_help::{
     ty_byte_width_and_signed, ty_is_agg as help_ty_is_agg,
 };
 use super::drop_lower::{DropResource, DropScopeTracker};
-use super::ir::{MirAsmSpec, MirFloatOp, MirInst, MirPtrOp};
+use super::ir::{CallArgEntry, MirAsmSpec, MirFloatOp, MirInst, MirPtrOffsetSpec, MirPtrOp};
 
 #[inline]
 pub(in crate::mir) fn strip_ptr_callee_prefix(cname: &str) -> Option<&str> {
@@ -125,6 +125,8 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) callees: Vec<String>,
     pub(in crate::mir) float_consts: Vec<u64>,
     pub(in crate::mir) inline_asms: Vec<MirAsmSpec>,
+    pub(in crate::mir) call_args_pool: Vec<CallArgEntry>,
+    pub(in crate::mir) ptr_offsets: Vec<MirPtrOffsetSpec>,
     pub(in crate::mir) loop_stack: Vec<(u16, u16, usize)>,
     pub(in crate::mir) drop_tracker: DropScopeTracker,
     pub(in crate::mir) var_scope_depths: HashMap<SymbolId, usize>,
@@ -160,6 +162,49 @@ impl<'a> FnLowerer<'a> {
         let r = self.next_reg;
         self.next_reg = self.next_reg.saturating_add(1);
         r
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_offset_bytes(
+        &mut self,
+        dst_ptr_slot: u16,
+        src_ptr_slot: u16,
+        static_bytes: i32,
+        index_reg: u16,
+        elem_bytes: u32,
+        has_index: bool,
+    ) {
+        let spec_idx = self.ptr_offsets.len() as u32;
+        self.ptr_offsets.push(MirPtrOffsetSpec {
+            dst_ptr_slot,
+            src_ptr_slot,
+            static_bytes,
+            elem_bytes,
+        });
+        self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+            spec_idx,
+            index_reg,
+            has_index,
+        }));
+    }
+
+    #[inline]
+    pub(in crate::mir) fn emit_call_with_entries(
+        &mut self,
+        dst: u16,
+        callee_idx: u16,
+        entries: &[CallArgEntry],
+        ret_flags: u8,
+    ) {
+        let arg_start = self.call_args_pool.len() as u32;
+        self.call_args_pool.extend_from_slice(entries);
+        self.insts.push(MirInst::Call {
+            dst,
+            callee_idx,
+            arg_start,
+            arg_count: entries.len() as u16,
+            ret_flags,
+        });
     }
 
     #[inline(always)]
@@ -448,7 +493,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn recycle_dead_temp_regs(&mut self, keep_last: u16) {
-        if self.next_reg < 140 {
+        if self.next_reg < 48000 {
             return;
         }
         let mut floor = self.reg_floor.max(keep_last.saturating_add(1));
