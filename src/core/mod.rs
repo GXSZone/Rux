@@ -243,6 +243,104 @@ impl TypeId {
         TypeId(Self::INTERNED_TAG | type_arena::intern_raw_ptr(inner.0, mutable))
     }
 
+    /// Interns an associated type projection (`<T as Trait<Args>>::Item<GatArgs>`)
+    /// referencing cold metadata at `proj_idx`.
+    #[inline]
+    pub fn assoc_proj(proj_idx: u32) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_assoc_proj(proj_idx))
+    }
+
+    /// Interns an opaque `impl Trait` type referencing cold metadata at `bound_idx`.
+    #[inline]
+    pub fn impl_trait(bound_idx: u32) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_impl_trait(bound_idx))
+    }
+
+    /// Returns the cold metadata projection index when `self` is `AssocProj` (`kind = 10`).
+    #[inline]
+    pub fn assoc_proj_idx(self) -> Option<u32> {
+        match self.lookup_interned() {
+            Some((10, proj_idx, _)) => Some(proj_idx),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an associated type projection (`AssocProj`).
+    #[inline]
+    pub fn is_assoc_proj(self) -> bool {
+        self.assoc_proj_idx().is_some()
+    }
+
+    /// Returns the cold metadata bound index when `self` is `ImplTrait` (`kind = 13`).
+    #[inline]
+    pub fn impl_trait_idx(self) -> Option<u32> {
+        match self.lookup_interned() {
+            Some((13, bound_idx, _)) => Some(bound_idx),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is an opaque `impl Trait` type (`ImplTrait`).
+    #[inline]
+    pub fn is_impl_trait(self) -> bool {
+        self.impl_trait_idx().is_some()
+    }
+
+    /// Returns `true` if `self` is the placeholder `Self` type (`TypeId::SELF_TYPE`).
+    #[inline(always)]
+    pub const fn is_self_type(self) -> bool {
+        self.0 == Self::SELF_TYPE.0
+    }
+
+    /// Returns default `(size_bytes, align_bytes)` for built-in/primitive/pointer `TypeId`s.
+    ///
+    /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` safely return `None`.
+    #[inline]
+    pub fn default_size_align(self) -> Option<(u32, u32)> {
+        crate::core::layout::primitive_size_align(self)
+    }
+
+    /// Conservative default `Copy` predicate for built-in/interned `TypeId`s.
+    ///
+    /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` return `false` until normalized.
+    #[inline]
+    pub fn is_copy_default(self) -> bool {
+        if let Some(bk) = self.borrow_kind() {
+            return bk == BorrowKind::Shared;
+        }
+        if self.is_raw_ptr() {
+            return true;
+        }
+        if self.is_assoc_proj() || self.is_impl_trait() || self.is_self_type() || self.is_atomic()
+        {
+            return false;
+        }
+        self.is_integer()
+            || self.is_float()
+            || matches!(
+                self,
+                Self::BOOL
+                    | Self::CHAR
+                    | Self::UNIT
+                    | Self::NEVER
+                    | Self::STR
+                    | Self::BYTES
+                    | Self::ORDERING
+                    | Self::REF_I32
+            )
+    }
+
+    /// Conservative default `Sized` predicate for built-in/interned `TypeId`s.
+    ///
+    /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` return `false` until resolved.
+    #[inline]
+    pub fn is_sized_default(self) -> bool {
+        if self.is_assoc_proj() || self.is_impl_trait() || self.is_self_type() {
+            return false;
+        }
+        !matches!(self, Self::UNKNOWN)
+    }
+
     #[inline]
     pub fn is_raw_ptr(self) -> bool {
         matches!(self.lookup_interned(), Some((5 | 6, _, _)))
@@ -331,6 +429,8 @@ impl TypeId {
                 mutable: true,
             },
             7 => TypeKind::Primitive("AtomicPtr"),
+            10 => TypeKind::Primitive("AssocProj"),
+            13 => TypeKind::Primitive("ImplTrait"),
             _ => TypeKind::Primitive("Custom"),
         }
     }
@@ -494,6 +594,22 @@ mod type_arena {
         intern(RawEntry {
             kind: 7,
             first: inner,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_assoc_proj(proj_idx: u32) -> u32 {
+        intern(RawEntry {
+            kind: 10,
+            first: proj_idx,
+            second: 0,
+        })
+    }
+
+    pub(super) fn intern_impl_trait(bound_idx: u32) -> u32 {
+        intern(RawEntry {
+            kind: 13,
+            first: bound_idx,
             second: 0,
         })
     }
@@ -912,5 +1028,55 @@ mod tests {
         );
         assert_eq!(FunctionSignature::FN_FLAG_VTABLE_THUNK, FN_FLAG_VTABLE_THUNK);
         assert_eq!(FunctionSignature::FN_FLAG_PROC_MACRO, FN_FLAG_PROC_MACRO);
+    }
+
+    #[test]
+    fn test_assoc_proj_and_impl_trait_interning_and_defaults() {
+        let proj0 = TypeId::assoc_proj(0);
+        let proj0_dup = TypeId::assoc_proj(0);
+        let proj1 = TypeId::assoc_proj(1);
+        assert_eq!(proj0, proj0_dup);
+        assert_ne!(proj0, proj1);
+        assert!(proj0.is_assoc_proj());
+        assert!(!proj0.is_impl_trait());
+        assert_eq!(proj0.assoc_proj_idx(), Some(0));
+        assert_eq!(proj1.assoc_proj_idx(), Some(1));
+        assert_eq!(proj0.impl_trait_idx(), None);
+        assert_eq!(proj0.classify(), TypeKind::Primitive("AssocProj"));
+        assert_eq!(proj0.default_size_align(), None);
+        assert!(!proj0.is_copy_default());
+        assert!(!proj0.is_sized_default());
+
+        let impl0 = TypeId::impl_trait(0);
+        let impl0_dup = TypeId::impl_trait(0);
+        let impl2 = TypeId::impl_trait(2);
+        assert_eq!(impl0, impl0_dup);
+        assert_ne!(impl0, impl2);
+        assert_ne!(impl0, proj0);
+        assert!(impl0.is_impl_trait());
+        assert!(!impl0.is_assoc_proj());
+        assert_eq!(impl0.impl_trait_idx(), Some(0));
+        assert_eq!(impl2.impl_trait_idx(), Some(2));
+        assert_eq!(impl0.assoc_proj_idx(), None);
+        assert_eq!(impl0.classify(), TypeKind::Primitive("ImplTrait"));
+        assert_eq!(impl0.default_size_align(), None);
+        assert!(!impl0.is_copy_default());
+        assert!(!impl0.is_sized_default());
+
+        // References/raw pointers to abstract projections remain 8-byte thin pointers.
+        let ref_proj = TypeId::ref_of_elem(proj0, BorrowKind::Shared);
+        let ptr_impl = TypeId::raw_ptr_of(impl0, false);
+        assert_eq!(ref_proj.default_size_align(), Some((8, 8)));
+        assert_eq!(ptr_impl.default_size_align(), Some((8, 8)));
+        assert!(ref_proj.is_copy_default());
+        assert!(ptr_impl.is_copy_default());
+        assert!(ref_proj.is_sized_default());
+        assert!(ptr_impl.is_sized_default());
+
+        assert!(TypeId::SELF_TYPE.is_self_type());
+        assert!(!TypeId::I32.is_self_type());
+        assert_eq!(TypeId::SELF_TYPE.default_size_align(), None);
+        assert!(!TypeId::SELF_TYPE.is_copy_default());
+        assert!(!TypeId::SELF_TYPE.is_sized_default());
     }
 }

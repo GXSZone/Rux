@@ -7,7 +7,10 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 pub use crate::core::cold_meta::{
-    AsmDir, AsmOperand, AsmOptions, InlineAsmSpec, InlineHint, LangItem, UnionDef,
+    AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec,
+    FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
+    InlineHint, LangItem, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, UnionDef,
+    WherePredicateSpec,
 };
 pub use crate::core::pod_pool::{validate_ruxast_bytes, AstTable, PodPool};
 pub(in crate::core) use crate::core::pod_pool::{read_mapped_expr, read_mapped_stmt};
@@ -775,7 +778,36 @@ impl FunctionSignature {
     pub const fn is_lang_or_intrinsic(self) -> bool {
         (self._reserved & Self::FN_FLAG_LANG_OR_INTRINSIC) != 0
     }
+
+    #[inline(always)]
+    pub const fn has_trait_bounds(self) -> bool {
+        (self._reserved & Self::FN_FLAG_HAS_TRAIT_BOUNDS) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_has_trait_bounds(&mut self, enabled: bool) {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_HAS_TRAIT_BOUNDS;
+        } else {
+            self._reserved &= !Self::FN_FLAG_HAS_TRAIT_BOUNDS;
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_trait_bounds(mut self, enabled: bool) -> Self {
+        if enabled {
+            self._reserved |= Self::FN_FLAG_HAS_TRAIT_BOUNDS;
+        } else {
+            self._reserved &= !Self::FN_FLAG_HAS_TRAIT_BOUNDS;
+        }
+        self
+    }
 }
+
+const _: () = assert!(std::mem::size_of::<PodExpr>() == 16);
+const _: () = assert!(std::mem::size_of::<PodStmt>() == 16);
+const _: () = assert!(std::mem::size_of::<Span>() == 8);
+const _: () = assert!(std::mem::size_of::<FunctionSignature>() == 64);
 
 #[cfg(test)]
 #[path = "pod_ast_tests.rs"]

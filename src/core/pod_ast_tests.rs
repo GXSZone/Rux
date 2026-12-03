@@ -964,4 +964,40 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
     let sig_never = table.signature("m", Some(&table.functions[0]));
     assert!(!sig_never.is_inline_always());
     assert!(sig_never.is_inline_never());
+    assert!(!sig_never.has_trait_bounds());
+
+    let mut sig_mut = sig_never;
+    sig_mut.set_has_trait_bounds(true);
+    assert!(sig_mut.has_trait_bounds());
+    sig_mut.set_has_trait_bounds(false);
+    assert!(!sig_mut.has_trait_bounds());
+    assert!(sig_mut.with_trait_bounds(true).has_trait_bounds());
+
+    let t_sym = table.symbols.intern("T");
+    let clone_sym = table.symbols.intern("Clone");
+    table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+        fn_idx: 0,
+        generic_params: vec![GenericParamSpec {
+            name: t_sym,
+            kind: GenericParamKind::Type,
+            is_maybe_unsized: false,
+            bounds: vec![TraitBoundSpec {
+                trait_name: clone_sym,
+                type_args: vec![],
+                assoc_bindings: vec![],
+                higher_ranked_lifetimes: vec![],
+                is_negative: false,
+                is_maybe: false,
+                span: Span::new(0, 5),
+            }],
+            default_ty: None,
+            span: Span::new(0, 5),
+        }],
+        where_clauses: vec![],
+        span: Span::new(0, 10),
+    });
+    let sig_bounded = table.signature("m", Some(&table.functions[0]));
+    assert!(sig_bounded.has_trait_bounds());
+    assert_ne!(sig_bounded.semantic_hash, sig_never.semantic_hash);
+    assert_ne!(table.interface_hash(), ih_after);
 }

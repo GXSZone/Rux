@@ -94,6 +94,7 @@ impl AstTable {
         buf.push(b'K');
         self.cold
             .append_crate_interface_stream(&self.symbols, &mut buf);
+        self.cold.append_trait_interface_stream(&mut buf);
         fnv1a_64(&buf)
     }
 
@@ -692,6 +693,7 @@ impl AstTable {
         let is_cold = fn_idx.is_some_and(|i| self.cold.fn_is_cold(i));
         let is_intrinsic = fn_idx.is_some_and(|i| self.cold.fn_is_intrinsic(i));
         let is_lang = self.cold.is_lang_item_symbol(func.name);
+        let has_trait_bounds = fn_idx.is_some_and(|i| self.cold.fn_has_trait_bounds(i));
         let fn_flags = u16::from(attrs.is_test)
             | (u16::from(attrs.is_cfg_test) << 1)
             | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 }
@@ -703,6 +705,11 @@ impl AstTable {
             | if is_cold { FunctionSignature::FN_FLAG_COLD } else { 0 }
             | if is_intrinsic || is_lang {
                 FunctionSignature::FN_FLAG_LANG_OR_INTRINSIC
+            } else {
+                0
+            }
+            | if has_trait_bounds {
+                FunctionSignature::FN_FLAG_HAS_TRAIT_BOUNDS
             } else {
                 0
             };
@@ -746,6 +753,13 @@ impl AstTable {
         out.push(u8::from(
             fn_idx != usize::MAX && self.cold.fn_is_intrinsic(fn_idx),
         ));
+        if fn_idx != usize::MAX && self.cold.fn_has_trait_bounds(fn_idx) {
+            out.push(b'B');
+            if let Some(bounds) = self.cold.fn_trait_bounds(fn_idx) {
+                out.extend_from_slice(&(bounds.generic_params.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(bounds.where_clauses.len() as u32).to_le_bytes());
+            }
+        }
         match func.receiver_struct {
             Some(rs) => {
                 out.push(1);
