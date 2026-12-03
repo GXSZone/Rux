@@ -246,6 +246,66 @@ pub struct AstExtMeta {
 }
 
 impl AstExtMeta {
+    /// Returns the registered native library link directives.
+    #[inline]
+    pub fn link_libs(&self) -> &[ExternLinkLib] {
+        &self.link_libs
+    }
+
+    /// Returns the registered external function declarations.
+    #[inline]
+    pub fn extern_fns(&self) -> &[ExternFnDecl] {
+        &self.extern_fns
+    }
+
+    /// Returns the registered external static declarations.
+    #[inline]
+    pub fn extern_statics(&self) -> &[ExternStaticDecl] {
+        &self.extern_statics
+    }
+
+    /// Returns the registered function export metadata entries.
+    #[inline]
+    pub fn fn_exports(&self) -> &[FnExportMeta] {
+        &self.fn_exports
+    }
+
+    /// Returns the configured target `#[cfg(...)]` environment, if any.
+    #[inline]
+    pub fn cfg_env(&self) -> Option<&CfgEnv> {
+        self.cfg_env.as_ref()
+    }
+
+    /// Replaces the target `#[cfg(...)]` environment.
+    #[inline]
+    pub fn set_cfg_env(&mut self, env: Option<CfgEnv>) {
+        self.cfg_env = env;
+    }
+
+    /// Returns the overridden crate output type, if any.
+    #[inline]
+    pub fn crate_type(&self) -> Option<CrateType> {
+        self.crate_type
+    }
+
+    /// Sets or clears the crate output type override.
+    #[inline]
+    pub fn set_crate_type(&mut self, ct: Option<CrateType>) {
+        self.crate_type = ct;
+    }
+
+    /// Returns the crate standard library tier mode, if explicitly set.
+    #[inline]
+    pub fn std_mode(&self) -> Option<StdTierMode> {
+        self.std_mode
+    }
+
+    /// Sets or clears the crate standard library tier mode.
+    #[inline]
+    pub fn set_std_mode(&mut self, mode: Option<StdTierMode>) {
+        self.std_mode = mode;
+    }
+
     /// Registers a native library link directive, deduplicating by `(name, kind)`.
     pub fn register_link_lib(&mut self, lib: ExternLinkLib) -> usize {
         if let Some(pos) = self

@@ -132,7 +132,12 @@ pub fn emit_function_object_with_c_abi(
     mf: &MirFunction,
     target: TargetTriple,
     opt: OptLevel,
-    _ctx: CAbiEmitContext<'_>,
+    ctx: CAbiEmitContext<'_>,
 ) -> ObjectCode {
-    emit_function_object(mf, target, opt)
+    match target.isa() {
+        IsaKind::X86_64 => {
+            x86_64::emit_object_with_c_abi(mf, target.abi(), opt == OptLevel::O2, ctx)
+        }
+        IsaKind::AArch64 => aarch64::emit_object_with_c_abi(mf, target, opt == OptLevel::O2, ctx),
+    }
 }
