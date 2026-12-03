@@ -321,6 +321,17 @@ impl<'a> FnLowerer<'a> {
                 continue;
             }
             if self.is_agg_ty(eff_pty) {
+                if is_borrowed && eff_pty.strip_ref().is_atomic() {
+                    let ptr_slot = self.alloc_agg(2);
+                    if i < MAX_CALL_ARGS {
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                            ptr_slot,
+                            param_idx: i as u8,
+                        }));
+                    }
+                    self.mut_ptr_vars.insert(psym, (ptr_slot, eff_pty.strip_ref()));
+                    continue;
+                }
                 let slots = self.agg_type_slots(eff_pty).max(1);
                 let base = if i < MAX_CALL_ARGS {
                     let ptr_slot = self.alloc_agg(2);
@@ -373,6 +384,18 @@ impl<'a> FnLowerer<'a> {
                         src: r,
                         is_f64,
                     }));
+                    self.scalar_addr_slots.insert(psym, sslot);
+                } else {
+                    self.var_regs.insert(psym, r);
+                }
+            } else if bare_pty.is_64bit_int() {
+                self.insts.push(MirInst::LoadParam64 {
+                    dst: r,
+                    param_idx: i as u8,
+                });
+                if self.addr_taken_scalars.contains(&psym) || self.reassigned_vars.contains(&psym) {
+                    let sslot = self.alloc_agg(2);
+                    self.emit_scalar_stack_store(sslot, 0, false, r, bare_pty);
                     self.scalar_addr_slots.insert(psym, sslot);
                 } else {
                     self.var_regs.insert(psym, r);
@@ -577,7 +600,7 @@ impl<'a> FnLowerer<'a> {
         let mut ptr_arg_mask = 0u16;
         let mut deref_arg_mask = 0u16;
         let mut call_writebacks: Vec<ElemBorrowOrigin> = Vec::new();
-        let mut scalar_mut_writebacks: Vec<(SymbolId, u16, Option<PtrOrigin>)> = Vec::new();
+        let mut scalar_mut_writebacks: Vec<(SymbolId, u16, Option<PtrOrigin>, TypeId)> = Vec::new();
 
         for i in 0..cnt {
             let arg_eid = exprs[i];
@@ -703,7 +726,7 @@ impl<'a> FnLowerer<'a> {
                                         ptr_arg_mask |= 1u16 << i;
                                         args[i] = tmp;
                                         if !bare_pty.is_float() {
-                                            scalar_mut_writebacks.push((target, tmp, po));
+                                            scalar_mut_writebacks.push((target, tmp, po, bare_pty));
                                         }
                                         continue;
                                     }
@@ -847,14 +870,8 @@ impl<'a> FnLowerer<'a> {
             ptr_arg_mask,
             deref_arg_mask,
         });
-        for (target, tmp, po) in scalar_mut_writebacks {
-            let loaded = self.alloc_reg();
-            self.insts.push(MirInst::StackLoad {
-                dst: loaded,
-                base_slot: tmp,
-                index_reg: 0,
-                has_index: false,
-            });
+        for (target, tmp, po, wty) in scalar_mut_writebacks {
+            let loaded = self.emit_scalar_stack_load(tmp, 0, false, wty);
             match po {
                 Some(PtrOrigin::VReg(vr)) => {
                     self.insts.push(MirInst::MoveReg {
@@ -890,7 +907,7 @@ impl<'a> FnLowerer<'a> {
         }
         if let Some((_, _, f)) = callee_info {
             let rty = f.return_ty.strip_ref();
-            if rty.is_float() {
+            if rty.is_float() || rty.is_64bit_int() {
                 let slots = self.scalar_slot_count(rty);
                 let tmp = self.alloc_agg(slots);
                 self.emit_scalar_stack_store(tmp, 0, false, d, rty);

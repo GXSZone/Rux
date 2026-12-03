@@ -3,7 +3,7 @@
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, TypeId};
-use super::super::agg_help::is_str_like_ty;
+use super::super::agg_help::{is_str_like_ty, ty_byte_width_and_signed};
 use super::super::fn_ctx::FnLowerer;
 use super::super::ir::{
     FloatBinOp, FloatCmpOp, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
@@ -484,6 +484,48 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers `ExprView::Cast`, covering scalar integer/float conversions and `U8`/`U16` masks.
+    fn try_lower_int64_cast_local(&mut self, expr: ExprId, ty: TypeId) -> Option<u16> {
+        if ty == TypeId::ORDERING {
+            return Some((self.eval_expr_cb)(self, expr));
+        }
+        let src_ty = self
+            .infer_expr_scalar_ty(expr, 0)
+            .map(|t| t.strip_ref())
+            .unwrap_or(TypeId::I32);
+        if !src_ty.is_64bit_int() && !ty.is_64bit_int() {
+            return None;
+        }
+        if src_ty.is_float() || ty.is_float() || src_ty.is_raw_ptr() || ty.is_raw_ptr() {
+            return None;
+        }
+        let src = (self.eval_expr_cb)(self, expr);
+        let int_bits_and_sign = |t: TypeId| -> (u8, bool) {
+            if t == TypeId::BOOL {
+                (1, false)
+            } else if let Some((w, s)) = ty_byte_width_and_signed(t) {
+                (w * 8, s)
+            } else {
+                (32, true)
+            }
+        };
+        let (src_bits, src_signed) = int_bits_and_sign(src_ty);
+        let (dst_bits, dst_signed) = int_bits_and_sign(ty);
+        let signed = if dst_bits > src_bits {
+            src_signed
+        } else {
+            dst_signed
+        };
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::IntCvt {
+            dst,
+            src,
+            src_bits,
+            dst_bits,
+            signed,
+        });
+        Some(dst)
+    }
+
     pub(super) fn lower_cast_expr(&mut self, expr: ExprId, ty: TypeId) -> u16 {
         if self
             .infer_expr_agg_info(expr)
@@ -520,6 +562,9 @@ impl<'a> FnLowerer<'a> {
             return dst;
         }
         let src_ty = self.infer_expr_scalar_ty(expr, 0).map(|t| t.strip_ref());
+        if let Some(d64) = self.try_lower_int64_cast_local(expr, ty) {
+            return d64;
+        }
         let src = (self.eval_expr_cb)(self, expr);
         if ty.is_float() || src_ty.is_some_and(|t| t.is_float()) {
             let st = src_ty.unwrap_or(TypeId::I32);
@@ -596,10 +641,22 @@ impl<'a> FnLowerer<'a> {
 
     /// Emits `PrintInt` for `value`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
     pub(super) fn emit_print_int_for_expr(&mut self, value: ExprId, vr: u16, newline: bool) {
+        if let Some(int64_ty) = self
+            .infer_expr_scalar_ty(value, 0)
+            .map(|t| t.strip_ref())
+            .filter(|t| t.is_64bit_int())
+        {
+            self.insts.push(MirInst::PrintInt64 {
+                src: vr,
+                signed: !int64_ty.is_unsigned(),
+                newline,
+            });
+            return;
+        }
         let is_wide_unsigned = self
             .infer_expr_scalar_ty(value, 0)
             .map(|t| t.strip_ref())
-            .is_some_and(|t| matches!(t, TypeId::U32 | TypeId::U64 | TypeId::USIZE));
+            .is_some_and(|t| matches!(t, TypeId::U32));
         if !is_wide_unsigned {
             self.insts.push(MirInst::PrintInt { src: vr, newline });
             return;
@@ -718,7 +775,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Promotes signed `Div/Rem/Lt/Le/Gt/Ge/Shr` to unsigned variants when either operand is unsigned.
-    pub(super) fn resolve_binop_unsigned(
+    pub(in crate::mir) fn resolve_binop_unsigned(
         &self,
         op: BinaryOp,
         lhs: ExprId,

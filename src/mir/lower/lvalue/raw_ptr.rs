@@ -4,12 +4,13 @@
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{resolve_composite_field_layout, resolve_nested_agg_slot};
+use crate::mir::fn_ctx::a3_meta::{extract_ordering_mir, parse_atomic_callee_mir};
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
-use crate::mir::ir::{MirInst, MirPtrOp};
+use crate::mir::ir::{AtomicOrdering, MirAtomicOp, MirInst, MirPtrOp};
 
 impl<'a> FnLowerer<'a> {
     #[inline]
-    pub(in crate::mir::lower) fn emit_addr_of_slot(&mut self, ptr_slot: u16, base_slot: u16) {
+    pub(in crate::mir) fn emit_addr_of_slot(&mut self, ptr_slot: u16, base_slot: u16) {
         self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfSlot {
             ptr_slot,
             base_slot,
@@ -195,7 +196,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(in crate::mir::lower) fn lower_raw_ptr_into_slot(
+    pub(in crate::mir) fn lower_raw_ptr_into_slot(
         &mut self,
         expr_id: ExprId,
         dst_ptr_slot: u16,
@@ -270,6 +271,13 @@ impl<'a> FnLowerer<'a> {
                 arg_count,
             } => {
                 let cname = self.table.symbols.resolve(callee);
+                let raw_args = self.table.pod.expr_list(list_start, arg_count).to_vec();
+                if self
+                    .try_lower_atomic_raw_ptr_call(cname, &raw_args, dst_ptr_slot)
+                    .is_some()
+                {
+                    return self.infer_expr_agg_info(expr_id).map(|(t, _)| t);
+                }
                 if let Some(pm) = strip_ptr_callee_prefix(cname) {
                     let args = self.table.pod.expr_list(list_start, arg_count).to_vec();
                     match pm {
@@ -409,7 +417,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(in crate::mir::lower) fn resolve_raw_deref_base_ptr(
+    pub(in crate::mir) fn resolve_raw_deref_base_ptr(
         &mut self,
         expr_id: ExprId,
     ) -> Option<(u16, TypeId)> {
@@ -431,5 +439,124 @@ impl<'a> FnLowerer<'a> {
             return Some((ptr_slot, pty.strip_one_raw_ptr().map(|(t, _)| t).unwrap_or(pty)));
         }
         None
+    }
+
+    pub(super) fn resolve_atomic_ptr_slot(&mut self, recv: ExprId) -> Option<(u16, TypeId)> {
+        let mut cur = recv;
+        for _ in 0..8 {
+            let view = self.table.pod.expr_node(cur).map(|(v, _)| v)?;
+            match view {
+                ExprView::Borrow { target, .. } | ExprView::Var(target) => {
+                    if let Some(&(ptr_slot, bare_ty)) = self.mut_ptr_vars.get(&target) {
+                        if bare_ty.strip_ref().is_atomic() {
+                            return Some((ptr_slot, bare_ty.strip_ref()));
+                        }
+                    }
+                    if let Some(&(bslot, bty)) = self.agg_vars.get(&target) {
+                        let bare = bty.strip_ref();
+                        if bare.is_atomic() {
+                            let ptr_slot = self.alloc_agg(2);
+                            self.emit_addr_of_slot(ptr_slot, bslot);
+                            return Some((ptr_slot, bare));
+                        }
+                    }
+                    break;
+                }
+                ExprView::Deref(inner) => {
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        if let Some((ptr_slot, bare_ty)) = self.resolve_indirect_target(recv) {
+            if bare_ty.strip_ref().is_atomic() {
+                return Some((ptr_slot, bare_ty.strip_ref()));
+            }
+        }
+        if let Some((bslot, bty)) =
+            resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, recv)
+        {
+            if bty.strip_ref().is_atomic() {
+                let ptr_slot = self.alloc_agg(2);
+                self.emit_addr_of_slot(ptr_slot, bslot);
+                return Some((ptr_slot, bty.strip_ref()));
+            }
+        }
+        if let Some((ExprView::FieldAccess { base, field }, _)) = self.table.pod.expr_node(recv) {
+            if let Some((base_p, sty)) = self.resolve_raw_deref_base_ptr(base) {
+                let layout =
+                    resolve_composite_field_layout(self.table, self.all_modules, sty, field);
+                if layout.ty.strip_ref().is_atomic() {
+                    let ptr_slot = self.alloc_agg(2);
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                        dst_ptr_slot: ptr_slot,
+                        src_ptr_slot: base_p,
+                        static_bytes: layout.offset_bytes as i32,
+                        index_reg: 0,
+                        elem_bytes: 0,
+                        has_index: false,
+                    }));
+                    return Some((ptr_slot, layout.ty.strip_ref()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn try_lower_atomic_raw_ptr_call(
+        &mut self,
+        cname: &str,
+        args: &[ExprId],
+        dest_slot: u16,
+    ) -> Option<u16> {
+        let (_, method) = parse_atomic_callee_mir(cname)?;
+        if !matches!(method, "load" | "swap") || args.is_empty() {
+            return None;
+        }
+        let (ptr_slot, atomic_ty) = self.resolve_atomic_ptr_slot(args[0])?;
+        let (inner_ty, width_bytes) = atomic_ty.atomic_info()?;
+        if !inner_ty.is_raw_ptr() {
+            return None;
+        }
+        let dst = self.alloc_reg();
+        if method == "load" {
+            let ordering = args
+                .get(1)
+                .map(|&a| extract_ordering_mir(self.table, a))
+                .unwrap_or(AtomicOrdering::SeqCst);
+            self.insts.push(MirInst::AtomicOp(MirAtomicOp::Load {
+                dst,
+                ptr_slot,
+                width_bytes,
+                ordering,
+            }));
+        } else {
+            let val_reg = if let Some(&arg1) = args.get(1) {
+                let tmp_ptr = self.alloc_agg(2);
+                let _ = self.lower_raw_ptr_into_slot(arg1, tmp_ptr);
+                let r = self.alloc_reg();
+                self.insts
+                    .push(MirInst::PtrOp(MirPtrOp::PtrToInt { dst: r, ptr_slot: tmp_ptr }));
+                r
+            } else {
+                0
+            };
+            let ordering = args
+                .get(2)
+                .map(|&a| extract_ordering_mir(self.table, a))
+                .unwrap_or(AtomicOrdering::SeqCst);
+            self.insts.push(MirInst::AtomicOp(MirAtomicOp::Swap {
+                dst,
+                ptr_slot,
+                val_reg,
+                width_bytes,
+                ordering,
+            }));
+        }
+        self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+            dst_ptr_slot: dest_slot,
+            addr_reg: dst,
+        }));
+        Some(dst)
     }
 }

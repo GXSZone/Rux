@@ -1,7 +1,7 @@
 use crate::core::pod_ast::{
     AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef,
 };
-use crate::core::{BinaryOp, BorrowKind, ExprId, OptLevel, Span, TypeId};
+use crate::core::{BinaryOp, BorrowKind, ExprId, OptLevel, Span, SymbolId, TypeId};
 use crate::mir::{MirLowerer, MirVm};
 
 fn sp() -> Span {
@@ -314,5 +314,289 @@ fn test_str_only_param_handles_literal_borrow_var_and_nested_field_zero_leak() {
         assert_eq!(audit.live_bytes, 0);
         assert_eq!(audit.double_frees, 0);
         assert_eq!(audit.use_after_frees, 0);
+    }
+}
+
+#[test]
+fn test_a3_mir_lower_int64_struct_vec_param_print_and_regalloc_o0_o2() {
+    use crate::core::IsaKind;
+    use crate::mir::regalloc::LinearScanRegAlloc;
+
+    let mut t = AstTable::default();
+    let sname = t.symbols.intern("Pair64");
+    let f_tag = t.symbols.intern("tag");
+    let f_big = t.symbols.intern("big");
+    t.structs.push(StructDef {
+        name: sname,
+        name_span: sp(),
+        fields: vec![
+            StructFieldDef { name: f_tag, ty: TypeId::I32, offset_bytes: 0, slot_index: 0, span: sp() },
+            StructFieldDef { name: f_big, ty: TypeId::I64, offset_bytes: 8, slot_index: 2, span: sp() },
+        ],
+        size_bytes: 16,
+        align_bytes: 8,
+        total_slots: 4,
+        is_copy: true,
+        span: sp(),
+    });
+    let pair_ty = TypeId::struct_type(0);
+
+    // Helper fn: fn shift_add(x: i64, y: u64) -> i64 { (x >> 32) + (y as i64) }
+    let px = t.symbols.intern("px");
+    let py = t.symbols.intern("py");
+    let e_px = t.pod.push_expr(ExprView::Var(px), sp());
+    let e_py = t.pod.push_expr(ExprView::Var(py), sp());
+    let e_32 = t.pod.push_expr(ExprView::IntLit(32), sp());
+    let e_sh = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Shr, lhs: e_px, rhs: e_32 }, sp());
+    let e_cast = t.pod.push_expr(ExprView::Cast { expr: e_py, ty: TypeId::I64 }, sp());
+    let e_fsum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_sh, rhs: e_cast }, sp());
+    let (hss, hsl) = t.pod.push_stmts(&[(StmtView::Return(e_fsum), sp())]);
+    let fn_shift = t.symbols.intern("shift_add");
+    t.functions.push(FunctionDef {
+        name: fn_shift,
+        name_span: sp(),
+        params: vec![(px, TypeId::I64), (py, TypeId::U64)],
+        return_ty: TypeId::I64,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: hss,
+        stmt_len: hsl,
+        span: sp(),
+    });
+
+    // Pure 32-bit helper fn: fn pure32(a: i32) -> i32 { a + 1 }
+    let pa = t.symbols.intern("pa");
+    let e_pa = t.pod.push_expr(ExprView::Var(pa), sp());
+    let e_one = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_padd = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_pa, rhs: e_one }, sp());
+    let (p32s, p32l) = t.pod.push_stmts(&[(StmtView::Return(e_padd), sp())]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("pure32"),
+        name_span: sp(),
+        params: vec![(pa, TypeId::I32)],
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: p32s,
+        stmt_len: p32l,
+        span: sp(),
+    });
+
+    // main: struct Pair64 + Vec<i64> + shift_add + PrintInt64 + narrowing as i32
+    let p_big = t.cold.intern_int64(((100i64 << 32) | 55) as u64);
+    let p_u64 = t.cold.intern_int64(7);
+    let e_big = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_big }, sp());
+    let e_u7 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: true, pool_idx: p_u64 }, sp());
+    let e_tag = t.pod.push_expr(ExprView::IntLit(3), sp());
+    let (sl, sll) = t.pod.push_expr_list(&[e_tag, e_big]);
+    let s_init = t.pod.push_expr(ExprView::StructInit { struct_name: sname, list_start: sl, list_len: sll }, sp());
+    let st_sym = t.symbols.intern("st");
+    let v_sym = t.symbols.intern("v");
+    let v_init = call(&mut t, "Vec::new", &[]);
+    let vr_var = t.pod.push_expr(ExprView::Var(v_sym), sp());
+    let st_var = t.pod.push_expr(ExprView::Var(st_sym), sp());
+    let st_big = t.pod.push_expr(ExprView::FieldAccess { base: st_var, field: f_big }, sp());
+    let c_push = call(&mut t, "Vec::push", &[vr_var, st_big]);
+    let e_idx0 = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let e_v0 = t.pod.push_expr(ExprView::ArrayIndex { base: v_sym, index: e_idx0 }, sp());
+    let c_sa = call(&mut t, "shift_add", &[e_v0, e_u7]); // (100) + 7 = 107
+    let res_sym = t.symbols.intern("res64");
+    let e_res = t.pod.push_expr(ExprView::Var(res_sym), sp());
+    let e_ret32 = t.pod.push_expr(ExprView::Cast { expr: e_res, ty: TypeId::I32 }, sp());
+
+    let (ms, ml) = t.pod.push_stmts(&[
+        (StmtView::Let { name: st_sym, mutable: false, ty: pair_ty, init: s_init }, sp()),
+        (StmtView::Let { name: v_sym, mutable: true, ty: TypeId::vec_of(TypeId::I64), init: v_init }, sp()),
+        (StmtView::Expr(c_push), sp()),
+        (StmtView::Let { name: res_sym, mutable: false, ty: TypeId::I64, init: c_sa }, sp()),
+        (StmtView::Print { value: e_res, newline: true }, sp()),
+        (StmtView::Return(e_ret32), sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ms,
+        stmt_len: ml,
+        span: sp(),
+    });
+
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let m = MirLowerer::lower_module(&t, opt);
+        let shift_plan = LinearScanRegAlloc::allocate(&m.functions[0].insts, IsaKind::X86_64);
+        let pure32_plan = LinearScanRegAlloc::allocate(&m.functions[1].insts, IsaKind::X86_64);
+        assert!(shift_plan.has_64bit_vreg, "64-bit fn must set has_64bit_vreg");
+        assert!(!pure32_plan.has_64bit_vreg, "pure 32-bit fn must not bloat has_64bit_vreg");
+
+        let (ret, out, audit) = MirVm::execute_audited(&m, &[]).expect("a3 64-bit vm failed");
+        assert_eq!(ret, 107);
+        assert_eq!(out, "107\n");
+        assert_eq!(audit.live_allocs, 0);
+        assert_eq!(audit.double_frees, 0);
+    }
+}
+
+#[test]
+fn test_a3_mir_lower_atomic_cas_ref_param_and_inline_asm_o0_o2() {
+    use crate::core::cold_meta::{AsmDir, AsmOperand, AsmOptions, InlineAsmSpec};
+    use crate::core::pod_ast::{EnumDef, EnumVariantDef, MatchArm};
+    use crate::core::IsaKind;
+    use crate::mir::regalloc::LinearScanRegAlloc;
+
+    let mut t = AstTable::default();
+    let res_ename = t.symbols.intern("Result");
+    let err_v = t.symbols.intern("Err");
+    let ok_v = t.symbols.intern("Ok");
+    t.enums.push(EnumDef {
+        name: res_ename,
+        name_span: sp(),
+        variants: vec![
+            EnumVariantDef { name: err_v, name_span: sp(), discriminant: 0, payload_types: vec![TypeId::I64], span: sp() },
+            EnumVariantDef { name: ok_v, name_span: sp(), discriminant: 1, payload_types: vec![TypeId::I64], span: sp() },
+        ],
+        max_payload_slots: 2,
+        total_slots: 3,
+        span: sp(),
+    });
+
+    // Helper: fn bump_atomic(a: &AtomicI32, delta: i32) -> i32 { a.fetch_add(delta, SeqCst) }
+    let pa = t.symbols.intern("a");
+    let pd = t.symbols.intern("delta");
+    let e_pa = t.pod.push_expr(ExprView::Var(pa), sp());
+    let e_pd = t.pod.push_expr(ExprView::Var(pd), sp());
+    let ord_seq_lit = t.pod.push_expr(ExprView::IntLit(4), sp());
+    let e_seq = t.pod.push_expr(ExprView::Cast { expr: ord_seq_lit, ty: TypeId::ORDERING }, sp());
+    let c_bump_inner = call(&mut t, "AtomicI32::fetch_add", &[e_pa, e_pd, e_seq]);
+    let (bss, bsl) = t.pod.push_stmts(&[(StmtView::Return(c_bump_inner), sp())]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("bump_atomic"),
+        name_span: sp(),
+        params: vec![(pa, TypeId::ref_of_elem(TypeId::ATOMIC_I32, BorrowKind::Shared)), (pd, TypeId::I32)],
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: bss,
+        stmt_len: bsl,
+        span: sp(),
+    });
+
+    // main: AtomicI32 (via bump_atomic) + AtomicI64 CAS + match + asm!(add)
+    let a32 = t.symbols.intern("a32");
+    let a64 = t.symbols.intern("a64");
+    let cas_res = t.symbols.intern("cas_res");
+    let asm_out = t.symbols.intern("asm_out");
+    let e_10 = t.pod.push_expr(ExprView::IntLit(10), sp());
+    let e_5 = t.pod.push_expr(ExprView::IntLit(5), sp());
+    let p_100 = t.cold.intern_int64(100);
+    let p_250 = t.cold.intern_int64(250);
+    let e_100_64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_100 }, sp());
+    let e_250_64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_250 }, sp());
+
+    let init_a32 = call(&mut t, "AtomicI32::new", &[e_10]);
+    let b_a32 = t.pod.push_expr(ExprView::Borrow { kind: BorrowKind::Shared, target: a32 }, sp());
+    let c_bump = call(&mut t, "bump_atomic", &[b_a32, e_5]);
+    let c_ld32 = call(&mut t, "AtomicI32::load", &[b_a32, e_seq]); // 15
+
+    let init_a64 = call(&mut t, "AtomicI64::new", &[e_100_64]);
+    let b_a64 = t.pod.push_expr(ExprView::Borrow { kind: BorrowKind::Shared, target: a64 }, sp());
+    let c_cas = call(&mut t, "AtomicI64::compare_exchange", &[b_a64, e_100_64, e_250_64, e_seq, e_seq]);
+
+    let v_ok = t.symbols.intern("ov");
+    let v_err = t.symbols.intern("ev");
+    let e_ov = t.pod.push_expr(ExprView::Var(v_ok), sp());
+    let e_ev = t.pod.push_expr(ExprView::Var(v_err), sp());
+    let e_cas_var = t.pod.push_expr(ExprView::Var(cas_res), sp());
+    let e_cas_loaded = call(&mut t, "AtomicI64::load", &[b_a64, e_seq]); // 250
+    let (as_s, as_c) = t.pod.push_match_arms(&[
+        MatchArm {
+            enum_name: res_ename,
+            variant_name: ok_v,
+            bindings: [v_ok, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE],
+            binding_count: 1,
+            is_wildcard: false,
+            body: e_ov,
+            span: sp(),
+        },
+        MatchArm {
+            enum_name: res_ename,
+            variant_name: err_v,
+            bindings: [v_err, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE, SymbolId::NONE],
+            binding_count: 1,
+            is_wildcard: false,
+            body: e_ev,
+            span: sp(),
+        },
+    ]);
+    let e_match = t.pod.push_expr(ExprView::Match { scrutinee: e_cas_var, arm_start: as_s, arm_count: as_c }, sp());
+
+    let e_asm_init = t.pod.push_expr(ExprView::IntLit(20), sp());
+    let e_asm_in = t.pod.push_expr(ExprView::Var(asm_out), sp());
+    let e_seven = t.pod.push_expr(ExprView::IntLit(7), sp());
+    let asm_idx = t.cold.push_inline_asm(InlineAsmSpec {
+        template: "add $0, $1".to_string(),
+        operands: vec![
+            AsmOperand { dir: AsmDir::InOut, fixed_reg: None, expr: e_asm_in, out_target: Some(asm_out) },
+            AsmOperand { dir: AsmDir::In, fixed_reg: None, expr: e_seven, out_target: None },
+        ],
+        options: AsmOptions::default(),
+    });
+    let e_asm = t.pod.push_expr(ExprView::InlineAsm(asm_idx), sp());
+    let e_unsafe_asm = t.pod.push_expr(ExprView::UnsafeBlock(e_asm), sp());
+
+    let e_m_i32 = t.pod.push_expr(ExprView::Cast { expr: e_match, ty: TypeId::I32 }, sp()); // 100
+    let e_l64_i32 = t.pod.push_expr(ExprView::Cast { expr: e_cas_loaded, ty: TypeId::I32 }, sp()); // 250
+    let e_asm_v = t.pod.push_expr(ExprView::Var(asm_out), sp()); // 27
+    let s1 = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: c_ld32, rhs: e_m_i32 }, sp());
+    let s2 = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: s1, rhs: e_l64_i32 }, sp());
+    let s3 = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: s2, rhs: e_asm_v }, sp());
+
+    let (ms, ml) = t.pod.push_stmts(&[
+        (StmtView::Let { name: a32, mutable: false, ty: TypeId::ATOMIC_I32, init: init_a32 }, sp()),
+        (StmtView::Expr(c_bump), sp()),
+        (StmtView::Let { name: a64, mutable: false, ty: TypeId::ATOMIC_I64, init: init_a64 }, sp()),
+        (StmtView::Let { name: cas_res, mutable: false, ty: TypeId::enum_type(0), init: c_cas }, sp()),
+        (StmtView::Let { name: asm_out, mutable: true, ty: TypeId::I32, init: e_asm_init }, sp()),
+        (StmtView::Expr(e_unsafe_asm), sp()),
+        (StmtView::Return(s3), sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::I32,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ms,
+        stmt_len: ml,
+        span: sp(),
+    });
+
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let m = MirLowerer::lower_module(&t, opt);
+        let plan = LinearScanRegAlloc::allocate_fn(&m.functions[1], IsaKind::X86_64);
+        assert!(plan.has_64bit_vreg, "AtomicI64 fn must track wide vregs");
+        let (ret, _, audit) = MirVm::execute_audited(&m, &[]).expect("a3 atomic+asm vm failed");
+        // ld32(15) + ok_old(100) + loaded64(250) + asm_out(27) = 392
+        assert_eq!(ret, 392);
+        assert_eq!(audit.live_allocs, 0);
+        assert_eq!(audit.double_frees, 0);
     }
 }

@@ -377,3 +377,75 @@ pub(super) fn check_float_expr_assign(
         check_float_pair_strict(table, exp, act, sp, "assignment", report);
     }
 }
+
+pub(super) fn check_int64_cast(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    inner: ExprId,
+    target_ty: TypeId,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    if target_ty == TypeId::ORDERING {
+        return;
+    }
+    let Some(src_ty) = infer_concrete_ty(table, checker, inner) else {
+        return;
+    };
+    let src_base = src_ty.strip_ref();
+    let dst_base = target_ty;
+    if src_base.is_raw_ptr() || dst_base.is_raw_ptr() || src_base.is_float() || dst_base.is_float() {
+        return;
+    }
+    if !src_base.is_64bit_int() && !dst_base.is_64bit_int() {
+        return;
+    }
+    let src_scalar = src_base.is_integer() || matches!(src_base, TypeId::BOOL | TypeId::CHAR);
+    let dst_scalar = dst_base.is_integer() || matches!(dst_base, TypeId::BOOL | TypeId::CHAR);
+    if !src_scalar || !dst_scalar {
+        report.push_simple(
+            "E0605",
+            format!(
+                "Non-primitive cast: `{}` as `{}`",
+                describe_type(table, src_ty),
+                describe_type(table, target_ty)
+            ),
+            sp,
+        );
+    }
+}
+
+pub(super) fn check_int64_binary(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    op: BinaryOp,
+    lhs: ExprId,
+    rhs: ExprId,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    let Some(lt) = infer_concrete_ty(table, checker, lhs).map(|t| t.strip_ref()) else {
+        return;
+    };
+    let Some(rt) = infer_concrete_ty(table, checker, rhs).map(|t| t.strip_ref()) else {
+        return;
+    };
+    if lt.is_float() || rt.is_float() || lt.is_raw_ptr() || rt.is_raw_ptr() {
+        return;
+    }
+    if !lt.is_64bit_int() && !rt.is_64bit_int() {
+        return;
+    }
+    if !lt.is_integer() || !rt.is_integer() {
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in binary operation `{:?}`: `{}` vs `{}`",
+                op,
+                describe_type(table, lt),
+                describe_type(table, rt)
+            ),
+            sp,
+        );
+    }
+}

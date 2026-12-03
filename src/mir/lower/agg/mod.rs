@@ -117,7 +117,9 @@ impl<'a> FnLowerer<'a> {
         dest_base: u16,
         dest_ty: TypeId,
     ) -> u16 {
-        if dest_ty.strip_ref().is_float() && !dest_ty.is_explicit_ref() {
+        if (dest_ty.strip_ref().is_float() || dest_ty.strip_ref().is_64bit_int())
+            && !dest_ty.is_explicit_ref()
+        {
             let vr = (self.eval_expr_cb)(self, expr_id);
             self.emit_scalar_stack_store(dest_base, 0, false, vr, dest_ty);
             return vr;
@@ -1142,6 +1144,9 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
                 let cname = self.table.symbols.resolve(callee);
+                if let Some(ares) = self.try_lower_atomic_agg_call(cname, &exprs, dest_base) {
+                    return ares;
+                }
                 if let Some(pm) = strip_ptr_callee_prefix(cname) {
                     match pm {
                         "null" | "null_mut" | "add" | "sub" | "offset" | "byte_add"

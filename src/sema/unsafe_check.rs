@@ -6,7 +6,9 @@
 
 use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult};
 use super::diagnostic::SemaReport;
-use super::type_info::{describe_type, is_type_copy};
+use super::type_info::{describe_type, is_type_copy, parse_atomic_callee};
+pub(super) use super::type_info::is_atomic_builtin_callee;
+use crate::core::cold_meta::AsmDir;
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprTarget,
 };
@@ -699,7 +701,7 @@ pub(super) fn check_raw_ptr_cast(
     }
     let is_int_lit = matches!(
         table.pod.expr_node(inner).map(|(v, _)| v),
-        Some(ExprView::IntLit(_))
+        Some(ExprView::IntLit(_) | ExprView::Int64Lit { .. })
     );
     let valid_int_src = matches!(
         src_ty,
@@ -768,6 +770,441 @@ pub(super) fn check_raw_ptr_binary(
                     describe_type(table, rt)
                 ),
                 sp,
+            );
+        }
+    }
+}
+
+pub(super) fn extract_ordering_code(table: &AstTable, eid: ExprId) -> Option<u8> {
+    let (view, _) = table.pod.expr_node(eid)?;
+    match view {
+        ExprView::Cast { expr, ty } if ty == TypeId::ORDERING => {
+            extract_ordering_code(table, expr)
+        }
+        ExprView::IntLit(v) if (0..=4).contains(&v) => Some(v as u8),
+        ExprView::IntLit(v) => Some((v as u64).min(255) as u8),
+        ExprView::Int64Lit { pool_idx, .. } => {
+            table.cold.int64_bits(pool_idx).map(|v| v.min(255) as u8)
+        }
+        ExprView::Var(sym) => match table.symbols.resolve(sym) {
+            "Ordering::Relaxed"
+            | "core::sync::atomic::Ordering::Relaxed"
+            | "std::sync::atomic::Ordering::Relaxed" => Some(0),
+            "Ordering::Acquire"
+            | "core::sync::atomic::Ordering::Acquire"
+            | "std::sync::atomic::Ordering::Acquire" => Some(1),
+            "Ordering::Release"
+            | "core::sync::atomic::Ordering::Release"
+            | "std::sync::atomic::Ordering::Release" => Some(2),
+            "Ordering::AcqRel"
+            | "core::sync::atomic::Ordering::AcqRel"
+            | "std::sync::atomic::Ordering::AcqRel" => Some(3),
+            "Ordering::SeqCst"
+            | "core::sync::atomic::Ordering::SeqCst"
+            | "std::sync::atomic::Ordering::SeqCst" => Some(4),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn check_ordering_arg(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    arg: ExprId,
+    role: &str,
+    method: &str,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    if let Some(ty) = infer_ty(table, checker, arg) {
+        if !matches!(ty.strip_ref(), TypeId::ORDERING | TypeId::UNKNOWN | TypeId::GENERIC_T) {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched types in `{}`: expected `Ordering` for {}, found `{}`",
+                    method,
+                    role,
+                    describe_type(table, ty)
+                ),
+                sp,
+            );
+            return;
+        }
+    }
+    if let Some(code) = extract_ordering_code(table, arg) {
+        if code > 4 {
+            report.push_simple(
+                "E0308",
+                format!("Invalid atomic `Ordering` discriminant `{}` in `{}`", code, method),
+                sp,
+            );
+            return;
+        }
+        if matches!(method, "load") && matches!(code, 2 | 3) {
+            report.push_simple(
+                "E0308",
+                "Atomic `load` cannot use `Ordering::Release` or `Ordering::AcqRel`".to_string(),
+                sp,
+            );
+        } else if matches!(method, "store") && matches!(code, 1 | 3) {
+            report.push_simple(
+                "E0308",
+                "Atomic `store` cannot use `Ordering::Acquire` or `Ordering::AcqRel`".to_string(),
+                sp,
+            );
+        } else if matches!(method, "compare_exchange" | "compare_exchange_weak")
+            && role == "failure ordering"
+            && matches!(code, 2 | 3)
+        {
+            report.push_simple(
+                "E0308",
+                "Atomic CAS failure ordering cannot be `Ordering::Release` or `Ordering::AcqRel`"
+                    .to_string(),
+                sp,
+            );
+        }
+    }
+}
+
+fn check_atomic_value_compat(
+    table: &AstTable,
+    expected_inner: TypeId,
+    arg_expr: ExprId,
+    actual_ty: TypeId,
+    context: &str,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    let exp = expected_inner.strip_ref();
+    let act = actual_ty.strip_ref();
+    if matches!(exp, TypeId::UNKNOWN | TypeId::GENERIC_T)
+        || matches!(act, TypeId::UNKNOWN | TypeId::GENERIC_T)
+    {
+        return;
+    }
+    if exp.is_raw_ptr() {
+        if !act.is_raw_ptr() {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched types in {}: expected `{}`, found `{}`",
+                    context,
+                    describe_type(table, exp),
+                    describe_type(table, act)
+                ),
+                sp,
+            );
+        }
+        return;
+    }
+    if exp != act {
+        let is_unsuffixed_int_lit = matches!(
+            table.pod.expr_node(arg_expr).map(|(v, _)| v),
+            Some(ExprView::IntLit(_))
+        );
+        if exp.is_integer() && act.is_integer() && is_unsuffixed_int_lit {
+            return;
+        }
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in {}: expected `{}`, found `{}`",
+                context,
+                describe_type(table, exp),
+                describe_type(table, act)
+            ),
+            sp,
+        );
+    }
+}
+
+pub(super) fn check_atomic_call(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    callee: SymbolId,
+    cname: &str,
+    args: &[ExprId],
+    sp: Span,
+    report: &mut SemaReport,
+) -> bool {
+    if table.functions.iter().any(|f| f.name == callee) {
+        return false;
+    }
+    let Some((explicit_ty, method)) = parse_atomic_callee(cname) else {
+        return false;
+    };
+
+    if matches!(method, "fence" | "compiler_fence") {
+        if args.len() != 1 {
+            report.push_simple(
+                "E0061",
+                format!("`{}` takes 1 `Ordering` argument, supplied {}", cname, args.len()),
+                sp,
+            );
+        } else {
+            check_ordering_arg(table, checker, args[0], "ordering", method, sp, report);
+        }
+        return true;
+    }
+
+    if method == "new" || method.starts_with("new_") {
+        if args.len() != 1 {
+            report.push_simple(
+                "E0061",
+                format!("`{}` takes 1 initial value argument, supplied {}", cname, args.len()),
+                sp,
+            );
+        } else if let Some(ety) = explicit_ty {
+            if let Some((inner, _)) = ety.atomic_info() {
+                if let Some(vty) = infer_ty(table, checker, args[0]) {
+                    check_atomic_value_compat(table, inner, args[0], vty, cname, sp, report);
+                }
+            }
+        }
+        return true;
+    }
+
+    let Some(&recv_expr) = args.first() else {
+        report.push_simple(
+            "E0061",
+            format!("Atomic method `{}` requires a receiver argument", cname),
+            sp,
+        );
+        return true;
+    };
+    let recv_ty = infer_ty(table, checker, recv_expr)
+        .map(|t| t.strip_ref())
+        .filter(|t| t.is_atomic())
+        .or(explicit_ty);
+    let Some(atomic_ty) = recv_ty else {
+        report.push_simple(
+            "E0308",
+            format!("Method `{}` can only be called on an `Atomic*` type", cname),
+            sp,
+        );
+        return true;
+    };
+    let is_atomic_ptr_ty = |t: TypeId| {
+        t.atomic_info()
+            .is_some_and(|(inner, _)| inner.is_raw_ptr())
+    };
+    if let (Some(exp_t), Some(act_t)) = (explicit_ty, infer_ty(table, checker, recv_expr).map(|t| t.strip_ref())) {
+        if act_t.is_atomic() && exp_t != act_t && !(is_atomic_ptr_ty(exp_t) && is_atomic_ptr_ty(act_t)) {
+            report.push_simple(
+                "E0308",
+                format!(
+                    "Mismatched atomic receiver in `{}`: expected `{}`, found `{}`",
+                    cname,
+                    describe_type(table, exp_t),
+                    describe_type(table, act_t)
+                ),
+                sp,
+            );
+        }
+    }
+    let Some((inner_ty, _)) = atomic_ty.atomic_info() else {
+        return true;
+    };
+
+    match method {
+        "load" => {
+            if args.len() != 2 {
+                report.push_simple(
+                    "E0061",
+                    format!("`{}` takes 2 arguments (self, order), supplied {}", cname, args.len()),
+                    sp,
+                );
+            } else {
+                check_ordering_arg(table, checker, args[1], "ordering", "load", sp, report);
+            }
+        }
+        "store" => {
+            if args.len() != 3 {
+                report.push_simple(
+                    "E0061",
+                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
+                    sp,
+                );
+            } else {
+                if let Some(vty) = infer_ty(table, checker, args[1]) {
+                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
+                }
+                check_ordering_arg(table, checker, args[2], "ordering", "store", sp, report);
+            }
+        }
+        "swap" => {
+            if args.len() != 3 {
+                report.push_simple(
+                    "E0061",
+                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
+                    sp,
+                );
+            } else {
+                if let Some(vty) = infer_ty(table, checker, args[1]) {
+                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
+                }
+                check_ordering_arg(table, checker, args[2], "ordering", "swap", sp, report);
+            }
+        }
+        "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" => {
+            if inner_ty.is_raw_ptr() {
+                report.push_simple(
+                    "E0599",
+                    format!("No method named `{}` found for `AtomicPtr`", method),
+                    sp,
+                );
+                return true;
+            }
+            if inner_ty == TypeId::BOOL && matches!(method, "fetch_add" | "fetch_sub") {
+                report.push_simple(
+                    "E0599",
+                    format!("No method named `{}` found for `AtomicBool`", method),
+                    sp,
+                );
+                return true;
+            }
+            if args.len() != 3 {
+                report.push_simple(
+                    "E0061",
+                    format!("`{}` takes 3 arguments (self, val, order), supplied {}", cname, args.len()),
+                    sp,
+                );
+            } else {
+                if let Some(vty) = infer_ty(table, checker, args[1]) {
+                    check_atomic_value_compat(table, inner_ty, args[1], vty, cname, sp, report);
+                }
+                check_ordering_arg(table, checker, args[2], "ordering", method, sp, report);
+            }
+        }
+        "compare_exchange" | "compare_exchange_weak" => {
+            if args.len() != 5 {
+                report.push_simple(
+                    "E0061",
+                    format!(
+                        "`{}` takes 5 arguments (self, current, new, success, failure), supplied {}",
+                        cname,
+                        args.len()
+                    ),
+                    sp,
+                );
+            } else {
+                if let Some(cty) = infer_ty(table, checker, args[1]) {
+                    check_atomic_value_compat(table, inner_ty, args[1], cty, cname, sp, report);
+                }
+                if let Some(nty) = infer_ty(table, checker, args[2]) {
+                    check_atomic_value_compat(table, inner_ty, args[2], nty, cname, sp, report);
+                }
+                check_ordering_arg(
+                    table,
+                    checker,
+                    args[3],
+                    "success ordering",
+                    method,
+                    sp,
+                    report,
+                );
+                check_ordering_arg(
+                    table,
+                    checker,
+                    args[4],
+                    "failure ordering",
+                    method,
+                    sp,
+                    report,
+                );
+            }
+        }
+        _ => {
+            report.push_simple(
+                "E0599",
+                format!("Unknown atomic method `{}`", cname),
+                sp,
+            );
+        }
+    }
+    true
+}
+
+pub(super) fn check_inline_asm(
+    table: &AstTable,
+    checker: &mut BorrowChecker,
+    asm_idx: u32,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    if !is_in_unsafe(checker, table) {
+        emit_e0133(report, "use of inline assembly", sp);
+    }
+    let Some(spec) = table.cold.inline_asm(asm_idx).cloned() else {
+        report.push_simple(
+            "E0669",
+            format!("Missing inline assembly descriptor at index {}", asm_idx),
+            sp,
+        );
+        return;
+    };
+    if spec.template.trim().is_empty() {
+        report.push_simple("E0669", "Inline assembly template cannot be empty".to_string(), sp);
+    }
+    for op in &spec.operands {
+        if matches!(op.dir, AsmDir::In | AsmDir::InOut) && op.expr != ExprId::NONE {
+            if let Some(ty) = infer_ty(table, checker, op.expr) {
+                let base = ty.strip_ref();
+                let scalar_or_ptr = base.is_integer()
+                    || base.is_float()
+                    || matches!(base, TypeId::BOOL | TypeId::CHAR)
+                    || base.is_raw_ptr();
+                if !scalar_or_ptr && !matches!(base, TypeId::UNKNOWN | TypeId::GENERIC_T) {
+                    report.push_simple(
+                        "E0669",
+                        format!(
+                            "Invalid inline assembly operand type `{}`; expected integer, float, bool, char, or raw pointer",
+                            describe_type(table, ty)
+                        ),
+                        sp,
+                    );
+                }
+            }
+        }
+        if matches!(op.dir, AsmDir::Out | AsmDir::InOut | AsmDir::LateOut) {
+            let target_sym = op.out_target.or_else(|| {
+                if op.expr != ExprId::NONE {
+                    match table.pod.expr_node(op.expr).map(|(v, _)| v) {
+                        Some(ExprView::Var(sym)) => Some(sym),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let Some(sym) = target_sym else {
+                report.push_simple(
+                    "E0308",
+                    "Inline assembly output operand must bind to a mutable variable".to_string(),
+                    sp,
+                );
+                continue;
+            };
+            if !matches!(
+                checker.query(table, BorrowQuery::IsDeclaredVar(sym)),
+                BorrowQueryResult::Bool(true)
+            ) {
+                let name = table.symbols.resolve(sym);
+                report.push_simple(
+                    "E0425",
+                    format!("Cannot find value `{}` in this scope for `asm!` output", name),
+                    sp,
+                );
+                continue;
+            }
+            checker.check(
+                table,
+                BorrowCheckOp::CheckVarAssignWritable {
+                    target: sym,
+                    span: sp,
+                },
+                report,
             );
         }
     }

@@ -151,6 +151,9 @@ fn is_type_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     if let Some(bk) = ty.borrow_kind() {
         return bk == BorrowKind::Shared;
     }
+    if ty.is_atomic() {
+        return false;
+    }
     if ty.is_integer()
         || ty.is_float()
         || matches!(
@@ -267,6 +270,10 @@ fn infer_expr_type_depth(
             .map(|uidx| TypeId::union_type(uidx as u32)),
         ExprView::Cast { ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
+        ExprView::Int64Lit { is_unsigned, .. } => {
+            Some(if is_unsigned { TypeId::U64 } else { TypeId::I64 })
+        }
+        ExprView::InlineAsm(_) => Some(TypeId::UNIT),
         ExprView::FloatLit { is_f64, .. } => {
             Some(if is_f64 { TypeId::F64 } else { TypeId::F32 })
         }
@@ -351,11 +358,18 @@ fn infer_expr_type_depth(
                 let lty =
                     infer_expr_type_depth(table, var_types, var_structs, var_enums, lhs, depth + 1)
                         .filter(|&t| t != TypeId::UNKNOWN);
-                lty.or_else(|| {
+                let rty =
                     infer_expr_type_depth(table, var_types, var_structs, var_enums, rhs, depth + 1)
-                        .filter(|&t| t != TypeId::UNKNOWN)
-                })
-                .or(Some(TypeId::I32))
+                        .filter(|&t| t != TypeId::UNKNOWN);
+                let l_is_unsuffixed = matches!(
+                    table.pod.expr_node(lhs).map(|(v, _)| v),
+                    Some(ExprView::IntLit(_))
+                );
+                if l_is_unsuffixed && rty.is_some_and(|t| t.is_integer() && t != TypeId::I32) {
+                    rty
+                } else {
+                    lty.or(rty).or(Some(TypeId::I32))
+                }
             }
         }
         ExprView::ArrayIndex { base, .. } => {
@@ -660,12 +674,20 @@ fn infer_expr_type_depth(
                         _ => None,
                     }
                 }
-                _ => table
-                    .functions
-                    .iter()
-                    .find(|f| f.name == callee)
-                    .map(|f| f.return_ty)
-                    .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT),
+                _ => {
+                    let args = table.pod.expr_list(list_start, arg_count);
+                    if let Some(aty) = infer_atomic_call_ty(table, cname, args, &mut |eid| {
+                        infer_expr_type_depth(table, var_types, var_structs, var_enums, eid, depth + 1)
+                    }) {
+                        return Some(aty);
+                    }
+                    table
+                        .functions
+                        .iter()
+                        .find(|f| f.name == callee)
+                        .map(|f| f.return_ty)
+                        .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
+                }
             }
         }
         ExprView::If {
@@ -1276,5 +1298,131 @@ pub(super) fn infer_match_payload_info_with(
             }
             None
         }
+    }
+}
+
+pub(super) fn parse_atomic_callee(cname: &str) -> Option<(Option<TypeId>, &str)> {
+    let mut had_atomic_ns = false;
+    let rest = if let Some(r) = cname
+        .strip_prefix("core::sync::atomic::")
+        .or_else(|| cname.strip_prefix("std::sync::atomic::"))
+        .or_else(|| cname.strip_prefix("sync::atomic::"))
+        .or_else(|| cname.strip_prefix("atomic::"))
+    {
+        had_atomic_ns = true;
+        r
+    } else {
+        cname
+    };
+    for (pfx, ty) in [
+        ("AtomicBool::", TypeId::ATOMIC_BOOL),
+        ("AtomicI32::", TypeId::ATOMIC_I32),
+        ("AtomicU32::", TypeId::ATOMIC_U32),
+        ("AtomicI64::", TypeId::ATOMIC_I64),
+        ("AtomicU64::", TypeId::ATOMIC_U64),
+        ("AtomicIsize::", TypeId::ATOMIC_ISIZE),
+        ("AtomicUsize::", TypeId::ATOMIC_USIZE),
+        ("AtomicPtr::", TypeId::atomic_ptr_of(TypeId::UNKNOWN)),
+    ] {
+        if let Some(m) = rest.strip_prefix(pfx) {
+            return Some((Some(ty), m));
+        }
+    }
+    if had_atomic_ns {
+        let implied = match rest {
+            "new_bool" => Some(TypeId::ATOMIC_BOOL),
+            "new_i32" => Some(TypeId::ATOMIC_I32),
+            "new_u32" => Some(TypeId::ATOMIC_U32),
+            "new_i64" => Some(TypeId::ATOMIC_I64),
+            "new_u64" => Some(TypeId::ATOMIC_U64),
+            "new_isize" => Some(TypeId::ATOMIC_ISIZE),
+            "new_usize" => Some(TypeId::ATOMIC_USIZE),
+            "new_ptr" => Some(TypeId::atomic_ptr_of(TypeId::UNKNOWN)),
+            _ => None,
+        };
+        if implied.is_some()
+            || matches!(
+                rest,
+                "new" | "load" | "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and"
+                    | "fetch_or" | "fetch_xor" | "compare_exchange" | "compare_exchange_weak"
+                    | "fence" | "compiler_fence"
+            )
+        {
+            return Some((implied, rest));
+        }
+    }
+    None
+}
+
+#[inline]
+pub(super) fn is_atomic_builtin_callee(cname: &str) -> bool {
+    parse_atomic_callee(cname).is_some()
+}
+
+pub(super) fn find_cas_result_enum_ty(table: &AstTable, inner_ty: TypeId) -> Option<TypeId> {
+    let inner_name = describe_type(table, inner_ty).replace('*', "ptr_");
+    let specific = format!("__Result_{}_{}", inner_name, inner_name);
+    table
+        .enums
+        .iter()
+        .position(|e| table.symbols.resolve(e.name) == specific)
+        .or_else(|| {
+            table.enums.iter().position(|e| {
+                table.symbols.resolve(e.name).starts_with("__Result_")
+                    && e.variants.iter().any(|v| {
+                        table.symbols.resolve(v.name) == "Ok"
+                            && v.payload_types.first() == Some(&inner_ty)
+                    })
+                    && e.variants.iter().any(|v| {
+                        table.symbols.resolve(v.name) == "Err"
+                            && v.payload_types.first() == Some(&inner_ty)
+                    })
+            })
+        })
+        .or_else(|| table.enums.iter().position(|e| table.symbols.resolve(e.name) == "Result"))
+        .map(|idx| TypeId::enum_type(idx as u32))
+}
+
+fn infer_atomic_call_ty(
+    table: &AstTable,
+    cname: &str,
+    args: &[ExprId],
+    infer_arg: &mut dyn FnMut(ExprId) -> Option<TypeId>,
+) -> Option<TypeId> {
+    let (explicit_ty, method) = parse_atomic_callee(cname)?;
+    match method {
+        "fence" | "compiler_fence" | "store" => Some(TypeId::UNIT),
+        "new" | "new_bool" | "new_i32" | "new_u32" | "new_i64" | "new_u64" | "new_isize"
+        | "new_usize" | "new_ptr" => {
+            if let Some(ty) = explicit_ty {
+                if ty == TypeId::atomic_ptr_of(TypeId::UNKNOWN) {
+                    if let Some((inner, _)) = args.first().and_then(|&a| infer_arg(a)).and_then(|t| t.strip_one_raw_ptr()) {
+                        return Some(TypeId::atomic_ptr_of(inner));
+                    }
+                }
+                return Some(ty);
+            }
+            match infer_arg(*args.first()?)?.strip_ref() {
+                TypeId::BOOL => Some(TypeId::ATOMIC_BOOL),
+                TypeId::I32 => Some(TypeId::ATOMIC_I32),
+                TypeId::U32 => Some(TypeId::ATOMIC_U32),
+                TypeId::I64 => Some(TypeId::ATOMIC_I64),
+                TypeId::U64 => Some(TypeId::ATOMIC_U64),
+                TypeId::ISIZE => Some(TypeId::ATOMIC_ISIZE),
+                TypeId::USIZE => Some(TypeId::ATOMIC_USIZE),
+                t if t.is_raw_ptr() => t.strip_one_raw_ptr().map(|(inner, _)| TypeId::atomic_ptr_of(inner)),
+                _ => None,
+            }
+        }
+        "load" | "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" => {
+            let rty = args.first().and_then(|&a| infer_arg(a)).map(|t| t.strip_ref()).filter(|t| t.is_atomic()).or(explicit_ty)?;
+            rty.atomic_info().map(|(inner, _)| inner)
+        }
+        "compare_exchange" | "compare_exchange_weak" => {
+            let rty = args.first().and_then(|&a| infer_arg(a)).map(|t| t.strip_ref()).filter(|t| t.is_atomic()).or(explicit_ty)?;
+            let (inner, _) = rty.atomic_info()?;
+            find_cas_result_enum_ty(table, inner)
+        }
+        _ => None,
     }
 }

@@ -600,9 +600,10 @@ impl<'a> FnLowerer<'a> {
                                         } else {
                                             self.var_tys.get(&name).copied().unwrap_or(TypeId::I32)
                                         };
-                                        let is_float_scalar = eff_scalar_ty.strip_ref().is_float();
+                                        let is_multi_scalar = eff_scalar_ty.strip_ref().is_float()
+                                            || eff_scalar_ty.strip_ref().is_64bit_int();
                                         if self.addr_taken_scalars.contains(&name)
-                                            || (is_float_scalar && self.reassigned_vars.contains(&name))
+                                            || (is_multi_scalar && self.reassigned_vars.contains(&name))
                                         {
                                             let slots = self.scalar_slot_count(eff_scalar_ty);
                                             let sslot = self.alloc_agg(slots);
@@ -615,7 +616,7 @@ impl<'a> FnLowerer<'a> {
                                             );
                                             self.var_regs.remove(&name);
                                             self.scalar_addr_slots.insert(name, sslot);
-                                        } else if is_float_scalar {
+                                        } else if is_multi_scalar {
                                             self.scalar_addr_slots.remove(&name);
                                             self.var_regs.insert(name, ir);
                                         } else {
@@ -765,9 +766,10 @@ impl<'a> FnLowerer<'a> {
                         self.ptr_origins.remove(&dest);
                         self.mut_ptr_vars.remove(&dest);
                         self.var_tys.insert(dest, src_ty);
-                        let is_float_scalar = src_ty.strip_ref().is_float();
+                        let is_multi_scalar =
+                            src_ty.strip_ref().is_float() || src_ty.strip_ref().is_64bit_int();
                         if self.addr_taken_scalars.contains(&dest)
-                            || (is_float_scalar && self.reassigned_vars.contains(&dest))
+                            || (is_multi_scalar && self.reassigned_vars.contains(&dest))
                         {
                             let slots = self.scalar_slot_count(src_ty);
                             let sslot = self.alloc_agg(slots);
@@ -775,7 +777,7 @@ impl<'a> FnLowerer<'a> {
                             self.var_regs.remove(&dest);
                             self.scalar_addr_slots.insert(dest, sslot);
                             last = sr;
-                        } else if is_float_scalar {
+                        } else if is_multi_scalar {
                             self.scalar_addr_slots.remove(&dest);
                             self.var_regs.insert(dest, sr);
                             last = sr;

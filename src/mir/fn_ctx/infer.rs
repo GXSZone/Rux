@@ -456,7 +456,7 @@ impl<'a> FnLowerer<'a> {
         self.infer_expr_agg_info_masked(expr_id, &HashSet::new(), 0)
     }
 
-    fn infer_expr_agg_info_masked(
+    pub(super) fn infer_expr_agg_info_masked(
         &self,
         expr_id: ExprId,
         masked: &HashSet<SymbolId>,
@@ -785,6 +785,16 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                     return None;
+                }
+                if let Some(res) = super::a3_meta::infer_atomic_agg_info(
+                    self.table,
+                    cname,
+                    list_start,
+                    arg_count,
+                    &mut |a| self.infer_expr_agg_info_masked(a, masked, depth + 1),
+                    &mut |a| self.infer_expr_scalar_ty(a, depth + 1),
+                ) {
+                    return Some(res);
                 }
                 let (ctable, _, func) = self.resolve_ast_callee(callee)?;
                 let eff_ret = fn_effective_return_ty(ctable, func);
@@ -1142,7 +1152,7 @@ impl<'a> FnLowerer<'a> {
         if matches!(ty, TypeId::STR | TypeId::BYTES) {
             return true;
         }
-        if ty == TypeId::STRING || ty == TypeId::MUT_REF_I32 {
+        if ty.is_atomic() || ty == TypeId::STRING || ty == TypeId::MUT_REF_I32 {
             return false;
         }
         match ty.classify() {
@@ -1233,6 +1243,10 @@ impl<'a> FnLowerer<'a> {
         }
         let (view, _) = self.table.pod.expr_node(eid)?;
         match view {
+            ExprView::Int64Lit { is_unsigned, .. } => {
+                Some(if is_unsigned { TypeId::U64 } else { TypeId::I64 })
+            }
+            ExprView::InlineAsm(_) => Some(TypeId::UNIT),
             ExprView::FloatLit { is_f64, .. } => {
                 Some(if is_f64 { TypeId::F64 } else { TypeId::F32 })
             }
@@ -1318,6 +1332,16 @@ impl<'a> FnLowerer<'a> {
                     "size_of" | "core::mem::size_of" | "std::mem::size_of" | "align_of"
                     | "core::mem::align_of" | "std::mem::align_of" => Some(TypeId::USIZE),
                     _ => {
+                        let empty_mask = HashSet::new();
+                        if let Some(aty) = super::a3_meta::infer_atomic_scalar_ty(
+                            self.table,
+                            cname,
+                            list_start,
+                            &mut |a| self.infer_expr_agg_info_masked(a, &empty_mask, depth + 1),
+                            &mut |a| self.infer_expr_scalar_ty(a, depth + 1),
+                        ) {
+                            return Some(aty);
+                        }
                         if let Some(pm) = strip_ptr_callee_prefix(cname) {
                             match pm {
                                 "is_null" => return Some(TypeId::BOOL),

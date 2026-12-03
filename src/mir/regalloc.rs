@@ -2,9 +2,11 @@
 //!
 //! Parameterized solely by `(IsaKind, has_calls)` with loop back-edge live-range extension.
 
+use crate::core::cold_meta::AsmDir;
 use crate::core::IsaKind;
 use crate::mir::{
-    FloatCvtKind, MirAtomicOp, MirFloatOp, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS,
+    FloatCvtKind, MirAsmSpec, MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirVecOp,
+    SysIntrinsic, MAX_CALL_ARGS,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -93,6 +95,18 @@ impl LinearScanRegAlloc {
     /// - `x86_64`: 7 regs for leaf (`r10d, r11d, ebx, r12d..r15d`), 5 callee-saved for non-leaf (`ebx, r12d..r15d`)
     /// - `AArch64`: 10 regs for leaf (`w12..w15, w19..w24`), 6 callee-saved for non-leaf (`w19..w24`)
     pub fn allocate(mir: &[MirInst], isa: IsaKind) -> RegAllocPlan {
+        Self::allocate_with_asms(mir, &[], isa)
+    }
+
+    pub fn allocate_fn(mf: &MirFunction, isa: IsaKind) -> RegAllocPlan {
+        Self::allocate_with_asms(&mf.insts, &mf.inline_asms, isa)
+    }
+
+    fn allocate_with_asms(
+        mir: &[MirInst],
+        inline_asms: &[MirAsmSpec],
+        isa: IsaKind,
+    ) -> RegAllocPlan {
         let has_calls = mir.iter().any(|i| {
             matches!(
                 i,
@@ -128,7 +142,7 @@ impl LinearScanRegAlloc {
         let fp_vregs = Self::collect_fp_vregs(mir);
         let wide_vregs = Self::collect_wide_vregs(mir);
         let has_64bit_vreg = !wide_vregs.is_empty();
-        let (gp_intervals, fp_intervals) = Self::live_intervals(mir, &fp_vregs);
+        let (gp_intervals, fp_intervals) = Self::live_intervals(mir, inline_asms, &fp_vregs);
 
         let (locations, used_pool_indices, spill_slots, phys_assigned_count, spilled_count) =
             Self::scan_pool(gp_intervals, gp_pool_size);
@@ -470,12 +484,14 @@ impl LinearScanRegAlloc {
 
     fn live_intervals(
         mir: &[MirInst],
+        inline_asms: &[MirAsmSpec],
         fp_vregs: &HashMap<u16, bool>,
     ) -> (Vec<LiveInterval>, Vec<LiveInterval>) {
         let mut gp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
         let mut fp_bounds: HashMap<u16, (usize, usize)> = HashMap::new();
         let mut lbl_pos = HashMap::new();
         let mut loops = Vec::new();
+        let mut asm_positions: Vec<(usize, u32)> = Vec::new();
 
         for (i, &inst) in mir.iter().enumerate() {
             if let MirInst::Label(l) = inst {
@@ -762,7 +778,33 @@ impl LinearScanRegAlloc {
                     }
                     MirAtomicOp::Fence { .. } => {}
                 },
-                MirInst::InlineAsm { .. } => {}
+                MirInst::InlineAsm { spec_idx } => {
+                    asm_positions.push((i, spec_idx));
+                    if let Some(spec) = inline_asms.get(spec_idx as usize) {
+                        for op in &spec.operands {
+                            let _ = matches!(
+                                op.dir,
+                                AsmDir::In | AsmDir::InOut | AsmDir::Out | AsmDir::LateOut
+                            );
+                            touch(op.vreg, i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if inline_asms.is_empty() && !asm_positions.is_empty() {
+            for &(asm_i, _) in &asm_positions {
+                for (s, e) in gp_bounds.values_mut() {
+                    // Extend unconsumed temporaries defined just before inline asm up to `asm_i`.
+                    if *s < asm_i && *e == *s {
+                        *e = asm_i;
+                    }
+                    // Attribute immediate post-asm reads with no prior def to `asm_i`.
+                    if *s > asm_i && *s == asm_i + 1 {
+                        *s = asm_i;
+                    }
+                }
             }
         }
 

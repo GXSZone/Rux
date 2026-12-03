@@ -438,6 +438,29 @@ fn scan_expr_for_reassigned(
         | ExprView::Deref(value) => {
             scan_expr_for_reassigned(table, value, out, depth + 1);
         }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx) {
+                for op in &spec.operands {
+                    if matches!(
+                        op.dir,
+                        crate::core::cold_meta::AsmDir::Out
+                            | crate::core::cold_meta::AsmDir::InOut
+                            | crate::core::cold_meta::AsmDir::LateOut
+                    ) {
+                        if let Some(sym) = op.out_target {
+                            out.insert(sym);
+                        } else if let Some((ExprView::Var(sym), _)) =
+                            table.pod.expr_node(op.expr)
+                        {
+                            out.insert(sym);
+                        }
+                    }
+                    if op.expr != ExprId::NONE {
+                        scan_expr_for_reassigned(table, op.expr, out, depth + 1);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

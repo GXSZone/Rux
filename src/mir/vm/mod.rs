@@ -3,6 +3,7 @@
 //! Executes platform-independent three-address MIR with deterministic two's-complement 32-bit
 //! arithmetic, packed 32-bit byte slices, and zero-libc OS intrinsics.
 
+mod a3_vm;
 mod float_vm;
 mod ptr_vm;
 
@@ -126,7 +127,7 @@ impl VmHeapState {
         }
     }
 
-    fn read_heap_bytes(&mut self, hi: i32, byte_off: usize, dst: &mut [u8]) {
+    pub(super) fn read_heap_bytes(&mut self, hi: i32, byte_off: usize, dst: &mut [u8]) {
         if !self.check_live(hi) {
             dst.fill(0);
             return;
@@ -140,7 +141,7 @@ impl VmHeapState {
         }
     }
 
-    fn write_heap_bytes(&mut self, hi: i32, byte_off: usize, src: &[u8]) {
+    pub(super) fn write_heap_bytes(&mut self, hi: i32, byte_off: usize, src: &[u8]) {
         if !self.check_live(hi) {
             return;
         }
@@ -153,7 +154,7 @@ impl VmHeapState {
         }
     }
 
-    fn record_null_deref(&mut self) {
+    pub(super) fn record_null_deref(&mut self) {
         self.null_derefs += 1;
     }
 
@@ -944,7 +945,15 @@ impl MirVm {
                         .max(new_reg as usize),
                     MirAtomicOp::Fence { .. } => m,
                 },
-                MirInst::InlineAsm { .. } => m,
+                MirInst::InlineAsm { spec_idx } => {
+                    let mut x = m;
+                    if let Some(spec) = mf.inline_asms.get(spec_idx as usize) {
+                        for op in &spec.operands {
+                            x = x.max(op.vreg as usize);
+                        }
+                    }
+                    x
+                }
             });
         let stack_cap = mf.agg_slots.max(512) + 8;
         let frame_base = vm_stack.len();
@@ -1316,7 +1325,17 @@ impl MirVm {
                 | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_)
                 | MirInst::InlineAsm { .. } => {
-                    unreachable!("Wave A3 MirVm execution is not wired in T0");
+                    a3_vm::exec_wave_a3_inst(
+                        mf.insts[pc],
+                        &mut rf,
+                        vm_stack,
+                        heap,
+                        frame_base,
+                        stack_cap,
+                        args,
+                        &mf.inline_asms,
+                        stdout,
+                    );
                 }
             }
             pc += 1;

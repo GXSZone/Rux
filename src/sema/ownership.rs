@@ -107,6 +107,7 @@ pub(super) fn is_builtin_callee(cname: &str) -> bool {
                 | "std::mem::size_of"
                 | "std::mem::align_of"
         )
+        || super::unsafe_check::is_atomic_builtin_callee(cname)
 }
 
 pub(super) enum CallArgOwnership {
@@ -359,6 +360,19 @@ fn scan_expr(
                 scan_expr(table, else_expr, stmt_idx, depth_anchors, sym_depths, checker);
             }
         }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx) {
+                for op in &spec.operands {
+                    if op.expr != ExprId::NONE {
+                        scan_expr(table, op.expr, stmt_idx, depth_anchors, sym_depths, checker);
+                    }
+                    if let Some(sym) = op.out_target {
+                        let anchor = effective_anchor_for(sym, depth_anchors, sym_depths);
+                        checker.flow(FlowOp::RecordUse(sym, stmt_idx, anchor));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -440,6 +454,15 @@ fn is_known_local_or_builtin_type_prefix(table: &AstTable, pfx: &str) -> bool {
             | "f32"
             | "f64"
             | "bool"
+            | "AtomicBool"
+            | "AtomicI32"
+            | "AtomicU32"
+            | "AtomicI64"
+            | "AtomicU64"
+            | "AtomicIsize"
+            | "AtomicUsize"
+            | "AtomicPtr"
+            | "Ordering"
     ) || table
         .structs
         .iter()

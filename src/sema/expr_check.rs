@@ -8,7 +8,7 @@ use super::borrow::{BorrowCheckOp, BorrowCheckResult, BorrowChecker, BorrowQuery
 use super::diagnostic::SemaReport;
 use super::float_check::{
     check_float_binary, check_float_call, check_float_cast, check_float_struct_init,
-    check_float_unary_neg,
+    check_float_unary_neg, check_int64_binary, check_int64_cast,
 };
 use super::mut_origins::{
     bind_match_arm_mut_origins, check_and_merge_path_assign_origins, extract_store_root_sym,
@@ -20,11 +20,13 @@ use super::ownership::{
 };
 use super::type_info::{describe_type, is_type_copy};
 use super::unsafe_check::{
-    check_raw_addr_of, check_raw_ptr_binary, check_raw_ptr_cast, check_raw_ptr_pair_compat,
-    check_union_borrow_field, check_union_field_read, check_union_init, check_unsafe_and_ptr_call,
-    check_unsafe_deref, effective_expr_ty_with_ref,
+    check_atomic_call, check_inline_asm, check_raw_addr_of, check_raw_ptr_binary,
+    check_raw_ptr_cast, check_raw_ptr_pair_compat, check_union_borrow_field,
+    check_union_field_read, check_union_init, check_unsafe_and_ptr_call, check_unsafe_deref,
+    effective_expr_ty_with_ref, is_atomic_builtin_callee,
 };
 use super::view_mask::MethodViewSummary;
+use crate::core::cold_meta::AsmDir;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
@@ -249,7 +251,8 @@ pub(super) fn array_elem_types_compatible(
     let view = table.pod.expr_node(act_eid).map(|(v, _)| v);
     if expected.is_integer()
         && actual.is_integer()
-        && matches!(view, Some(ExprView::IntLit(_)))
+        && (matches!(view, Some(ExprView::IntLit(_)))
+            || (expected.is_64bit_int() && matches!(view, Some(ExprView::Int64Lit { .. }))))
     {
         return true;
     }
@@ -425,6 +428,7 @@ pub(super) fn check_expr_ctx(
             check_expr(table, view_masks, inner, inner_assigned, check_stmts, checker, report);
             check_float_cast(table, checker, inner, ty, sp, report);
             check_raw_ptr_cast(table, checker, inner, ty, sp, report);
+            check_int64_cast(table, checker, inner, ty, sp, report);
         }
         ExprView::FloatLit { .. } => {}
         ExprView::UnaryNeg(inner) => {
@@ -491,6 +495,7 @@ pub(super) fn check_expr_ctx(
             check_expr(table, view_masks, rhs, None, check_stmts, checker, report);
             check_float_binary(table, checker, op, lhs, rhs, sp, report);
             check_raw_ptr_binary(table, checker, op, lhs, rhs, sp, report);
+            check_int64_binary(table, checker, op, lhs, rhs, sp, report);
         }
         ExprView::StructInit {
             struct_name,
@@ -688,6 +693,15 @@ pub(super) fn check_expr_ctx(
                 for &item in call_args {
                     check_expr(table, view_masks, item, None, check_stmts, checker, report);
                 }
+                return;
+            }
+            if is_atomic_builtin_callee(cname)
+                && !table.functions.iter().any(|f| f.name == callee)
+            {
+                for &item in call_args {
+                    check_expr(table, view_masks, item, None, check_stmts, checker, report);
+                }
+                check_atomic_call(table, checker, callee, cname, call_args, sp, report);
                 return;
             }
             if matches!(
@@ -1022,6 +1036,16 @@ pub(super) fn check_expr_ctx(
                 snap_before
             };
             checker.flow(FlowOp::MergeBranches(&[snap_then, snap_else]));
+        }
+        ExprView::InlineAsm(asm_idx) => {
+            if let Some(spec) = table.cold.inline_asm(asm_idx).cloned() {
+                for op in &spec.operands {
+                    if matches!(op.dir, AsmDir::In | AsmDir::InOut) && op.expr != ExprId::NONE {
+                        check_expr(table, view_masks, op.expr, None, check_stmts, checker, report);
+                    }
+                }
+            }
+            check_inline_asm(table, checker, asm_idx, sp, report);
         }
         _ => {}
     }

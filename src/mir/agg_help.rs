@@ -53,6 +53,12 @@ fn resolve_type_layout_mir_depth(
     if let Some(pair) = primitive_size_align(ty) {
         return Some(pair);
     }
+    if let Some((_, w)) = ty.strip_ref().atomic_info() {
+        return Some((w as u32, w as u32));
+    }
+    if ty.strip_ref() == TypeId::ORDERING {
+        return Some((4, 4));
+    }
     match ty.classify() {
         TypeKind::Array(elem, len) => {
             let (es, ea) = resolve_type_layout_mir_depth(table, all_modules, elem, depth + 1)?;
@@ -603,13 +609,22 @@ pub(super) fn map_callee_agg_type(
             let local_elem = map_callee_agg_type(local_table, ctable, elem)
                 .map(|(t, _)| t)
                 .unwrap_or(elem);
-            if n > 1 || local_elem.strip_ref().is_float() || ty_is_agg(local_table, local_elem) {
+            if n > 1
+                || local_elem.strip_ref().is_float()
+                || local_elem.strip_ref().is_64bit_int()
+                || ty_is_agg(local_table, local_elem)
+            {
                 let arr_ty = TypeId::array_of(local_elem, n as u32);
                 let slots = agg_type_slots(local_table, arr_ty);
                 Some((arr_ty, slots))
             } else {
                 None
             }
+        }
+        _ if cty.strip_ref().is_atomic() => {
+            let bare = cty.strip_ref();
+            let slots = bare.atomic_info().map(|(_, w)| if w == 8 { 2 } else { 1 }).unwrap_or(1);
+            Some((bare, slots))
         }
         _ => None,
     }
@@ -634,6 +649,9 @@ pub(super) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId) -> boo
 }
 
 pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
+    if ty.strip_ref().is_atomic() {
+        return true;
+    }
     if ty == TypeId::MUT_REF_I32 {
         return false;
     }
@@ -663,6 +681,7 @@ pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
             n > 1
                 || elem.borrow_kind() == Some(BorrowKind::Mutable)
                 || elem.strip_ref().is_float()
+                || elem.strip_ref().is_64bit_int()
                 || ty_is_agg(table, elem)
         }
         _ => false,
@@ -730,7 +749,17 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
                 (n.max(1) as u16).saturating_mul(elem_stride(table, elem))
             }
         }
-        TypeKind::Primitive(_) if ty.strip_ref() == TypeId::F64 => 2,
+        TypeKind::Primitive(_) if ty.strip_ref().is_atomic() => {
+            ty.strip_ref()
+                .atomic_info()
+                .map(|(_, w)| if w == 8 { 2 } else { 1 })
+                .unwrap_or(1)
+        }
+        TypeKind::Primitive(_)
+            if ty.strip_ref() == TypeId::F64 || ty.strip_ref().is_64bit_int() =>
+        {
+            2
+        }
         TypeKind::Primitive(_) => 1,
         TypeKind::RawPtr { .. } => 2,
         TypeKind::Vec(_) => 4,
@@ -742,6 +771,9 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
     if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
     }
+    if let Some((_, w)) = elem_ty.strip_ref().atomic_info() {
+        return if w == 8 { 2 } else { 1 };
+    }
     match elem_ty.classify() {
         TypeKind::Struct(_) | TypeKind::Enum(_) | TypeKind::Union(_) => {
             agg_type_slots(table, elem_ty)
@@ -752,7 +784,11 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
         TypeKind::Vec(_) => 4,
         TypeKind::Map(_, _) => 6,
         TypeKind::Primitive(_) if is_str_like_ty(elem_ty) => 4,
-        TypeKind::Primitive(_) if elem_ty.strip_ref() == TypeId::F64 => 2,
+        TypeKind::Primitive(_)
+            if elem_ty.strip_ref() == TypeId::F64 || elem_ty.strip_ref().is_64bit_int() =>
+        {
+            2
+        }
         TypeKind::Primitive(_) => 1,
     }
 }

@@ -35,12 +35,14 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
         );
         if inlined_count > 0 {
             let prev_raw = module.functions[caller_idx].opt_stats.raw_inst_count;
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_floats(
-                &new_insts,
-                &mut module.functions[caller_idx].float_consts,
-            );
+            let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
+            let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
+            let (opt_insts, mut new_stats) =
+                MirOptimizer::optimize_with_asms(&new_insts, &mut fconsts, &mut asms);
             new_stats.raw_inst_count = prev_raw;
             new_stats.inlined_calls += inlined_count;
+            module.functions[caller_idx].float_consts = fconsts;
+            module.functions[caller_idx].inline_asms = asms;
             module.functions[caller_idx].insts = opt_insts;
             module.functions[caller_idx].opt_stats = new_stats;
         }
@@ -59,13 +61,15 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
         );
         if ctfe_hits > 0 {
             let prev_stats: MirOptStats = module.functions[caller_idx].opt_stats.clone();
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_floats(
-                &folded_insts,
-                &mut module.functions[caller_idx].float_consts,
-            );
+            let mut fconsts = std::mem::take(&mut module.functions[caller_idx].float_consts);
+            let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
+            let (opt_insts, mut new_stats) =
+                MirOptimizer::optimize_with_asms(&folded_insts, &mut fconsts, &mut asms);
             new_stats.raw_inst_count = prev_stats.raw_inst_count;
             new_stats.inlined_calls = prev_stats.inlined_calls;
             new_stats.const_eval_calls = prev_stats.const_eval_calls + ctfe_hits;
+            module.functions[caller_idx].float_consts = fconsts;
+            module.functions[caller_idx].inline_asms = asms;
             module.functions[caller_idx].insts = opt_insts;
             module.functions[caller_idx].opt_stats = new_stats;
         }
@@ -97,7 +101,16 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::VecOp(_)
                 | MirInst::LoadByteSlice { .. }
                 | MirInst::SliceLoadByte { .. }
-                | MirInst::FloatOp(_) => false,
+                | MirInst::FloatOp(_)
+                | MirInst::LoadImm64 { .. }
+                | MirInst::LoadParam64 { .. }
+                | MirInst::BinOp64 { .. }
+                | MirInst::IntCvt { .. }
+                | MirInst::StackLoad64 { .. }
+                | MirInst::StackStore64 { .. }
+                | MirInst::PrintInt64 { .. }
+                | MirInst::AtomicOp(_)
+                | MirInst::InlineAsm { .. } => false,
                 MirInst::Call {
                     callee_idx,
                     ptr_arg_mask,
@@ -142,6 +155,15 @@ fn is_inlinable_leaf(mf: &MirFunction) -> bool {
                 | MirInst::StackLoad { .. }
                 | MirInst::StackStore { .. }
                 | MirInst::FloatOp(_)
+                | MirInst::LoadImm64 { .. }
+                | MirInst::LoadParam64 { .. }
+                | MirInst::BinOp64 { .. }
+                | MirInst::IntCvt { .. }
+                | MirInst::StackLoad64 { .. }
+                | MirInst::StackStore64 { .. }
+                | MirInst::PrintInt64 { .. }
+                | MirInst::AtomicOp(_)
+                | MirInst::InlineAsm { .. }
         )
     })
 }
@@ -511,7 +533,16 @@ fn fold_ctfe_calls(
                 }
                 out.push(inst);
             }
-            _ => out.push(inst),
+            MirInst::InlineAsm { .. } => {
+                consts.clear();
+                out.push(inst);
+            }
+            other => {
+                for d in super::a3_opt::wave_a3_defs_uses(other).0.into_iter().flatten() {
+                    consts.remove(&d);
+                }
+                out.push(other);
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 //!
 //! Boundary invariant: acyclic DAG layer below `lower` and above `{agg_help, rt, ir}`.
 
+pub(in crate::mir) mod a3_meta;
 mod infer;
 
 use crate::core::cold_meta::UnionDef;
@@ -17,7 +18,7 @@ use super::agg_help::{
     ty_byte_width_and_signed, ty_is_agg as help_ty_is_agg,
 };
 use super::drop_lower::{DropResource, DropScopeTracker};
-use super::ir::{MirFloatOp, MirInst, MirPtrOp};
+use super::ir::{MirAsmSpec, MirFloatOp, MirInst, MirPtrOp};
 
 #[inline]
 pub(in crate::mir) fn strip_ptr_callee_prefix(cname: &str) -> Option<&str> {
@@ -123,6 +124,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) strings: Vec<String>,
     pub(in crate::mir) callees: Vec<String>,
     pub(in crate::mir) float_consts: Vec<u64>,
+    pub(in crate::mir) inline_asms: Vec<MirAsmSpec>,
     pub(in crate::mir) loop_stack: Vec<(u16, u16, usize)>,
     pub(in crate::mir) drop_tracker: DropScopeTracker,
     pub(in crate::mir) var_scope_depths: HashMap<SymbolId, usize>,
@@ -172,7 +174,8 @@ impl<'a> FnLowerer<'a> {
 
     #[inline(always)]
     pub(in crate::mir) fn scalar_slot_count(&self, ty: TypeId) -> u16 {
-        if ty.strip_ref() == TypeId::F64 {
+        let bare = ty.strip_ref();
+        if bare == TypeId::F64 || bare.is_64bit_int() {
             2
         } else {
             1
@@ -197,6 +200,13 @@ impl<'a> FnLowerer<'a> {
                 has_index,
                 is_f64: bare == TypeId::F64,
             }));
+        } else if bare.is_64bit_int() {
+            self.insts.push(MirInst::StackLoad64 {
+                dst,
+                base_slot,
+                index_reg,
+                has_index,
+            });
         } else {
             self.insts.push(MirInst::StackLoad {
                 dst,
@@ -226,6 +236,13 @@ impl<'a> FnLowerer<'a> {
                 src,
                 is_f64: bare == TypeId::F64,
             }));
+        } else if bare.is_64bit_int() {
+            self.insts.push(MirInst::StackStore64 {
+                base_slot,
+                index_reg,
+                has_index,
+                src,
+            });
         } else {
             self.insts.push(MirInst::StackStore {
                 base_slot,
@@ -962,5 +979,42 @@ impl<'a> FnLowerer<'a> {
             }
         }
         self.shadowed_regs.truncate(saved_shadowed_regs_len);
+    }
+
+    pub(in crate::mir) fn coerce_reg_for_64(&mut self, eid: ExprId, target_ty: TypeId) -> u16 {
+        if let Some((ExprView::IntLit(v), _)) = self.table.pod.expr_node(eid) {
+            let bits = v as i64 as u64;
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm64 {
+                dst,
+                lo: bits as u32,
+                hi: (bits >> 32) as u32,
+            });
+            return dst;
+        }
+        let raw_ty = self
+            .infer_expr_scalar_ty(eid, 0)
+            .map(|t| t.strip_ref())
+            .unwrap_or(TypeId::I32);
+        let reg = (self.eval_expr_cb)(self, eid);
+        if raw_ty.is_64bit_int() {
+            return reg;
+        }
+        let (src_bits, signed) = if raw_ty == TypeId::BOOL {
+            (1, false)
+        } else if let Some((w, s)) = ty_byte_width_and_signed(raw_ty) {
+            (w * 8, s)
+        } else {
+            (32, !target_ty.is_unsigned())
+        };
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::IntCvt {
+            dst,
+            src: reg,
+            src_bits,
+            dst_bits: 64,
+            signed,
+        });
+        dst
     }
 }

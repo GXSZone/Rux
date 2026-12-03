@@ -103,7 +103,7 @@ impl<'a> FnLowerer<'a> {
             .var_tys
             .get(&target)
             .copied()
-            .filter(|t| t.strip_ref().is_float())
+            .filter(|t| t.strip_ref().is_float() || t.strip_ref().is_64bit_int())
         {
             let slots = self.scalar_slot_count(vty);
             let sslot = self.alloc_agg(slots);
@@ -684,7 +684,7 @@ impl<'a> FnLowerer<'a> {
         value: ExprId,
     ) -> u16 {
         let stride = self.vec_elem_stride(elem_ty);
-        if elem_ty.strip_ref().is_float() {
+        if elem_ty.strip_ref().is_float() || elem_ty.strip_ref().is_64bit_int() {
             let slot_off = self.compute_stack_array_slot_off(index_reg, stride);
             let vr = (self.eval_expr_cb)(self, value);
             self.emit_scalar_stack_store(arr_slot, slot_off, true, vr, elem_ty);
@@ -785,6 +785,7 @@ impl<'a> FnLowerer<'a> {
             || self.is_agg_ty(elem_ty)
             || elem_ty.borrow_kind() == Some(BorrowKind::Mutable)
             || elem_ty.strip_ref().is_float()
+            || elem_ty.strip_ref().is_64bit_int()
         {
             let tmp = self.alloc_agg(stride);
             let is_borrowed_val = elem_ty.is_explicit_ref()
@@ -962,7 +963,7 @@ impl<'a> FnLowerer<'a> {
         }));
         match bty.classify() {
             TypeKind::Vec(elem_ty) => {
-                if elem_ty.strip_ref().is_float() {
+                if elem_ty.strip_ref().is_float() || elem_ty.strip_ref().is_64bit_int() {
                     let stride = self.vec_elem_stride(elem_ty);
                     let etmp = self.alloc_agg(stride);
                     self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
@@ -982,7 +983,9 @@ impl<'a> FnLowerer<'a> {
                     Some(d)
                 }
             }
-            TypeKind::Array(elem_ty, _) if elem_ty.strip_ref().is_float() => {
+            TypeKind::Array(elem_ty, _)
+                if elem_ty.strip_ref().is_float() || elem_ty.strip_ref().is_64bit_int() =>
+            {
                 let stride = self.vec_elem_stride(elem_ty);
                 let slot_off = self.compute_stack_array_slot_off(ir, stride);
                 Some(self.emit_scalar_stack_load(tmp, slot_off, true, elem_ty))

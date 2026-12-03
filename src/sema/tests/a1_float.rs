@@ -424,3 +424,234 @@ fn test_a1_sema_float_lit_preserves_borrow_view_mask_check() {
     let rep = SemaAnalyzer::analyze(&t);
     assert!(rep.diagnostics.is_empty(), "got: {:?}", rep.diagnostics);
 }
+
+#[test]
+fn test_a3_sema_int64_literals_ops_casts_and_non_copy_atomic() {
+    use crate::core::pod_ast::FunctionDef;
+    let mut t = AstTable::default();
+    let p_wide = t.cold.intern_int64(0x1_0000_0005);
+    let p_u64 = t.cold.intern_int64(u64::MAX - 5);
+    let x = t.symbols.intern("x");
+    let y = t.symbols.intern("y");
+    let z = t.symbols.intern("z");
+    let a1 = t.symbols.intern("a1");
+    let a2 = t.symbols.intern("a2");
+    let a3 = t.symbols.intern("a3");
+
+    let e_lit64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_wide }, sp());
+    let e_litu64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: true, pool_idx: p_u64 }, sp());
+    let vx = t.pod.push_expr(ExprView::Var(x), sp());
+    let e_cast_u = t.pod.push_expr(ExprView::Cast { expr: vx, ty: TypeId::USIZE }, sp());
+    let vy = t.pod.push_expr(ExprView::Var(y), sp());
+    let e_add = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: e_cast_u, rhs: vy }, sp());
+
+    let new_i32 = t.symbols.intern("AtomicI32::new");
+    let e_zero = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let (ls0, lc0) = t.pod.push_expr_list(&[e_zero]);
+    let e_anew = t.pod.push_expr(ExprView::Call { callee: new_i32, list_start: ls0, arg_count: lc0 }, sp());
+    let e_va1 = t.pod.push_expr(ExprView::Var(a1), sp());
+    let e_va1_again = t.pod.push_expr(ExprView::Var(a1), sp());
+
+    let (ss, sl) = t.pod.push_stmts(&[
+        (StmtView::Let { name: x, mutable: false, ty: TypeId::I64, init: e_lit64 }, sp()),
+        (StmtView::Let { name: y, mutable: false, ty: TypeId::USIZE, init: e_litu64 }, sp()),
+        (StmtView::Let { name: z, mutable: false, ty: TypeId::USIZE, init: e_add }, sp()),
+        (StmtView::Let { name: a1, mutable: false, ty: TypeId::UNKNOWN, init: e_anew }, sp()),
+        (StmtView::Let { name: a2, mutable: false, ty: TypeId::ATOMIC_I32, init: e_va1 }, sp()),
+        (StmtView::Let { name: a3, mutable: false, ty: TypeId::ATOMIC_I32, init: e_va1_again }, sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ss,
+        stmt_len: sl,
+        span: sp(),
+    });
+    let rep = SemaAnalyzer::analyze(&t);
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "E0382"),
+        "Atomic* must be non-Copy and fail move check on second use, got: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "E0308" || d.code == "E0605"),
+        "Valid 64-bit casts and arithmetic should not error: {:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn test_a3_sema_atomic_interior_mutability_ordering_and_ptr_guards() {
+    use crate::core::pod_ast::FunctionDef;
+    let mut t = AstTable::default();
+    let atom = t.symbols.intern("atom");
+    let aptr = t.symbols.intern("aptr");
+    let p_var = t.symbols.intern("p");
+
+    let e_zero = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let e_one = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_ord_acq = {
+        let code = t.pod.push_expr(ExprView::IntLit(1), sp());
+        t.pod.push_expr(ExprView::Cast { expr: code, ty: TypeId::ORDERING }, sp())
+    };
+    let e_ord_rel = {
+        let code = t.pod.push_expr(ExprView::IntLit(2), sp());
+        t.pod.push_expr(ExprView::Cast { expr: code, ty: TypeId::ORDERING }, sp())
+    };
+    let e_ord_seq = {
+        let code = t.pod.push_expr(ExprView::IntLit(4), sp());
+        t.pod.push_expr(ExprView::Cast { expr: code, ty: TypeId::ORDERING }, sp())
+    };
+
+    let c_new = t.symbols.intern("AtomicI32::new");
+    let c_store = t.symbols.intern("AtomicI32::store");
+    let c_load = t.symbols.intern("AtomicI32::load");
+    let c_fadd = t.symbols.intern("AtomicI32::fetch_add");
+    let c_ptr_null = t.symbols.intern("core::ptr::null_mut");
+    let c_aptr_new = t.symbols.intern("AtomicPtr::new");
+    let c_aptr_fadd = t.symbols.intern("AtomicPtr::fetch_add");
+
+    let (ls_new, lc_new) = t.pod.push_expr_list(&[e_zero]);
+    let init_atom = t.pod.push_expr(ExprView::Call { callee: c_new, list_start: ls_new, arg_count: lc_new }, sp());
+    let ref_atom = t.pod.push_expr(ExprView::Borrow { kind: BorrowKind::Shared, target: atom }, sp());
+
+    // Valid &self interior mutability writes on immutable `let atom`
+    let (ls_st, lc_st) = t.pod.push_expr_list(&[ref_atom, e_one, e_ord_rel]);
+    let call_st_ok = t.pod.push_expr(ExprView::Call { callee: c_store, list_start: ls_st, arg_count: lc_st }, sp());
+    let (ls_fa, lc_fa) = t.pod.push_expr_list(&[ref_atom, e_one, e_ord_seq]);
+    let call_fa_ok = t.pod.push_expr(ExprView::Call { callee: c_fadd, list_start: ls_fa, arg_count: lc_fa }, sp());
+
+    // Invalid: load(Release) & store(Acquire)
+    let (ls_bad_ld, lc_bad_ld) = t.pod.push_expr_list(&[ref_atom, e_ord_rel]);
+    let call_bad_ld = t.pod.push_expr(ExprView::Call { callee: c_load, list_start: ls_bad_ld, arg_count: lc_bad_ld }, sp());
+    let (ls_bad_st, lc_bad_st) = t.pod.push_expr_list(&[ref_atom, e_one, e_ord_acq]);
+    let call_bad_st = t.pod.push_expr(ExprView::Call { callee: c_store, list_start: ls_bad_st, arg_count: lc_bad_st }, sp());
+
+    // Invalid: AtomicPtr::fetch_add
+    let (ls_pn, lc_pn) = t.pod.push_expr_list(&[]);
+    let call_null = t.pod.push_expr(ExprView::Call { callee: c_ptr_null, list_start: ls_pn, arg_count: lc_pn }, sp());
+    let vp = t.pod.push_expr(ExprView::Var(p_var), sp());
+    let (ls_apn, lc_apn) = t.pod.push_expr_list(&[vp]);
+    let init_aptr = t.pod.push_expr(ExprView::Call { callee: c_aptr_new, list_start: ls_apn, arg_count: lc_apn }, sp());
+    let ref_aptr = t.pod.push_expr(ExprView::Borrow { kind: BorrowKind::Shared, target: aptr }, sp());
+    let (ls_bad_pa, lc_bad_pa) = t.pod.push_expr_list(&[ref_aptr, e_one, e_ord_seq]);
+    let call_bad_pa = t.pod.push_expr(ExprView::Call { callee: c_aptr_fadd, list_start: ls_bad_pa, arg_count: lc_bad_pa }, sp());
+
+    let (ss, sl) = t.pod.push_stmts(&[
+        (StmtView::Let { name: atom, mutable: false, ty: TypeId::ATOMIC_I32, init: init_atom }, sp()),
+        (StmtView::Expr(call_st_ok), sp()),
+        (StmtView::Expr(call_fa_ok), sp()),
+        (StmtView::Expr(call_bad_ld), sp()),
+        (StmtView::Expr(call_bad_st), sp()),
+        (StmtView::Let { name: p_var, mutable: false, ty: TypeId::raw_ptr_of(TypeId::I32, true), init: call_null }, sp()),
+        (StmtView::Let { name: aptr, mutable: false, ty: TypeId::atomic_ptr_of(TypeId::I32), init: init_aptr }, sp()),
+        (StmtView::Expr(call_bad_pa), sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ss,
+        stmt_len: sl,
+        span: sp(),
+    });
+    let rep = SemaAnalyzer::analyze(&t);
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "E0596"),
+        "Atomics allow interior mutability through `&self`, got E0596: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().filter(|d| d.code == "E0308").count() >= 2,
+        "Expected E0308 for invalid load/store Ordering, got: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "E0599"),
+        "Expected E0599 for AtomicPtr::fetch_add, got: {:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn test_a3_sema_inline_asm_e0133_and_operand_mutability() {
+    use crate::core::cold_meta::{AsmDir, AsmOperand, AsmOptions, InlineAsmSpec};
+    use crate::core::pod_ast::FunctionDef;
+    let mut t = AstTable::default();
+    let imut_v = t.symbols.intern("imut_v");
+    let mut_v = t.symbols.intern("mut_v");
+    let e_zero = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let e_imut = t.pod.push_expr(ExprView::Var(imut_v), sp());
+    let e_mut = t.pod.push_expr(ExprView::Var(mut_v), sp());
+
+    let asm_safe_idx = t.cold.push_inline_asm(InlineAsmSpec {
+        template: "mov $0, $1".to_string(),
+        operands: vec![
+            AsmOperand { dir: AsmDir::Out, fixed_reg: None, expr: e_mut, out_target: Some(mut_v) },
+            AsmOperand { dir: AsmDir::In, fixed_reg: None, expr: e_imut, out_target: None },
+        ],
+        options: AsmOptions::default(),
+    });
+    let e_asm_outside = t.pod.push_expr(ExprView::InlineAsm(asm_safe_idx), sp());
+
+    let asm_immut_out = t.cold.push_inline_asm(InlineAsmSpec {
+        template: "mov $0, #1".to_string(),
+        operands: vec![AsmOperand {
+            dir: AsmDir::Out,
+            fixed_reg: None,
+            expr: e_imut,
+            out_target: Some(imut_v),
+        }],
+        options: AsmOptions::default(),
+    });
+    let e_asm_bad_out = t.pod.push_expr(ExprView::InlineAsm(asm_immut_out), sp());
+    let e_asm_in_unsafe = t.pod.push_expr(ExprView::UnsafeBlock(e_asm_bad_out), sp());
+    let e_asm_ok_unsafe = t.pod.push_expr(ExprView::UnsafeBlock(e_asm_outside), sp());
+
+    let (ss, sl) = t.pod.push_stmts(&[
+        (StmtView::Let { name: imut_v, mutable: false, ty: TypeId::I64, init: e_zero }, sp()),
+        (StmtView::Let { name: mut_v, mutable: true, ty: TypeId::I64, init: e_zero }, sp()),
+        (StmtView::Expr(e_asm_outside), sp()),
+        (StmtView::Expr(e_asm_in_unsafe), sp()),
+        (StmtView::Expr(e_asm_ok_unsafe), sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ss,
+        stmt_len: sl,
+        span: sp(),
+    });
+    let rep = SemaAnalyzer::analyze(&t);
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "E0133"),
+        "asm! outside unsafe must report E0133: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| matches!(d.code, "E0384" | "E0596")),
+        "asm! out(reg) immutable var must report E0384/E0596: {:?}",
+        rep.diagnostics
+    );
+    assert_eq!(rep.diagnostics.len(), 2, "Expected exactly E0133 and E0384/E0596, got: {:?}", rep.diagnostics);
+}

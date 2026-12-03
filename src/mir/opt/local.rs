@@ -5,14 +5,15 @@
 //! boolean joins, unreachable block pruning, and dynamic `u16` backward-liveness DCE.
 
 use crate::core::BinaryOp;
+use super::a3_opt::{inline_asm_in_vregs, inline_asm_out_vregs, rewrite_a3_inst_uses, wave_a3_barrier_flags, wave_a3_max_vreg};
 use super::float_fold::{
     float_op_dst, float_op_gp_dst, float_op_has_side_effect, float_op_max_vreg, float_op_uses,
     pass_float_const_fold, rewrite_float_op_gp_uses,
 };
-use super::passes::{pass_canonical_renumber, pass_jump_threading, pass_local_cse};
+use super::passes::{pass_canonical_renumber, pass_canonical_renumber_with_asms, pass_jump_threading, pass_local_cse};
 use crate::mir::vm::MirVm;
 pub use crate::mir::MirOptStats;
-use crate::mir::{MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{MirAsmSpec, MirInst, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -67,42 +68,37 @@ pub struct MirOptimizer;
 impl MirOptimizer {
     /// Runs intraprocedural fixed-point optimization over a single function's MIR stream.
     pub fn optimize(mir: &[MirInst]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, None)
+        Self::optimize_impl(mir, None, None)
     }
 
     /// Runs fixed-point optimization including IEEE-754 constant folding against `float_consts`.
-    pub fn optimize_with_floats(
-        mir: &[MirInst],
-        float_consts: &mut Vec<u64>,
-    ) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts))
+    pub fn optimize_with_floats(mir: &[MirInst], float_consts: &mut Vec<u64>) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, Some(float_consts), None)
     }
 
-    fn optimize_impl(
-        mir: &[MirInst],
-        mut float_consts: Option<&mut Vec<u64>>,
-    ) -> (Vec<MirInst>, MirOptStats) {
-        let mut stats = MirOptStats {
-            raw_inst_count: mir.len(),
-            ..Default::default()
-        };
+    pub fn optimize_with_asms(mir: &[MirInst], float_consts: &mut Vec<u64>, inline_asms: &mut [MirAsmSpec]) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms))
+    }
+
+    fn optimize_impl(mir: &[MirInst], mut float_consts: Option<&mut Vec<u64>>, inline_asms: Option<&mut [MirAsmSpec]>) -> (Vec<MirInst>, MirOptStats) {
+        let mut stats = MirOptStats { raw_inst_count: mir.len(), ..Default::default() };
         let mut cur = mir.to_vec();
         for _ in 0..8 {
             stats.passes_run += 1;
             let prev = cur.clone();
-            cur = Self::pass_const_copy_algebraic(&cur, &mut stats);
+            cur = Self::pass_const_copy_algebraic(&cur, inline_asms.as_deref(), &mut stats);
             if let Some(fc) = float_consts.as_deref_mut() {
                 cur = pass_float_const_fold(&cur, fc, &mut stats);
             }
             cur = pass_local_cse(&cur, &mut stats);
             cur = pass_jump_threading(&cur, &mut stats);
             cur = Self::pass_unreachable_and_labels(&cur, &mut stats);
-            cur = Self::pass_liveness_dce(&cur, &mut stats);
+            cur = Self::pass_liveness_dce(&cur, inline_asms.as_deref(), &mut stats);
             if cur == prev {
                 break;
             }
         }
-        cur = pass_canonical_renumber(&cur);
+        cur = pass_canonical_renumber_with_asms(&cur, inline_asms);
         stats.opt_inst_count = cur.len();
         (cur, stats)
     }
@@ -206,13 +202,13 @@ impl MirOptimizer {
                     | MirVecOp::Free { .. } => {}
                 },
                 MirInst::FloatOp(fop) => max_r = max_r.max(float_op_max_vreg(fop)),
-                _ => {}
+                other => max_r = max_r.max(wave_a3_max_vreg(other)),
             }
         }
         max_r
     }
 
-    fn pass_const_copy_algebraic(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
+    fn pass_const_copy_algebraic(mir: &[MirInst], inline_asms: Option<&[MirAsmSpec]>, stats: &mut MirOptStats) -> Vec<MirInst> {
         let mut out = Vec::with_capacity(mir.len() + 8);
         let mut consts: HashMap<u16, i32> = HashMap::new();
         let mut copies: HashMap<u16, u16> = HashMap::new();
@@ -836,14 +832,17 @@ impl MirOptimizer {
                 MirInst::BinOp64 { .. } | MirInst::IntCvt { .. } | MirInst::StackLoad64 { .. }
                 | MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. }
                 | MirInst::AtomicOp(_) | MirInst::InlineAsm { .. } => {
-                    if matches!(inst, MirInst::InlineAsm { .. }) { consts.clear(); copies.clear(); }
-                    if matches!(inst, MirInst::StackStore64 { .. } | MirInst::AtomicOp(_) | MirInst::InlineAsm { .. }) {
-                        slot_regs.clear(); slot_consts.clear();
-                    }
-                    for d in super::passes::wave_a3_defs_uses(inst).0.into_iter().flatten() {
+                    let rewritten = rewrite_a3_inst_uses(inst, &mut |r| resolve(r, &copies));
+                    let (clr_cc, clr_mem) = wave_a3_barrier_flags(rewritten, inline_asms);
+                    if clr_cc { consts.clear(); copies.clear(); }
+                    if clr_mem { slot_regs.clear(); slot_consts.clear(); }
+                    for d in super::a3_opt::wave_a3_defs_uses(rewritten).0.into_iter().flatten() {
                         invalidate(d, &mut consts, &mut copies, &mut slot_regs);
                     }
-                    out.push(inst);
+                    if let MirInst::InlineAsm { spec_idx } = rewritten {
+                        for d in inline_asm_out_vregs(spec_idx, inline_asms) { invalidate(d, &mut consts, &mut copies, &mut slot_regs); }
+                    }
+                    out.push(rewritten);
                 }
             }
         }
@@ -893,7 +892,8 @@ impl MirOptimizer {
         out
     }
 
-    fn pass_liveness_dce(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<MirInst> {
+    fn pass_liveness_dce(mir: &[MirInst], inline_asms: Option<&[MirAsmSpec]>, stats: &mut MirOptStats) -> Vec<MirInst> {
+        let opaque_asm = inline_asms.is_none() && mir.iter().any(|i| matches!(i, MirInst::InlineAsm { .. }));
         let n = mir.len();
         if n == 0 {
             return Vec::new();
@@ -1081,8 +1081,12 @@ impl MirOptimizer {
                     }
                     MirInst::JumpIfZero { cond_reg, .. } => im.insert(cond_reg),
                     MirInst::Ret { src } => im.insert(src),
+                    MirInst::InlineAsm { spec_idx } => {
+                        for d in inline_asm_out_vregs(spec_idx, inline_asms) { im.remove(d); }
+                        for u in inline_asm_in_vregs(spec_idx, inline_asms) { im.insert(u); }
+                    }
                     other => {
-                        let (defs, uses) = super::passes::wave_a3_defs_uses(other);
+                        let (defs, uses) = super::a3_opt::wave_a3_defs_uses(other);
                         for d in defs.into_iter().flatten() { im.remove(d); }
                         for u in uses.into_iter().flatten() { im.insert(u); }
                     }
@@ -1110,7 +1114,12 @@ impl MirOptimizer {
                 | MirInst::MoveReg { dst, .. }
                 | MirInst::BinOp { dst, .. }
                 | MirInst::VecOp(MirVecOp::Get { dst, .. } | MirVecOp::GetByte { dst, .. })
-                | MirInst::StackLoad { dst, .. } => !live_out[i].contains(dst),
+                | MirInst::StackLoad { dst, .. } => !opaque_asm && !live_out[i].contains(dst),
+                MirInst::LoadImm64 { dst, .. }
+                | MirInst::LoadParam64 { dst, .. }
+                | MirInst::BinOp64 { dst, .. }
+                | MirInst::IntCvt { dst, .. }
+                | MirInst::StackLoad64 { dst, .. } => !opaque_asm && !live_out[i].contains(dst),
                 MirInst::FloatOp(fop) => {
                     !float_op_has_side_effect(fop)
                         && float_op_dst(fop).is_some_and(|dst| !live_out[i].contains(dst))

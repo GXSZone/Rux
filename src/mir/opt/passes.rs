@@ -5,58 +5,8 @@ use crate::core::BinaryOp;
 use super::float_fold::{
     float_op_dst, float_op_gp_dst, remap_float_op_vregs, rewrite_float_op_gp_uses,
 };
-use crate::mir::{MirAtomicOp, MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
+use crate::mir::{MirInst, MirOptStats, MirVecOp, SysIntrinsic, MAX_CALL_ARGS};
 use std::collections::HashMap;
-
-/// Returns `([def0, def1], [use0, use1])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
-pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16>; 2]) {
-    match inst {
-        MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
-            ([Some(dst), None], [None, None])
-        }
-        MirInst::BinOp64 { dst, lhs, rhs, .. } => ([Some(dst), None], [Some(lhs), Some(rhs)]),
-        MirInst::IntCvt { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
-        MirInst::StackLoad64 {
-            dst,
-            index_reg,
-            has_index,
-            ..
-        } => (
-            [Some(dst), None],
-            [if has_index { Some(index_reg) } else { None }, None],
-        ),
-        MirInst::StackStore64 {
-            index_reg,
-            has_index,
-            src,
-            ..
-        } => (
-            [None, None],
-            [Some(src), if has_index { Some(index_reg) } else { None }],
-        ),
-        MirInst::PrintInt64 { src, .. } => ([None, None], [Some(src), None]),
-        MirInst::AtomicOp(aop) => match aop {
-            MirAtomicOp::Load { dst, .. } => ([Some(dst), None], [None, None]),
-            MirAtomicOp::Store { val_reg, .. } => ([None, None], [Some(val_reg), None]),
-            MirAtomicOp::Swap { dst, val_reg, .. }
-            | MirAtomicOp::Rmw {
-                dst_old: dst,
-                val_reg,
-                ..
-            } => ([Some(dst), None], [Some(val_reg), None]),
-            MirAtomicOp::Cas {
-                dst_old,
-                dst_ok,
-                expected_reg,
-                new_reg,
-                ..
-            } => ([Some(dst_old), Some(dst_ok)], [Some(expected_reg), Some(new_reg)]),
-            MirAtomicOp::Fence { .. } => ([None, None], [None, None]),
-        },
-        MirInst::InlineAsm { .. } => ([None, None], [None, None]),
-        _ => ([None, None], [None, None]),
-    }
-}
 
 /// Threads jumps directly through trivial boolean join labels (`Label(L); JumpIfZero(r, L_false)`
 /// or `Label(L); Jump(L_next)`), collapsing short-circuit `&&`/`||` and inlined predicate diamonds.
@@ -572,16 +522,22 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                 }
                 out.push(MirInst::FloatOp(rewritten));
             }
-            MirInst::LoadImm64 { dst, .. }
-            | MirInst::LoadParam64 { dst, .. }
-            | MirInst::BinOp64 { dst, .. }
-            | MirInst::IntCvt { dst, .. }
-            | MirInst::StackLoad64 { dst, .. } => {
+            MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
                 kill_reg(dst, &mut expr_map, &mut alias);
                 out.push(inst);
             }
-            MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. } => out.push(inst),
+            MirInst::BinOp64 { dst, .. }
+            | MirInst::IntCvt { dst, .. }
+            | MirInst::StackLoad64 { dst, .. } => {
+                let rewritten = super::a3_opt::rewrite_a3_inst_uses(inst, &mut |r| canon(r, &alias));
+                kill_reg(dst, &mut expr_map, &mut alias);
+                out.push(rewritten);
+            }
+            MirInst::StackStore64 { .. } | MirInst::PrintInt64 { .. } => {
+                out.push(super::a3_opt::rewrite_a3_inst_uses(inst, &mut |r| canon(r, &alias)));
+            }
             MirInst::AtomicOp(aop) => {
+                let rewritten = super::a3_opt::rewrite_a3_inst_uses(inst, &mut |r| canon(r, &alias));
                 match aop {
                     crate::mir::MirAtomicOp::Load { dst, .. }
                     | crate::mir::MirAtomicOp::Swap { dst, .. }
@@ -595,7 +551,7 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
                     crate::mir::MirAtomicOp::Store { .. }
                     | crate::mir::MirAtomicOp::Fence { .. } => {}
                 }
-                out.push(inst);
+                out.push(rewritten);
             }
             MirInst::InlineAsm { .. } => {
                 expr_map.clear();
@@ -610,6 +566,13 @@ pub(super) fn pass_local_cse(mir: &[MirInst], stats: &mut MirOptStats) -> Vec<Mi
 /// Densely renumbers virtual registers (`0..N`) and basic-block labels (`0..M`) in order of
 /// first appearance so structurally isomorphic monomorphized functions emit identical MIR/ISA bytes.
 pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
+    pass_canonical_renumber_with_asms(mir, None)
+}
+
+pub(super) fn pass_canonical_renumber_with_asms(
+    mir: &[MirInst],
+    mut inline_asms: Option<&mut [crate::mir::MirAsmSpec]>,
+) -> Vec<MirInst> {
     let mut vreg_map: HashMap<u16, u16> = HashMap::new();
     let mut lbl_map: HashMap<u16, u16> = HashMap::new();
     let mut next_v = 0u16;
@@ -919,6 +882,13 @@ pub(super) fn pass_canonical_renumber(mir: &[MirInst]) -> Vec<MirInst> {
             MirInst::InlineAsm { spec_idx } => MirInst::InlineAsm { spec_idx },
         };
         out.push(mapped);
+    }
+    if let Some(asms) = inline_asms.as_deref_mut() {
+        for spec in asms.iter_mut() {
+            for op in &mut spec.operands {
+                op.vreg = map_v(op.vreg);
+            }
+        }
     }
     out
 }

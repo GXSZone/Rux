@@ -1,6 +1,7 @@
 //! Place resolution, container-element borrow writeback, and indirect l-value lowering
 //! methods for [super::super::super::fn_ctx::FnLowerer].
 
+mod a3_atomic;
 mod assign;
 mod raw_ptr;
 
@@ -786,7 +787,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn resolve_indirect_target(&mut self, expr_id: ExprId) -> Option<(u16, TypeId)> {
+    pub(in crate::mir) fn resolve_indirect_target(&mut self, expr_id: ExprId) -> Option<(u16, TypeId)> {
         if !self.expr_touches_mut_ptr(expr_id) {
             return None;
         }
