@@ -7,7 +7,7 @@ mod expr;
 mod items;
 mod items_trait;
 pub mod lexer;
-mod macro_exp;
+pub mod macro_exp;
 pub mod parser;
 mod stmt;
 #[cfg(test)]

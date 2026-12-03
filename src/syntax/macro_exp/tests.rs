@@ -558,3 +558,398 @@ fn test_scoped_preprocessor_fast_path_redefinition_and_field_hygiene() {
     assert!(joined.contains("logged__hyg_"), "got: {joined}");
     assert!(joined.contains("println ! ( \"{}\" , x )"), "got: {joined}");
 }
+
+#[test]
+fn test_ruxts01_wire_layout_and_nested_roundtrip() {
+    use super::proc_bridge::{
+        decode_ruxts01, encode_ruxts01, RUXTS01_HEADER_BYTES, RUXTS01_MAGIC, RUXTS01_RECORD_BYTES,
+        WireDelimiter, WireLitKind, WireSpacing, WireTokenKind,
+    };
+
+    let src = "fn demo(a::b) -> i32 { let s = \"hi\"; let c = 'z'; 42u32 }";
+    let mut stream = TokenStream::from_source(src).expect("parse token stream");
+    stream.push_leaf(
+        crate::syntax::lexer::Token::new(TokenKind::Ident, crate::core::Span::new(0, 0)),
+        SyntaxContextId::ROOT,
+        "r#match",
+    );
+    let wire = encode_ruxts01(&stream);
+
+    assert!(wire.len() >= RUXTS01_HEADER_BYTES);
+    assert_eq!(&wire[0..8], &RUXTS01_MAGIC);
+    let token_count = u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]) as usize;
+    let string_bytes = u32::from_le_bytes([wire[12], wire[13], wire[14], wire[15]]) as usize;
+    assert_eq!(
+        wire.len(),
+        RUXTS01_HEADER_BYTES + token_count * RUXTS01_RECORD_BYTES + string_bytes
+    );
+
+    // Check first record (`fn` -> Ident, non-raw) and `Paren` group record (index 2).
+    let rec0 = &wire[16..34];
+    assert_eq!(rec0[0], WireTokenKind::Ident as u8);
+    assert_eq!(rec0[1], 0);
+    let rec2 = &wire[16 + 2 * 18..16 + 3 * 18];
+    assert_eq!(rec2[0], WireTokenKind::Group as u8);
+    assert_eq!(rec2[1], WireDelimiter::Paren as u8);
+    // `a`, `:`, `:`, `b` => 4 direct wire records because `::` splits into Joint + Alone puncts.
+    assert_eq!(u32::from_le_bytes([rec2[10], rec2[11], rec2[12], rec2[13]]), 4);
+    let rec4 = &wire[16 + 4 * 18..16 + 5 * 18];
+    assert_eq!(rec4[0], WireTokenKind::Punct as u8);
+    assert_eq!(rec4[1], WireSpacing::Joint as u8);
+    assert_eq!(u32::from_le_bytes([rec4[10], rec4[11], rec4[12], rec4[13]]), ':' as u32);
+    let rec5 = &wire[16 + 5 * 18..16 + 6 * 18];
+    assert_eq!(rec5[0], WireTokenKind::Punct as u8);
+    assert_eq!(rec5[1], WireSpacing::Alone as u8);
+
+    // Verify `Literal` flags for string and char exist in records.
+    let mut saw_str_lit = false;
+    let mut saw_char_lit = false;
+    let mut saw_raw_ident = false;
+    for r in 0..token_count {
+        let rec = &wire[16 + r * 18..16 + (r + 1) * 18];
+        if rec[0] == WireTokenKind::Literal as u8 && rec[1] == WireLitKind::Str as u8 {
+            saw_str_lit = true;
+        }
+        if rec[0] == WireTokenKind::Literal as u8 && rec[1] == WireLitKind::Char as u8 {
+            saw_char_lit = true;
+        }
+        if rec[0] == WireTokenKind::Ident as u8 && rec[1] == 1 {
+            saw_raw_ident = true;
+        }
+    }
+    assert!(saw_str_lit && saw_char_lit && saw_raw_ident);
+
+    let decoded = decode_ruxts01(&wire).expect("decode RUXTS01");
+    assert_eq!(decoded.to_source_string(), stream.to_source_string());
+
+    // Verify `Delimiter::None` (flags=3) inlines child tokens transparently.
+    let mut none_wire = Vec::from(&RUXTS01_MAGIC[..]);
+    none_wire.extend_from_slice(&2u32.to_le_bytes());
+    none_wire.extend_from_slice(&3u32.to_le_bytes());
+    // Group(None, child_count=1)
+    none_wire.push(WireTokenKind::Group as u8);
+    none_wire.push(WireDelimiter::None as u8);
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    none_wire.extend_from_slice(&1u32.to_le_bytes());
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    // Ident("foo")
+    none_wire.push(WireTokenKind::Ident as u8);
+    none_wire.push(0);
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    none_wire.extend_from_slice(&0u32.to_le_bytes());
+    none_wire.extend_from_slice(&3u32.to_le_bytes());
+    none_wire.extend_from_slice(b"foo");
+    let none_dec = decode_ruxts01(&none_wire).expect("decode Delimiter::None");
+    assert_eq!(none_dec.to_source_string(), "foo");
+
+    assert!(decode_ruxts01(b"BAD").is_err());
+    assert!(decode_ruxts01(b"BADMAGIC\x00\x00\x00\x00\x00\x00\x00\x00").is_err());
+}
+
+#[test]
+fn test_ruxts01_hygiene_isolation_on_synthesized_bindings() {
+    use super::proc_bridge::{decode_ruxts01_hygienic, encode_ruxts01};
+    use super::transcriber::render_hygienic_source;
+    use crate::core::Span;
+    use crate::syntax::lexer::Token;
+
+    let call_src = "caller_x";
+    let input_stream = TokenStream::from_source(call_src).expect("call-site stream");
+    let call_tok = input_stream.flatten_tokens()[0].0;
+
+    let mut hygiene = HygieneTable::new();
+    let mut synth = TokenStream::from_source("{ let tmp: i32 = 1; tmp + }").unwrap();
+    // Inject the call-site `caller_x` token with its exact original span inside `{ ... }`.
+    let mut inner_with_call = TokenStream::new();
+    let brace_inner = match synth.get(0).unwrap() {
+        TokenTree::Delimited { stream, .. } => stream.clone(),
+        _ => unreachable!(),
+    };
+    inner_with_call.extend_from_stream(&brace_inner);
+    inner_with_call.push_leaf(
+        Token::new(TokenKind::Ident, call_tok.span),
+        SyntaxContextId::ROOT,
+        "caller_x",
+    );
+    synth = TokenStream::new();
+    synth.push_delimited(
+        DelimKind::Brace,
+        Span::default(),
+        Span::default(),
+        inner_with_call,
+    );
+
+    let wire = encode_ruxts01(&synth);
+    let restored1 =
+        decode_ruxts01_hygienic(&wire, &mut hygiene, &input_stream, Span::new(10, 20)).unwrap();
+    let restored2 =
+        decode_ruxts01_hygienic(&wire, &mut hygiene, &input_stream, Span::new(30, 40)).unwrap();
+
+    let rendered1 = render_hygienic_source(&restored1, &hygiene);
+    let rendered2 = render_hygienic_source(&restored2, &hygiene);
+    assert!(rendered1.contains("tmp__hyg_"), "got: {rendered1}");
+    assert!(rendered2.contains("tmp__hyg_"), "got: {rendered2}");
+    assert_ne!(rendered1, rendered2, "each expansion must get distinct hygiene mark");
+    assert!(rendered1.contains("caller_x") && !rendered1.contains("caller_x__hyg_"));
+}
+
+#[test]
+fn test_pod_parser_proc_macro_metadata_and_fn_flag_registration() {
+    use crate::core::cold_meta::ProcMacroKind;
+    use crate::core::pod_ast::FunctionSignature;
+    use crate::syntax::PodParser;
+
+    let src = r#"
+        #[proc_macro]
+        pub fn make_id(input: TokenStream) -> TokenStream {
+            input
+        }
+
+        #[proc_macro_derive(MyDerive, attributes(helper, extra))]
+        pub fn derive_my_trait(input: TokenStream) -> TokenStream {
+            input
+        }
+
+        #[proc_macro_attribute]
+        pub fn trace_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
+            item
+        }
+
+        pub fn normal_helper() -> i32 {
+            7
+        }
+    "#;
+    let mut table = PodParser::parse_module(src).expect("parse proc_macro definitions");
+    assert_eq!(table.cold.pools().proc_macro_defs.len(), 3);
+
+    let make_id_sym = table.symbols.intern("make_id");
+    let fn_macro = table
+        .cold
+        .find_proc_macro(ProcMacroKind::Function, make_id_sym)
+        .expect("Function proc_macro registered");
+    assert_eq!(fn_macro.fn_idx, Some(0));
+
+    let my_derive_sym = table.symbols.intern("MyDerive");
+    let derive_macro = table
+        .cold
+        .find_proc_macro(ProcMacroKind::Derive, my_derive_sym)
+        .expect("Derive proc_macro registered");
+    assert_eq!(table.symbols.resolve(derive_macro.fn_name), "derive_my_trait");
+    assert_eq!(derive_macro.helper_attrs.len(), 2);
+    assert_eq!(table.symbols.resolve(derive_macro.helper_attrs[0]), "helper");
+    assert_eq!(table.symbols.resolve(derive_macro.helper_attrs[1]), "extra");
+
+    let trace_fn_sym = table.symbols.intern("trace_fn");
+    let attr_macro = table
+        .cold
+        .find_proc_macro(ProcMacroKind::Attribute, trace_fn_sym)
+        .expect("Attribute proc_macro registered");
+    assert_eq!(attr_macro.fn_idx, Some(2));
+
+    for idx in 0..3 {
+        let sig = table.signature("", Some(&table.functions[idx]));
+        assert!(sig.is_proc_macro());
+        assert_ne!(sig.fn_flags() & FunctionSignature::FN_FLAG_PROC_MACRO, 0);
+    }
+    let normal_sig = table.signature("", Some(&table.functions[3]));
+    assert!(!normal_sig.is_proc_macro());
+}
+
+#[test]
+fn test_derive_serialize_deserialize_struct_enum_and_composability() {
+    use super::expand_source_tokens_scoped;
+    use crate::syntax::PodParser;
+
+    // Plain #[derive(Copy)] stays on the zero-cost fast path (`Ok(None)`).
+    let copy_only = "#[derive(Copy)]\nstruct Plain { a: i32 }\nfn main() -> i32 { 0 }";
+    assert!(expand_source_tokens_scoped(copy_only).unwrap().is_none());
+
+    let src = r#"
+        trait Serialize {
+            fn serialize(&self) -> i32;
+        }
+        trait Deserialize<'de> {
+            fn deserialize() -> Self;
+        }
+        trait Handler {
+            fn handle(&self, v: i32) -> i32;
+        }
+
+        #[derive(Copy, Serialize, Deserialize)]
+        #[repr(C)]
+        struct Record<T: Handler> {
+            id: i32,
+            #[serde(rename = "public_val")]
+            val: i32,
+            #[serde(skip)]
+            secret: i32,
+            tag: T,
+        }
+
+        #[derive(Serialize, Deserialize)]
+        enum Packet {
+            Ping,
+            Data(i32, i32),
+            #[serde(skip)]
+            Internal(i32),
+        }
+
+        async fn run_async(h: &dyn Handler) -> i32 {
+            let f = |x: i32| x + 1;
+            h.handle(f(41))
+        }
+    "#;
+
+    let (_, lexs) = expand_source_tokens_scoped(src)
+        .expect("expand derive")
+        .expect("active derives");
+    let joined = lexs.join(" ");
+    assert!(joined.contains("Serialize for Record"), "got: {joined}");
+    assert!(joined.contains("Deserialize < 'de > for Record"), "got: {joined}");
+    assert!(joined.contains("public_val"), "got: {joined}");
+    assert!(!joined.contains("self . secret"), "skipped field leaked: {joined}");
+    assert!(joined.contains("Serialize for Packet"), "got: {joined}");
+    assert!(joined.contains("Deserialize < 'de > for Packet"), "got: {joined}");
+    assert!(joined.contains("__ser_acc__hyg_"), "hygiene missing: {joined}");
+
+    let table = PodParser::parse_module(src).expect("PodParser parses derived AST cleanly");
+    let has_ser = table
+        .trait_impls
+        .iter()
+        .any(|ti| table.symbols.resolve(ti.trait_name) == "Serialize");
+    let has_de = table
+        .trait_impls
+        .iter()
+        .any(|ti| table.symbols.resolve(ti.trait_name) == "Deserialize");
+    assert!(has_ser && has_de);
+}
+
+#[test]
+fn test_custom_proc_macro_derive_attr_and_function_expansion() {
+    use crate::core::cold_meta::ProcMacroKind;
+    use crate::syntax::PodParser;
+
+    fn my_custom_derive(input: &TokenStream) -> Result<TokenStream, super::tt::MacroError> {
+        let _ = input;
+        TokenStream::from_source("impl CustomTag for Widget { fn tag(&self) -> i32 { let t = 99; t } }")
+    }
+
+    let mut expander = MacroExpander::new();
+    expander.register_proc_macro_handler(
+        ProcMacroKind::Derive,
+        "CustomTag",
+        vec!["custom_helper".to_string()],
+        my_custom_derive,
+    );
+    assert!(expander.is_registered("CustomTag"));
+
+    let src = r#"
+        #[proc_macro]
+        pub fn gen_const(_input: TokenStream) -> TokenStream {
+            "fn generated_val() -> i32 { 123 }"
+        }
+
+        #[proc_macro_attribute]
+        pub fn passthrough(_attr: TokenStream, item: TokenStream) -> TokenStream {
+            item
+        }
+
+        #[derive(CustomTag)]
+        struct Widget {
+            #[custom_helper]
+            x: i32,
+        }
+
+        #[passthrough]
+        fn kept() -> i32 { 5 }
+
+        gen_const!();
+    "#;
+    let expanded_src = expander.expand_source_macros(src).expect("expand custom proc macros");
+    assert!(expanded_src.contains("impl CustomTag for Widget"));
+    assert!(expanded_src.contains("t__hyg_"));
+    assert!(expanded_src.contains("fn generated_val"));
+    assert!(expanded_src.contains("fn kept"));
+
+    let table = PodParser::parse_module(&expanded_src).expect("parse custom expanded code");
+    assert!(table
+        .functions
+        .iter()
+        .any(|f| table.symbols.resolve(f.name) == "generated_val"));
+    assert!(table
+        .trait_impls
+        .iter()
+        .any(|ti| table.symbols.resolve(ti.trait_name) == "CustomTag"));
+}
+
+#[test]
+fn test_invoke_proc_macro_process_ruxts01_rpc() {
+    use super::proc_bridge::{invoke_proc_macro_process, resolve_proc_macro_plugin_exe};
+    use std::process::Command;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rux_proc_macro_test_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let rs_path = temp_dir.join("plugin.rs");
+    let exe_name = if cfg!(windows) {
+        "rux_test_plugin.exe"
+    } else {
+        "rux_test_plugin"
+    };
+    let exe_path = temp_dir.join(exe_name);
+
+    let plugin_src = r#"
+use std::io::{Read, Write};
+fn main() {
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf).unwrap();
+    assert_eq!(&buf[0..8], b"RUXTS01\0");
+    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let str_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let rec_end = 16 + (count as usize) * 18;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RUXTS01\0");
+    out.extend_from_slice(&(count + 1).to_le_bytes());
+    out.extend_from_slice(&(str_len + 2).to_le_bytes());
+    out.extend_from_slice(&buf[16..rec_end]);
+    // Append one Ident("ok") record
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&str_len.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&buf[rec_end..]);
+    out.extend_from_slice(b"ok");
+    std::io::stdout().write_all(&out).unwrap();
+}
+"#;
+    std::fs::write(&rs_path, plugin_src).expect("write plugin source");
+    let rustc = option_env!("RUSTC").unwrap_or("rustc");
+    let status = Command::new(rustc)
+        .arg("--edition")
+        .arg("2021")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .status()
+        .expect("invoke rustc for proc-macro test helper");
+    assert!(status.success(), "rustc failed building test plugin");
+
+    let input = TokenStream::from_source("fn hello() {}").expect("input tokens");
+    let output = invoke_proc_macro_process(&exe_path, &input).expect("RPC roundtrip");
+    assert_eq!(output.to_source_string(), "fn hello() {} ok");
+
+    // Verify `RUX_PROC_MACRO_<NAME>` lookup helper.
+    std::env::set_var("RUX_PROC_MACRO_ECHO_OK", &exe_path);
+    assert_eq!(
+        resolve_proc_macro_plugin_exe("echo_ok").as_deref(),
+        Some(exe_path.as_path())
+    );
+    std::env::remove_var("RUX_PROC_MACRO_ECHO_OK");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

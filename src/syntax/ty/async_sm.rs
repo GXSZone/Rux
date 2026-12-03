@@ -661,7 +661,7 @@ impl<'a> PodParser<'a> {
             };
             if !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
-                self.capture_generic_fn_template_with_async(attrs, true);
+                self.capture_generic_fn_template_with_async(attrs.clone(), true);
                 if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {
                     tmpl.is_unsafe |= is_unsafe;
                 }

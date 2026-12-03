@@ -591,7 +591,7 @@ impl<'a> PodParser<'a> {
             };
             if !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
-                self.capture_generic_fn_template(attrs);
+                self.capture_generic_fn_template(attrs.clone());
                 if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {
                     tmpl.is_unsafe |= is_unsafe;
                 }
@@ -746,5 +746,8 @@ impl<'a> PodParser<'a> {
         self.table.set_fn_param_borrows(fn_idx, param_borrows);
         self.table.set_fn_param_muts(fn_idx, param_muts);
         self.table.set_fn_ret_borrow(fn_idx, return_borrow);
+        if attrs.proc_macro_kind.is_some() {
+            self.register_proc_macro_fn(&attrs, name, fn_idx, fn_span);
+        }
     }
 }

@@ -2,9 +2,9 @@
 //! for `rux::syntax`.
 
 use crate::core::cold_meta::{CrateAttrOp, CrateAttrQuery};
-use crate::core::cold_meta::{InlineHint, LangItem};
+use crate::core::cold_meta::{InlineHint, LangItem, ProcMacroKind, ProcMacroMeta};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
-use crate::core::Span;
+use crate::core::{Span, SymbolId};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::parser::state::{ParseError, ParsedAttrFlags, PodParser};
 
@@ -298,6 +298,11 @@ impl<'a> PodParser<'a> {
                 }
             }
             "test" => flags.is_test = true,
+            "proc_macro" => flags.proc_macro_kind = Some(ProcMacroKind::Function),
+            "proc_macro_attribute" => flags.proc_macro_kind = Some(ProcMacroKind::Attribute),
+            "proc_macro_derive" if self.peek().kind == TokenKind::LParen => {
+                self.parse_proc_macro_derive_args(flags);
+            }
             _ => {
                 if self.peek().kind == TokenKind::LParen {
                     self.skip_balanced_parens();
@@ -367,6 +372,43 @@ impl<'a> PodParser<'a> {
             ParsedAttrFlags::default()
         } else {
             flags
+        }
+    }
+
+    fn parse_proc_macro_derive_args(&mut self, flags: &mut ParsedAttrFlags) {
+        self.advance(); // `(`
+        flags.proc_macro_kind = Some(ProcMacroKind::Derive);
+        let mut pdepth = 1usize;
+        while !self.is_eof() && pdepth > 0 {
+            let (t, tidx) = self.advance_idx();
+            match t.kind {
+                TokenKind::LParen => pdepth += 1,
+                TokenKind::RParen => pdepth -= 1,
+                TokenKind::Ident if pdepth == 1 => {
+                    let ident = self.lex_at(tidx).to_string();
+                    if ident == "attributes" && self.peek().kind == TokenKind::LParen {
+                        self.advance(); // `(`
+                        let mut adepth = 1usize;
+                        while !self.is_eof() && adepth > 0 {
+                            let (at, aidx) = self.advance_idx();
+                            match at.kind {
+                                TokenKind::LParen => adepth += 1,
+                                TokenKind::RParen => adepth -= 1,
+                                TokenKind::Ident if adepth == 1 => {
+                                    let attr_name = self.lex_at(aidx).to_string();
+                                    if !flags.proc_macro_helper_attrs.contains(&attr_name) {
+                                        flags.proc_macro_helper_attrs.push(attr_name);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if flags.proc_macro_derive_name.is_none() {
+                        flags.proc_macro_derive_name = Some(ident);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -479,5 +521,47 @@ impl<'a> PodParser<'a> {
                 0
             }
         }
+    }
+
+    pub(in crate::syntax) fn register_proc_macro_fn(
+        &mut self,
+        attrs: &ParsedAttrFlags,
+        fn_name: SymbolId,
+        fn_idx: usize,
+        span: Span,
+    ) {
+        let Some(kind) = attrs.proc_macro_kind else {
+            return;
+        };
+        let macro_name_str = match kind {
+            ProcMacroKind::Derive => attrs
+                .proc_macro_derive_name
+                .clone()
+                .unwrap_or_else(|| {
+                    let full = self.table.symbols.resolve(fn_name);
+                    full.rsplit("::").next().unwrap_or(full).to_string()
+                }),
+            ProcMacroKind::Function | ProcMacroKind::Attribute => {
+                let full = self.table.symbols.resolve(fn_name);
+                full.rsplit("::").next().unwrap_or(full).to_string()
+            }
+        };
+        let macro_name = self.table.symbols.intern(&macro_name_str);
+        let helper_attrs: Vec<SymbolId> = attrs
+            .proc_macro_helper_attrs
+            .iter()
+            .map(|h| self.table.symbols.intern(h))
+            .collect();
+        self.table.cold.push_proc_macro(ProcMacroMeta {
+            kind,
+            macro_name,
+            fn_name,
+            fn_idx: Some(fn_idx as u32),
+            helper_attrs,
+            span,
+        });
+        let mut sig = self.table.signature("", Some(&self.table.functions[fn_idx]));
+        sig.set_proc_macro(true);
+        debug_assert!(sig.is_proc_macro());
     }
 }

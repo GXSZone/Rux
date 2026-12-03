@@ -1,6 +1,6 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
-use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, UnionDef};
+use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, ProcMacroKind, UnionDef};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -99,7 +99,7 @@ pub struct ParseError {
     pub span: Span,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(in crate::syntax) struct ParsedAttrFlags {
     pub(in crate::syntax) derive_copy: bool,
     pub(in crate::syntax) is_test: bool,
@@ -110,6 +110,9 @@ pub(in crate::syntax) struct ParsedAttrFlags {
     pub(in crate::syntax) inline_hint: InlineHint,
     pub(in crate::syntax) lang_item: Option<LangItem>,
     pub(in crate::syntax) repr: Option<ReprSpec>,
+    pub(in crate::syntax) proc_macro_kind: Option<ProcMacroKind>,
+    pub(in crate::syntax) proc_macro_derive_name: Option<String>,
+    pub(in crate::syntax) proc_macro_helper_attrs: Vec<String>,
 }
 
 impl ParsedAttrFlags {
@@ -125,6 +128,15 @@ impl ParsedAttrFlags {
         }
         if other.lang_item.is_some() {
             self.lang_item = other.lang_item;
+        }
+        if other.proc_macro_kind.is_some() {
+            self.proc_macro_kind = other.proc_macro_kind;
+        }
+        if other.proc_macro_derive_name.is_some() {
+            self.proc_macro_derive_name = other.proc_macro_derive_name;
+        }
+        if !other.proc_macro_helper_attrs.is_empty() {
+            self.proc_macro_helper_attrs.extend(other.proc_macro_helper_attrs);
         }
         if let Some(repr) = other.repr {
             match self.repr {

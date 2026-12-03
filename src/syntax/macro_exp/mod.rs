@@ -11,15 +11,22 @@ pub mod fragments;
 pub mod hygiene;
 pub(in crate::syntax) mod legacy_builtin;
 pub mod matcher;
+pub mod proc_bridge;
+mod proc_derive;
 pub mod transcriber;
 pub mod tt;
 
 #[cfg(test)]
 mod tests;
 
+use crate::core::cold_meta::ProcMacroKind;
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use hygiene::HygieneTable;
 use matcher::{parse_macro_rules_in_source, try_parse_macro_rules_at, MacroDef, MacroRegistry};
+use proc_bridge::{
+    expand_proc_macros_in_stream, has_env_proc_macro_hint, ProcMacroCallback, ProcMacroEntry,
+    ProcMacroRegistry,
+};
 use transcriber::{
     expand_invocation_recursive, expand_stream_recursive, render_hygienic_source,
     render_hygienic_tokens, DEFAULT_MAX_RECURSION_DEPTH,
@@ -27,10 +34,11 @@ use transcriber::{
 use tt::{DelimKind, MacroError, TokenStream, TokenTree};
 
 /// Unified deep interface for compiling, registering, and hygienically expanding
-/// `macro_rules!` macros over `TokenStream`s and source text.
+/// `macro_rules!` and `proc_macro` macros over `TokenStream`s and source text.
 #[derive(Debug, Clone)]
 pub struct MacroExpander {
     registry: MacroRegistry,
+    proc_macros: ProcMacroRegistry,
     hygiene: HygieneTable,
     max_depth: usize,
 }
@@ -46,6 +54,7 @@ impl MacroExpander {
     pub fn new() -> Self {
         Self {
             registry: MacroRegistry::new(),
+            proc_macros: ProcMacroRegistry::new(),
             hygiene: HygieneTable::new(),
             max_depth: DEFAULT_MAX_RECURSION_DEPTH,
         }
@@ -55,6 +64,7 @@ impl MacroExpander {
     pub fn with_max_depth(max_depth: usize) -> Self {
         Self {
             registry: MacroRegistry::new(),
+            proc_macros: ProcMacroRegistry::new(),
             hygiene: HygieneTable::new(),
             max_depth,
         }
@@ -78,9 +88,29 @@ impl MacroExpander {
         self.registry.register(def);
     }
 
+    /// Registers a procedural macro descriptor (external binary, callback, or inline entry).
+    pub fn register_proc_macro(&mut self, entry: ProcMacroEntry) {
+        self.proc_macros.register(entry);
+    }
+
+    /// Registers an in-tree procedural macro callback bridged through `RUXTS01`.
+    pub fn register_proc_macro_handler(
+        &mut self,
+        kind: ProcMacroKind,
+        name: impl Into<String>,
+        helper_attrs: Vec<String>,
+        handler: ProcMacroCallback,
+    ) {
+        self.proc_macros
+            .register_handler(kind, name, helper_attrs, handler);
+    }
+
     /// Returns `true` if a macro named `name` is currently registered.
     pub fn is_registered(&self, name: &str) -> bool {
         self.registry.contains(name)
+            || self.proc_macros.get(ProcMacroKind::Function, name).is_some()
+            || self.proc_macros.get(ProcMacroKind::Derive, name).is_some()
+            || self.proc_macros.get(ProcMacroKind::Attribute, name).is_some()
     }
 
     /// Returns `true` if `name` is registered and marked with `#[macro_export]`.
@@ -119,20 +149,38 @@ impl MacroExpander {
         self.expand_invocation(name, &args)
     }
 
-    /// Recursively expands all registered macro invocations inside `stream`.
+    /// Recursively expands all registered `macro_rules!` and procedural macros inside `stream`.
     pub fn expand_stream(&mut self, stream: &TokenStream) -> Result<TokenStream, MacroError> {
-        expand_stream_recursive(&self.registry, &mut self.hygiene, stream, self.max_depth)
+        let (after_proc, _) = expand_proc_macros_in_stream(
+            stream,
+            &self.proc_macros,
+            &mut self.hygiene,
+            self.max_depth,
+        )?;
+        let expanded = expand_stream_recursive(
+            &self.registry,
+            &mut self.hygiene,
+            &after_proc,
+            self.max_depth,
+        )?;
+        let (final_stream, _) = expand_proc_macros_in_stream(
+            &expanded,
+            &self.proc_macros,
+            &mut self.hygiene,
+            self.max_depth,
+        )?;
+        Ok(final_stream)
     }
 
     /// Parses any `macro_rules!` definitions inside `source`, strips those definitions,
-    /// recursively expands all invocations, and renders hygienically isolated source text.
+    /// recursively expands all invocations and procedural macros, and renders hygienically
+    /// isolated source text.
     pub fn expand_source_macros(&mut self, source: &str) -> Result<String, MacroError> {
         let (defs, remaining) = parse_macro_rules_in_source(source)?;
         for def in defs {
             self.registry.register(def);
         }
-        let expanded =
-            expand_stream_recursive(&self.registry, &mut self.hygiene, &remaining, self.max_depth)?;
+        let expanded = self.expand_stream(&remaining)?;
         Ok(render_hygienic_source(&expanded, &self.hygiene))
     }
 
@@ -170,36 +218,59 @@ fn collect_exported_macros(
     Ok(())
 }
 
-/// Fast-path-preserving, scope-aware macro preprocessor for `PodParser::parse_module`.
+/// Fast-path-preserving, scope-aware macro and procedural macro preprocessor for `PodParser::parse_module`.
 ///
 /// Returns `Ok(None)` with zero extra allocations when `source` contains no `macro_rules!`
-/// definitions. When `macro_rules!` definitions exist, collects `#[macro_export]` macros across
-/// inline `mod` blocks, expands user macros per lexical/module scope while preserving built-in
-/// macro fast paths unless explicitly shadowed, and returns original-span tokens paired with
-/// hygienically renamed lexemes.
+/// definitions, active `#[derive(...)]` expansions, `#[proc_macro*]` markers, or active
+/// `RUX_PROC_MACRO_*` environment plugins.
 pub(in crate::syntax) fn expand_source_tokens_scoped(
     source: &str,
 ) -> Result<Option<(Vec<Token>, Vec<String>)>, MacroError> {
-    if !source.contains("macro_rules") {
+    if !source.contains("macro_rules")
+        && !source.contains("derive")
+        && !source.contains("proc_macro")
+        && !has_env_proc_macro_hint(source)
+    {
         return Ok(None);
     }
     let raw_tokens = SwarLexer::tokenize(source);
     let stream = TokenStream::from_tokens(&raw_tokens, source)?;
+
+    let mut hygiene = HygieneTable::new();
+    let proc_registry = ProcMacroRegistry::new();
+    let (after_proc, proc_expanded) = expand_proc_macros_in_stream(
+        &stream,
+        &proc_registry,
+        &mut hygiene,
+        DEFAULT_MAX_RECURSION_DEPTH,
+    )?;
+
     let mut exported = MacroRegistry::new();
     let mut has_any_def = false;
-    collect_exported_macros(&stream, &mut exported, &mut has_any_def)?;
-    if !has_any_def {
+    collect_exported_macros(&after_proc, &mut exported, &mut has_any_def)?;
+    if !has_any_def && !proc_expanded {
         return Ok(None);
     }
 
-    let mut hygiene = HygieneTable::new();
-    let expanded = expand_stream_recursive(
-        &exported,
-        &mut hygiene,
-        &stream,
-        DEFAULT_MAX_RECURSION_DEPTH,
-    )?;
-    let flat = render_hygienic_tokens(&expanded, &hygiene);
+    let final_stream = if has_any_def {
+        let after_macros = expand_stream_recursive(
+            &exported,
+            &mut hygiene,
+            &after_proc,
+            DEFAULT_MAX_RECURSION_DEPTH,
+        )?;
+        let (re_proc, _) = expand_proc_macros_in_stream(
+            &after_macros,
+            &proc_registry,
+            &mut hygiene,
+            DEFAULT_MAX_RECURSION_DEPTH,
+        )?;
+        re_proc
+    } else {
+        after_proc
+    };
+
+    let flat = render_hygienic_tokens(&final_stream, &hygiene);
     let mut tokens = Vec::with_capacity(flat.len() + 1);
     let mut lexemes = Vec::with_capacity(flat.len() + 1);
     for (tok, _, lex) in flat {

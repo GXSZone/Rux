@@ -916,22 +916,46 @@ fn render_stream_rec(
                 out.push((*tok, *ctx, "for".to_string()));
                 prev_kind = Some(TokenKind::KwFor);
                 i += 1;
-                while let Some(TokenTree::Leaf(ftok, fctx)) = stream.get(i) {
-                    if ftok.kind == TokenKind::KwIn {
-                        break;
+                // Only treat `for` as a loop pattern when followed by `in` before `{` or `;`
+                // (distinguishing `for x in iter` from `impl Trait for Type`).
+                let mut has_in = false;
+                let mut probe = i;
+                while let Some(ptree) = stream.get(probe) {
+                    match ptree {
+                        TokenTree::Leaf(ptok, _) if ptok.kind == TokenKind::KwIn => {
+                            has_in = true;
+                            break;
+                        }
+                        TokenTree::Leaf(ptok, _)
+                            if matches!(ptok.kind, TokenKind::LBrace | TokenKind::Semi) =>
+                        {
+                            break;
+                        }
+                        TokenTree::Delimited {
+                            delim: DelimKind::Brace,
+                            ..
+                        } => break,
+                        _ => probe += 1,
                     }
-                    let lex = stream.lexeme_at(i).unwrap_or("");
-                    if is_ident_leaf(*ftok, lex)
-                        && *fctx != SyntaxContextId::ROOT
-                        && !is_pattern_ctor_or_ignored(stream, i, lex)
-                    {
-                        pending_for_bindings.push((lex.to_string(), *fctx));
-                        out.push((*ftok, *fctx, hygiene.hygienic_ident_name(lex, *fctx)));
-                    } else {
-                        out.push((*ftok, *fctx, lex.to_string()));
+                }
+                if has_in {
+                    while let Some(TokenTree::Leaf(ftok, fctx)) = stream.get(i) {
+                        if ftok.kind == TokenKind::KwIn {
+                            break;
+                        }
+                        let lex = stream.lexeme_at(i).unwrap_or("");
+                        if is_ident_leaf(*ftok, lex)
+                            && *fctx != SyntaxContextId::ROOT
+                            && !is_pattern_ctor_or_ignored(stream, i, lex)
+                        {
+                            pending_for_bindings.push((lex.to_string(), *fctx));
+                            out.push((*ftok, *fctx, hygiene.hygienic_ident_name(lex, *fctx)));
+                        } else {
+                            out.push((*ftok, *fctx, lex.to_string()));
+                        }
+                        prev_kind = Some(ftok.kind);
+                        i += 1;
                     }
-                    prev_kind = Some(ftok.kind);
-                    i += 1;
                 }
             }
             TokenTree::Leaf(tok, ctx) => {

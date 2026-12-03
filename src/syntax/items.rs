@@ -711,5 +711,4 @@ impl<'a> PodParser<'a> {
             span: Span::new(kw.span.start, rb.span.end),
         });
     }
-
 }
