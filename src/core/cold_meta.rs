@@ -4,11 +4,14 @@
 //! storing out-of-line constant pools and future cold extension tables with zero upfront
 //! heap allocation (`Vec::new()`).
 
-use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
+use crate::core::layout::{ReprKind, ReprSpec};
 use crate::core::{
-    BorrowKind, ExprId, Span, StructFieldDef, SymbolId, SymbolInterner, TypeId,
+    BorrowKind, ExprId, Span, StructFieldDef, SymbolId, TypeId,
 };
 use std::collections::HashMap;
+
+#[path = "cold_stream.rs"]
+mod cold_stream;
 
 /// Compiler-known language items registered via `#[lang = "..."]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,13 +187,14 @@ pub struct GenericParamSpec {
     pub span: Span,
 }
 
-/// Single predicate in a `where` clause (e.g. `where T: Clone` or `where <T as Tr>::Item: Eq`).
+/// Single predicate in a `where` clause (e.g. `where T: Clone` or `where for<'a> F: Fn(&'a i32)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WherePredicateSpec {
     pub target_ty: TypeId,
     pub target_name: SymbolId,
     pub bounds: Vec<TraitBoundSpec>,
     pub lifetime_bounds: Vec<SymbolId>,
+    pub hrtb_lifetimes: Vec<SymbolId>,
     pub span: Span,
 }
 
@@ -284,6 +288,75 @@ pub struct ImplTraitBoundsMeta {
     pub span: Span,
 }
 
+/// Cold-side descriptor for `TypeId::tuple(tuple_idx)` (`kind = 9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TupleMeta {
+    pub elem_types: Vec<TypeId>,
+    pub elem_offsets: Vec<u32>,
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub is_copy: bool,
+    pub span: Span,
+}
+
+/// Cold-side signature descriptor for `TypeId::fn_ptr(fn_sig_idx)` (`kind = 8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnPtrSig {
+    pub param_types: Vec<TypeId>,
+    pub return_ty: TypeId,
+    pub is_unsafe: bool,
+    pub hrtb_lifetimes: Vec<SymbolId>,
+    pub span: Span,
+}
+
+/// Minimal capture mode inferred for a single free variable captured by a closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CaptureMode {
+    ByRef = 0,
+    ByMutRef = 1,
+    ByMove = 2,
+}
+
+/// Highest callable trait capability implemented by a closure environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ClosureFnKind {
+    Fn = 0,
+    FnMut = 1,
+    FnOnce = 2,
+}
+
+/// Single captured environment field inside a [`ClosureMeta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosureCaptureSpec {
+    pub name: SymbolId,
+    pub ty: TypeId,
+    pub mode: CaptureMode,
+    pub field_idx: u32,
+    pub span: Span,
+}
+
+/// Cold-side descriptor for a closure expression (`ExprView::Closure`) and `TypeId::closure_ty`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureMeta {
+    pub closure_idx: u32,
+    pub env_struct_idx: Option<usize>,
+    pub env_struct_name: SymbolId,
+    pub fn_kind: ClosureFnKind,
+    pub is_move: bool,
+    pub is_copy: bool,
+    pub param_names: Vec<SymbolId>,
+    pub param_types: Vec<TypeId>,
+    pub return_ty: TypeId,
+    pub captures: Vec<ClosureCaptureSpec>,
+    pub call_fn_name: SymbolId,
+    pub call_mut_fn_name: SymbolId,
+    pub call_once_fn_name: SymbolId,
+    pub fn_ptr_adapter_name: SymbolId,
+    pub span: Span,
+}
+
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
 
@@ -330,6 +403,12 @@ pub struct AstColdMeta {
     fn_trait_bounds: Vec<FnTraitBoundsMeta>,
     /// Interned `impl Trait` bound metadata indexed by `TypeId::impl_trait_idx()`.
     impl_trait_bounds: Vec<ImplTraitBoundsMeta>,
+    /// Interned tuple type descriptors indexed by `TypeId::tuple_idx()`.
+    tuples: Vec<TupleMeta>,
+    /// Interned bare function-pointer signatures indexed by `TypeId::fn_ptr_idx()`.
+    fn_ptrs: Vec<FnPtrSig>,
+    /// Closure environment and capability descriptors indexed by `closure_idx`.
+    closures: Vec<ClosureMeta>,
 }
 
 impl AstColdMeta {
@@ -384,29 +463,6 @@ impl AstColdMeta {
     #[inline]
     pub(super) fn last_union_span_end(&self) -> Option<u32> {
         self.unions.last().map(|u| u.span.end)
-    }
-
-    pub(super) fn append_union_interface_stream(
-        &self,
-        symbols: &SymbolInterner,
-        out: &mut Vec<u8>,
-    ) {
-        for udef in &self.unions {
-            let uname = symbols.resolve(udef.name).as_bytes();
-            out.extend_from_slice(&(uname.len() as u32).to_le_bytes());
-            out.extend_from_slice(uname);
-            out.extend_from_slice(&udef.size_bytes.to_le_bytes());
-            out.extend_from_slice(&udef.align_bytes.to_le_bytes());
-            Self::append_repr_bytes(out, udef.repr);
-            out.extend_from_slice(&(udef.fields.len() as u32).to_le_bytes());
-            for field in &udef.fields {
-                let fname = symbols.resolve(field.name).as_bytes();
-                out.extend_from_slice(&(fname.len() as u32).to_le_bytes());
-                out.extend_from_slice(fname);
-                out.extend_from_slice(&field.ty.0.to_le_bytes());
-                out.extend_from_slice(&field.offset_bytes.to_le_bytes());
-            }
-        }
     }
 
     pub fn push_union(&mut self, def: UnionDef) -> usize {
@@ -494,32 +550,6 @@ impl AstColdMeta {
     #[inline]
     pub fn is_lang_item_symbol(&self, sym: SymbolId) -> bool {
         self.lang_items.values().any(|&s| s == sym)
-    }
-
-    pub(super) fn append_crate_interface_stream(
-        &self,
-        symbols: &SymbolInterner,
-        out: &mut Vec<u8>,
-    ) {
-        out.push(u8::from(self.is_no_std()));
-        out.push(u8::from(self.is_no_main()));
-        out.extend_from_slice(&(self.features.len() as u32).to_le_bytes());
-        for feat in &self.features {
-            let fb = feat.as_bytes();
-            out.extend_from_slice(&(fb.len() as u32).to_le_bytes());
-            out.extend_from_slice(fb);
-        }
-        let mut sorted_lang: Vec<(u8, SymbolId)> = self
-            .lang_items
-            .iter()
-            .map(|(item, &sym)| (item.as_u8(), sym))
-            .collect();
-        sorted_lang.sort_unstable_by_key(|&(tag, sym)| (tag, sym.0));
-        out.extend_from_slice(&(sorted_lang.len() as u32).to_le_bytes());
-        for (tag, sym) in sorted_lang {
-            out.push(tag);
-            Self::push_bytes(out, symbols.resolve(sym).as_bytes());
-        }
     }
 
     /// Returns the inline hint for `fn_idx`, defaulting to [`InlineHint::None`].
@@ -745,33 +775,6 @@ impl AstColdMeta {
         &self.impl_trait_bounds
     }
 
-    #[inline]
-    pub(super) fn has_trait_cold_meta(&self) -> bool {
-        !self.trait_exts.is_empty()
-            || !self.trait_impl_exts.is_empty()
-            || !self.assoc_projs.is_empty()
-            || !self.fn_trait_bounds.is_empty()
-            || !self.impl_trait_bounds.is_empty()
-    }
-
-    pub(super) fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
-        out.push(match repr.kind {
-            ReprKind::Rust => 0,
-            ReprKind::C => 1,
-            ReprKind::Transparent => 2,
-        });
-        Self::push_opt_u32(out, repr.packed);
-        Self::push_opt_u32(out, repr.align);
-        out.push(match repr.int_repr {
-            None => 0,
-            Some(ReprInt::U8) => 1, Some(ReprInt::I8) => 2,
-            Some(ReprInt::U16) => 3, Some(ReprInt::I16) => 4,
-            Some(ReprInt::U32) => 5, Some(ReprInt::I32) => 6,
-            Some(ReprInt::U64) => 7, Some(ReprInt::I64) => 8,
-            Some(ReprInt::Usize) => 9, Some(ReprInt::Isize) => 10,
-        });
-    }
-
     /// Interns an IEEE-754 bit pattern into `float_consts`, preserving exact bit identity
     /// (so `+0.0`, `-0.0`, and distinct NaN payloads never collide).
     pub fn intern_float(&mut self, bits: u64) -> u32 {
@@ -821,245 +824,6 @@ impl AstColdMeta {
         self.inline_asms.get(asm_idx as usize)
     }
 
-    pub(super) fn append_inline_asm_bytes(out: &mut Vec<u8>, spec: &InlineAsmSpec) {
-        Self::push_bytes(out, spec.template.as_bytes());
-        out.extend_from_slice(&[
-            u8::from(spec.options.nomem),
-            u8::from(spec.options.nostack),
-            u8::from(spec.options.preserves_flags),
-            u8::from(spec.options.readonly),
-            u8::from(spec.options.pure),
-        ]);
-        Self::push_u32(out, spec.operands.len() as u32);
-        for op in &spec.operands {
-            out.push(op.dir.as_u8());
-            if let Some(reg) = &op.fixed_reg {
-                out.push(1);
-                Self::push_bytes(out, reg.as_bytes());
-            } else {
-                out.push(0);
-            }
-            Self::push_u32(out, op.expr.0);
-            Self::push_opt_u32(out, op.out_target.map(|s| s.0));
-        }
-    }
-
-    fn append_u64_pool(out: &mut Vec<u8>, vals: &[u64]) {
-        Self::push_u32(out, vals.len() as u32);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn append_repr_pool(out: &mut Vec<u8>, reprs: &[ReprSpec]) {
-        Self::push_u32(out, reprs.len() as u32);
-        for &repr in reprs {
-            Self::append_repr_bytes(out, repr);
-        }
-    }
-
-    fn append_union_bytes(out: &mut Vec<u8>, u: &UnionDef) {
-        Self::push_u32(out, u.name.0);
-        Self::push_u32(out, u.size_bytes);
-        Self::push_u32(out, u.align_bytes);
-        Self::append_repr_bytes(out, u.repr);
-        Self::push_u32(out, u.fields.len() as u32);
-        for f in &u.fields {
-            Self::push_u32(out, f.name.0);
-            Self::push_u32(out, f.ty.0);
-            Self::push_u32(out, f.offset_bytes);
-        }
-    }
-
-    #[inline]
-    fn push_u32(out: &mut Vec<u8>, v: u32) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[inline]
-    fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-        Self::push_u32(out, bytes.len() as u32);
-        out.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn push_opt_u32(out: &mut Vec<u8>, opt: Option<u32>) {
-        match opt {
-            Some(v) => { out.push(1); Self::push_u32(out, v); }
-            None => out.push(0),
-        }
-    }
-
-    fn push_u32_iter(out: &mut Vec<u8>, len: usize, vals: impl Iterator<Item = u32>) {
-        Self::push_u32(out, len as u32);
-        for v in vals {
-            Self::push_u32(out, v);
-        }
-    }
-
-    fn append_trait_bounds(out: &mut Vec<u8>, bounds: &[TraitBoundSpec]) {
-        Self::push_u32(out, bounds.len() as u32);
-        for b in bounds {
-            Self::push_u32(out, b.trait_name.0);
-            out.push(u8::from(b.is_negative) | (u8::from(b.is_maybe) << 1));
-            Self::push_u32_iter(out, b.type_args.len(), b.type_args.iter().map(|t| t.0));
-            Self::push_u32(out, b.assoc_bindings.len() as u32);
-            for ab in &b.assoc_bindings {
-                Self::push_u32(out, ab.name.0);
-                Self::push_u32(out, ab.ty.0);
-            }
-            Self::push_u32_iter(out, b.higher_ranked_lifetimes.len(), b.higher_ranked_lifetimes.iter().map(|s| s.0));
-        }
-    }
-
-    fn append_generic_params(out: &mut Vec<u8>, params: &[GenericParamSpec]) {
-        Self::push_u32(out, params.len() as u32);
-        for p in params {
-            Self::push_u32(out, p.name.0);
-            out.push(u8::from(matches!(p.kind, GenericParamKind::Lifetime)) | (u8::from(p.is_maybe_unsized) << 1));
-            Self::push_u32(out, p.default_ty.map_or(u32::MAX, |t| t.0));
-            Self::append_trait_bounds(out, &p.bounds);
-        }
-    }
-
-    fn append_where_preds(out: &mut Vec<u8>, preds: &[WherePredicateSpec]) {
-        Self::push_u32(out, preds.len() as u32);
-        for wp in preds {
-            Self::push_u32(out, wp.target_ty.0);
-            Self::push_u32(out, wp.target_name.0);
-            Self::append_trait_bounds(out, &wp.bounds);
-            Self::push_u32_iter(out, wp.lifetime_bounds.len(), wp.lifetime_bounds.iter().map(|s| s.0));
-        }
-    }
-
-    fn append_assoc_types(out: &mut Vec<u8>, assocs: &[AssocTypeSpec]) {
-        Self::push_u32(out, assocs.len() as u32);
-        for a in assocs {
-            Self::push_u32(out, a.name.0);
-            Self::push_u32(out, a.default_ty.map_or(u32::MAX, |t| t.0));
-            Self::push_u32(out, a.assigned_ty.map_or(u32::MAX, |t| t.0));
-            Self::append_generic_params(out, &a.generic_params);
-            Self::append_trait_bounds(out, &a.bounds);
-            Self::append_where_preds(out, &a.where_clauses);
-        }
-    }
-
-    pub(super) fn append_trait_interface_stream(&self, out: &mut Vec<u8>) {
-        if !self.has_trait_cold_meta() {
-            return;
-        }
-        out.push(b'X');
-        Self::push_u32(out, self.trait_exts.len() as u32);
-        for t in &self.trait_exts {
-            Self::push_u32(out, t.trait_idx);
-            Self::push_u32(out, t.name.0);
-            out.push(u8::from(t.is_unsafe) | (u8::from(t.is_auto) << 1));
-            Self::append_generic_params(out, &t.generic_params);
-            Self::append_trait_bounds(out, &t.super_traits);
-            Self::append_where_preds(out, &t.where_clauses);
-            Self::append_assoc_types(out, &t.assoc_types);
-            Self::push_u32(out, t.methods.len() as u32);
-            for m in &t.methods {
-                Self::push_u32(out, m.name.0);
-                Self::push_u32(out, m.return_ty.0);
-                out.push(u8::from(m.takes_self_value) | (u8::from(m.is_unsafe) << 1));
-                Self::append_generic_params(out, &m.generic_params);
-                for ty in &m.param_types {
-                    Self::push_u32(out, ty.0);
-                }
-                Self::append_where_preds(out, &m.where_clauses);
-            }
-        }
-        Self::push_u32(out, self.trait_impl_exts.len() as u32);
-        for imp in &self.trait_impl_exts {
-            Self::push_u32(out, imp.impl_idx);
-            Self::push_u32(out, imp.trait_name.0);
-            Self::push_u32(out, imp.target_ty.0);
-            Self::push_u32(out, imp.target_name.0);
-            out.push(u8::from(imp.is_negative) | (u8::from(imp.is_unsafe) << 1));
-            Self::append_generic_params(out, &imp.generic_params);
-            Self::append_where_preds(out, &imp.where_clauses);
-            Self::append_assoc_types(out, &imp.assoc_types);
-        }
-        Self::push_u32(out, self.fn_trait_bounds.len() as u32);
-        for fb in &self.fn_trait_bounds {
-            Self::push_u32(out, fb.fn_idx);
-            Self::append_generic_params(out, &fb.generic_params);
-            Self::append_where_preds(out, &fb.where_clauses);
-        }
-        Self::push_u32(out, self.impl_trait_bounds.len() as u32);
-        for ib in &self.impl_trait_bounds {
-            out.push(u8::from(ib.is_return_position));
-            Self::append_trait_bounds(out, &ib.bounds);
-        }
-    }
-
-    fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
-        Self::push_u32(out, flags.len() as u32);
-        for &f in flags {
-            out.push(u8::from(f));
-        }
-    }
-
-    /// Appends canonical cold metadata bytes into a semantic hash stream.
-    pub(super) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
-        if self.float_consts.is_empty()
-            && self.attr_blobs.is_empty()
-            && self.cold_spans.is_empty()
-            && self.struct_reprs.is_empty()
-            && self.enum_reprs.is_empty()
-            && self.unions.is_empty()
-            && self.fn_is_unsafe.is_empty()
-            && self.inline_asms.is_empty()
-            && self.crate_flags == 0
-            && self.features.is_empty()
-            && self.lang_items.is_empty()
-            && self.fn_inline_hints.is_empty()
-            && self.fn_is_cold.is_empty()
-            && self.fn_is_intrinsic.is_empty()
-            && !self.has_trait_cold_meta()
-        {
-            return;
-        }
-        out.push(b'M');
-        Self::append_u64_pool(out, &self.float_consts);
-        Self::append_u64_pool(out, &self.attr_blobs);
-        Self::push_u32_iter(out, self.cold_spans.len(), self.cold_spans.iter().copied());
-        Self::append_repr_pool(out, &self.struct_reprs);
-        Self::append_repr_pool(out, &self.enum_reprs);
-        Self::push_u32(out, self.unions.len() as u32);
-        self.unions.iter().for_each(|u| Self::append_union_bytes(out, u));
-        Self::push_bools(out, &self.fn_is_unsafe);
-        Self::push_u32(out, self.inline_asms.len() as u32);
-        self.inline_asms.iter().for_each(|s| Self::append_inline_asm_bytes(out, s));
-        out.push(u8::from(self.is_no_std()));
-        out.push(u8::from(self.is_no_main()));
-        Self::push_u32(out, self.features.len() as u32);
-        self.features.iter().for_each(|f| Self::push_bytes(out, f.as_bytes()));
-        let mut sorted_lang: Vec<(u8, u32)> =
-            self.lang_items.iter().map(|(i, s)| (i.as_u8(), s.0)).collect();
-        sorted_lang.sort_unstable();
-        Self::push_u32(out, sorted_lang.len() as u32);
-        for (tag, sym_id) in sorted_lang {
-            out.push(tag);
-            Self::push_u32(out, sym_id);
-        }
-        Self::push_u32(out, self.fn_inline_hints.len() as u32);
-        self.fn_inline_hints.iter().for_each(|h| out.push(h.as_u8()));
-        Self::push_bools(out, &self.fn_is_cold);
-        Self::push_bools(out, &self.fn_is_intrinsic);
-        if self.has_trait_cold_meta() {
-            self.append_trait_interface_stream(out);
-            Self::push_u32(out, self.assoc_projs.len() as u32);
-            for ap in &self.assoc_projs {
-                Self::push_u32(out, ap.self_ty.0);
-                Self::push_u32(out, ap.trait_name.map_or(u32::MAX, |s| s.0));
-                Self::push_u32(out, ap.assoc_name.0);
-                Self::push_u32(out, ap.resolved_ty.map_or(u32::MAX, |t| t.0));
-            }
-        }
-    }
-
     /// Returns total allocated heap capacity in bytes across all cold metadata vectors.
     #[inline]
     #[cfg(test)]
@@ -1082,6 +846,9 @@ impl AstColdMeta {
             + self.assoc_projs.capacity() * std::mem::size_of::<AssocProjMeta>()
             + self.fn_trait_bounds.capacity() * std::mem::size_of::<FnTraitBoundsMeta>()
             + self.impl_trait_bounds.capacity() * std::mem::size_of::<ImplTraitBoundsMeta>()
+            + self.tuples.capacity() * std::mem::size_of::<TupleMeta>()
+            + self.fn_ptrs.capacity() * std::mem::size_of::<FnPtrSig>()
+            + self.closures.capacity() * std::mem::size_of::<ClosureMeta>()
     }
 
     /// Releases all cold backing allocations and returns the reclaimed byte count.

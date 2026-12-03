@@ -129,6 +129,42 @@ impl MirVm {
         a3_vm::eval_binop(op, l, r)
     }
 
+    fn collect_call_args(
+        mf: &crate::mir::MirFunction,
+        arg_start: u32,
+        arg_count: u16,
+        rf: &VmRegFile,
+        vm_stack: &[i32],
+        frame_base: usize,
+        stack_cap: usize,
+    ) -> Vec<i64> {
+        let entries = mf.call_args(arg_start, arg_count);
+        let mut sub = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.is_ptr() {
+                let slot = (entry.reg_or_slot as usize).min(stack_cap - 1);
+                if entry.is_deref() {
+                    let ps = frame_base + slot.min(stack_cap - 2);
+                    let lo = vm_stack[ps] as u32 as u64;
+                    let hi = vm_stack[ps + 1] as u32 as u64;
+                    sub.push((lo | (hi << 32)) as i64);
+                } else {
+                    let lo = (frame_base + slot) as u32 as u64;
+                    let hi = (VM_STACK_PTR_TAG as u32 as u64) << 32;
+                    sub.push((lo | hi) as i64);
+                }
+            } else {
+                let vr = entry.reg_or_slot as usize;
+                sub.push(if rf.is_fp[vr] {
+                    rf.fp_regs[vr] as i64
+                } else {
+                    rf.read_i64(entry.reg_or_slot)
+                });
+            }
+        }
+        sub
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_fn(
         module: &MirModule,
@@ -185,6 +221,12 @@ impl MirVm {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallIndirect {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     let mut x = m.max(dst as usize);
                     for entry in mf.call_args(arg_start, arg_count) {
@@ -194,6 +236,7 @@ impl MirVm {
                     }
                     x
                 }
+                MirInst::FnAddr { .. } => m,
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::AddrOfSlot {
                         index_reg,
@@ -389,30 +432,15 @@ impl MirVm {
                     arg_count,
                     ..
                 } => {
-                    let entries = mf.call_args(arg_start, arg_count);
-                    let mut sub = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        if entry.is_ptr() {
-                            let slot = (entry.reg_or_slot as usize).min(stack_cap - 1);
-                            if entry.is_deref() {
-                                let ps = frame_base + slot.min(stack_cap - 2);
-                                let lo = vm_stack[ps] as u32 as u64;
-                                let hi = vm_stack[ps + 1] as u32 as u64;
-                                sub.push((lo | (hi << 32)) as i64);
-                            } else {
-                                let lo = (frame_base + slot) as u32 as u64;
-                                let hi = (VM_STACK_PTR_TAG as u32 as u64) << 32;
-                                sub.push((lo | hi) as i64);
-                            }
-                        } else {
-                            let vr = entry.reg_or_slot as usize;
-                            sub.push(if rf.is_fp[vr] {
-                                rf.fp_regs[vr] as i64
-                            } else {
-                                rf.read_i64(entry.reg_or_slot)
-                            });
-                        }
-                    }
+                    let sub = Self::collect_call_args(
+                        mf,
+                        arg_start,
+                        arg_count,
+                        &rf,
+                        vm_stack,
+                        frame_base,
+                        stack_cap,
+                    );
                     let cname = mf
                         .callees
                         .get(callee_idx as usize)
@@ -445,6 +473,58 @@ impl MirVm {
                         }
                     } else {
                         rf.set_gp32(dst, sub.iter().map(|&x| x as i32).sum());
+                    }
+                }
+                MirInst::FnAddr { dst_slot, fn_idx } => {
+                    let s = frame_base + (dst_slot as usize).min(stack_cap.saturating_sub(2));
+                    vm_stack[s] = fn_idx as i32;
+                    vm_stack[s + 1] = 0;
+                }
+                MirInst::CallIndirect {
+                    dst,
+                    fn_ptr_slot,
+                    arg_start,
+                    arg_count,
+                    ..
+                } => {
+                    let s = frame_base + (fn_ptr_slot as usize).min(stack_cap.saturating_sub(2));
+                    let target_fn_idx = vm_stack[s] as u32 as usize;
+                    let sub = Self::collect_call_args(
+                        mf,
+                        arg_start,
+                        arg_count,
+                        &rf,
+                        vm_stack,
+                        frame_base,
+                        stack_cap,
+                    );
+                    if target_fn_idx < module.functions.len() {
+                        let (ri, ru, r_fp, r_64) = Self::eval_fn(
+                            module,
+                            target_fn_idx,
+                            &sub,
+                            cli_args,
+                            rodata,
+                            fn_slice_handles,
+                            fn_str_spans,
+                            heap,
+                            vm_stack,
+                            stdout,
+                            depth + 1,
+                        );
+                        if heap.has_assertion_failed() {
+                            vm_stack.truncate(frame_base);
+                            return (101, 101, false, false);
+                        }
+                        if r_fp {
+                            rf.set_fp(dst, ru);
+                        } else if r_64 {
+                            rf.set_gp64(dst, ru as i64);
+                        } else {
+                            rf.set_gp32(dst, ri);
+                        }
+                    } else {
+                        rf.set_gp32(dst, 0);
                     }
                 }
                 MirInst::SysCall { dst, op } => {

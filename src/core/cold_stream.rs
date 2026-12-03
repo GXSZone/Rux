@@ -1,0 +1,630 @@
+//! Streaming semantic and interface serialization for `AstColdMeta`.
+//!
+//! Isolated from `cold_meta.rs` as a private child module so `AstColdMeta` keeps
+//! its fields encapsulated while avoiding oversized source files.
+
+use crate::core::cold_meta::{
+    AssocProjMeta, AssocTypeSpec, AstColdMeta, ClosureMeta, FnPtrSig, FnTraitBoundsMeta,
+    GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec,
+    TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, WherePredicateSpec,
+};
+use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
+use crate::core::{SymbolId, SymbolInterner, TypeId};
+
+impl AstColdMeta {
+    /// Interns a tuple descriptor by its element types and returns its `TypeId::tuple` handle.
+    pub fn intern_tuple(&mut self, meta: TupleMeta) -> TypeId {
+        if let Some(pos) = self
+            .tuples
+            .iter()
+            .position(|existing| existing.elem_types == meta.elem_types)
+        {
+            return TypeId::tuple(pos as u32);
+        }
+        let idx = u32::try_from(self.tuples.len()).expect("Tuple cold pool exceeded u32 index space");
+        self.tuples.push(meta);
+        TypeId::tuple(idx)
+    }
+
+    /// Resolves a tuple descriptor by `TypeId::tuple_idx()`.
+    #[inline]
+    pub fn tuple_meta(&self, tuple_idx: u32) -> Option<&TupleMeta> {
+        self.tuples.get(tuple_idx as usize)
+    }
+
+    /// Updates computed layout and `Copy` flag for an existing tuple descriptor.
+    pub fn set_tuple_layout(
+        &mut self,
+        tuple_idx: u32,
+        elem_offsets: Vec<u32>,
+        size_bytes: u32,
+        align_bytes: u32,
+        is_copy: bool,
+    ) -> bool {
+        if let Some(entry) = self.tuples.get_mut(tuple_idx as usize) {
+            entry.elem_offsets = elem_offsets;
+            entry.size_bytes = size_bytes;
+            entry.align_bytes = align_bytes;
+            entry.is_copy = is_copy;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns all interned tuple descriptors.
+    #[inline]
+    pub fn tuples(&self) -> &[TupleMeta] {
+        &self.tuples
+    }
+
+    /// Interns a bare function-pointer signature and returns its `TypeId::fn_ptr` handle.
+    pub fn intern_fn_ptr(&mut self, sig: FnPtrSig) -> TypeId {
+        if let Some(pos) = self.fn_ptrs.iter().position(|existing| {
+            existing.param_types == sig.param_types
+                && existing.return_ty == sig.return_ty
+                && existing.is_unsafe == sig.is_unsafe
+                && existing.hrtb_lifetimes == sig.hrtb_lifetimes
+        }) {
+            return TypeId::fn_ptr(pos as u32);
+        }
+        let idx = u32::try_from(self.fn_ptrs.len()).expect("FnPtr cold pool exceeded u32 index space");
+        self.fn_ptrs.push(sig);
+        TypeId::fn_ptr(idx)
+    }
+
+    /// Resolves a bare function-pointer signature by `TypeId::fn_ptr_idx()`.
+    #[inline]
+    pub fn fn_ptr_sig(&self, fn_sig_idx: u32) -> Option<&FnPtrSig> {
+        self.fn_ptrs.get(fn_sig_idx as usize)
+    }
+
+    /// Returns all interned bare function-pointer signatures.
+    #[inline]
+    pub fn fn_ptrs(&self) -> &[FnPtrSig] {
+        &self.fn_ptrs
+    }
+
+    /// Appends a closure descriptor and returns `(closure_idx, TypeId::closure_ty(closure_idx))`.
+    pub fn push_closure(&mut self, mut meta: ClosureMeta) -> (u32, TypeId) {
+        let idx = u32::try_from(self.closures.len())
+            .expect("Closure cold pool exceeded u32 index space");
+        meta.closure_idx = idx;
+        self.closures.push(meta);
+        (idx, TypeId::closure_ty(idx))
+    }
+
+    /// Binds the lowered environment struct index and `Copy` flag to a closure descriptor.
+    pub fn update_closure_env(
+        &mut self,
+        closure_idx: u32,
+        env_struct_idx: usize,
+        is_copy: bool,
+    ) -> bool {
+        if let Some(entry) = self.closures.get_mut(closure_idx as usize) {
+            entry.env_struct_idx = Some(env_struct_idx);
+            entry.is_copy = is_copy;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves a closure descriptor by `closure_idx`.
+    #[inline]
+    pub fn closure_meta(&self, closure_idx: u32) -> Option<&ClosureMeta> {
+        self.closures.get(closure_idx as usize)
+    }
+
+    /// Returns all registered closure descriptors.
+    #[inline]
+    pub fn closures(&self) -> &[ClosureMeta] {
+        &self.closures
+    }
+    fn append_union_interface_item(
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+        udef: &UnionDef,
+    ) {
+        Self::push_bytes(out, symbols.resolve(udef.name).as_bytes());
+        Self::push_u32(out, udef.size_bytes);
+        Self::push_u32(out, udef.align_bytes);
+        Self::append_repr_bytes(out, udef.repr);
+        Self::push_u32(out, udef.fields.len() as u32);
+        for field in &udef.fields {
+            Self::push_bytes(out, symbols.resolve(field.name).as_bytes());
+            Self::push_u32(out, field.ty.0);
+            Self::push_u32(out, field.offset_bytes);
+        }
+    }
+
+    pub(in crate::core) fn append_union_interface_stream(
+        &self,
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+    ) {
+        self.unions
+            .iter()
+            .for_each(|udef| Self::append_union_interface_item(symbols, out, udef));
+    }
+
+    fn append_crate_features(&self, out: &mut Vec<u8>) {
+        Self::push_u32(out, self.features.len() as u32);
+        self.features
+            .iter()
+            .for_each(|feat| Self::push_bytes(out, feat.as_bytes()));
+    }
+
+    fn append_lang_items_named(&self, symbols: &SymbolInterner, out: &mut Vec<u8>) {
+        let mut sorted_lang: Vec<(u8, SymbolId)> = self
+            .lang_items
+            .iter()
+            .map(|(item, &sym)| (item.as_u8(), sym))
+            .collect();
+        sorted_lang.sort_unstable_by_key(|&(tag, sym)| (tag, sym.0));
+        Self::push_u32(out, sorted_lang.len() as u32);
+        for (tag, sym) in sorted_lang {
+            out.push(tag);
+            Self::push_bytes(out, symbols.resolve(sym).as_bytes());
+        }
+    }
+
+    fn append_crate_interface_stream(
+        &self,
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+    ) {
+        out.push(u8::from(self.is_no_std()));
+        out.push(u8::from(self.is_no_main()));
+        self.append_crate_features(out);
+        self.append_lang_items_named(symbols, out);
+    }
+
+    fn repr_kind_tag(kind: ReprKind) -> u8 {
+        match kind {
+            ReprKind::Rust => 0,
+            ReprKind::C => 1,
+            ReprKind::Transparent => 2,
+        }
+    }
+
+    fn repr_int_tag(int_repr: Option<ReprInt>) -> u8 {
+        match int_repr {
+            None => 0,
+            Some(ReprInt::U8) => 1,
+            Some(ReprInt::I8) => 2,
+            Some(ReprInt::U16) => 3,
+            Some(ReprInt::I16) => 4,
+            Some(ReprInt::U32) => 5,
+            Some(ReprInt::I32) => 6,
+            Some(ReprInt::U64) => 7,
+            Some(ReprInt::I64) => 8,
+            Some(ReprInt::Usize) => 9,
+            Some(ReprInt::Isize) => 10,
+        }
+    }
+
+    pub(in crate::core) fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
+        out.push(Self::repr_kind_tag(repr.kind));
+        Self::push_opt_u32(out, repr.packed);
+        Self::push_opt_u32(out, repr.align);
+        out.push(Self::repr_int_tag(repr.int_repr));
+    }
+
+    fn append_inline_asm_bytes(out: &mut Vec<u8>, spec: &InlineAsmSpec) {
+        Self::push_bytes(out, spec.template.as_bytes());
+        out.extend_from_slice(&[
+            u8::from(spec.options.nomem),
+            u8::from(spec.options.nostack),
+            u8::from(spec.options.preserves_flags),
+            u8::from(spec.options.readonly),
+            u8::from(spec.options.pure),
+        ]);
+        Self::push_u32(out, spec.operands.len() as u32);
+        for op in &spec.operands {
+            out.push(op.dir.as_u8());
+            if let Some(reg) = &op.fixed_reg {
+                out.push(1);
+                Self::push_bytes(out, reg.as_bytes());
+            } else {
+                out.push(0);
+            }
+            Self::push_u32(out, op.expr.0);
+            Self::push_opt_u32(out, op.out_target.map(|s| s.0));
+        }
+    }
+
+    fn append_u64_pool(out: &mut Vec<u8>, vals: &[u64]) {
+        Self::push_u32(out, vals.len() as u32);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn append_repr_pool(out: &mut Vec<u8>, reprs: &[ReprSpec]) {
+        Self::push_u32(out, reprs.len() as u32);
+        for &repr in reprs {
+            Self::append_repr_bytes(out, repr);
+        }
+    }
+
+    fn append_union_bytes(out: &mut Vec<u8>, u: &UnionDef) {
+        Self::push_u32(out, u.name.0);
+        Self::push_u32(out, u.size_bytes);
+        Self::push_u32(out, u.align_bytes);
+        Self::append_repr_bytes(out, u.repr);
+        Self::push_u32(out, u.fields.len() as u32);
+        for f in &u.fields {
+            Self::push_u32(out, f.name.0);
+            Self::push_u32(out, f.ty.0);
+            Self::push_u32(out, f.offset_bytes);
+        }
+    }
+
+    #[inline]
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        Self::push_u32(out, bytes.len() as u32);
+        out.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn push_opt_u32(out: &mut Vec<u8>, opt: Option<u32>) {
+        match opt {
+            Some(v) => {
+                out.push(1);
+                Self::push_u32(out, v);
+            }
+            None => out.push(0),
+        }
+    }
+
+    fn push_u32_iter(out: &mut Vec<u8>, len: usize, vals: impl Iterator<Item = u32>) {
+        Self::push_u32(out, len as u32);
+        for v in vals {
+            Self::push_u32(out, v);
+        }
+    }
+
+    fn append_trait_bound_item(out: &mut Vec<u8>, b: &TraitBoundSpec) {
+        Self::push_u32(out, b.trait_name.0);
+        out.push(u8::from(b.is_negative) | (u8::from(b.is_maybe) << 1));
+        Self::push_u32_iter(out, b.type_args.len(), b.type_args.iter().map(|t| t.0));
+        Self::push_u32(out, b.assoc_bindings.len() as u32);
+        for ab in &b.assoc_bindings {
+            Self::push_u32(out, ab.name.0);
+            Self::push_u32(out, ab.ty.0);
+        }
+        Self::push_u32_iter(
+            out,
+            b.higher_ranked_lifetimes.len(),
+            b.higher_ranked_lifetimes.iter().map(|s| s.0),
+        );
+    }
+
+    fn append_trait_bounds(out: &mut Vec<u8>, bounds: &[TraitBoundSpec]) {
+        Self::push_u32(out, bounds.len() as u32);
+        bounds
+            .iter()
+            .for_each(|b| Self::append_trait_bound_item(out, b));
+    }
+
+    fn append_generic_param_item(out: &mut Vec<u8>, p: &GenericParamSpec) {
+        Self::push_u32(out, p.name.0);
+        out.push(
+            u8::from(matches!(p.kind, GenericParamKind::Lifetime))
+                | (u8::from(p.is_maybe_unsized) << 1),
+        );
+        Self::push_u32(out, p.default_ty.map_or(u32::MAX, |t| t.0));
+        Self::append_trait_bounds(out, &p.bounds);
+    }
+
+    fn append_generic_params(out: &mut Vec<u8>, params: &[GenericParamSpec]) {
+        Self::push_u32(out, params.len() as u32);
+        params
+            .iter()
+            .for_each(|p| Self::append_generic_param_item(out, p));
+    }
+
+    fn append_where_pred_item(out: &mut Vec<u8>, wp: &WherePredicateSpec) {
+        Self::push_u32(out, wp.target_ty.0);
+        Self::push_u32(out, wp.target_name.0);
+        Self::append_trait_bounds(out, &wp.bounds);
+        Self::push_u32_iter(
+            out,
+            wp.lifetime_bounds.len(),
+            wp.lifetime_bounds.iter().map(|s| s.0),
+        );
+        Self::push_u32_iter(
+            out,
+            wp.hrtb_lifetimes.len(),
+            wp.hrtb_lifetimes.iter().map(|s| s.0),
+        );
+    }
+
+    fn append_where_preds(out: &mut Vec<u8>, preds: &[WherePredicateSpec]) {
+        Self::push_u32(out, preds.len() as u32);
+        preds
+            .iter()
+            .for_each(|wp| Self::append_where_pred_item(out, wp));
+    }
+
+    fn append_assoc_type_item(out: &mut Vec<u8>, a: &AssocTypeSpec) {
+        Self::push_u32(out, a.name.0);
+        Self::push_u32(out, a.default_ty.map_or(u32::MAX, |t| t.0));
+        Self::push_u32(out, a.assigned_ty.map_or(u32::MAX, |t| t.0));
+        Self::append_generic_params(out, &a.generic_params);
+        Self::append_trait_bounds(out, &a.bounds);
+        Self::append_where_preds(out, &a.where_clauses);
+    }
+
+    fn append_assoc_types(out: &mut Vec<u8>, assocs: &[AssocTypeSpec]) {
+        Self::push_u32(out, assocs.len() as u32);
+        assocs
+            .iter()
+            .for_each(|a| Self::append_assoc_type_item(out, a));
+    }
+
+    fn append_tuple_item(out: &mut Vec<u8>, t: &TupleMeta) {
+        Self::push_u32_iter(out, t.elem_types.len(), t.elem_types.iter().map(|e| e.0));
+        Self::push_u32_iter(out, t.elem_offsets.len(), t.elem_offsets.iter().copied());
+        Self::push_u32(out, t.size_bytes);
+        Self::push_u32(out, t.align_bytes);
+        out.push(u8::from(t.is_copy));
+    }
+
+    fn append_tuple_bytes(out: &mut Vec<u8>, tuples: &[TupleMeta]) {
+        Self::push_u32(out, tuples.len() as u32);
+        tuples
+            .iter()
+            .for_each(|t| Self::append_tuple_item(out, t));
+    }
+
+    fn append_fn_ptr_item(out: &mut Vec<u8>, s: &FnPtrSig) {
+        Self::push_u32_iter(out, s.param_types.len(), s.param_types.iter().map(|p| p.0));
+        Self::push_u32(out, s.return_ty.0);
+        out.push(u8::from(s.is_unsafe));
+        Self::push_u32_iter(
+            out,
+            s.hrtb_lifetimes.len(),
+            s.hrtb_lifetimes.iter().map(|l| l.0),
+        );
+    }
+
+    fn append_fn_ptr_bytes(out: &mut Vec<u8>, sigs: &[FnPtrSig]) {
+        Self::push_u32(out, sigs.len() as u32);
+        sigs.iter()
+            .for_each(|s| Self::append_fn_ptr_item(out, s));
+    }
+
+    fn append_closure_captures(out: &mut Vec<u8>, c: &ClosureMeta) {
+        Self::push_u32(out, c.captures.len() as u32);
+        for cap in &c.captures {
+            Self::push_u32(out, cap.name.0);
+            Self::push_u32(out, cap.ty.0);
+            out.push(cap.mode as u8);
+            Self::push_u32(out, cap.field_idx);
+        }
+    }
+
+    fn append_closure_names(out: &mut Vec<u8>, c: &ClosureMeta) {
+        Self::push_u32(out, c.call_fn_name.0);
+        Self::push_u32(out, c.call_mut_fn_name.0);
+        Self::push_u32(out, c.call_once_fn_name.0);
+        Self::push_u32(out, c.fn_ptr_adapter_name.0);
+    }
+
+    fn append_closure_bytes(out: &mut Vec<u8>, closures: &[ClosureMeta]) {
+        Self::push_u32(out, closures.len() as u32);
+        for c in closures {
+            Self::push_u32(out, c.closure_idx);
+            Self::push_opt_u32(
+                out,
+                c.env_struct_idx.and_then(|v| u32::try_from(v).ok()),
+            );
+            Self::push_u32(out, c.env_struct_name.0);
+            out.push(c.fn_kind as u8);
+            out.push(u8::from(c.is_move) | (u8::from(c.is_copy) << 1));
+            Self::push_u32_iter(out, c.param_names.len(), c.param_names.iter().map(|s| s.0));
+            Self::push_u32_iter(out, c.param_types.len(), c.param_types.iter().map(|t| t.0));
+            Self::push_u32(out, c.return_ty.0);
+            Self::append_closure_captures(out, c);
+            Self::append_closure_names(out, c);
+        }
+    }
+
+    fn append_trait_method_bytes(out: &mut Vec<u8>, m: &TraitMethodSig) {
+        Self::push_u32(out, m.name.0);
+        Self::push_u32(out, m.return_ty.0);
+        out.push(u8::from(m.takes_self_value) | (u8::from(m.is_unsafe) << 1));
+        Self::append_generic_params(out, &m.generic_params);
+        for ty in &m.param_types {
+            Self::push_u32(out, ty.0);
+        }
+        Self::append_where_preds(out, &m.where_clauses);
+    }
+
+    fn append_trait_exts_bytes(out: &mut Vec<u8>, traits: &[TraitDefExt]) {
+        Self::push_u32(out, traits.len() as u32);
+        for t in traits {
+            Self::push_u32(out, t.trait_idx);
+            Self::push_u32(out, t.name.0);
+            out.push(u8::from(t.is_unsafe) | (u8::from(t.is_auto) << 1));
+            Self::append_generic_params(out, &t.generic_params);
+            Self::append_trait_bounds(out, &t.super_traits);
+            Self::append_where_preds(out, &t.where_clauses);
+            Self::append_assoc_types(out, &t.assoc_types);
+            Self::push_u32(out, t.methods.len() as u32);
+            t.methods
+                .iter()
+                .for_each(|m| Self::append_trait_method_bytes(out, m));
+        }
+    }
+
+    fn append_trait_impl_exts_bytes(out: &mut Vec<u8>, impls: &[TraitImplExt]) {
+        Self::push_u32(out, impls.len() as u32);
+        for imp in impls {
+            Self::push_u32(out, imp.impl_idx);
+            Self::push_u32(out, imp.trait_name.0);
+            Self::push_u32(out, imp.target_ty.0);
+            Self::push_u32(out, imp.target_name.0);
+            out.push(u8::from(imp.is_negative) | (u8::from(imp.is_unsafe) << 1));
+            Self::append_generic_params(out, &imp.generic_params);
+            Self::append_where_preds(out, &imp.where_clauses);
+            Self::append_assoc_types(out, &imp.assoc_types);
+        }
+    }
+
+    fn append_fn_trait_bounds_bytes(out: &mut Vec<u8>, bounds: &[FnTraitBoundsMeta]) {
+        Self::push_u32(out, bounds.len() as u32);
+        for fb in bounds {
+            Self::push_u32(out, fb.fn_idx);
+            Self::append_generic_params(out, &fb.generic_params);
+            Self::append_where_preds(out, &fb.where_clauses);
+        }
+    }
+
+    fn append_impl_trait_bounds_bytes(out: &mut Vec<u8>, bounds: &[ImplTraitBoundsMeta]) {
+        Self::push_u32(out, bounds.len() as u32);
+        for ib in bounds {
+            out.push(u8::from(ib.is_return_position));
+            Self::append_trait_bounds(out, &ib.bounds);
+        }
+    }
+
+    fn append_trait_interface_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_trait_cold_meta() {
+            return;
+        }
+        out.push(b'X');
+        Self::append_trait_exts_bytes(out, &self.trait_exts);
+        Self::append_trait_impl_exts_bytes(out, &self.trait_impl_exts);
+        Self::append_fn_trait_bounds_bytes(out, &self.fn_trait_bounds);
+        Self::append_impl_trait_bounds_bytes(out, &self.impl_trait_bounds);
+    }
+
+    pub(in crate::core) fn append_crate_trait_interface_stream(
+        &self,
+        symbols: &SymbolInterner,
+        out: &mut Vec<u8>,
+    ) {
+        self.append_crate_interface_stream(symbols, out);
+        self.append_trait_interface_stream(out);
+    }
+
+    #[inline]
+    fn has_trait_cold_meta(&self) -> bool {
+        !self.trait_exts.is_empty()
+            || !self.trait_impl_exts.is_empty()
+            || !self.assoc_projs.is_empty()
+            || !self.fn_trait_bounds.is_empty()
+            || !self.impl_trait_bounds.is_empty()
+    }
+
+    #[inline]
+    fn has_b2_cold_meta(&self) -> bool {
+        !self.tuples.is_empty() || !self.fn_ptrs.is_empty() || !self.closures.is_empty()
+    }
+
+    fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
+        Self::push_u32(out, flags.len() as u32);
+        for &f in flags {
+            out.push(u8::from(f));
+        }
+    }
+
+    fn has_any_cold_meta(&self) -> bool {
+        !(self.float_consts.is_empty()
+            && self.attr_blobs.is_empty()
+            && self.cold_spans.is_empty()
+            && self.struct_reprs.is_empty()
+            && self.enum_reprs.is_empty()
+            && self.unions.is_empty()
+            && self.fn_is_unsafe.is_empty()
+            && self.inline_asms.is_empty()
+            && self.crate_flags == 0
+            && self.features.is_empty()
+            && self.lang_items.is_empty()
+            && self.fn_inline_hints.is_empty()
+            && self.fn_is_cold.is_empty()
+            && self.fn_is_intrinsic.is_empty()
+            && !self.has_trait_cold_meta()
+            && !self.has_b2_cold_meta())
+    }
+
+    fn append_lang_items_bytes(&self, out: &mut Vec<u8>) {
+        let mut sorted_lang: Vec<(u8, u32)> = self
+            .lang_items
+            .iter()
+            .map(|(i, s)| (i.as_u8(), s.0))
+            .collect();
+        sorted_lang.sort_unstable();
+        Self::push_u32(out, sorted_lang.len() as u32);
+        for (tag, sym_id) in sorted_lang {
+            out.push(tag);
+            Self::push_u32(out, sym_id);
+        }
+    }
+
+    fn append_assoc_projs_bytes(out: &mut Vec<u8>, projs: &[AssocProjMeta]) {
+        Self::push_u32(out, projs.len() as u32);
+        for ap in projs {
+            Self::push_u32(out, ap.self_ty.0);
+            Self::push_u32(out, ap.trait_name.map_or(u32::MAX, |s| s.0));
+            Self::push_u32(out, ap.assoc_name.0);
+            Self::push_u32(out, ap.resolved_ty.map_or(u32::MAX, |t| t.0));
+        }
+    }
+
+    fn append_b2_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_b2_cold_meta() {
+            return;
+        }
+        out.push(b'2');
+        Self::append_tuple_bytes(out, &self.tuples);
+        Self::append_fn_ptr_bytes(out, &self.fn_ptrs);
+        Self::append_closure_bytes(out, &self.closures);
+    }
+
+    /// Appends canonical cold metadata bytes into a semantic hash stream.
+    pub(in crate::core) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_any_cold_meta() {
+            return;
+        }
+        out.push(b'M');
+        Self::append_u64_pool(out, &self.float_consts);
+        Self::append_u64_pool(out, &self.attr_blobs);
+        Self::push_u32_iter(out, self.cold_spans.len(), self.cold_spans.iter().copied());
+        Self::append_repr_pool(out, &self.struct_reprs);
+        Self::append_repr_pool(out, &self.enum_reprs);
+        Self::push_u32(out, self.unions.len() as u32);
+        self.unions.iter().for_each(|u| Self::append_union_bytes(out, u));
+        Self::push_bools(out, &self.fn_is_unsafe);
+        Self::push_u32(out, self.inline_asms.len() as u32);
+        self.inline_asms
+            .iter()
+            .for_each(|s| Self::append_inline_asm_bytes(out, s));
+        out.push(u8::from(self.is_no_std()));
+        out.push(u8::from(self.is_no_main()));
+        Self::push_u32(out, self.features.len() as u32);
+        self.features
+            .iter()
+            .for_each(|f| Self::push_bytes(out, f.as_bytes()));
+        self.append_lang_items_bytes(out);
+        Self::push_u32(out, self.fn_inline_hints.len() as u32);
+        self.fn_inline_hints
+            .iter()
+            .for_each(|h| out.push(h.as_u8()));
+        Self::push_bools(out, &self.fn_is_cold);
+        Self::push_bools(out, &self.fn_is_intrinsic);
+        if self.has_trait_cold_meta() {
+            self.append_trait_interface_stream(out);
+            Self::append_assoc_projs_bytes(out, &self.assoc_projs);
+        }
+        self.append_b2_stream(out);
+    }
+}

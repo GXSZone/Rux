@@ -11,148 +11,7 @@ use crate::mir::{
 };
 use std::collections::HashMap;
 
-/// Threads jumps directly through trivial boolean join labels (`Label(L); JumpIfZero(r, L_false)`
-/// or `Label(L); Jump(L_next)`), collapsing short-circuit `&&`/`||` and inlined predicate diamonds.
-pub(super) fn pass_jump_threading_into(
-    mir: &[MirInst],
-    out: &mut Vec<MirInst>,
-    stats: &mut MirOptStats,
-) {
-    let mut max_lbl = 0u16;
-    let mut has_any_lbl = false;
-    for &inst in mir {
-        match inst {
-            MirInst::Label(l) => {
-                has_any_lbl = true;
-                max_lbl = max_lbl.max(l);
-            }
-            MirInst::Jump(l) | MirInst::JumpIfZero { target_label: l, .. } => {
-                max_lbl = max_lbl.max(l);
-            }
-            _ => {}
-        }
-    }
-    if !has_any_lbl {
-        out.clear();
-        out.extend_from_slice(mir);
-        return;
-    }
-
-    let lbl_cap = max_lbl as usize + 1;
-    let mut label_pos = vec![usize::MAX; lbl_cap];
-    for (idx, &inst) in mir.iter().enumerate() {
-        if let MirInst::Label(l) = inst {
-            label_pos[l as usize] = idx;
-        }
-    }
-
-    // 1. Thread trivial empty forwarding blocks: `Label(A); Jump(B)` -> redirect jumps to `A` straight to `B`.
-    let mut forward_lbl: Vec<Option<u16>> = vec![None; lbl_cap];
-    // 2. Identify join blocks starting with `Label(L_join); JumpIfZero { cond_reg, target_label: L_false }`.
-    let mut cond_joins: Vec<Option<(u16, u16, usize)>> = vec![None; lbl_cap];
-    for (lbl_usize, &pos) in label_pos.iter().enumerate() {
-        if pos == usize::MAX {
-            continue;
-        }
-        let lbl = lbl_usize as u16;
-        match mir.get(pos + 1) {
-            Some(&MirInst::Jump(next_lbl)) if next_lbl != lbl => {
-                forward_lbl[lbl_usize] = Some(next_lbl);
-            }
-            Some(&MirInst::JumpIfZero {
-                cond_reg,
-                target_label,
-            }) if target_label != lbl => {
-                cond_joins[lbl_usize] = Some((cond_reg, target_label, pos + 2));
-            }
-            _ => {}
-        }
-    }
-
-    let mut fallthrough_labels: Vec<Option<u16>> = vec![None; mir.len() + 1];
-    let mut has_fallthrough = false;
-    out.clear();
-    out.extend_from_slice(mir);
-
-    for i in 0..out.len() {
-        match out[i] {
-            MirInst::Jump(target) => {
-                if let Some(&Some(fwd)) = forward_lbl.get(target as usize) {
-                    out[i] = MirInst::Jump(fwd);
-                    stats.branches_folded += 1;
-                    continue;
-                }
-                if i > 0 {
-                    if let Some(&Some((cond_reg, false_lbl, fallthrough_idx))) =
-                        cond_joins.get(target as usize)
-                    {
-                        if let MirInst::LoadImm { dst, imm } = out[i - 1] {
-                            if dst == cond_reg {
-                                if imm == 0 {
-                                    out[i] = MirInst::Jump(false_lbl);
-                                    stats.branches_folded += 1;
-                                } else if fallthrough_idx <= mir.len() {
-                                    let ft_lbl = if let Some(existing) =
-                                        fallthrough_labels[fallthrough_idx]
-                                    {
-                                        existing
-                                    } else {
-                                        let assigned = if let Some(&MirInst::Label(existing)) =
-                                            mir.get(fallthrough_idx)
-                                        {
-                                            existing
-                                        } else {
-                                            max_lbl = max_lbl.saturating_add(1);
-                                            max_lbl
-                                        };
-                                        fallthrough_labels[fallthrough_idx] = Some(assigned);
-                                        has_fallthrough = true;
-                                        assigned
-                                    };
-                                    if ft_lbl != target {
-                                        out[i] = MirInst::Jump(ft_lbl);
-                                        stats.branches_folded += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            MirInst::JumpIfZero {
-                cond_reg,
-                target_label,
-            } => {
-                if let Some(&Some(fwd)) = forward_lbl.get(target_label as usize) {
-                    out[i] = MirInst::JumpIfZero {
-                        cond_reg,
-                        target_label: fwd,
-                    };
-                    stats.branches_folded += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_fallthrough {
-        return;
-    }
-
-    let mut spliced = Vec::with_capacity(out.len() + 8);
-    for (idx, inst) in out.drain(..).enumerate() {
-        if let Some(new_lbl) = fallthrough_labels[idx] {
-            if !matches!(mir.get(idx), Some(MirInst::Label(l)) if *l == new_lbl) {
-                spliced.push(MirInst::Label(new_lbl));
-            }
-        }
-        spliced.push(inst);
-    }
-    if let Some(end_lbl) = fallthrough_labels[mir.len()] {
-        spliced.push(MirInst::Label(end_lbl));
-    }
-    *out = spliced;
-}
+pub(super) use super::jump_thread::pass_jump_threading_into;
 
 pub(super) fn pass_local_cse_into(
     mir: &[MirInst],
@@ -404,6 +263,28 @@ pub(super) fn pass_local_cse_into(
                 out.push(MirInst::Call {
                     dst,
                     callee_idx,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                });
+            }
+            MirInst::FnAddr { dst_slot, fn_idx } => {
+                out.push(MirInst::FnAddr { dst_slot, fn_idx });
+            }
+            MirInst::CallIndirect {
+                dst,
+                fn_ptr_slot,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(|r| canon(r, &alias));
+                }
+                kill_reg(dst, &mut expr_map, &mut alias);
+                out.push(MirInst::CallIndirect {
+                    dst,
+                    fn_ptr_slot,
                     arg_start,
                     arg_count,
                     ret_flags,
@@ -832,6 +713,26 @@ pub(super) fn pass_canonical_renumber_with_pools(
                     ret_flags,
                 }
             }
+            MirInst::FnAddr { dst_slot, fn_idx } => MirInst::FnAddr { dst_slot, fn_idx },
+            MirInst::CallIndirect {
+                dst,
+                fn_ptr_slot,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(&mut map_v);
+                }
+                let d = map_v(dst);
+                MirInst::CallIndirect {
+                    dst: d,
+                    fn_ptr_slot,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                }
+            }
             MirInst::PtrOp(mut pop) => {
                 match &mut pop {
                     crate::mir::MirPtrOp::AddrOfSlot {
@@ -1087,193 +988,5 @@ pub(super) fn pass_canonical_renumber_with_pools(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::{IsaKind, SymbolId};
-    use crate::mir::opt::MirOptimizer;
-    use crate::mir::regalloc::LinearScanRegAlloc;
-    use crate::mir::vm::MirVm;
-    use crate::mir::{MirFunction, MirModule};
-
-    fn run_single_fn(insts: Vec<MirInst>, strings: Vec<String>, args: &[i32]) -> (i32, String) {
-        let mf = MirFunction {
-            name_sym: SymbolId(1),
-            symbol_name: "main".to_string(),
-            agg_slots: 16,
-            strings,
-            callees: Vec::new(),
-            float_consts: Vec::new(),
-            inline_asms: Vec::new(),
-            call_args_pool: Vec::new(),
-            ptr_offsets: Vec::new(),
-            insts,
-            opt_stats: MirOptStats::default(),
-            inline_hint: Default::default(), is_cold: false,
-        };
-        let mut name_to_fn = HashMap::new();
-        name_to_fn.insert("main".to_string(), 0);
-        let module = MirModule {
-            functions: vec![mf],
-            entry_index: 0,
-            sym_to_fn: HashMap::new(),
-            name_to_fn,
-        };
-        MirVm::execute(&module, args)
-    }
-
-    #[test]
-    fn test_opt_local_cse_eliminates_duplicate_pure_ops_and_preserves_self_update() {
-        let raw = vec![
-            MirInst::LoadParam { dst: 10, param_idx: 0 },
-            MirInst::LoadParam { dst: 11, param_idx: 1 },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 12,
-                lhs: 10,
-                rhs: 11,
-            },
-            // Commutative duplicate (b + a)
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 13,
-                lhs: 11,
-                rhs: 10,
-            },
-            MirInst::LoadByteSlice {
-                dst: 14,
-                str_idx: 0,
-            },
-            MirInst::LoadByteSlice {
-                dst: 15,
-                str_idx: 0,
-            },
-            MirInst::SliceLen { dst: 16, src: 14 },
-            MirInst::SliceLen { dst: 17, src: 15 },
-            MirInst::LoadImm { dst: 18, imm: 7 },
-            MirInst::LoadImm { dst: 19, imm: 7 },
-            // Self-update: must NOT be treated as CSE equivalent
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 10,
-                lhs: 10,
-                rhs: 18,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 20,
-                lhs: 10,
-                rhs: 19,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 21,
-                lhs: 12,
-                rhs: 13,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 22,
-                lhs: 16,
-                rhs: 17,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 23,
-                lhs: 21,
-                rhs: 22,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 24,
-                lhs: 23,
-                rhs: 20,
-            },
-            MirInst::Ret { src: 24 },
-        ];
-
-        let (opt, _) = MirOptimizer::optimize(&raw);
-        let load_imm_7 = opt
-            .iter()
-            .filter(|i| matches!(i, MirInst::LoadImm { imm: 7, .. }))
-            .count();
-        let load_slices = opt
-            .iter()
-            .filter(|i| matches!(i, MirInst::LoadByteSlice { .. }))
-            .count();
-        let slice_lens = opt
-            .iter()
-            .filter(|i| matches!(i, MirInst::SliceLen { .. }))
-            .count();
-        assert_eq!(load_imm_7, 1, "duplicate LoadImm 7 should be eliminated: {:?}", opt);
-        assert_eq!(load_slices, 1, "duplicate LoadByteSlice should be eliminated: {:?}", opt);
-        assert_eq!(slice_lens, 1, "duplicate SliceLen should be eliminated: {:?}", opt);
-
-        let r0 = run_single_fn(raw, vec!["abc".to_string()], &[3, 4]);
-        let r2 = run_single_fn(opt, vec!["abc".to_string()], &[3, 4]);
-        assert_eq!(r0, r2);
-        // (3+4) + (3+4) + 3 + 3 + ((3+7)+7) = 14 + 6 + 17 = 37
-        assert_eq!(r0.0, 37);
-    }
-
-    #[test]
-    fn test_opt_canonical_renumber_makes_isomorphic_generics_identical() {
-        let insts_a = vec![
-            MirInst::LoadParam { dst: 40, param_idx: 0 },
-            MirInst::LoadImm { dst: 41, imm: 10 },
-            MirInst::BinOp {
-                op: BinaryOp::Lt,
-                dst: 42,
-                lhs: 40,
-                rhs: 41,
-            },
-            MirInst::JumpIfZero {
-                cond_reg: 42,
-                target_label: 77,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 43,
-                lhs: 40,
-                rhs: 41,
-            },
-            MirInst::Ret { src: 43 },
-            MirInst::Label(77),
-            MirInst::Ret { src: 40 },
-        ];
-        let insts_b = vec![
-            MirInst::LoadParam { dst: 5, param_idx: 0 },
-            MirInst::LoadImm { dst: 120, imm: 10 },
-            MirInst::BinOp {
-                op: BinaryOp::Lt,
-                dst: 99,
-                lhs: 5,
-                rhs: 120,
-            },
-            MirInst::JumpIfZero {
-                cond_reg: 99,
-                target_label: 305,
-            },
-            MirInst::BinOp {
-                op: BinaryOp::Add,
-                dst: 201,
-                lhs: 5,
-                rhs: 120,
-            },
-            MirInst::Ret { src: 201 },
-            MirInst::Label(305),
-            MirInst::Ret { src: 5 },
-        ];
-
-        let (opt_a, _) = MirOptimizer::optimize(&insts_a);
-        let (opt_b, _) = MirOptimizer::optimize(&insts_b);
-        assert_eq!(opt_a, opt_b, "Canonical renumbering must produce identical MIR");
-        assert_eq!(
-            LinearScanRegAlloc::allocate(&opt_a, IsaKind::X86_64).locations,
-            LinearScanRegAlloc::allocate(&opt_b, IsaKind::X86_64).locations
-        );
-        // Verify dense 0..N vreg and 0..M label numbering
-        assert_eq!(opt_a[0], MirInst::LoadParam { dst: 0, param_idx: 0 });
-        assert_eq!(opt_a[1], MirInst::LoadImm { dst: 1, imm: 10 });
-        assert!(opt_a.iter().any(|i| matches!(i, MirInst::Label(0))));
-    }
-}
+#[path = "passes_tests.rs"]
+mod tests;

@@ -7,9 +7,10 @@
 //! - Zero-deserialization isomorphism: `PodExpr` (16B) and `PodStmt` (16B) match `.ruxast` OS `mmap` pages bit-for-bit.
 
 pub use crate::core::cold_meta::{
-    AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec,
-    FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
-    InlineHint, LangItem, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, UnionDef,
+    AsmDir, AsmOperand, AsmOptions, AssocBindingSpec, AssocProjMeta, AssocTypeSpec, CaptureMode,
+    ClosureCaptureSpec, ClosureFnKind, ClosureMeta, FnPtrSig, FnTraitBoundsMeta,
+    GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, InlineHint, LangItem,
+    TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
     WherePredicateSpec,
 };
 pub use crate::core::pod_pool::{validate_ruxast_bytes, AstTable, PodPool};
@@ -170,6 +171,20 @@ pub enum ExprView {
         expr: ExprId,
         target_ty: TypeId,
     },
+    Closure {
+        closure_idx: u32,
+        env_init: ExprId,
+        is_move: bool,
+    },
+    TupleLit {
+        list_start: u32,
+        list_len: u16,
+    },
+    FnPtrCall {
+        fn_expr: ExprId,
+        list_start: u32,
+        arg_count: u16,
+    },
 }
 
 impl PodExpr {
@@ -210,6 +225,30 @@ impl PodExpr {
             ExprView::InlineAsm(asm_idx) => Self { tag: 27, sub: 0, aux: 0, a: asm_idx, b: 0, c: 0 },
             ExprView::Int64Lit { is_unsigned, pool_idx } => Self { tag: 32, sub: is_unsigned as u8, aux: 0, a: pool_idx, b: 0, c: 0 },
             ExprView::Transmute { expr, target_ty } => Self { tag: 29, sub: 0, aux: 0, a: expr.0, b: target_ty.0, c: 0 },
+            ExprView::Closure { closure_idx, env_init, is_move } => Self {
+                tag: 33,
+                sub: is_move as u8,
+                aux: 0,
+                a: closure_idx,
+                b: env_init.0,
+                c: 0,
+            },
+            ExprView::TupleLit { list_start, list_len } => Self {
+                tag: 38,
+                sub: 0,
+                aux: list_len,
+                a: list_start,
+                b: 0,
+                c: 0,
+            },
+            ExprView::FnPtrCall { fn_expr, list_start, arg_count } => Self {
+                tag: 39,
+                sub: 0,
+                aux: arg_count,
+                a: fn_expr.0,
+                b: list_start,
+                c: 0,
+            },
         }
     }
 
@@ -316,6 +355,20 @@ impl PodExpr {
             32 => ExprView::Int64Lit {
                 is_unsigned: self.sub != 0,
                 pool_idx: self.a,
+            },
+            33 => ExprView::Closure {
+                closure_idx: self.a,
+                env_init: ExprId(self.b),
+                is_move: self.sub != 0,
+            },
+            38 => ExprView::TupleLit {
+                list_start: self.a,
+                list_len: self.aux,
+            },
+            39 => ExprView::FnPtrCall {
+                fn_expr: ExprId(self.a),
+                list_start: self.b,
+                arg_count: self.aux,
             },
             _ => ExprView::Tombstone,
         }

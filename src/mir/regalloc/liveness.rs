@@ -191,6 +191,12 @@ impl LinearScanRegAlloc {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallIndirect {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
                         if !entry.is_ptr() {
@@ -199,6 +205,7 @@ impl LinearScanRegAlloc {
                     }
                     touch(dst, i);
                 }
+                MirInst::FnAddr { .. } => {}
                 MirInst::PtrOp(pop) => match pop {
                     crate::mir::MirPtrOp::AddrOfSlot {
                         index_reg,

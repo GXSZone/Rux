@@ -14,6 +14,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+#[path = "cache_ops.rs"]
+mod cache_ops;
+pub use cache_ops::{clean_target_dir, dir_byte_size, inspect_cache, CacheStatusReport};
+
 pub const RUXCACHE_MAGIC: [u8; 8] = *b"RUXCACH1";
 pub const RUXCACHE_VERSION: u32 = 1;
 pub const DEFAULT_MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -488,6 +492,10 @@ fn encode_reloc_target(buf: &mut Vec<u8>, target: &RelocTarget) {
             buf.push(u8::from(*signed));
             buf.push(u8::from(*newline));
         }
+        RelocTarget::UserFnAddr { fn_name } => {
+            buf.push(20);
+            push_string(buf, fn_name);
+        }
     }
 }
 
@@ -528,6 +536,9 @@ fn decode_reloc_target(cur: &mut ByteCursor<'_>) -> Result<RelocTarget, String> 
         19 => Ok(RelocTarget::RuntimePrintInt64 {
             signed: cur.read_u8()? != 0,
             newline: cur.read_u8()? != 0,
+        }),
+        20 => Ok(RelocTarget::UserFnAddr {
+            fn_name: cur.read_string()?,
         }),
         _ => Err(format!("Unknown RelocTarget tag {}", tag)),
     }
@@ -799,6 +810,20 @@ fn push_pod_expr_bytes(buf: &mut Vec<u8>, view: ExprView) {
             pool_idx,
         } => (32, is_unsigned as u8, 0, pool_idx, 0, 0),
         ExprView::Transmute { expr, target_ty } => (29, 0, 0, expr.0, target_ty.0, 0),
+        ExprView::Closure {
+            closure_idx,
+            env_init,
+            is_move,
+        } => (33, is_move as u8, 0, closure_idx, env_init.0, 0),
+        ExprView::TupleLit {
+            list_start,
+            list_len,
+        } => (38, 0, list_len, list_start, 0, 0),
+        ExprView::FnPtrCall {
+            fn_expr,
+            list_start,
+            arg_count,
+        } => (39, 0, arg_count, fn_expr.0, list_start, 0),
     };
     buf.push(tag);
     buf.push(sub);
@@ -1065,107 +1090,4 @@ pub fn write_repacked_cache(
     let len = buf.len();
     fs::write(cache_path, &buf).map_err(|e| format!("Write `{}` failed: {}", cache_path.display(), e))?;
     Ok(len)
-}
-
-#[derive(Debug, Clone)]
-pub struct CacheStatusReport {
-    pub path: String,
-    pub exists: bool,
-    pub valid: bool,
-    pub file_bytes: usize,
-    pub max_bytes: usize,
-    pub generation_seq: u64,
-    pub entries: Vec<CacheTocEntry>,
-    pub error: Option<String>,
-}
-
-/// Inspects `target/.ruxcache` via read-only `mmap` without modifying disk state.
-pub fn inspect_cache(path: &Path) -> CacheStatusReport {
-    let disp = path.display().to_string();
-    if !path.exists() {
-        return CacheStatusReport {
-            path: disp,
-            exists: false,
-            valid: false,
-            file_bytes: 0,
-            max_bytes: DEFAULT_MAX_CACHE_BYTES,
-            generation_seq: 0,
-            entries: Vec::new(),
-            error: None,
-        };
-    }
-    match RuxCacheFile::open_readonly(path) {
-        Ok(file) => {
-            let hdr = file.header();
-            CacheStatusReport {
-                path: disp,
-                exists: true,
-                valid: true,
-                file_bytes: file.file_len(),
-                max_bytes: hdr.max_bytes as usize,
-                generation_seq: hdr.generation_seq,
-                entries: file.entries(),
-                error: None,
-            }
-        }
-        Err(e) => {
-            let file_bytes = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-            CacheStatusReport {
-                path: disp,
-                exists: true,
-                valid: false,
-                file_bytes,
-                max_bytes: DEFAULT_MAX_CACHE_BYTES,
-                generation_seq: 0,
-                entries: Vec::new(),
-                error: Some(e),
-            }
-        }
-    }
-}
-
-/// Removes `target/.ruxcache` and build artifacts under `target/`, returning `(files_removed, bytes_reclaimed)`.
-pub fn clean_target_dir(target_dir: &Path) -> Result<(usize, u64), String> {
-    if !target_dir.exists() {
-        return Ok((0, 0));
-    }
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let cache_file = target_dir.join(".ruxcache");
-    if cache_file.exists() {
-        bytes += fs::metadata(&cache_file).map(|m| m.len()).unwrap_or(0);
-        fs::remove_file(&cache_file).map_err(|e| format!("Remove `{}`: {}", cache_file.display(), e))?;
-        files += 1;
-    }
-    if let Ok(entries) = fs::read_dir(target_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                fs::remove_file(&p).map_err(|e| format!("Remove `{}`: {}", p.display(), e))?;
-                files += 1;
-            } else if p.is_dir() {
-                let dir_bytes = dir_byte_size(&p);
-                fs::remove_dir_all(&p).map_err(|e| format!("Remove `{}`: {}", p.display(), e))?;
-                files += 1;
-                bytes += dir_bytes;
-            }
-        }
-    }
-    Ok((files, bytes))
-}
-
-pub fn dir_byte_size(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            } else if p.is_dir() {
-                total += dir_byte_size(&p);
-            }
-        }
-    }
-    total
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::layout::ReprInt;
 
 #[test]
 fn test_cold_meta_zero_alloc_default_and_exact_bit_interning() {
@@ -251,6 +252,7 @@ fn test_cold_meta_b1_trait_specs_zero_alloc_and_interning() {
         target_name: SymbolId(3),
         bounds: vec![clone_bound.clone()],
         lifetime_bounds: vec![],
+        hrtb_lifetimes: vec![],
         span: sp,
     };
 
@@ -367,6 +369,122 @@ fn test_cold_meta_b1_trait_specs_zero_alloc_and_interning() {
     let mut with_traits = Vec::new();
     cold.append_semantic_stream(&mut with_traits);
     assert!(!with_traits.is_empty());
+
+    assert!(cold.reclaim() > 0);
+    assert_eq!(cold.heap_bytes(), 0);
+}
+
+#[test]
+fn test_cold_meta_b2_tuples_fn_ptrs_closures_and_hrtb() {
+    let mut cold = AstColdMeta::new();
+    assert_eq!(cold.heap_bytes(), 0);
+    assert!(cold.tuples().is_empty());
+    assert!(cold.fn_ptrs().is_empty());
+    assert!(cold.closures().is_empty());
+
+    let sp = Span::new(1, 20);
+    let make_tup = |elems: Vec<TypeId>| TupleMeta {
+        elem_types: elems,
+        elem_offsets: Vec::new(),
+        size_bytes: 0,
+        align_bytes: 1,
+        is_copy: false,
+        span: sp,
+    };
+    let t_ty = cold.intern_tuple(make_tup(vec![TypeId::I32, TypeId::BOOL]));
+    let t_dup = cold.intern_tuple(make_tup(vec![TypeId::I32, TypeId::BOOL]));
+    let t_other = cold.intern_tuple(make_tup(vec![TypeId::I64]));
+    assert_eq!(t_ty, t_dup);
+    assert_ne!(t_ty, t_other);
+    assert!(t_ty.is_tuple());
+    let t_idx = t_ty.tuple_idx().expect("tuple idx");
+    assert!(cold.set_tuple_layout(t_idx, vec![0, 4], 8, 4, true));
+    let t_meta = cold.tuple_meta(t_idx).expect("tuple meta");
+    assert_eq!(t_meta.elem_types, vec![TypeId::I32, TypeId::BOOL]);
+    assert_eq!(t_meta.elem_offsets, vec![0, 4]);
+    assert_eq!(t_meta.size_bytes, 8);
+    assert_eq!(t_meta.align_bytes, 4);
+    assert!(t_meta.is_copy);
+
+    let lt_a = SymbolId(100);
+    let ref_i32 = TypeId::REF_I32;
+    let fp_ty = cold.intern_fn_ptr(FnPtrSig {
+        param_types: vec![ref_i32, TypeId::I32],
+        return_ty: TypeId::I64,
+        is_unsafe: false,
+        hrtb_lifetimes: vec![lt_a],
+        span: sp,
+    });
+    let fp_dup = cold.intern_fn_ptr(FnPtrSig {
+        param_types: vec![ref_i32, TypeId::I32],
+        return_ty: TypeId::I64,
+        is_unsafe: false,
+        hrtb_lifetimes: vec![lt_a],
+        span: sp,
+    });
+    let fp_unsafe = cold.intern_fn_ptr(FnPtrSig {
+        param_types: vec![ref_i32, TypeId::I32],
+        return_ty: TypeId::I64,
+        is_unsafe: true,
+        hrtb_lifetimes: vec![lt_a],
+        span: sp,
+    });
+    assert_eq!(fp_ty, fp_dup);
+    assert_ne!(fp_ty, fp_unsafe);
+    assert!(fp_ty.is_fn_ptr());
+    let fp_idx = fp_ty.fn_ptr_idx().expect("fn ptr idx");
+    let sig = cold.fn_ptr_sig(fp_idx).expect("fn ptr sig");
+    assert_eq!(sig.param_types, vec![ref_i32, TypeId::I32]);
+    assert_eq!(sig.return_ty, TypeId::I64);
+    assert_eq!(sig.hrtb_lifetimes, vec![lt_a]);
+    assert!(!sig.is_unsafe);
+
+    let (clo_idx, clo_ty) = cold.push_closure(ClosureMeta {
+        closure_idx: 99,
+        env_struct_idx: None,
+        env_struct_name: SymbolId(200),
+        fn_kind: ClosureFnKind::FnMut,
+        is_move: false,
+        is_copy: false,
+        param_names: vec![SymbolId(201)],
+        param_types: vec![TypeId::I32],
+        return_ty: TypeId::I32,
+        captures: vec![ClosureCaptureSpec {
+            name: SymbolId(202),
+            ty: TypeId::MUT_REF_I32,
+            mode: CaptureMode::ByMutRef,
+            field_idx: 0,
+            span: sp,
+        }],
+        call_fn_name: SymbolId::NONE,
+        call_mut_fn_name: SymbolId(203),
+        call_once_fn_name: SymbolId(204),
+        fn_ptr_adapter_name: SymbolId::NONE,
+        span: sp,
+    });
+    assert_eq!(clo_idx, 0);
+    assert_eq!(clo_ty.closure_idx(), Some(0));
+    assert!(clo_ty.is_closure_ty());
+    assert!(cold.update_closure_env(clo_idx, 7, false));
+    let c_meta = cold.closure_meta(clo_idx).expect("closure meta");
+    assert_eq!(c_meta.closure_idx, 0);
+    assert_eq!(c_meta.env_struct_idx, Some(7));
+    assert!(!c_meta.captures.is_empty());
+    assert_eq!(c_meta.fn_kind, ClosureFnKind::FnMut);
+
+    let wp = WherePredicateSpec {
+        target_ty: TypeId::GENERIC_T,
+        target_name: SymbolId(1),
+        bounds: vec![],
+        lifetime_bounds: vec![],
+        hrtb_lifetimes: vec![lt_a],
+        span: sp,
+    };
+    assert_eq!(wp.hrtb_lifetimes, vec![lt_a]);
+
+    let mut stream = Vec::new();
+    cold.append_semantic_stream(&mut stream);
+    assert!(!stream.is_empty());
 
     assert!(cold.reclaim() > 0);
     assert_eq!(cold.heap_bytes(), 0);

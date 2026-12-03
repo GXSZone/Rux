@@ -96,6 +96,12 @@ pub(super) fn visit_inst_vregs(
             arg_start,
             arg_count,
             ..
+        }
+        | MirInst::CallIndirect {
+            dst,
+            arg_start,
+            arg_count,
+            ..
         } => {
             for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
                 if !entry.is_ptr() && !fp_vregs.contains_key(&entry.reg_or_slot) {
@@ -106,6 +112,7 @@ pub(super) fn visit_inst_vregs(
                 on_def(dst);
             }
         }
+        MirInst::FnAddr { .. } => {}
         MirInst::PtrOp(pop) => match pop {
             MirPtrOp::AddrOfSlot {
                 index_reg,

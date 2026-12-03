@@ -23,6 +23,9 @@ enum CanonicalTarget {
     UserFnSelf,
     UserFnIndex(usize),
     UserFnSymbol(String),
+    UserFnAddrSelf,
+    UserFnAddrIndex(usize),
+    UserFnAddrSymbol(String),
     RuntimePrintInt,
     RuntimePrintIntLn,
     RuntimePrintStr {
@@ -188,16 +191,18 @@ fn compute_reachable_objects(objects: &[ObjectCode], entry_index: usize) -> Vec<
 
     while let Some(cur) = worklist.pop() {
         for reloc in &objects[cur].relocs {
-            if let RelocTarget::UserFn(callee_name) = &reloc.target {
-                let mono_prefix = format!("{}$mono_", callee_name);
-                for (idx, cand) in objects.iter().enumerate() {
-                    if !reachable[idx]
-                        && (cand.symbol_name == *callee_name
-                            || cand.symbol_name.starts_with(&mono_prefix))
-                    {
-                        reachable[idx] = true;
-                        worklist.push(idx);
-                    }
+            let callee_name = match &reloc.target {
+                RelocTarget::UserFn(name) | RelocTarget::UserFnAddr { fn_name: name } => name,
+                _ => continue,
+            };
+            let mono_prefix = format!("{}$mono_", callee_name);
+            for (idx, cand) in objects.iter().enumerate() {
+                if !reachable[idx]
+                    && (cand.symbol_name == *callee_name
+                        || cand.symbol_name.starts_with(&mono_prefix))
+                {
+                    reachable[idx] = true;
+                    worklist.push(idx);
                 }
             }
         }
@@ -228,6 +233,22 @@ fn canonicalize_relocs(
                     }
                 } else {
                     CanonicalTarget::UserFnSymbol(callee_name.clone())
+                }
+            }
+            RelocTarget::UserFnAddr { fn_name } => {
+                if let Some(target_idx) = resolve_user_fn_index(fn_name, objects, rep_of) {
+                    if target_idx == fn_idx {
+                        CanonicalTarget::UserFnAddrSelf
+                    } else {
+                        let canon_idx = rep_of[target_idx].unwrap_or(target_idx);
+                        if canon_idx == fn_idx {
+                            CanonicalTarget::UserFnAddrSelf
+                        } else {
+                            CanonicalTarget::UserFnAddrIndex(canon_idx)
+                        }
+                    }
+                } else {
+                    CanonicalTarget::UserFnAddrSymbol(fn_name.clone())
                 }
             }
             RelocTarget::RuntimePrintInt => CanonicalTarget::RuntimePrintInt,
@@ -343,6 +364,16 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
             }
             CanonicalTarget::UserFnSymbol(sym) => {
                 mix(&[3]);
+                mix(&sym.len().to_le_bytes());
+                mix(sym.as_bytes());
+            }
+            CanonicalTarget::UserFnAddrSelf => mix(&[21]),
+            CanonicalTarget::UserFnAddrIndex(idx) => {
+                mix(&[22]);
+                mix(&idx.to_le_bytes());
+            }
+            CanonicalTarget::UserFnAddrSymbol(sym) => {
+                mix(&[23]);
                 mix(&sym.len().to_le_bytes());
                 mix(sym.as_bytes());
             }

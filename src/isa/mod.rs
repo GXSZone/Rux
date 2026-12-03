@@ -13,6 +13,8 @@ use crate::mir::MirFunction;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelocTarget {
     UserFn(String),
+    /// Patches a PC-relative `lea` / `adr` pointing to the first byte of user function `fn_name`.
+    UserFnAddr { fn_name: String },
     RuntimePrintInt,
     RuntimePrintIntLn,
     RuntimePrintStr { str_idx: u16, newline: bool },

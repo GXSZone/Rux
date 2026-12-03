@@ -224,6 +224,19 @@ impl StaticLinker {
                         )?;
                     }
 
+                    RelocTarget::UserFnAddr { fn_name } => {
+                        let target_off =
+                            Self::resolve_user_fn(fn_name, objects, &symbol_offsets)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Undefined function address symbol `{}` referenced in `{}`",
+                                        fn_name, obj.symbol_name
+                                    )
+                                })?;
+                        let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
+                        Self::patch_pc_rel_addr(&mut code, isa, fn_base + load_rel, target_off)?;
+                    }
+
                     RelocTarget::RuntimePrintInt => {
                         Self::patch_call_reloc(
                             &mut code,
@@ -552,6 +565,7 @@ impl StaticLinker {
                         }
                     }
                     RelocTarget::UserFn(_)
+                    | RelocTarget::UserFnAddr { .. }
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::ImageBaseAddr

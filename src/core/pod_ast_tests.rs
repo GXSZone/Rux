@@ -1001,3 +1001,82 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
     assert_ne!(sig_bounded.semantic_hash, sig_never.semantic_hash);
     assert_ne!(table.interface_hash(), ih_after);
 }
+
+#[test]
+fn test_b2_closure_tuple_fn_ptr_call_pod_roundtrip() {
+    assert_eq!(std::mem::size_of::<PodExpr>(), 16);
+
+    let clo = ExprView::Closure {
+        closure_idx: 5,
+        env_init: ExprId(12),
+        is_move: true,
+    };
+    let clo_pod = PodExpr::encode(clo);
+    assert_eq!(clo_pod.tag, 33);
+    assert_eq!(clo_pod.sub, 1);
+    assert_eq!(clo_pod.aux, 0);
+    assert_eq!(clo_pod.a, 5);
+    assert_eq!(clo_pod.b, 12);
+    assert_eq!(clo_pod.c, 0);
+    assert_eq!(clo_pod.decode(), clo);
+
+    let tup = ExprView::TupleLit {
+        list_start: 100,
+        list_len: 3,
+    };
+    let tup_pod = PodExpr::encode(tup);
+    assert_eq!(tup_pod.tag, 38);
+    assert_eq!(tup_pod.sub, 0);
+    assert_eq!(tup_pod.aux, 3);
+    assert_eq!(tup_pod.a, 100);
+    assert_eq!(tup_pod.b, 0);
+    assert_eq!(tup_pod.c, 0);
+    assert_eq!(tup_pod.decode(), tup);
+
+    let fpc = ExprView::FnPtrCall {
+        fn_expr: ExprId(7),
+        list_start: 200,
+        arg_count: 2,
+    };
+    let fpc_pod = PodExpr::encode(fpc);
+    assert_eq!(fpc_pod.tag, 39);
+    assert_eq!(fpc_pod.sub, 0);
+    assert_eq!(fpc_pod.aux, 2);
+    assert_eq!(fpc_pod.a, 7);
+    assert_eq!(fpc_pod.b, 200);
+    assert_eq!(fpc_pod.c, 0);
+    assert_eq!(fpc_pod.decode(), fpc);
+
+    let mut pool = PodPool::default();
+    let e0 = pool.push_expr(ExprView::IntLit(1), Span::new(0, 1));
+    let e1 = pool.push_expr(ExprView::BoolLit(true), Span::new(3, 7));
+    let (ls, ll) = pool.push_expr_list(&[e0, e1]);
+    let tup_id = pool.push_expr(
+        ExprView::TupleLit {
+            list_start: ls,
+            list_len: ll,
+        },
+        Span::new(0, 8),
+    );
+    let clo_id = pool.push_expr(
+        ExprView::Closure {
+            closure_idx: 0,
+            env_init: tup_id,
+            is_move: false,
+        },
+        Span::new(9, 20),
+    );
+    let fpc_id = pool.push_expr(
+        ExprView::FnPtrCall {
+            fn_expr: clo_id,
+            list_start: ls,
+            arg_count: ll,
+        },
+        Span::new(21, 30),
+    );
+    let snap = pool.encode_ruxast_snapshot();
+    assert!(validate_ruxast_bytes(&snap).is_ok());
+    assert_eq!(read_mapped_expr(&snap, tup_id).map(|(v, _)| v), Some(ExprView::TupleLit { list_start: ls, list_len: ll }));
+    assert_eq!(read_mapped_expr(&snap, clo_id).map(|(v, _)| v), Some(ExprView::Closure { closure_idx: 0, env_init: tup_id, is_move: false }));
+    assert_eq!(read_mapped_expr(&snap, fpc_id).map(|(v, _)| v), Some(ExprView::FnPtrCall { fn_expr: clo_id, list_start: ls, arg_count: ll }));
+}

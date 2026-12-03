@@ -394,9 +394,11 @@ impl<'a> PodParser<'a> {
                     target_name: lt_sym,
                     bounds,
                     lifetime_bounds,
+                    hrtb_lifetimes: Vec::new(),
                     span: Span::new(pred_start.start, pred_end),
                 });
             } else {
+                let hrtb_lifetimes = self.parse_hrtb_lifetimes();
                 let target_name = if Self::is_ident_like(self.peek().kind) {
                     let s = self.peek_lex().to_string();
                     self.table.symbols.intern(&s)
@@ -415,6 +417,7 @@ impl<'a> PodParser<'a> {
                     target_name,
                     bounds,
                     lifetime_bounds,
+                    hrtb_lifetimes,
                     span: Span::new(pred_start.start, pred_end),
                 });
             }

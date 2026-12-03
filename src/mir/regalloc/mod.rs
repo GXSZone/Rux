@@ -285,6 +285,12 @@ impl LinearScanRegAlloc {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallIndirect {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     max_r = max_r.max(dst);
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
@@ -293,6 +299,7 @@ impl LinearScanRegAlloc {
                         }
                     }
                 }
+                MirInst::FnAddr { .. } => {}
                 MirInst::PtrOp(pop) => match pop {
                     MirPtrOp::AddrOfSlot { index_reg, .. }
                     | MirPtrOp::OffsetPtr { index_reg, .. }

@@ -93,8 +93,7 @@ impl AstTable {
         }
         buf.push(b'K');
         self.cold
-            .append_crate_interface_stream(&self.symbols, &mut buf);
-        self.cold.append_trait_interface_stream(&mut buf);
+            .append_crate_trait_interface_stream(&self.symbols, &mut buf);
         fnv1a_64(&buf)
     }
 
@@ -520,6 +519,40 @@ impl AstTable {
                     out.push(29);
                     out.extend_from_slice(&target_ty.0.to_le_bytes());
                     stack.push(HashWork::Expr(expr));
+                }
+                ExprView::Closure {
+                    closure_idx,
+                    env_init,
+                    is_move,
+                } => {
+                    out.push(33);
+                    out.push(u8::from(is_move));
+                    out.extend_from_slice(&closure_idx.to_le_bytes());
+                    stack.push(HashWork::Expr(env_init));
+                }
+                ExprView::TupleLit {
+                    list_start,
+                    list_len,
+                } => {
+                    out.push(38);
+                    let items = self.pod.expr_list(list_start, list_len);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                }
+                ExprView::FnPtrCall {
+                    fn_expr,
+                    list_start,
+                    arg_count,
+                } => {
+                    out.push(39);
+                    let items = self.pod.expr_list(list_start, arg_count);
+                    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                    for &sub in items.iter().rev() {
+                        stack.push(HashWork::Expr(sub));
+                    }
+                    stack.push(HashWork::Expr(fn_expr));
                 }
             }
         }
