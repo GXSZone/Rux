@@ -322,6 +322,9 @@ pub(super) fn max_call_extra_out_slots(
                 ..
             } => {
                 let entries = call_args_slice(call_args_pool, arg_start, arg_count);
+                if entries.last().is_some_and(|e| e.kind == CallArgEntry::KIND_C_ABI_SIG) {
+                    return None;
+                }
                 let mut gp_rank = 0usize;
                 let mut fp_rank = 0usize;
                 let mut stack_cnt = 0usize;

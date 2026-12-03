@@ -1,9 +1,10 @@
 use super::enc::{
     emit_agg_addr_x, emit_ldr_sp_word, emit_load_imm_w, emit_str_sp_word, emit_str_sp_x,
-    enc_add_x_imm12, enc_add_x_lsl, enc_cmp_w_imm12, enc_cmp_x_imm12, enc_csel_w, enc_csel_x,
-    enc_ldr_w_uoff, enc_ldr_x_uoff, enc_str_w_uoff, enc_str_x_uoff, enc_umaddl, phys_of,
-    push_inst, read_vreg, read_vreg_64, read_vreg_into, spill_slot8_offset, spill_word_offset,
-    SCRATCH0, SCRATCH1, SCRATCH2,
+    enc_add_x_from_sp_imm12, enc_add_x_imm12, enc_add_x_lsl, enc_cmp_w_imm12, enc_cmp_x_imm12,
+    enc_csel_w, enc_csel_x, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldr_x_uoff, enc_movz_w,
+    enc_str_w_uoff, enc_str_x_uoff, enc_umaddl, phys_of, push_inst, read_vreg, read_vreg_64,
+    read_vreg_into, spill_slot8_offset, spill_word_offset, write_vreg_from, SCRATCH0, SCRATCH1,
+    SCRATCH2,
 };
 use crate::mir::regalloc::{RegAllocPlan, RegLocation};
 use crate::mir::{MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic};
@@ -156,6 +157,26 @@ pub(super) fn compute_min_agg_slots(mf: &MirFunction) -> usize {
                 ..
             } => Some((dst_fn_slot as usize + 2).max(vtable_ptr_slot as usize + 2)),
             MirInst::CallIndirect { fn_ptr_slot, .. } => Some(fn_ptr_slot as usize + 2),
+            MirInst::CallExtern {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            } => {
+                let mut m = if (ret_flags & crate::mir::CallArgEntry::IS_PTR) != 0 {
+                    Some(dst as usize + 2)
+                } else {
+                    None
+                };
+                for e in crate::mir::call_args_slice(&mf.call_args_pool, arg_start, arg_count) {
+                    if e.kind != crate::mir::CallArgEntry::KIND_C_ABI_SIG && e.is_stack_slot() {
+                        let need = e.reg_or_slot as usize + 2;
+                        m = Some(m.map_or(need, |prev| prev.max(need)));
+                    }
+                }
+                m
+            }
             MirInst::AtomicOp(
                 MirAtomicOp::Load { ptr_slot, .. }
                 | MirAtomicOp::Store { ptr_slot, .. }
@@ -418,5 +439,82 @@ pub(super) fn emit_slot_ptr_op(
             push_inst(code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
         }
         _ => unreachable!("non-slot MirPtrOp dispatched in ptr::emit_byte_ptr_op"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_load_param(
+    code: &mut Vec<u8>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
+    spill_word_base: usize,
+    frame_bytes: usize,
+    param_table: &AapcsParamTable,
+    dst: u16,
+    param_idx: u8,
+) {
+    match param_table.loc_of(param_idx) {
+        AapcsParamLoc::GpReg(reg) => {
+            write_vreg_from(code, plan, pool, spill_word_base, dst, reg);
+        }
+        AapcsParamLoc::FpReg(_) => match plan.loc_of(dst) {
+            RegLocation::Phys(idx) => {
+                push_inst(code, enc_movz_w(phys_of(pool, idx), 0, 0));
+            }
+            RegLocation::Spill(s) => {
+                if plan.is_wide_vreg(dst) {
+                    emit_str_sp_x(code, 31, spill_slot8_offset(spill_word_base, s));
+                } else {
+                    emit_str_sp_word(code, 31, spill_word_offset(plan, spill_word_base, s));
+                }
+            }
+        },
+        AapcsParamLoc::Stack(stack_slot) => {
+            let word_idx = (frame_bytes / 4) + stack_slot * 2;
+            match plan.loc_of(dst) {
+                RegLocation::Phys(idx) => {
+                    emit_ldr_sp_word(code, phys_of(pool, idx), word_idx);
+                }
+                RegLocation::Spill(s) => {
+                    emit_ldr_sp_word(code, SCRATCH2, word_idx);
+                    if plan.is_wide_vreg(dst) {
+                        emit_str_sp_x(code, SCRATCH2, spill_slot8_offset(spill_word_base, s));
+                    } else {
+                        emit_str_sp_word(code, SCRATCH2, spill_word_offset(plan, spill_word_base, s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit_load_param_ptr(
+    code: &mut Vec<u8>,
+    agg_word_base: usize,
+    frame_bytes: usize,
+    param_table: &AapcsParamTable,
+    ptr_slot: u16,
+    param_idx: u8,
+) {
+    emit_agg_addr_x(code, SCRATCH0, agg_word_base, ptr_slot);
+    match param_table.loc_of(param_idx) {
+        AapcsParamLoc::GpReg(reg) => {
+            push_inst(code, enc_str_x_uoff(reg, SCRATCH0, 0));
+        }
+        AapcsParamLoc::FpReg(_) => {
+            push_inst(code, enc_str_x_uoff(31, SCRATCH0, 0));
+        }
+        AapcsParamLoc::Stack(stack_slot) => {
+            let stack_byte_off = frame_bytes + stack_slot * 8;
+            if stack_byte_off < 4096 * 8 && stack_byte_off % 8 == 0 {
+                push_inst(code, enc_ldr_x_sp(SCRATCH1, (stack_byte_off / 8) as u16));
+            } else {
+                emit_load_imm_w(code, SCRATCH1, stack_byte_off as i32);
+                push_inst(code, enc_add_x_from_sp_imm12(SCRATCH2, 0));
+                push_inst(code, enc_add_x_lsl(SCRATCH2, SCRATCH2, SCRATCH1, 0));
+                push_inst(code, enc_ldr_x_uoff(SCRATCH1, SCRATCH2, 0));
+            }
+            push_inst(code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
+        }
     }
 }

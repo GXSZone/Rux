@@ -3,6 +3,7 @@
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `x86_64`, `link`, `emit`, and `service`.
 
+mod c_abi;
 mod enc;
 mod fp;
 mod frame;
@@ -16,21 +17,21 @@ pub use enc::*;
 pub use verifier::{Arm64ExecReport, Arm64VerifierVm};
 
 use enc::{
-    emit_agg_addr_x, emit_binop_alu, emit_ldr_sp_word, emit_load_imm_w, emit_sp_add, emit_sp_sub,
+    emit_binop_alu, emit_ldr_sp_word, emit_load_imm_w, emit_sp_add, emit_sp_sub,
     emit_str_sp_word, emit_str_sp_x, emit_vec_op, enc_add_x_from_sp_imm12, enc_add_x_imm12,
     enc_add_x_lsl, enc_b, enc_b_cond, enc_cbz_w, enc_cbz_x, enc_cmp_w_imm12, enc_cmp_w_reg,
-    enc_cmp_x_reg, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldr_x_uoff, enc_ldrb_w_uoff, enc_str_w_uoff,
-    enc_str_x_sp, enc_str_x_uoff, enc_ubfm_w, patch_branches, phys_of,
+    enc_cmp_x_reg, enc_ldr_w_uoff, enc_ldr_x_sp, enc_ldrb_w_uoff, enc_str_w_uoff,
+    enc_str_x_sp, enc_ubfm_w, patch_branches, phys_of,
     push_inst, read_vreg, read_vreg_64, read_vreg_into, read_vreg_into_64, spill_slot8_offset,
     spill_word_offset, write_vreg_from, BranchKind, BranchPatch, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 #[cfg(test)]
 use enc::enc_mov_w;
 
-use crate::core::{BinaryOp, IsaKind};
-use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
+use crate::core::{BinaryOp, IsaKind, TargetTriple};
+use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
-use crate::mir::{MirAtomicOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
+use crate::mir::{MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
 use std::collections::HashMap;
 
 /// Leaf-function register pool (14 registers): `w12..w15`, `w19..w24`, `w9..w11`, `w25`.
@@ -72,12 +73,27 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
 
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
+    emit_object_with_c_abi(
+        mf,
+        TargetTriple::AArch64Linux,
+        regalloc_o2,
+        CAbiEmitContext::empty(),
+    )
+}
+
+/// Encodes a single `MirFunction` with target-specific AAPCS64 C ABI metadata (`Linux` vs `MacOS`).
+pub fn emit_object_with_c_abi(
+    mf: &MirFunction,
+    target: TargetTriple,
+    regalloc_o2: bool,
+    ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::AArch64);
         let needs_calls = mf
             .insts
             .iter()
-            .any(|i| matches!(i, MirInst::CallIndirect { .. }));
+            .any(|i| matches!(i, MirInst::CallIndirect { .. } | MirInst::CallExtern { .. }));
         if needs_calls && !p.has_calls {
             wide64::build_o0_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool)
         } else {
@@ -89,10 +105,27 @@ pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
     if regalloc_o2 {
         wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
-    emit_object_with_plan(mf, regalloc_o2, plan)
+    emit_object_with_plan_for_target(mf, target, regalloc_o2, plan, ctx)
 }
 
+#[cfg(test)]
 fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan) -> ObjectCode {
+    emit_object_with_plan_for_target(
+        mf,
+        TargetTriple::AArch64Linux,
+        regalloc_o2,
+        plan,
+        CAbiEmitContext::empty(),
+    )
+}
+
+fn emit_object_with_plan_for_target(
+    mf: &MirFunction,
+    target: TargetTriple,
+    regalloc_o2: bool,
+    plan: RegAllocPlan,
+    ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
     let pool: &[(u8, bool)] = if plan.has_calls {
         &NON_LEAF_POOL
     } else {
@@ -128,9 +161,16 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
     let agg_slots = mf.agg_slots.max(min_agg_slots);
 
     let param_table = fp::AapcsParamTable::scan(&mf.insts);
-    let has_stack_params = param_table.has_stack_params(&mf.insts);
-    let extra_out_slots = indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, &plan);
-    let _ = has_stack_params;
+    let _ = param_table.has_stack_params(&mf.insts);
+    let c_callee = c_abi::Aapcs64CalleeLayout::from_fn(mf, target, ctx);
+    let extra_out_slots = indirect::max_call_extra_out_slots(&mf.insts, &mf.call_args_pool, &plan)
+        .max(c_abi::max_c_abi_extra_out_slots(
+            &mf.insts,
+            &mf.call_args_pool,
+            &plan,
+            target,
+            ctx,
+        ));
 
     let save_lr = plan.has_calls;
     let saved_reg_count = usize::from(save_lr) + saved_callee_regs.len();
@@ -143,7 +183,13 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         plan.spill_slots
     };
     let agg_word_base = spill_word_base + gp_spill_words;
-    let raw_frame_bytes = (agg_word_base + agg_slots) * 4;
+    let c_staging_byte_base = ((agg_word_base + agg_slots) * 4 + 7) & !7;
+    let c_staging_bytes = c_callee.as_ref().map_or(0, |c| c.staging_bytes);
+    let raw_frame_bytes = if c_staging_bytes > 0 {
+        c_staging_byte_base + c_staging_bytes
+    } else {
+        (agg_word_base + agg_slots) * 4
+    };
     let frame_bytes = (raw_frame_bytes + 15) & !15;
 
     let mut code = Vec::with_capacity(mf.insts.len() * 8 + 32);
@@ -165,6 +211,9 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         for (i, &dreg) in saved_fp_regs.iter().enumerate() {
             fp::emit_str_d_sp(&mut code, dreg, fp_save_slot8_base + i);
         }
+    }
+    if let Some(ref callee) = c_callee {
+        c_abi::emit_c_abi_prologue(&mut code, callee, c_staging_byte_base);
     }
 
     for vreg in wide64::collect_undef_read_vregs(
@@ -307,57 +356,13 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 }
             },
 
-            MirInst::LoadParam { dst, param_idx } => match param_table.loc_of(param_idx) {
-                fp::AapcsParamLoc::GpReg(reg) => {
-                    write_vreg_from(&mut code, &plan, pool, spill_word_base, dst, reg);
+            MirInst::LoadParam { dst, param_idx } => {
+                if let Some(ref callee) = c_callee {
+                    c_abi::emit_callee_load_param(&mut code, &plan, pool, spill_word_base, frame_bytes, callee, dst, param_idx, false);
+                } else {
+                    frame::emit_load_param(&mut code, &plan, pool, spill_word_base, frame_bytes, &param_table, dst, param_idx);
                 }
-                fp::AapcsParamLoc::FpReg(_) => {
-                    match plan.loc_of(dst) {
-                        RegLocation::Phys(idx) => {
-                            push_inst(&mut code, enc_movz_w(phys_of(pool, idx), 0, 0));
-                        }
-                        RegLocation::Spill(s) => {
-                            if plan.is_wide_vreg(dst) {
-                                emit_str_sp_x(
-                                    &mut code,
-                                    31,
-                                    spill_slot8_offset(spill_word_base, s),
-                                );
-                            } else {
-                                emit_str_sp_word(
-                                    &mut code,
-                                    31,
-                                    spill_word_offset(&plan, spill_word_base, s),
-                                );
-                            }
-                        }
-                    }
-                }
-                fp::AapcsParamLoc::Stack(stack_slot) => {
-                    let word_idx = (frame_bytes / 4) + stack_slot * 2;
-                    match plan.loc_of(dst) {
-                        RegLocation::Phys(idx) => {
-                            emit_ldr_sp_word(&mut code, phys_of(pool, idx), word_idx);
-                        }
-                        RegLocation::Spill(s) => {
-                            emit_ldr_sp_word(&mut code, SCRATCH2, word_idx);
-                            if plan.is_wide_vreg(dst) {
-                                emit_str_sp_x(
-                                    &mut code,
-                                    SCRATCH2,
-                                    spill_slot8_offset(spill_word_base, s),
-                                );
-                            } else {
-                                emit_str_sp_word(
-                                    &mut code,
-                                    SCRATCH2,
-                                    spill_word_offset(&plan, spill_word_base, s),
-                                );
-                            }
-                        }
-                    }
-                }
-            },
+            }
 
             MirInst::LoadByteSlice { dst, str_idx } => {
                 let movz_off = code.len();
@@ -605,7 +610,8 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 arg_count,
                 ret_flags,
             } => {
-                indirect::emit_indirect_call(
+                let args = mf.call_args(arg_start, arg_count);
+                if !c_abi::try_emit_c_abi_indirect_call(
                     &mut code,
                     &mut relocs,
                     &plan,
@@ -613,14 +619,52 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     fp_spill_slot8_base,
                     spill_word_base,
                     agg_word_base,
+                    target,
+                    ctx,
                     fn_ptr_slot,
+                    dst,
+                    ret_flags,
+                    args,
+                ) {
+                    indirect::emit_indirect_call(
+                        &mut code,
+                        &mut relocs,
+                        &plan,
+                        pool,
+                        fp_spill_slot8_base,
+                        spill_word_base,
+                        agg_word_base,
+                        fn_ptr_slot,
+                        dst,
+                        ret_flags,
+                        args,
+                    );
+                }
+            }
+
+            MirInst::CallExtern {
+                dst,
+                ext_idx,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                c_abi::emit_call_extern(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    fp_spill_slot8_base,
+                    spill_word_base,
+                    agg_word_base,
+                    target,
+                    ctx,
+                    ext_idx,
                     dst,
                     ret_flags,
                     mf.call_args(arg_start, arg_count),
                 );
             }
-
-            MirInst::CallExtern { .. } => {}
 
             MirInst::SysCall { dst, op } => {
                 match op {
@@ -803,7 +847,9 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
             }
 
             MirInst::Ret { src } => {
-                if let Some(is_f64) = plan.vreg_float_kind(src) {
+                if let Some(ref callee) = c_callee {
+                    c_abi::emit_callee_ret(&mut code, &plan, pool, fp_spill_slot8_base, spill_word_base, c_staging_byte_base, callee, src);
+                } else if let Some(is_f64) = plan.vreg_float_kind(src) {
                     fp::read_fp_vreg_into(&mut code, &plan, fp_spill_slot8_base, is_f64, src, 0);
                 } else {
                     read_vreg_into_64(&mut code, &plan, pool, spill_word_base, src, 0);
@@ -816,29 +862,10 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     ptr_slot,
                     param_idx,
                 } => {
-                    emit_agg_addr_x(&mut code, SCRATCH0, agg_word_base, ptr_slot);
-                    match param_table.loc_of(param_idx) {
-                        fp::AapcsParamLoc::GpReg(reg) => {
-                            push_inst(&mut code, enc_str_x_uoff(reg, SCRATCH0, 0));
-                        }
-                        fp::AapcsParamLoc::FpReg(_) => {
-                            push_inst(&mut code, enc_str_x_uoff(31, SCRATCH0, 0));
-                        }
-                        fp::AapcsParamLoc::Stack(stack_slot) => {
-                            let stack_byte_off = frame_bytes + stack_slot * 8;
-                            if stack_byte_off < 4096 * 8 && stack_byte_off % 8 == 0 {
-                                push_inst(
-                                    &mut code,
-                                    enc_ldr_x_sp(SCRATCH1, (stack_byte_off / 8) as u16),
-                                );
-                            } else {
-                                emit_load_imm_w(&mut code, SCRATCH1, stack_byte_off as i32);
-                                push_inst(&mut code, enc_add_x_from_sp_imm12(SCRATCH2, 0));
-                                push_inst(&mut code, enc_add_x_lsl(SCRATCH2, SCRATCH2, SCRATCH1, 0));
-                                push_inst(&mut code, enc_ldr_x_uoff(SCRATCH1, SCRATCH2, 0));
-                            }
-                            push_inst(&mut code, enc_str_x_uoff(SCRATCH1, SCRATCH0, 0));
-                        }
+                    if let Some(ref callee) = c_callee {
+                        c_abi::emit_callee_load_param_ptr(&mut code, agg_word_base, frame_bytes, c_staging_byte_base, callee, ptr_slot, param_idx);
+                    } else {
+                        frame::emit_load_param_ptr(&mut code, agg_word_base, frame_bytes, &param_table, ptr_slot, param_idx);
                     }
                 }
                 MirPtrOp::CopyFromPtr { .. }
@@ -870,6 +897,9 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                     );
                 }
             },
+            MirInst::FloatOp(MirFloatOp::LoadParam { dst, param_idx, is_f64 }) if c_callee.is_some() => {
+                c_abi::emit_callee_load_fp_param(&mut code, &plan, fp_spill_slot8_base, frame_bytes, c_callee.as_ref().unwrap(), dst, param_idx, is_f64);
+            }
             MirInst::FloatOp(fop) => fp::emit_float_op(
                 &mut code,
                 &mut relocs,
@@ -909,16 +939,20 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 );
             }
             MirInst::LoadParam64 { dst, param_idx } => {
-                wide64::emit_load_param64(
-                    &mut code,
-                    &plan,
-                    pool,
-                    spill_word_base,
-                    frame_bytes,
-                    &param_table,
-                    dst,
-                    param_idx,
-                );
+                if let Some(ref callee) = c_callee {
+                    c_abi::emit_callee_load_param(&mut code, &plan, pool, spill_word_base, frame_bytes, callee, dst, param_idx, true);
+                } else {
+                    wide64::emit_load_param64(
+                        &mut code,
+                        &plan,
+                        pool,
+                        spill_word_base,
+                        frame_bytes,
+                        &param_table,
+                        dst,
+                        param_idx,
+                    );
+                }
             }
             MirInst::StackLoad64 {
                 dst,
