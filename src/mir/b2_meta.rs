@@ -636,3 +636,110 @@ pub(in crate::mir) fn unwrap_pin_syntax_expr(table: &AstTable, mut eid: ExprId) 
     }
     eid
 }
+
+#[inline]
+pub(in crate::mir) fn ext_extern_fns(
+    table: &AstTable,
+) -> &[crate::core::ext_meta::ExternFnDecl] {
+    table.cold.pools().ext.view().extern_fns
+}
+
+#[inline]
+pub(in crate::mir) fn ext_fn_exports(
+    table: &AstTable,
+) -> &[crate::core::ext_meta::FnExportMeta] {
+    table.cold.pools().ext.view().fn_exports
+}
+
+#[inline]
+pub(in crate::mir) fn ext_cfg_target(table: &AstTable) -> Option<crate::core::TargetTriple> {
+    table.cold.pools().ext.view().cfg_env.map(|c| c.target)
+}
+
+#[inline]
+fn ext_extern_statics(table: &AstTable) -> &[crate::core::ext_meta::ExternStaticDecl] {
+    table.cold.pools().ext.view().extern_statics
+}
+
+/// Resolves an external FFI function declaration across the local module, import aliases, and dependency modules.
+pub(in crate::mir) fn find_extern_fn_decl<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    import_aliases: &std::collections::HashMap<String, String>,
+    callee: crate::core::SymbolId,
+    callee_name: &str,
+) -> Option<(&'a AstTable, &'a crate::core::ext_meta::ExternFnDecl)> {
+    let local_fns = ext_extern_fns(table);
+    if !local_fns.is_empty() {
+        if let Some(d) = local_fns
+            .iter()
+            .find(|d| d.local_name == callee || table.symbols.resolve(d.local_name) == callee_name)
+        {
+            return Some((table, d));
+        }
+    }
+    let resolved = import_aliases
+        .get(callee_name)
+        .map(|s| s.as_str())
+        .unwrap_or(callee_name);
+    if let Some((mod_name, fn_name)) = resolved.rsplit_once("::") {
+        for (mname, mtable) in all_modules {
+            if mname == mod_name {
+                if let Some(d) = ext_extern_fns(mtable)
+                    .iter()
+                    .find(|d| mtable.symbols.resolve(d.local_name) == fn_name)
+                {
+                    return Some((mtable, d));
+                }
+            }
+        }
+    }
+    let mut found = None;
+    for (_, mtable) in all_modules {
+        let mod_fns = ext_extern_fns(mtable);
+        if mod_fns.is_empty() {
+            continue;
+        }
+        if let Some(d) = mod_fns
+            .iter()
+            .find(|d| mtable.symbols.resolve(d.local_name) == callee_name)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((mtable, d));
+        }
+    }
+    found
+}
+
+/// Resolves an external FFI static declaration across the local module and dependency modules.
+pub(in crate::mir) fn find_extern_static_decl<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    sym: crate::core::SymbolId,
+    sym_name: &str,
+) -> Option<(&'a AstTable, &'a crate::core::ext_meta::ExternStaticDecl)> {
+    let local_statics = ext_extern_statics(table);
+    if !local_statics.is_empty() {
+        if let Some(d) = local_statics
+            .iter()
+            .find(|d| d.local_name == sym || table.symbols.resolve(d.local_name) == sym_name)
+        {
+            return Some((table, d));
+        }
+    }
+    if let Some((mod_name, item_name)) = sym_name.rsplit_once("::") {
+        for (mname, mtable) in all_modules {
+            if mname == mod_name {
+                if let Some(d) = ext_extern_statics(mtable)
+                    .iter()
+                    .find(|d| mtable.symbols.resolve(d.local_name) == item_name)
+                {
+                    return Some((mtable, d));
+                }
+            }
+        }
+    }
+    None
+}

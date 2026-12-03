@@ -445,15 +445,29 @@ impl<'a> FnLowerer<'a> {
                 .first()
                 .and_then(|&a| pin_infer(a));
         }
-        let (ctable, _, func) = self.resolve_ast_callee(callee)?;
-        let eff_ret = fn_effective_return_ty(ctable, func);
-        self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
-            if fn_uses_str_sret(ctable, self.all_modules, func) {
-                Some((TypeId::STR, 4))
-            } else {
-                None
-            }
-        })
+        if let Some((ctable, _, func)) = self.resolve_ast_callee(callee) {
+            let eff_ret = fn_effective_return_ty(ctable, func);
+            return self.map_callee_agg_type(ctable, eff_ret).or_else(|| {
+                if fn_uses_str_sret(ctable, self.all_modules, func) {
+                    Some((TypeId::STR, 4))
+                } else {
+                    None
+                }
+            });
+        }
+        let (dtable, decl) = crate::mir::b2_meta::find_extern_fn_decl(
+            self.table,
+            self.all_modules,
+            &self.import_aliases,
+            callee,
+            cname,
+        )?;
+        let eff_ret = resolve_mir_type(dtable, decl.return_ty);
+        if self.is_agg_ty(eff_ret) {
+            Some((eff_ret, crate::mir::agg_help::agg_type_slots(dtable, eff_ret)))
+        } else {
+            None
+        }
     }
 
     pub(in crate::mir) fn infer_callee_or_pin_scalar(
@@ -471,8 +485,24 @@ impl<'a> FnLowerer<'a> {
                 .first()
                 .and_then(|&a| pin_infer(a));
         }
-        let (ctable, _, f) = self.resolve_ast_callee(callee)?;
-        Some(fn_effective_return_ty(ctable, f))
+        if let Some((ctable, _, f)) = self.resolve_ast_callee(callee) {
+            return Some(fn_effective_return_ty(ctable, f));
+        }
+        let (dtable, decl) = crate::mir::b2_meta::find_extern_fn_decl(
+            self.table,
+            self.all_modules,
+            &self.import_aliases,
+            callee,
+            cname,
+        )?;
+        Some(resolve_mir_type(dtable, decl.return_ty))
+    }
+
+    pub(in crate::mir) fn infer_extern_static_ty(&self, sym: SymbolId) -> Option<TypeId> {
+        let sname = self.table.symbols.resolve(sym);
+        let (dtable, decl) =
+            crate::mir::b2_meta::find_extern_static_decl(self.table, self.all_modules, sym, sname)?;
+        Some(resolve_mir_type(dtable, decl.ty))
     }
 
     pub(in crate::mir) fn emit_jump_if_eq_imm(&mut self, reg: u16, imm: i32, target_label: u16) {

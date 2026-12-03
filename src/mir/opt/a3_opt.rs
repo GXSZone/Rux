@@ -283,7 +283,7 @@ pub(super) fn find_max_vreg(mir: &[MirInst], call_args_pool: &[CallArgEntry]) ->
             } => {
                 max_r = max_r.max(dst);
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_stack_slot() {
+                    if entry.is_vreg() {
                         max_r = max_r.max(entry.reg_or_slot);
                     }
                 }
@@ -475,7 +475,7 @@ pub(super) fn visit_inst_uses(
             ..
         } => {
             for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                if !entry.is_stack_slot() {
+                if entry.is_vreg() {
                     f(entry.reg_or_slot);
                 }
             }

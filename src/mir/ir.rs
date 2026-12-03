@@ -624,6 +624,11 @@ impl CallArgEntry {
     }
 
     #[inline]
+    pub const fn is_vreg(self) -> bool {
+        !self.is_stack_slot() && self.kind != Self::KIND_C_ABI_SIG
+    }
+
+    #[inline]
     pub const fn is_deref(self) -> bool {
         (self.flags & Self::IS_DEREF) != 0
     }
@@ -640,7 +645,7 @@ impl CallArgEntry {
 
     #[inline(always)]
     pub fn rewrite_vreg<F: FnOnce(u16) -> u16>(&mut self, f: F) {
-        if !self.is_stack_slot() && self.kind != Self::KIND_C_ABI_SIG {
+        if self.is_vreg() {
             self.reg_or_slot = f(self.reg_or_slot);
         }
     }

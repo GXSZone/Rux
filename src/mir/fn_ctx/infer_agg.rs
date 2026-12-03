@@ -792,7 +792,8 @@ impl<'a> FnLowerer<'a> {
                 .or_else(|| self.agg_vars.get(&sym).map(|&(_, t)| t))
                 .or_else(|| self.mut_ptr_vars.get(&sym).map(|&(_, t)| t))
                 .or_else(|| self.enum_payload_tys.get(&sym).copied())
-                .map(|t| self.resolve_mir_ty(t)),
+                .map(|t| self.resolve_mir_ty(t))
+                .or_else(|| self.infer_extern_static_ty(sym)),
             ExprView::Deref(inner) => {
                 if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
                     if let Some((elem, _)) = pty.strip_one_raw_ptr() {

@@ -3,6 +3,7 @@
 mod agg;
 mod async_sm;
 mod builtin;
+pub(super) mod c_abi;
 mod drop_emit;
 mod expr;
 mod expr_ops;
@@ -25,15 +26,17 @@ use super::opt::{MirOptStats, MirOptimizer};
 use self::agg::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn compile_fn(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    module_prefix: Option<&str>,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_fn<'a>(
+    table: &'a AstTable,
+    all_modules: &'a [(String, AstTable)],
+    module_prefix: Option<&'a str>,
     func: &FunctionDef,
     concrete_ty: TypeId,
     opt: OptLevel,
     allow_byte_slice_handle: bool,
     vtable_base_offset: u32,
+    c_abi_ctx: Option<&'a mut c_abi::CAbiLowerCtx>,
 ) -> MirFunction {
     FnLowerer::compile(
         table,
@@ -44,6 +47,7 @@ pub(super) fn compile_fn(
         opt,
         allow_byte_slice_handle,
         vtable_base_offset,
+        c_abi_ctx,
     )
 }
 
@@ -58,6 +62,7 @@ impl<'a> FnLowerer<'a> {
         opt: OptLevel,
         allow_byte_slice_handle: bool,
         vtable_base_offset: u32,
+        c_abi_ctx: Option<&'a mut c_abi::CAbiLowerCtx>,
     ) -> MirFunction {
         let base_name = table.symbols.resolve(func.name);
         let is_main_fn = module_prefix.is_none() && base_name == "main";
@@ -111,6 +116,18 @@ impl<'a> FnLowerer<'a> {
             func.stmt_start as usize,
             func.stmt_len as usize,
         );
+        let c_abi_target = c_abi_ctx
+            .as_deref()
+            .map(|c| c.target)
+            .unwrap_or_else(crate::core::TargetTriple::host);
+        let (c_abi_imports, c_abi_sigs, local_c_fns) = match c_abi_ctx {
+            Some(ctx) => (
+                Some(&mut ctx.extern_imports),
+                Some(&mut ctx.c_abi_sigs),
+                ctx.local_c_fns.as_slice(),
+            ),
+            None => (None, None, &[][..]),
+        };
         let mut low = Self {
             table,
             all_modules,
@@ -158,6 +175,11 @@ impl<'a> FnLowerer<'a> {
             inline_ret_stack: Vec::new(),
             async_ctx: None,
             vtable_base_offset,
+            c_abi_target,
+            c_abi_imports,
+            c_abi_sigs,
+            local_c_fns,
+            c_call_metas: Vec::new(),
             next_reg: 0,
             reg_floor: 0,
             next_agg: 0,
@@ -240,11 +262,13 @@ impl<'a> FnLowerer<'a> {
             ),
         };
 
-        let fn_idx = table
-            .functions
-            .iter()
-            .position(|f| std::ptr::eq(f, func))
-            .or_else(|| table.functions.iter().position(|f| f.name == func.name));
+        let (fn_idx, c_abi_sig_idx, export_symbol) = c_abi::CAbiLowerCtx::fn_export_metadata(
+            low.c_abi_target,
+            low.c_abi_sigs,
+            table,
+            all_modules,
+            func,
+        );
         let inline_hint = fn_idx
             .map(|i| table.cold.fn_attrs(i).inline_hint)
             .unwrap_or_default();
@@ -264,9 +288,9 @@ impl<'a> FnLowerer<'a> {
             opt_stats,
             inline_hint,
             is_cold,
-            c_abi_sig_idx: None,
-            export_symbol: None,
-            c_call_metas: Vec::new(),
+            c_abi_sig_idx,
+            export_symbol,
+            c_call_metas: low.c_call_metas,
         }
     }
 }

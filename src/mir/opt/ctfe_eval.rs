@@ -60,7 +60,7 @@ pub(super) fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEnt
             } => {
                 max_r = max_r.max(dst);
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_stack_slot() {
+                    if entry.is_vreg() {
                         max_r = max_r.max(entry.reg_or_slot);
                     }
                 }
