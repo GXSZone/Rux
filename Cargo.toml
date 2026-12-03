@@ -33,6 +33,10 @@ path = "tests/parity/float_parity_test.rs"
 name = "macro_rules_parity_test"
 path = "tests/parity/macro_rules_parity_test.rs"
 
+[[test]]
+name = "dyn_trait_vtable_test"
+path = "tests/parity/dyn_trait_vtable_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

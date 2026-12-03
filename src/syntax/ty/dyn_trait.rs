@@ -368,7 +368,17 @@ impl<'a> PodParser<'a> {
         )];
 
         let mut call_args = Vec::with_capacity(1 + arg_syms.len());
-        call_args.push(self.table.pod.push_expr(ExprView::Var(self_val_sym), span));
+        if is_mut {
+            call_args.push(self.table.pod.push_expr(
+                ExprView::Borrow {
+                    kind: BorrowKind::Mutable,
+                    target: self_val_sym,
+                },
+                span,
+            ));
+        } else {
+            call_args.push(self.table.pod.push_expr(ExprView::Var(self_val_sym), span));
+        }
         for asym in arg_syms {
             call_args.push(self.table.pod.push_expr(ExprView::Var(asym), span));
         }
@@ -381,7 +391,41 @@ impl<'a> PodParser<'a> {
             },
             span,
         );
-        if resolved_ret == TypeId::UNIT {
+        if is_mut {
+            let raw_var_w = self.table.pod.push_expr(ExprView::Var(raw_sym), span);
+            let self_val_w = self.table.pod.push_expr(ExprView::Var(self_val_sym), span);
+            let (w_ls, w_ac) = self.table.pod.push_expr_list(&[raw_var_w, self_val_w]);
+            let write_call = self.table.pod.push_expr(
+                ExprView::Call {
+                    callee: self.table.symbols.intern("ptr::write"),
+                    list_start: w_ls,
+                    arg_count: w_ac,
+                },
+                span,
+            );
+            let unsafe_write = self
+                .table
+                .pod
+                .push_expr(ExprView::UnsafeBlock(write_call), span);
+            if resolved_ret == TypeId::UNIT {
+                stmts.push((StmtView::Expr(call_expr), span));
+                stmts.push((StmtView::Expr(unsafe_write), span));
+            } else {
+                let ret_sym = self.table.symbols.intern("_ret_val");
+                stmts.push((
+                    StmtView::Let {
+                        name: ret_sym,
+                        mutable: false,
+                        ty: resolved_ret,
+                        init: call_expr,
+                    },
+                    span,
+                ));
+                stmts.push((StmtView::Expr(unsafe_write), span));
+                let ret_var = self.table.pod.push_expr(ExprView::Var(ret_sym), span);
+                stmts.push((StmtView::Return(ret_var), span));
+            }
+        } else if resolved_ret == TypeId::UNIT {
             stmts.push((StmtView::Expr(call_expr), span));
         } else {
             stmts.push((StmtView::Return(call_expr), span));
@@ -677,12 +721,43 @@ impl<'a> PodParser<'a> {
 
         if let Some(st) = src_ty {
             if st.is_dyn_fat_ptr() {
-                let src_dyn_ty = if st.is_explicit_ref() {
-                    st.strip_one_ref()
+                let (src_dyn_ty, src_is_mut, src_is_raw) = if st.is_explicit_ref() {
+                    (
+                        st.strip_one_ref(),
+                        st.borrow_kind() == Some(BorrowKind::Mutable),
+                        false,
+                    )
                 } else {
-                    st.strip_one_raw_ptr().map(|(i, _)| i).unwrap_or(st)
+                    let (inner, m) = st.strip_one_raw_ptr().unwrap_or((st, false));
+                    (inner, m, true)
                 };
-                if src_dyn_ty == target_dyn_ty {
+                let target_is_raw = target_ty.is_raw_ptr();
+                let mut_ok = !target_is_mut || src_is_mut;
+                let kind_ok = !src_is_raw || target_is_raw;
+                let dyn_compatible = if src_dyn_ty == target_dyn_ty {
+                    true
+                } else if let (Some(si), Some(ti)) =
+                    (src_dyn_ty.dyn_trait_idx(), target_dyn_ty.dyn_trait_idx())
+                {
+                    let pool = &self.table.cold.pools().dyn_traits;
+                    match (pool.get(si as usize), pool.get(ti as usize)) {
+                        (Some(ss), Some(ts)) => {
+                            ss.trait_name == ts.trait_name
+                                && ss.trait_args == ts.trait_args
+                                && ss.assoc_bindings.len() == ts.assoc_bindings.len()
+                                && ss
+                                    .assoc_bindings
+                                    .iter()
+                                    .zip(ts.assoc_bindings.iter())
+                                    .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+                                && ts.auto_bounds.iter().all(|ab| ss.auto_bounds.contains(ab))
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if dyn_compatible && mut_ok && kind_ok {
                     return expr;
                 }
             }

@@ -287,7 +287,7 @@ impl<'a> FnLowerer<'a> {
                     continue;
                 }
             }
-            if pty.borrow_kind() == Some(BorrowKind::Mutable)
+            if is_mut_borrow
                 && !self.is_agg_ty(strip_mut_ref_target(pty))
                 && i < 255
             {
@@ -738,7 +738,7 @@ impl<'a> FnLowerer<'a> {
                 );
             }
 
-            if raw_pty.borrow_kind() == Some(BorrowKind::Mutable)
+            if (raw_pty.borrow_kind() == Some(BorrowKind::Mutable) || param_is_mut_borrow)
                 && !self.is_agg_ty(strip_mut_ref_target(raw_pty))
             {
                 let bare_pty = strip_mut_ref_target(raw_pty);

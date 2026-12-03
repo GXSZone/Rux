@@ -322,13 +322,43 @@ impl<'a> PodParser<'a> {
             if let Some(mangled) = self.ensure_monomorphized(resolved_ident, &inferred_args) {
                 sym = self.table.symbols.intern(&mangled);
             }
-            if let Some((_, def)) = self.lookup_struct(sym) {
+            if let Some((sidx, def)) = self.lookup_struct(sym) {
                 let expected: Vec<SymbolId> = def.fields.iter().map(|f| f.name).collect();
+                let field_types: Vec<(SymbolId, TypeId)> = def
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        let fty = if f.ty.is_dyn_trait() {
+                            if let Some(bk) = self.table.struct_field_borrow(sidx, fi) {
+                                TypeId::ref_of_elem(f.ty, bk)
+                            } else {
+                                f.ty
+                            }
+                        } else {
+                            f.ty
+                        };
+                        (f.name, fty)
+                    })
+                    .collect();
+                let coerced_provided: Vec<(SymbolId, ExprId)> = provided
+                    .into_iter()
+                    .map(|(f_sym, val)| {
+                        let coerced = if let Some(&(_, fty)) =
+                            field_types.iter().find(|&&(k, _)| k == f_sym)
+                        {
+                            self.coerce_expr_for_expected_ty(val, fty, self.span_of(val))
+                        } else {
+                            val
+                        };
+                        (f_sym, coerced)
+                    })
+                    .collect();
                 return Some(build_ordered_struct_init(
                     &mut self.table,
                     sym,
                     &expected,
-                    &provided,
+                    &coerced_provided,
                     tok_span,
                     Span::new(tok_span.start, rb.span.end),
                 ));
@@ -596,7 +626,12 @@ impl<'a> PodParser<'a> {
             );
         } else {
             for el in elems {
-                let st = emit_vec_push_stmt(&mut self.table, vec_sym, el, kw_tok.span);
+                let eff_el = if elem_ty.is_dyn_fat_ptr() {
+                    self.coerce_expr_to_dyn(el, elem_ty, self.span_of(el))
+                } else {
+                    el
+                };
+                let st = emit_vec_push_stmt(&mut self.table, vec_sym, eff_el, kw_tok.span);
                 self.pending_stmts.push(st);
             }
         }

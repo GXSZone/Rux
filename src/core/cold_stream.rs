@@ -74,7 +74,12 @@ impl AstColdMeta {
         if let Some(pos) = self.dyn_traits.iter().position(|existing| {
             existing.trait_name == spec.trait_name
                 && existing.trait_args == spec.trait_args
-                && existing.assoc_bindings == spec.assoc_bindings
+                && existing.assoc_bindings.len() == spec.assoc_bindings.len()
+                && existing
+                    .assoc_bindings
+                    .iter()
+                    .zip(spec.assoc_bindings.iter())
+                    .all(|(a, b)| a.name == b.name && a.ty == b.ty)
                 && existing.auto_bounds == spec.auto_bounds
                 && existing.lifetime_bound == spec.lifetime_bound
         }) {

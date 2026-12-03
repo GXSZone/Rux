@@ -143,7 +143,7 @@ impl<'a> FnLowerer<'a> {
         }
         for (i, eid) in items.into_iter().enumerate() {
             let elem_dest = dest_base.saturating_add((i as u16).saturating_mul(stride));
-            if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+            if !elem_ty.is_dyn_fat_ptr() && elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
                 self.emit_store_mut_ptr(eid, elem_dest);
                 last_r = 0;
             } else if elem_is_agg {

@@ -679,6 +679,14 @@ impl<'a> PodParser<'a> {
                             } else {
                                 Vec::new()
                             }
+                        } else if self.is_vec_expr(expr) && mname == "push" {
+                            if let Some(TypeKind::Vec(elem_ty)) =
+                                self.resolve_expr_type(expr).map(|t| t.strip_ref().classify())
+                            {
+                                vec![elem_ty]
+                            } else {
+                                Vec::new()
+                            }
                         } else {
                             Vec::new()
                         };

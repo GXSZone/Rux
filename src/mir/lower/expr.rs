@@ -594,7 +594,7 @@ impl<'a> FnLowerer<'a> {
                         }));
                     } else if stride > 1 || self.is_agg_ty(eff_ty) {
                         let tmp = self.alloc_agg(stride);
-                        if eff_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+                        if !eff_ty.is_dyn_fat_ptr() && eff_ty.borrow_kind() == Some(BorrowKind::Mutable) {
                             let _ = self.emit_store_mut_ptr(exprs[1], tmp);
                         } else {
                             let own_elem = !eff_ty.is_explicit_ref();

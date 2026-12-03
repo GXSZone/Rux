@@ -529,7 +529,7 @@ impl<'a> PodParser<'a> {
             if f_borrow.is_none() {
                 f_borrow = f_ty.borrow_kind();
             }
-            if f_borrow.is_some() && f_ty.is_explicit_ref() {
+            if f_borrow.is_some() && f_ty.is_explicit_ref() && !f_ty.is_dyn_fat_ptr() {
                 f_ty = f_ty.strip_one_ref();
             }
             parsed_fields.push(ParsedStructField {

@@ -321,7 +321,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn assign_indirect_slot(&mut self, ptr_slot: u16, fty: TypeId, value: ExprId) -> u16 {
-        if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+        if !fty.is_dyn_fat_ptr() && fty.borrow_kind() == Some(BorrowKind::Mutable) {
             let tmp_p = self.alloc_agg(2);
             self.emit_store_mut_ptr(value, tmp_p);
             self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
@@ -475,7 +475,7 @@ impl<'a> FnLowerer<'a> {
         if let Some(orig) = self.resolve_elem_borrow_path(target_expr) {
             let field_start = orig.target_slot;
             let fty = orig.target_ty;
-            let last = if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+            let last = if !fty.is_dyn_fat_ptr() && fty.borrow_kind() == Some(BorrowKind::Mutable) {
                 self.emit_store_mut_ptr(value, field_start);
                 0
             } else if self.is_agg_ty(fty) {
