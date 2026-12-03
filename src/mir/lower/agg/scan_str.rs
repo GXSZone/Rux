@@ -3,9 +3,9 @@
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    build_import_aliases, fn_uses_str_sret, is_str_like_ty, resolve_ast_callee,
-    resolve_struct_field_layout,
+    build_import_aliases, is_str_like_ty, resolve_ast_callee, resolve_struct_field_layout,
 };
+use crate::mir::sret_scan::fn_uses_str_sret;
 use std::collections::{HashMap, HashSet};
 
 struct DynStrScanState {

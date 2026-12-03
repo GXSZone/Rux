@@ -8,9 +8,9 @@ mod raw_ptr;
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    fn_effective_return_ty, resolve_nested_agg_slot, resolve_struct_field_layout,
-    strip_mut_ref_target,
+    resolve_nested_agg_slot, resolve_struct_field_layout, strip_mut_ref_target,
 };
+use crate::mir::sret_scan::fn_effective_return_ty;
 use crate::mir::fn_ctx::{ElemBorrowHop, ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
 

@@ -10,6 +10,7 @@ mod lower;
 pub mod opt;
 pub mod regalloc;
 mod rt;
+mod sret_scan;
 #[cfg(test)]
 mod tests;
 pub mod vm;

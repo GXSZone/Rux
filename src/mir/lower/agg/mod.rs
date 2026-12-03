@@ -7,9 +7,10 @@ pub(in crate::mir::lower) mod scan_str;
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    fn_uses_agg_sret, is_str_like_ty, resolve_composite_field_layout, resolve_nested_agg_slot,
+    is_str_like_ty, resolve_composite_field_layout, resolve_nested_agg_slot,
     resolve_struct_field_layout, ty_byte_width_and_signed,
 };
+use crate::mir::sret_scan::fn_uses_agg_sret;
 use crate::mir::drop_lower::DropScopeTracker;
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
 use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
@@ -23,6 +24,7 @@ impl<'a> FnLowerer<'a> {
         dest_base: u16,
         dest_ty: TypeId,
     ) -> u16 {
+        let dest_ty = self.resolve_mir_ty(dest_ty);
         if (dest_ty.strip_ref().is_float() || dest_ty.strip_ref().is_64bit_int())
             && !dest_ty.is_explicit_ref()
         {
@@ -105,11 +107,12 @@ impl<'a> FnLowerer<'a> {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
             }
-            ExprView::Cast { ty, .. } if ty.is_raw_ptr() => {
+            ExprView::Cast { ty, .. } if self.resolve_mir_ty(ty).is_raw_ptr() => {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
             }
             ExprView::Transmute { expr, target_ty } => {
+                let target_ty = self.resolve_mir_ty(target_ty);
                 self.lower_transmute_agg(expr, dest_base, target_ty)
             }
             ExprView::UnionInit {
@@ -181,7 +184,8 @@ impl<'a> FnLowerer<'a> {
                 let has_subword_or_packed = sty_packed
                     || sdef_opt.is_some_and(|sd| {
                         sd.fields.iter().any(|f| {
-                            ty_byte_width_and_signed(f.ty).is_some_and(|(w, _)| w < 4)
+                            ty_byte_width_and_signed(self.resolve_mir_ty(f.ty))
+                                .is_some_and(|(w, _)| w < 4)
                                 || !f.offset_bytes.is_multiple_of(4)
                         })
                     });
@@ -209,7 +213,7 @@ impl<'a> FnLowerer<'a> {
                         let (fnm, off, fty) = sdef_opt
                             .as_ref()
                             .and_then(|sdef| sdef.fields.get(fi))
-                            .map(|f| (Some(f.name), f.slot_index as u16, f.ty))
+                            .map(|f| (Some(f.name), f.slot_index as u16, self.resolve_mir_ty(f.ty)))
                             .unwrap_or((None, fi as u16, TypeId::I32));
                         (fnm, off, fty, sidx_opt)
                     };
@@ -361,7 +365,8 @@ impl<'a> FnLowerer<'a> {
                     for (pi, eid) in items.into_iter().enumerate() {
                         let raw_decl_pty = v_payload_types
                             .as_ref()
-                            .and_then(|pts| pts.get(pi).copied());
+                            .and_then(|pts| pts.get(pi).copied())
+                            .map(|t| self.resolve_mir_ty(t));
                         if raw_decl_pty.is_some_and(|t| t.borrow_kind() == Some(BorrowKind::Mutable))
                         {
                             self.emit_store_mut_ptr(eid, dest_base + slot_off);

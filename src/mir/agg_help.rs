@@ -5,9 +5,9 @@
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind,
 };
-use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, MatchArm, StmtView};
-use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
-use std::collections::{HashMap, HashSet};
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, MatchArm};
+use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::mir) struct CompositeFieldLayout {
@@ -15,6 +15,98 @@ pub(in crate::mir) struct CompositeFieldLayout {
     pub offset_bytes: u32,
     pub ty: TypeId,
     pub is_packed_or_union: bool,
+}
+
+const TYPE_INTERNED_TAG: u32 = 0x8000_0000;
+
+/// Resolves normalized `AssocProj`, `ImplTrait`, and wrapped `TypeId`s to concrete types.
+///
+/// Fast-path avoids cold metadata lookups for non-interned scalar/struct/enum/vec/map types.
+#[inline(always)]
+pub(in crate::mir) fn resolve_mir_type(table: &AstTable, ty: TypeId) -> TypeId {
+    if (ty.0 & TYPE_INTERNED_TAG) == 0 && ty != TypeId::SELF_TYPE {
+        return ty;
+    }
+    resolve_mir_type_cold(table, ty, None, 0)
+}
+
+fn resolve_mir_type_cold(
+    table: &AstTable,
+    ty: TypeId,
+    self_ty: Option<TypeId>,
+    depth: usize,
+) -> TypeId {
+    if depth >= 16 {
+        return ty;
+    }
+    if ty == TypeId::SELF_TYPE {
+        return self_ty.map_or(ty, |st| resolve_mir_type_cold(table, st, None, depth + 1));
+    }
+    if (ty.0 & TYPE_INTERNED_TAG) == 0 {
+        return ty;
+    }
+    if let Some(meta) = table.cold.find_assoc_proj_by_type(ty) {
+        let base_self = resolve_mir_type_cold(table, meta.self_ty, self_ty, depth + 1);
+        if let Some(resolved) = meta.resolved_ty {
+            if resolved != ty {
+                return resolve_mir_type_cold(table, resolved, Some(base_self), depth + 1);
+            }
+        }
+        return ty;
+    }
+    if let Some(meta) = table.cold.find_impl_trait_by_type(ty) {
+        if let Some(resolved) = meta.resolved_ty {
+            if resolved != ty {
+                return resolve_mir_type_cold(table, resolved, self_ty, depth + 1);
+            }
+        }
+        return ty;
+    }
+    if ty.is_explicit_ref() {
+        if let Some(bk) = ty.borrow_kind() {
+            let inner = ty.strip_one_ref();
+            let resolved_inner = resolve_mir_type_cold(table, inner, self_ty, depth + 1);
+            if resolved_inner != inner {
+                return TypeId::ref_of_elem(resolved_inner, bk);
+            }
+        }
+        return ty;
+    }
+    if let Some((inner, mutable)) = ty.strip_one_raw_ptr() {
+        let resolved_inner = resolve_mir_type_cold(table, inner, self_ty, depth + 1);
+        if resolved_inner != inner {
+            return TypeId::raw_ptr_of(resolved_inner, mutable);
+        }
+        return ty;
+    }
+    match ty.classify() {
+        TypeKind::Array(elem, len) => {
+            let resolved_elem = resolve_mir_type_cold(table, elem, self_ty, depth + 1);
+            if resolved_elem != elem {
+                TypeId::array_of(resolved_elem, len as u32)
+            } else {
+                ty
+            }
+        }
+        TypeKind::Vec(elem) => {
+            let resolved_elem = resolve_mir_type_cold(table, elem, self_ty, depth + 1);
+            if resolved_elem != elem {
+                TypeId::vec_of(resolved_elem)
+            } else {
+                ty
+            }
+        }
+        TypeKind::Map(k, v) => {
+            let rk = resolve_mir_type_cold(table, k, self_ty, depth + 1);
+            let rv = resolve_mir_type_cold(table, v, self_ty, depth + 1);
+            if rk != k || rv != v {
+                TypeId::map_of(rk, rv)
+            } else {
+                ty
+            }
+        }
+        _ => ty,
+    }
 }
 
 #[inline]
@@ -50,6 +142,7 @@ fn resolve_type_layout_mir_depth(
     if depth > 16 {
         return None;
     }
+    let ty = resolve_mir_type(table, ty);
     if let Some(pair) = primitive_size_align(ty) {
         return Some(pair);
     }
@@ -123,12 +216,12 @@ pub(in crate::mir) fn resolve_type_layout_mir(
 }
 
 #[inline]
-pub(super) fn is_str_like_ty(ty: TypeId) -> bool {
+pub(in crate::mir) fn is_str_like_ty(ty: TypeId) -> bool {
     ty.borrow_kind() != Some(BorrowKind::Mutable)
         && matches!(ty.strip_ref(), TypeId::STRING | TypeId::STR | TypeId::BYTES)
 }
 
-pub(super) fn build_import_aliases(table: &AstTable) -> HashMap<String, String> {
+pub(in crate::mir) fn build_import_aliases(table: &AstTable) -> HashMap<String, String> {
     let mut import_aliases = HashMap::new();
     for imp in &table.imports {
         if let Some(item_sym) = imp.item_name {
@@ -146,7 +239,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
     sty: TypeId,
     field: SymbolId,
 ) -> CompositeFieldLayout {
-    let bare = sty.strip_ref();
+    let bare = resolve_mir_type(table, sty).strip_ref();
     let fname = table.symbols.resolve(field);
     match bare.classify() {
         TypeKind::Union(uidx) => {
@@ -155,7 +248,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                     return CompositeFieldLayout {
                         slot_index: 0,
                         offset_bytes: 0,
-                        ty: fd.ty,
+                        ty: resolve_mir_type(table, fd.ty),
                         is_packed_or_union: true,
                     };
                 }
@@ -172,7 +265,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                         return CompositeFieldLayout {
                             slot_index: 0,
                             offset_bytes: 0,
-                            ty: fd.ty,
+                            ty: resolve_mir_type(mtable, fd.ty),
                             is_packed_or_union: true,
                         };
                     }
@@ -235,9 +328,9 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                                 &inputs,
                                 LayoutOptions::default(),
                             )
-                                .ok()
-                                .and_then(|c| c.field_offsets.get(fi).copied())
-                                .unwrap_or_else(|| fd.slot_index.saturating_mul(4))
+                            .ok()
+                            .and_then(|c| c.field_offsets.get(fi).copied())
+                            .unwrap_or_else(|| fd.slot_index.saturating_mul(4))
                         } else {
                             fd.slot_index.saturating_mul(4)
                         }
@@ -247,7 +340,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                 return CompositeFieldLayout {
                     slot_index: (offset_bytes / 4) as u16,
                     offset_bytes,
-                    ty: fd.ty,
+                    ty: resolve_mir_type(ftable, fd.ty),
                     is_packed_or_union: is_packed,
                 };
             }
@@ -262,7 +355,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
     }
 }
 
-pub(super) fn resolve_struct_field_layout(
+pub(in crate::mir) fn resolve_struct_field_layout(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     sty: TypeId,
@@ -272,7 +365,7 @@ pub(super) fn resolve_struct_field_layout(
     (layout.slot_index, layout.ty)
 }
 
-pub(super) fn resolve_nested_agg_slot(
+pub(in crate::mir) fn resolve_nested_agg_slot(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -306,16 +399,16 @@ pub(super) fn resolve_nested_agg_slot(
 }
 
 #[inline]
-pub(super) fn is_option_enum_name(name: &str) -> bool {
+pub(in crate::mir) fn is_option_enum_name(name: &str) -> bool {
     name == "Option" || name.starts_with("__Option_")
 }
 
 #[inline]
-pub(super) fn is_result_enum_name(name: &str) -> bool {
+pub(in crate::mir) fn is_result_enum_name(name: &str) -> bool {
     name == "Result" || name.starts_with("__Result_")
 }
 
-pub(super) fn resolve_agg_path_with_ancestors(
+pub(in crate::mir) fn resolve_agg_path_with_ancestors(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -324,10 +417,12 @@ pub(super) fn resolve_agg_path_with_ancestors(
     match table.pod.expr_node(expr_id).map(|(v, _)| v)? {
         ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
             let &(bslot, bty) = agg_vars.get(&sym)?;
+            let bty = resolve_mir_type(table, bty);
             Some((sym, bslot, bty, Vec::new()))
         }
         ExprView::BorrowField { base, .. } => {
             let &(bslot, sty) = agg_vars.get(&base)?;
+            let sty = resolve_mir_type(table, sty);
             let mut ancestors = Vec::new();
             if let TypeKind::Struct(sidx) = sty.classify() {
                 ancestors.push(sidx);
@@ -343,6 +438,7 @@ pub(super) fn resolve_agg_path_with_ancestors(
             if let Some((_, parent_ty)) =
                 resolve_nested_agg_slot(table, all_modules, agg_vars, base)
             {
+                let parent_ty = resolve_mir_type(table, parent_ty);
                 if let TypeKind::Struct(sidx) = parent_ty.classify() {
                     ancestors.push(sidx);
                 }
@@ -363,7 +459,7 @@ pub(super) fn resolve_agg_path_with_ancestors(
     }
 }
 
-pub(super) fn resolve_struct_field_slot(
+pub(in crate::mir) fn resolve_struct_field_slot(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     sty: TypeId,
@@ -372,7 +468,7 @@ pub(super) fn resolve_struct_field_slot(
     resolve_struct_field_layout(table, all_modules, sty, field).0
 }
 
-pub(super) fn resolve_agg_root_and_rel_offset(
+pub(in crate::mir) fn resolve_agg_root_and_rel_offset(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -399,7 +495,7 @@ pub(super) fn resolve_agg_root_and_rel_offset(
     }
 }
 
-pub(super) fn resolve_field_path_struct_borrow(
+pub(in crate::mir) fn resolve_field_path_struct_borrow(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -415,14 +511,13 @@ pub(super) fn resolve_field_path_struct_borrow(
                 if let Some((_, parent_sty)) =
                     resolve_nested_agg_slot(table, all_modules, agg_vars, base)
                 {
+                    let parent_sty = resolve_mir_type(table, parent_sty);
                     if let TypeKind::Struct(sidx) = parent_sty.classify() {
                         if let Some(sdef) = table.structs.get(sidx) {
                             let fname = table.symbols.resolve(field);
-                            if let Some(fi) = sdef
-                                .fields
-                                .iter()
-                                .position(|f| f.name == field || table.symbols.resolve(f.name) == fname)
-                            {
+                            if let Some(fi) = sdef.fields.iter().position(|f| {
+                                f.name == field || table.symbols.resolve(f.name) == fname
+                            }) {
                                 if table
                                     .struct_field_borrows
                                     .get(sidx)
@@ -446,18 +541,55 @@ pub(super) fn resolve_field_path_struct_borrow(
     false
 }
 
-pub(super) fn resolve_ast_callee<'a>(
+fn find_fn_by_exact_str<'a>(
+    table: &'a AstTable,
+    module_prefix: Option<&'a str>,
+    all_modules: &'a [(String, AstTable)],
+    target: &str,
+) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+    if let Some(f) = table
+        .functions
+        .iter()
+        .find(|f| table.symbols.resolve(f.name) == target)
+    {
+        return Some((table, module_prefix, f));
+    }
+    for (mname, mtable) in all_modules {
+        if let Some(f) = mtable
+            .functions
+            .iter()
+            .find(|f| mtable.symbols.resolve(f.name) == target)
+        {
+            let pfx = if mname == "__entry__" {
+                None
+            } else {
+                Some(mname.as_str())
+            };
+            return Some((mtable, pfx, f));
+        }
+    }
+    None
+}
+
+pub(in crate::mir) fn resolve_ast_callee_with_self<'a>(
     table: &'a AstTable,
     module_prefix: Option<&'a str>,
     all_modules: &'a [(String, AstTable)],
     import_aliases: &HashMap<String, String>,
     callee_sym: SymbolId,
+    self_prefix: Option<&str>,
 ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
     if let Some(f) = table.functions.iter().find(|f| f.name == callee_sym) {
         return Some((table, module_prefix, f));
     }
     let raw = table.symbols.resolve(callee_sym);
     if let Some(rest) = raw.strip_prefix("Self::") {
+        if let Some(spfx) = self_prefix {
+            let scoped = format!("{}::{}", spfx, rest);
+            if let Some(found) = find_fn_by_exact_str(table, module_prefix, all_modules, &scoped) {
+                return Some(found);
+            }
+        }
         let suffix = format!("::{}", rest);
         if let Some(f) = table
             .functions
@@ -478,6 +610,23 @@ pub(super) fn resolve_ast_callee<'a>(
                     Some(mname.as_str())
                 };
                 return Some((mtable, pfx, f));
+            }
+        }
+    }
+    if let Some(inner) = raw.strip_prefix('<') {
+        if let Some((ty_part, method_part)) = inner.split_once(">::") {
+            let clean_ty = ty_part
+                .split(" as ")
+                .next()
+                .unwrap_or(ty_part)
+                .trim()
+                .trim_start_matches('&')
+                .trim_start_matches("mut ")
+                .trim();
+            let candidate = format!("{}::{}", clean_ty, method_part);
+            if let Some(found) = find_fn_by_exact_str(table, module_prefix, all_modules, &candidate)
+            {
+                return Some(found);
             }
         }
     }
@@ -520,11 +669,22 @@ pub(super) fn resolve_ast_callee<'a>(
     None
 }
 
-pub(super) fn map_callee_agg_type(
+pub(in crate::mir) fn resolve_ast_callee<'a>(
+    table: &'a AstTable,
+    module_prefix: Option<&'a str>,
+    all_modules: &'a [(String, AstTable)],
+    import_aliases: &HashMap<String, String>,
+    callee_sym: SymbolId,
+) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+    resolve_ast_callee_with_self(table, module_prefix, all_modules, import_aliases, callee_sym, None)
+}
+
+pub(in crate::mir) fn map_callee_agg_type(
     local_table: &AstTable,
     ctable: &AstTable,
     cty: TypeId,
 ) -> Option<(TypeId, u16)> {
+    let cty = resolve_mir_type(ctable, cty);
     if matches!(cty, TypeId::MUT_REF_I32 | TypeId::REF_I32) {
         return None;
     }
@@ -630,7 +790,7 @@ pub(super) fn map_callee_agg_type(
     }
 }
 
-pub(super) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId) -> bool {
+pub(in crate::mir) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId) -> bool {
     for _ in 0..16 {
         match table.pod.expr_node(expr_id).map(|(v, _)| v) {
             Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. }) => return true,
@@ -649,6 +809,7 @@ pub(super) fn expr_has_borrow_root(table: &AstTable, mut expr_id: ExprId) -> boo
 }
 
 pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
+    let ty = resolve_mir_type(table, ty);
     if ty.strip_ref().is_atomic() {
         return true;
     }
@@ -688,7 +849,7 @@ pub(in crate::mir) fn ty_is_agg(table: &AstTable, ty: TypeId) -> bool {
     }
 }
 
-pub(super) fn call_exprs_pass_agg(
+pub(in crate::mir) fn call_exprs_pass_agg(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -701,7 +862,8 @@ pub(super) fn call_exprs_pass_agg(
     })
 }
 
-pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
+pub(in crate::mir) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
+    let ty = resolve_mir_type(table, ty);
     if ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
     }
@@ -749,12 +911,11 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
                 (n.max(1) as u16).saturating_mul(elem_stride(table, elem))
             }
         }
-        TypeKind::Primitive(_) if ty.strip_ref().is_atomic() => {
-            ty.strip_ref()
-                .atomic_info()
-                .map(|(_, w)| if w == 8 { 2 } else { 1 })
-                .unwrap_or(1)
-        }
+        TypeKind::Primitive(_) if ty.strip_ref().is_atomic() => ty
+            .strip_ref()
+            .atomic_info()
+            .map(|(_, w)| if w == 8 { 2 } else { 1 })
+            .unwrap_or(1),
         TypeKind::Primitive(_)
             if ty.strip_ref() == TypeId::F64 || ty.strip_ref().is_64bit_int() =>
         {
@@ -767,7 +928,8 @@ pub(super) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
     }
 }
 
-pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
+pub(in crate::mir) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
+    let elem_ty = resolve_mir_type(table, elem_ty);
     if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return 2;
     }
@@ -793,7 +955,7 @@ pub(super) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
     }
 }
 
-pub(super) fn resolve_vec_slot_and_elem(
+pub(in crate::mir) fn resolve_vec_slot_and_elem(
     table: &AstTable,
     all_modules: &[(String, AstTable)],
     agg_vars: &HashMap<SymbolId, (u16, TypeId)>,
@@ -802,8 +964,8 @@ pub(super) fn resolve_vec_slot_and_elem(
     match table.pod.expr_node(expr_id).map(|(v, _)| v) {
         Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => agg_vars
             .get(&sym)
-            .map(|&(s, ty)| match ty.classify() {
-                TypeKind::Vec(elem) => (s, elem),
+            .map(|&(s, ty)| match resolve_mir_type(table, ty).classify() {
+                TypeKind::Vec(elem) => (s, resolve_mir_type(table, elem)),
                 _ => (s, TypeId::I32),
             })
             .unwrap_or((0, TypeId::I32)),
@@ -811,8 +973,8 @@ pub(super) fn resolve_vec_slot_and_elem(
             if let Some((slot, ty)) =
                 resolve_nested_agg_slot(table, all_modules, agg_vars, expr_id)
             {
-                match ty.classify() {
-                    TypeKind::Vec(elem) => (slot, elem),
+                match resolve_mir_type(table, ty).classify() {
+                    TypeKind::Vec(elem) => (slot, resolve_mir_type(table, elem)),
                     _ => (slot, TypeId::I32),
                 }
             } else {
@@ -826,7 +988,7 @@ pub(super) fn resolve_vec_slot_and_elem(
     }
 }
 
-pub(super) fn resolve_enum_discriminant(
+pub(in crate::mir) fn resolve_enum_discriminant(
     table: &AstTable,
     enum_name: SymbolId,
     variant: SymbolId,
@@ -843,7 +1005,7 @@ pub(super) fn resolve_enum_discriminant(
     }
 }
 
-pub(super) fn resolve_arm_discriminant(
+pub(in crate::mir) fn resolve_arm_discriminant(
     table: &AstTable,
     enum_idx: Option<usize>,
     arm: &MatchArm,
@@ -875,507 +1037,6 @@ pub(super) fn resolve_arm_discriminant(
 }
 
 #[inline]
-pub(super) fn strip_mut_ref_target(ty: TypeId) -> TypeId {
+pub(in crate::mir) fn strip_mut_ref_target(ty: TypeId) -> TypeId {
     ty.strip_one_ref()
 }
-
-fn scan_expr_has_dyn_str_source(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    import_aliases: &HashMap<String, String>,
-    expr_id: ExprId,
-    visited: &mut HashSet<usize>,
-    depth: usize,
-) -> bool {
-    if expr_id == ExprId::NONE || depth >= 64 {
-        return false;
-    }
-    let Some((view, _)) = table.pod.expr_node(expr_id) else {
-        return false;
-    };
-    match view {
-        ExprView::Block {
-            stmt_start,
-            stmt_len,
-            tail,
-        } => {
-            scan_stmts_has_dyn_str_source(
-                table,
-                all_modules,
-                import_aliases,
-                stmt_start as usize,
-                stmt_len as usize,
-                visited,
-                depth + 1,
-            ) || scan_expr_has_dyn_str_source(
-                table,
-                all_modules,
-                import_aliases,
-                tail,
-                visited,
-                depth + 1,
-            )
-        }
-        ExprView::If {
-            cond,
-            then_expr,
-            else_expr,
-            has_else,
-        } => {
-            scan_expr_has_dyn_str_source(table, all_modules, import_aliases, cond, visited, depth + 1)
-                || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    then_expr,
-                    visited,
-                    depth + 1,
-                )
-                || (has_else
-                    && scan_expr_has_dyn_str_source(
-                        table,
-                        all_modules,
-                        import_aliases,
-                        else_expr,
-                        visited,
-                        depth + 1,
-                    ))
-        }
-        ExprView::Match {
-            scrutinee,
-            arm_start,
-            arm_count,
-        } => {
-            if scan_expr_has_dyn_str_source(
-                table,
-                all_modules,
-                import_aliases,
-                scrutinee,
-                visited,
-                depth + 1,
-            ) {
-                return true;
-            }
-            let arms = table.pod.match_arms(arm_start, arm_count).to_vec();
-            arms.into_iter().any(|arm| {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    arm.body,
-                    visited,
-                    depth + 1,
-                )
-            })
-        }
-        ExprView::Call {
-            callee,
-            list_start,
-            arg_count,
-        } => {
-            let cname = table.symbols.resolve(callee);
-            if matches!(
-                cname,
-                "String::new"
-                    | "String::from"
-                    | "to_string"
-                    | "__rux_fs_read_to_string"
-                    | "__rux_cli_arg"
-                    | "String::as_str"
-                    | "String::as_bytes"
-                    | "HashMap::index"
-                    | "__rux_hashmap_slot_key"
-                    | "__rux_hashmap_slot_val"
-            ) {
-                return true;
-            }
-            let args = table.pod.expr_list(list_start, arg_count).to_vec();
-            if args.into_iter().any(|a| {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    a,
-                    visited,
-                    depth + 1,
-                )
-            }) {
-                return true;
-            }
-            if let Some((ctable, _, f)) =
-                resolve_ast_callee(table, None, all_modules, import_aliases, callee)
-            {
-                return f.return_ty == TypeId::STRING
-                    || fn_uses_str_sret_inner(ctable, all_modules, f, visited)
-                    || ty_contains_str_like(ctable, f.return_ty, 0);
-            }
-            false
-        }
-        ExprView::StructInit {
-            list_start,
-            list_len,
-            ..
-        }
-        | ExprView::ArrayLit {
-            list_start,
-            list_len,
-        } => {
-            let args = table.pod.expr_list(list_start, list_len).to_vec();
-            args.into_iter().any(|a| {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    a,
-                    visited,
-                    depth + 1,
-                )
-            })
-        }
-        ExprView::EnumInit {
-            list_start,
-            payload_len,
-            ..
-        } => {
-            let args = table.pod.expr_list(list_start, payload_len as u16).to_vec();
-            args.into_iter().any(|a| {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    a,
-                    visited,
-                    depth + 1,
-                )
-            })
-        }
-        ExprView::Binary { lhs, rhs, .. } => {
-            scan_expr_has_dyn_str_source(table, all_modules, import_aliases, lhs, visited, depth + 1)
-                || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    rhs,
-                    visited,
-                    depth + 1,
-                )
-        }
-        ExprView::SubSlice { base, start, end } => {
-            scan_expr_has_dyn_str_source(table, all_modules, import_aliases, base, visited, depth + 1)
-                || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    start,
-                    visited,
-                    depth + 1,
-                )
-                || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    end,
-                    visited,
-                    depth + 1,
-                )
-        }
-        ExprView::SliceIndex { base, index } => {
-            scan_expr_has_dyn_str_source(table, all_modules, import_aliases, base, visited, depth + 1)
-                || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    index,
-                    visited,
-                    depth + 1,
-                )
-        }
-        ExprView::ArrayIndex { index, .. } => scan_expr_has_dyn_str_source(
-            table,
-            all_modules,
-            import_aliases,
-            index,
-            visited,
-            depth + 1,
-        ),
-        ExprView::FieldAccess { base, .. }
-        | ExprView::Deref(base)
-        | ExprView::SliceLen(base)
-        | ExprView::Try(base) => scan_expr_has_dyn_str_source(
-            table,
-            all_modules,
-            import_aliases,
-            base,
-            visited,
-            depth + 1,
-        ),
-        _ => false,
-    }
-}
-
-fn scan_stmts_has_dyn_str_source(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    import_aliases: &HashMap<String, String>,
-    start: usize,
-    len: usize,
-    visited: &mut HashSet<usize>,
-    depth: usize,
-) -> bool {
-    if depth >= 64 {
-        return false;
-    }
-    for idx in start..(start + len) {
-        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
-            break;
-        };
-        let found = match stmt {
-            StmtView::Let { ty, init, .. } => {
-                (ty != TypeId::UNKNOWN && ty_is_agg(table, ty))
-                    || matches!(
-                        table.pod.expr_node(init).map(|(v, _)| v),
-                        Some(
-                            ExprView::StrLit(_)
-                                | ExprView::ByteStrLit(_)
-                                | ExprView::SubSlice { .. }
-                        )
-                    )
-                    || scan_expr_has_dyn_str_source(
-                        table,
-                        all_modules,
-                        import_aliases,
-                        init,
-                        visited,
-                        depth + 1,
-                    )
-            }
-            StmtView::Assign { value, .. }
-            | StmtView::FieldAssign { value, .. }
-            | StmtView::PathFieldAssign { value, .. }
-            | StmtView::DerefAssign { value, .. }
-            | StmtView::Print { value, .. }
-            | StmtView::Return(value)
-            | StmtView::Expr(value) => scan_expr_has_dyn_str_source(
-                table,
-                all_modules,
-                import_aliases,
-                value,
-                visited,
-                depth + 1,
-            ),
-            StmtView::IndexAssign { index, value, .. }
-            | StmtView::RawDerefAssign {
-                ptr_expr: index,
-                value,
-            } => {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    index,
-                    visited,
-                    depth + 1,
-                ) || scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    value,
-                    visited,
-                    depth + 1,
-                )
-            }
-            StmtView::IfStmt {
-                cond,
-                then_start,
-                then_len,
-                else_len,
-            } => {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    cond,
-                    visited,
-                    depth + 1,
-                ) || scan_stmts_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    then_start as usize,
-                    then_len as usize,
-                    visited,
-                    depth + 1,
-                ) || (else_len > 0
-                    && scan_stmts_has_dyn_str_source(
-                        table,
-                        all_modules,
-                        import_aliases,
-                        then_start as usize + then_len as usize,
-                        else_len as usize,
-                        visited,
-                        depth + 1,
-                    ))
-            }
-            StmtView::While {
-                cond,
-                body_start,
-                body_len,
-            } => {
-                scan_expr_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    cond,
-                    visited,
-                    depth + 1,
-                ) || scan_stmts_has_dyn_str_source(
-                    table,
-                    all_modules,
-                    import_aliases,
-                    body_start as usize,
-                    body_len as usize,
-                    visited,
-                    depth + 1,
-                )
-            }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => false,
-        };
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
-fn fn_uses_str_sret_inner(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    func: &FunctionDef,
-    visited: &mut HashSet<usize>,
-) -> bool {
-    if !matches!(func.return_ty, TypeId::STR | TypeId::BYTES)
-        || func.params.len() >= 255
-    {
-        return false;
-    }
-    let ptr = func as *const FunctionDef as usize;
-    if !visited.insert(ptr) {
-        return false;
-    }
-    if func.receiver_struct.is_some()
-        || func.params.iter().any(|&(_, pty)| {
-            is_str_like_ty(pty)
-                || matches!(
-                    pty.classify(),
-                    TypeKind::Struct(_)
-                        | TypeKind::Enum(_)
-                        | TypeKind::Vec(_)
-                        | TypeKind::Map(_, _)
-                        | TypeKind::Array(_, _)
-                )
-        })
-    {
-        return true;
-    }
-    let import_aliases = build_import_aliases(table);
-    scan_stmts_has_dyn_str_source(
-        table,
-        all_modules,
-        &import_aliases,
-        func.stmt_start as usize,
-        func.stmt_len as usize,
-        visited,
-        0,
-    )
-}
-
-fn ty_contains_str_like(table: &AstTable, ty: TypeId, depth: usize) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    if is_str_like_ty(ty) {
-        return true;
-    }
-    match ty.classify() {
-        TypeKind::Vec(elem) | TypeKind::Array(elem, _) => {
-            ty_contains_str_like(table, elem, depth + 1)
-        }
-        TypeKind::Map(k, v) => {
-            ty_contains_str_like(table, k, depth + 1)
-                || ty_contains_str_like(table, v, depth + 1)
-        }
-        TypeKind::Struct(sidx) => table
-            .structs
-            .get(sidx)
-            .map(|s| {
-                s.fields
-                    .iter()
-                    .any(|f| ty_contains_str_like(table, f.ty, depth + 1))
-            })
-            .unwrap_or(false),
-        TypeKind::Enum(eidx) => table
-            .enums
-            .get(eidx)
-            .map(|e| {
-                e.variants.iter().any(|v| {
-                    v.payload_types
-                        .iter()
-                        .any(|&pty| ty_contains_str_like(table, pty, depth + 1))
-                })
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-pub(super) fn fn_uses_str_sret(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    func: &FunctionDef,
-) -> bool {
-    let mut visited = HashSet::new();
-    fn_uses_str_sret_inner(table, all_modules, func, &mut visited)
-}
-
-pub(super) fn fn_effective_return_ty(table: &AstTable, func: &FunctionDef) -> TypeId {
-    if func.return_ty.borrow_kind().is_some() {
-        return func.return_ty;
-    }
-    let fn_idx = table
-        .functions
-        .iter()
-        .position(|f| std::ptr::eq(f, func))
-        .or_else(|| {
-            table
-                .functions
-                .iter()
-                .position(|f| f.name == func.name && f.stmt_start == func.stmt_start)
-        });
-    if fn_idx.and_then(|idx| table.ret_borrow(idx)) == Some(BorrowKind::Mutable) {
-        TypeId::ref_of_elem(func.return_ty, BorrowKind::Mutable)
-    } else {
-        func.return_ty
-    }
-}
-
-pub(super) fn fn_uses_agg_sret(
-    table: &AstTable,
-    all_modules: &[(String, AstTable)],
-    func: &FunctionDef,
-) -> Option<(TypeId, u16)> {
-    if func.params.len() >= 255 {
-        return None;
-    }
-    let eff_ret = fn_effective_return_ty(table, func);
-    if eff_ret.borrow_kind() == Some(BorrowKind::Mutable) {
-        return Some((eff_ret, 2));
-    }
-    if matches!(eff_ret.strip_ref(), TypeId::STR | TypeId::BYTES) {
-        return fn_uses_str_sret(table, all_modules, func).then_some((eff_ret, 4));
-    }
-    if ty_is_agg(table, eff_ret) {
-        return Some((eff_ret, agg_type_slots(table, eff_ret).max(1)));
-    }
-    None
-}
-

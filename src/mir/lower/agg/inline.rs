@@ -3,14 +3,15 @@
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    build_import_aliases, expr_has_borrow_root, fn_effective_return_ty, is_str_like_ty,
-    map_callee_agg_type, resolve_nested_agg_slot, strip_mut_ref_target,
+    build_import_aliases, expr_has_borrow_root, is_str_like_ty, map_callee_agg_type,
+    resolve_mir_type, resolve_nested_agg_slot, strip_mut_ref_target,
 };
+use crate::mir::sret_scan::fn_effective_return_ty;
 use crate::mir::drop_lower::{
     collect_addr_taken_scalar_vars, collect_escaping_mut_params, collect_reassigned_vars,
 };
 use crate::mir::fn_ctx::{
-    ElemBorrowOrigin, FnLowerer, InlineBoundParam, InlineRetTarget, PtrOrigin,
+    fn_self_prefix, ElemBorrowOrigin, FnLowerer, InlineBoundParam, InlineRetTarget, PtrOrigin,
 };
 use crate::mir::ir::{MirFloatOp, MirInst};
 use super::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
@@ -55,7 +56,8 @@ impl<'a> FnLowerer<'a> {
         let mut bound_params = Vec::with_capacity(func.params.len());
         let mut inline_writebacks: Vec<ElemBorrowOrigin> = Vec::new();
         let is_drop_fn = callee_table.symbols.resolve(func.name).ends_with("::drop");
-        for (i, &(psym, pty)) in func.params.iter().enumerate() {
+        for (i, &(psym, raw_pty)) in func.params.iter().enumerate() {
+            let pty = resolve_mir_type(callee_table, raw_pty);
             let Some(&arg_eid) = call_exprs.get(i) else {
                 let zr = self.alloc_reg();
                 self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
@@ -365,6 +367,8 @@ impl<'a> FnLowerer<'a> {
 
         let old_table = std::mem::replace(&mut self.table, callee_table);
         let old_prefix = std::mem::replace(&mut self.module_prefix, callee_prefix);
+        let old_self_prefix =
+            std::mem::replace(&mut self.self_prefix, fn_self_prefix(callee_table, func));
         let old_aliases = std::mem::replace(
             &mut self.import_aliases,
             build_import_aliases(callee_table),
@@ -416,7 +420,8 @@ impl<'a> FnLowerer<'a> {
         self.drop_tracker.push_frame();
 
         let is_drop_method = callee_table.symbols.resolve(func.name).ends_with("::drop");
-        for (i, &(psym, pty)) in func.params.iter().enumerate() {
+        for (i, &(psym, raw_pty)) in func.params.iter().enumerate() {
+            let pty = resolve_mir_type(callee_table, raw_pty);
             self.var_tys.insert(psym, pty);
             if let Some(bp) = bound_params.get(i) {
                 match bp {
@@ -537,7 +542,7 @@ impl<'a> FnLowerer<'a> {
             (self.eval_stmts_cb)(self, func.stmt_start as usize, func.stmt_len as usize, false)
         };
         if dest_agg.is_none()
-            && func.return_ty != TypeId::UNIT
+            && eff_ret_ty != TypeId::UNIT
             && !matches!(self.insts.last(), Some(MirInst::Jump(lbl)) if *lbl == exit_label)
         {
             if let Some((fslot, is_f64)) = float_ret {
@@ -582,6 +587,7 @@ impl<'a> FnLowerer<'a> {
         self.reg_floor = old_floor;
         self.table = old_table;
         self.module_prefix = old_prefix;
+        self.self_prefix = old_self_prefix;
         self.import_aliases = old_aliases;
         self.var_regs = saved_vars;
         self.var_tys = saved_var_tys;

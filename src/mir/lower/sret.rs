@@ -4,9 +4,10 @@
 use crate::core::pod_ast::{ExprView, FunctionDef};
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use super::super::agg_help::{
-    fn_uses_agg_sret, is_str_like_ty, resolve_nested_agg_slot, resolve_struct_field_layout,
+    is_str_like_ty, resolve_mir_type, resolve_nested_agg_slot, resolve_struct_field_layout,
     strip_mut_ref_target,
 };
+use super::super::sret_scan::fn_uses_agg_sret;
 use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use super::super::ir::{CallArgEntry, MirFloatOp, MirInst, MirPtrOp, MirVecOp};
 
@@ -209,7 +210,8 @@ impl<'a> FnLowerer<'a> {
                     .position(|f| f.name == func.name && f.stmt_start == func.stmt_start)
             });
         let is_drop_fn = self.table.symbols.resolve(func.name).ends_with("::drop");
-        for (i, &(psym, pty)) in func.params.iter().enumerate() {
+        for (i, &(psym, raw_pty)) in func.params.iter().enumerate() {
+            let pty = self.resolve_mir_ty(raw_pty);
             if pty != TypeId::UNKNOWN {
                 self.var_tys.insert(psym, pty);
             }
@@ -606,6 +608,7 @@ impl<'a> FnLowerer<'a> {
             let mut scalar_param_ty: Option<TypeId> = None;
             if let Some((ctable, _, f)) = callee_info {
                 if let Some(&(_, raw_pty)) = f.params.get(i) {
+                    let raw_pty = resolve_mir_type(ctable, raw_pty);
                     let pty = self
                         .map_callee_agg_type(ctable, raw_pty)
                         .map(|(t, _)| t)
@@ -914,8 +917,8 @@ impl<'a> FnLowerer<'a> {
             })
         });
         let ret_flags = callee_info
-            .map(|(_, _, f)| {
-                let rty = f.return_ty.strip_ref();
+            .map(|(ctable, _, f)| {
+                let rty = resolve_mir_type(ctable, f.return_ty).strip_ref();
                 if rty == TypeId::F64 {
                     CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64
                 } else if rty == TypeId::F32 {
@@ -968,8 +971,8 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
-        if let Some((_, _, f)) = callee_info {
-            let rty = f.return_ty.strip_ref();
+        if let Some((ctable, _, f)) = callee_info {
+            let rty = resolve_mir_type(ctable, f.return_ty).strip_ref();
             if rty.is_float() || rty.is_64bit_int() {
                 let slots = self.scalar_slot_count(rty);
                 let tmp = self.alloc_agg(slots);

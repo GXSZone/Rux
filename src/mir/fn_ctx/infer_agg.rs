@@ -28,11 +28,7 @@ impl<'a> FnLowerer<'a> {
         for _ in 0..8 {
             match self.table.pod.expr_node(cur).map(|(v, _)| v)? {
                 ExprView::Var(sym) => return Some(sym),
-                ExprView::Block {
-                    stmt_start,
-                    stmt_len,
-                    tail,
-                } if tail != ExprId::NONE => {
+                ExprView::Block { stmt_start, stmt_len, tail } if tail != ExprId::NONE => {
                     if let Some(sym) = self.unwrap_block_tail_var(tail) {
                         if self.find_block_let_init(stmt_start, stmt_len, sym).is_none() {
                             return Some(sym);
@@ -156,6 +152,7 @@ impl<'a> FnLowerer<'a> {
                 Some((TypeId::raw_ptr_of(inner_ty, is_mut), 2))
             }
             ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => {
+                let ty = self.resolve_mir_ty(ty);
                 if self.is_agg_ty(ty) {
                     Some((ty, self.agg_type_slots(ty)))
                 } else {
@@ -468,6 +465,7 @@ impl<'a> FnLowerer<'a> {
                                             .find(|v| v.name == arm.variant_name)
                                         {
                                             if let Some(&pty) = vdef.payload_types.get(bi) {
+                                                let pty = self.resolve_mir_ty(pty);
                                                 if self.is_agg_ty(pty) {
                                                     return Some((pty, self.agg_type_slots(pty)));
                                                 }
@@ -499,6 +497,7 @@ impl<'a> FnLowerer<'a> {
                     if let Some((lty, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym)
                     {
                         if lty != TypeId::UNKNOWN {
+                            let lty = self.resolve_mir_ty(lty);
                             return if self.is_agg_ty(lty) {
                                 Some((lty, self.agg_type_slots(lty)))
                             } else {
@@ -516,6 +515,7 @@ impl<'a> FnLowerer<'a> {
                             self.find_block_let_init(stmt_start, stmt_len, sym)
                         {
                             let base_ty = if lty != TypeId::UNKNOWN {
+                                let lty = self.resolve_mir_ty(lty);
                                 if self.is_agg_ty(lty) {
                                     Some(lty)
                                 } else {
@@ -576,6 +576,7 @@ impl<'a> FnLowerer<'a> {
                                     || v.discriminant == 1
                             })
                             .and_then(|v| v.payload_types.first().copied())
+                            .map(|t| self.resolve_mir_ty(t))
                             .unwrap_or(TypeId::I32);
                         if self.is_agg_ty(ok_ty) {
                             return Some((ok_ty, self.agg_type_slots(ok_ty)));
@@ -896,14 +897,17 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::BoolLit(_) => Some(TypeId::BOOL),
             ExprView::UnaryNeg(inner) => self.infer_expr_scalar_ty(inner, depth + 1),
-            ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => Some(ty),
+            ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => {
+                Some(self.resolve_mir_ty(ty))
+            }
             ExprView::Var(sym) => self
                 .var_tys
                 .get(&sym)
                 .copied()
                 .or_else(|| self.agg_vars.get(&sym).map(|&(_, t)| t))
                 .or_else(|| self.mut_ptr_vars.get(&sym).map(|&(_, t)| t))
-                .or_else(|| self.enum_payload_tys.get(&sym).copied()),
+                .or_else(|| self.enum_payload_tys.get(&sym).copied())
+                .map(|t| self.resolve_mir_ty(t)),
             ExprView::Deref(inner) => {
                 if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
                     if let Some((elem, _)) = pty.strip_one_raw_ptr() {
@@ -1015,18 +1019,11 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::Binary { op, lhs, rhs } => {
+                use crate::core::BinaryOp as BO;
                 if matches!(
                     op,
-                    crate::core::BinaryOp::Eq
-                        | crate::core::BinaryOp::Ne
-                        | crate::core::BinaryOp::Lt
-                        | crate::core::BinaryOp::Le
-                        | crate::core::BinaryOp::Gt
-                        | crate::core::BinaryOp::Ge
-                        | crate::core::BinaryOp::ULt
-                        | crate::core::BinaryOp::ULe
-                        | crate::core::BinaryOp::UGt
-                        | crate::core::BinaryOp::UGe
+                    BO::Eq | BO::Ne | BO::Lt | BO::Le | BO::Gt | BO::Ge
+                        | BO::ULt | BO::ULe | BO::UGt | BO::UGe
                 ) {
                     Some(TypeId::BOOL)
                 } else {
@@ -1034,7 +1031,22 @@ impl<'a> FnLowerer<'a> {
                         .or_else(|| self.infer_expr_scalar_ty(rhs, depth + 1))
                 }
             }
-            ExprView::Block { tail, .. } => self.infer_expr_scalar_ty(tail, depth + 1),
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
+                    if let Some((lty, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym)
+                    {
+                        if lty != TypeId::UNKNOWN {
+                            return Some(self.resolve_mir_ty(lty));
+                        }
+                        return self.infer_expr_scalar_ty(linit, depth + 1);
+                    }
+                }
+                self.infer_expr_scalar_ty(tail, depth + 1)
+            }
             ExprView::UnsafeBlock(inner) => self.infer_expr_scalar_ty(inner, depth + 1),
             ExprView::If {
                 then_expr,

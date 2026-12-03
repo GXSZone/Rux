@@ -165,6 +165,7 @@ impl<'a> FnLowerer<'a> {
         ty: TypeId,
         depth: usize,
     ) -> Option<DropResource> {
+        let ty = self.resolve_mir_ty(ty);
         if depth >= 16 || ty.is_explicit_ref() {
             return None;
         }

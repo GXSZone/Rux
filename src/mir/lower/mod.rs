@@ -4,6 +4,7 @@ mod agg;
 mod builtin;
 mod drop_emit;
 mod expr;
+mod expr_ops;
 mod lvalue;
 mod match_expr;
 mod sret;
@@ -11,12 +12,12 @@ mod stmt;
 
 use crate::core::pod_ast::{AstTable, FunctionDef, StmtView};
 use crate::core::{OptLevel, StmtId, TypeId, TypeKind};
-use super::agg_help::build_import_aliases;
+use super::agg_help::{build_import_aliases, resolve_mir_type};
 use super::drop_lower::{
     collect_addr_taken_scalar_vars, collect_escaping_mut_params, collect_reassigned_vars,
     DropScopeTracker,
 };
-use super::fn_ctx::FnLowerer;
+use super::fn_ctx::{fn_self_prefix, FnLowerer};
 use super::ir::{MirFunction, MirInst};
 use super::opt::{MirOptStats, MirOptimizer};
 use self::agg::scan_str::{collect_promoted_dyn_str_vars, collect_pure_lit_slice_vars};
@@ -108,6 +109,7 @@ impl<'a> FnLowerer<'a> {
             table,
             all_modules,
             module_prefix,
+            self_prefix: fn_self_prefix(table, func),
             is_main_fn,
             import_aliases: build_import_aliases(table),
             var_regs: HashMap::new(),
@@ -199,7 +201,7 @@ impl<'a> FnLowerer<'a> {
                 low.emit_sret_fallback_zero();
             }
             low.emit_mut_ref_param_writebacks();
-            if func.return_ty == TypeId::UNIT {
+            if resolve_mir_type(table, func.return_ty) == TypeId::UNIT {
                 let z = low.alloc_reg();
                 low.insts.push(MirInst::LoadImm { dst: z, imm: 0 });
                 low.insts.push(MirInst::Ret { src: z });

@@ -4,7 +4,7 @@
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashSet;
-use super::agg_help::fn_effective_return_ty;
+use super::sret_scan::fn_effective_return_ty;
 use super::ir::{MirInst, MirVecOp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropResource {
@@ -323,6 +323,7 @@ pub(super) fn emit_primitive_drop_resource(
 }
 
 fn ty_contains_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
+    let ty = crate::mir::agg_help::resolve_mir_type(table, ty);
     if depth >= 16 {
         return false;
     }

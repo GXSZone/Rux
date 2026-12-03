@@ -11,13 +11,14 @@ use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, S
 use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use super::agg_help::{
     agg_type_slots as help_agg_type_slots, elem_stride as help_elem_stride,
-    fn_effective_return_ty, fn_uses_str_sret, is_option_enum_name, is_result_enum_name,
-    is_str_like_ty, map_callee_agg_type, resolve_ast_callee,
-    resolve_composite_field_layout, resolve_enum_discriminant as help_resolve_enum_disc,
+    is_option_enum_name, is_result_enum_name, is_str_like_ty, map_callee_agg_type,
+    resolve_ast_callee_with_self, resolve_composite_field_layout,
+    resolve_enum_discriminant as help_resolve_enum_disc, resolve_mir_type,
     resolve_nested_agg_slot, resolve_struct_field_layout, resolve_struct_field_slot,
     resolve_type_layout_mir, resolve_vec_slot_and_elem as help_resolve_vec_slot,
     ty_byte_width_and_signed, ty_is_agg as help_ty_is_agg,
 };
+use super::sret_scan::{fn_effective_return_ty, fn_uses_str_sret};
 use super::drop_lower::{DropResource, DropScopeTracker};
 use super::ir::{CallArgEntry, MirAsmSpec, MirFloatOp, MirInst, MirPtrOffsetSpec, MirPtrOp};
 
@@ -27,6 +28,19 @@ pub(in crate::mir) fn strip_ptr_callee_prefix(cname: &str) -> Option<&str> {
         .strip_prefix("core::ptr::")
         .or_else(|| cname.strip_prefix("std::ptr::"))
         .or_else(|| cname.strip_prefix("ptr::"))
+}
+
+pub(in crate::mir) fn fn_self_prefix(table: &AstTable, func: &FunctionDef) -> Option<String> {
+    if let Some(sidx) = func.receiver_struct {
+        if let Some(sdef) = table.structs.get(sidx) {
+            return Some(table.symbols.resolve(sdef.name).to_string());
+        }
+    }
+    table
+        .symbols
+        .resolve(func.name)
+        .rsplit_once("::")
+        .map(|(pfx, _)| pfx.to_string())
 }
 use super::rt::{
     resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapEmitOp, MapLayout,
@@ -95,6 +109,7 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) table: &'a AstTable,
     pub(in crate::mir) all_modules: &'a [(String, AstTable)],
     pub(in crate::mir) module_prefix: Option<&'a str>,
+    pub(in crate::mir) self_prefix: Option<String>,
     pub(in crate::mir) is_main_fn: bool,
     pub(in crate::mir) import_aliases: HashMap<String, String>,
     pub(in crate::mir) var_regs: HashMap<SymbolId, u16>,
@@ -661,13 +676,19 @@ impl<'a> FnLowerer<'a> {
         &self,
         callee_sym: SymbolId,
     ) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
-        resolve_ast_callee(
+        resolve_ast_callee_with_self(
             self.table,
             self.module_prefix,
             self.all_modules,
             &self.import_aliases,
             callee_sym,
+            self.self_prefix.as_deref(),
         )
+    }
+
+    #[inline(always)]
+    pub(in crate::mir) fn resolve_mir_ty(&self, ty: TypeId) -> TypeId {
+        resolve_mir_type(self.table, ty)
     }
 
     pub(in crate::mir) fn map_callee_agg_type(&self, ctable: &AstTable, cty: TypeId) -> Option<(TypeId, u16)> {

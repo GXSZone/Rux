@@ -722,6 +722,7 @@ impl<'a> FnLowerer<'a> {
                                 || v.discriminant == 1
                         })
                         .and_then(|v| v.payload_types.first().copied())
+                        .map(|t| self.resolve_mir_ty(t))
                 })
                 .unwrap_or(TypeId::I32),
             _ => TypeId::I32,

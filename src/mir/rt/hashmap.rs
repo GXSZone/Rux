@@ -7,7 +7,9 @@
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BinaryOp, ExprId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
-use crate::mir::agg_help::{elem_stride, is_str_like_ty, resolve_nested_agg_slot};
+use crate::mir::agg_help::{
+    elem_stride, is_str_like_ty, resolve_mir_type, resolve_nested_agg_slot,
+};
 use crate::mir::ir::{MirInst, MirVecOp};
 
 const EMPTY_STATE: i32 = 0;
@@ -31,9 +33,12 @@ pub(in crate::mir) fn map_layout_from_slot_and_ty(
     base_slot: u16,
     ty: TypeId,
 ) -> Option<MapLayout> {
+    let ty = resolve_mir_type(table, ty);
     let TypeKind::Map(key_ty, val_ty) = ty.classify() else {
         return None;
     };
+    let key_ty = resolve_mir_type(table, key_ty);
+    let val_ty = resolve_mir_type(table, val_ty);
     let key_is_string = is_str_like_ty(key_ty);
     let key_owned_free = !key_ty.is_explicit_ref() && key_is_string;
     let key_stride = if key_is_string { 4 } else { 1 };

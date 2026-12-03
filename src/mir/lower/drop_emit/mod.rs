@@ -152,6 +152,7 @@ impl<'a> FnLowerer<'a> {
         ty: TypeId,
         depth: usize,
     ) {
+        let ty = self.resolve_mir_ty(ty);
         if src_base == dst_base {
             return;
         }
@@ -262,6 +263,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
     pub(super) fn emit_zero_moved_agg(&mut self, base_slot: u16, ty: TypeId, depth: usize) {
+        let ty = self.resolve_mir_ty(ty);
         if depth >= 16 || ty.is_explicit_ref() {
             return;
         }

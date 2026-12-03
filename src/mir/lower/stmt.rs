@@ -46,6 +46,7 @@ impl<'a> FnLowerer<'a> {
                 StmtView::Let {
                     name, ty, init, ..
                 } => {
+                    let ty = self.resolve_mir_ty(ty);
                     if ty != TypeId::UNKNOWN {
                         self.var_tys.insert(name, ty);
                     } else if let Some(inferred) = self.infer_expr_scalar_ty(init, 0) {

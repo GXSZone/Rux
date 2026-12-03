@@ -1,4 +1,5 @@
 mod agg;
+mod b1_assoc_ops;
 mod drop;
 mod legacy;
 mod lower;

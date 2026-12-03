@@ -192,6 +192,23 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Infers the resolved `TypeId` (aggregate or scalar) of an expression when known.
+    #[allow(dead_code)]
+    pub(in crate::mir) fn infer_expr_type(&self, expr_id: ExprId) -> Option<TypeId> {
+        if let Some((agg_ty, _)) = self.infer_expr_agg_info(expr_id) {
+            return Some(self.resolve_mir_ty(agg_ty));
+        }
+        if let Some(sc_ty) = self.infer_expr_scalar_ty(expr_id, 0) {
+            return Some(self.resolve_mir_ty(sc_ty));
+        }
+        match self.table.pod.expr_node(expr_id)?.0 {
+            ExprView::IntLit(_) => Some(TypeId::I32),
+            ExprView::StrLit(_) => Some(TypeId::STR),
+            ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
+            _ => None,
+        }
+    }
+
     /// Infers the aggregate payload `TypeId` carried by `Some(x)` / `Ok(x)` from a `match` scrutinee.
     pub(in crate::mir) fn infer_scrutinee_payload_agg_ty(&self, scrutinee: ExprId) -> Option<TypeId> {
         let val_ty = match self.table.pod.expr_node(scrutinee)?.0 {
@@ -249,6 +266,7 @@ impl<'a> FnLowerer<'a> {
             }
             _ => return None,
         };
+        let val_ty = self.resolve_mir_ty(val_ty);
         if matches!(
             val_ty.classify(),
             TypeKind::Struct(_)
@@ -272,6 +290,7 @@ impl<'a> FnLowerer<'a> {
         if depth > 16 {
             return false;
         }
+        let ty = self.resolve_mir_ty(ty);
         match ty.borrow_kind() {
             Some(BorrowKind::Shared) => return true,
             Some(BorrowKind::Mutable) => return false,
@@ -330,6 +349,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn agg_contains_str_like(&self, ty: TypeId, depth: usize) -> bool {
+        let ty = self.resolve_mir_ty(ty);
         if depth > 16 || ty.is_explicit_ref() {
             return false;
         }

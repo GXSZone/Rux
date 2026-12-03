@@ -438,6 +438,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir::lower) fn lower_transmute_scalar(&mut self, expr: ExprId, target_ty: TypeId) -> u16 {
+        let target_ty = self.resolve_mir_ty(target_ty);
         if target_ty.is_raw_ptr() {
             let ptr_slot = self.alloc_agg(2);
             let _ = self.lower_transmute_agg(expr, ptr_slot, target_ty);
@@ -549,6 +550,7 @@ impl<'a> FnLowerer<'a> {
         dest_base: u16,
         dest_ty: TypeId,
     ) -> u16 {
+        let dest_ty = self.resolve_mir_ty(dest_ty);
         let src_ty = self.resolve_transmute_src_ty(expr).unwrap_or(dest_ty);
         let src_bare = src_ty.strip_ref();
         if dest_ty.is_raw_ptr() {
@@ -640,6 +642,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn ty_needs_drop_depth(&self, ty: TypeId, depth: usize) -> bool {
+        let ty = self.resolve_mir_ty(ty);
         if depth >= 16 || ty.is_explicit_ref() || ty.is_raw_ptr() {
             return false;
         }
