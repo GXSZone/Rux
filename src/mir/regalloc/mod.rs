@@ -116,6 +116,7 @@ impl LinearScanRegAlloc {
                 i,
                 MirInst::Call { .. }
                     | MirInst::CallIndirect { .. }
+                    | MirInst::CallExtern { .. }
                     | MirInst::SysCall { .. }
                     | MirInst::VecOp(
                         MirVecOp::PrintDynStr { .. }
@@ -292,10 +293,16 @@ impl LinearScanRegAlloc {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallExtern {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     max_r = max_r.max(dst);
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_ptr() {
+                        if !entry.is_stack_slot() {
                             max_r = max_r.max(entry.reg_or_slot);
                         }
                     }
@@ -475,13 +482,20 @@ impl LinearScanRegAlloc {
                     arg_count,
                     ret_flags,
                     ..
+                }
+                | MirInst::CallExtern {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
                 } => {
                     if (ret_flags & CallArgEntry::IS_FP) != 0 {
                         fp_vregs[dst as usize]
                             .get_or_insert((ret_flags & CallArgEntry::IS_WIDE64) != 0);
                     }
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_ptr() && entry.is_fp() {
+                        if !entry.is_stack_slot() && entry.is_fp() {
                             fp_vregs[entry.reg_or_slot as usize].get_or_insert(entry.is_wide64());
                         }
                     }
@@ -560,6 +574,13 @@ impl LinearScanRegAlloc {
                     arg_count,
                     ret_flags,
                     ..
+                }
+                | MirInst::CallExtern {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                    ..
                 } => {
                     if (ret_flags & (CallArgEntry::IS_FP | CallArgEntry::IS_PTR)) == 0
                         && (ret_flags & CallArgEntry::IS_WIDE64) != 0
@@ -568,7 +589,7 @@ impl LinearScanRegAlloc {
                         any = true;
                     }
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_ptr() && !entry.is_fp() && entry.is_wide64() {
+                        if !entry.is_stack_slot() && !entry.is_fp() && entry.is_wide64() {
                             wide[entry.reg_or_slot as usize] = true;
                             any = true;
                         }

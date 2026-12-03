@@ -39,6 +39,29 @@ pub enum RelocTarget {
     FloatConst { bits: u64, is_f64: bool },
     RuntimePrintFloat { is_f64: bool, newline: bool },
     RuntimePrintInt64 { signed: bool, newline: bool },
+    /// Patches a call or GOT reference to external dynamic import `(group_idx, sym_idx)`.
+    DynImport { group_idx: u16, sym_idx: u16 },
+}
+
+/// Optional initialized/zeroed data section carried alongside `ObjectCode` for FFI objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtObjData {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub align: u32,
+    pub is_writable: bool,
+    pub is_bss: bool,
+    pub bss_size: usize,
+}
+
+/// Relocation originating inside or targeting an [`ExtObjData`] section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtDataReloc {
+    pub section_idx: u16,
+    pub offset: usize,
+    pub kind: u16,
+    pub addend: i64,
+    pub target: RelocTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +82,8 @@ pub struct ObjectCode {
     pub relocs: Vec<CodeReloc>,
     pub strings: Vec<String>,
     pub regalloc: RegAllocPlan,
+    pub data_sections: Vec<ExtObjData>,
+    pub ext_relocs: Vec<ExtDataReloc>,
 }
 
 /// Emits machine code for a single MIR function targeting the requested architecture and optimization tier.

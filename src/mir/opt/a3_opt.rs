@@ -274,10 +274,16 @@ pub(super) fn find_max_vreg(mir: &[MirInst], call_args_pool: &[CallArgEntry]) ->
                 arg_start,
                 arg_count,
                 ..
+            }
+            | MirInst::CallExtern {
+                dst,
+                arg_start,
+                arg_count,
+                ..
             } => {
                 max_r = max_r.max(dst);
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_ptr() {
+                    if !entry.is_stack_slot() {
                         max_r = max_r.max(entry.reg_or_slot);
                     }
                 }
@@ -373,6 +379,7 @@ pub(super) fn inst_defined_vregs(
         | MirInst::StackLoad { dst, .. }
         | MirInst::Call { dst, .. }
         | MirInst::CallIndirect { dst, .. }
+        | MirInst::CallExtern { dst, .. }
         | MirInst::SysCall { dst, .. } => out.push(dst),
         MirInst::PtrOp(pop) => match pop {
             MirPtrOp::LoadFromPtrBytes { dst, .. }
@@ -461,9 +468,14 @@ pub(super) fn visit_inst_uses(
             arg_start,
             arg_count,
             ..
+        }
+        | MirInst::CallExtern {
+            arg_start,
+            arg_count,
+            ..
         } => {
             for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                if !entry.is_ptr() {
+                if !entry.is_stack_slot() {
                     f(entry.reg_or_slot);
                 }
             }

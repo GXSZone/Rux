@@ -558,6 +558,8 @@ fn emit_object_with_plan(
                 );
             }
 
+            MirInst::CallExtern { .. } => {}
+
             MirInst::SysCall { dst, op } => {
                 if !call_save_xmms.is_empty() {
                     fp::emit_sysv_call_save_xmms(&mut code, &layout, &call_save_xmms);
@@ -988,6 +990,8 @@ fn emit_object_with_plan(
         relocs,
         strings: mf.strings.clone(),
         regalloc: plan,
+        data_sections: Vec::new(),
+        ext_relocs: Vec::new(),
     }
 }
 

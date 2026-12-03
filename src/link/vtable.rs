@@ -232,6 +232,8 @@ mod tests {
                 }],
                 strings: Vec::new(),
                 regalloc: RegAllocPlan::default(),
+                data_sections: Vec::new(),
+                ext_relocs: Vec::new(),
             },
             ObjectCode {
                 symbol_name: "Impl::method".to_string(),
@@ -239,6 +241,8 @@ mod tests {
                 relocs: Vec::new(),
                 strings: Vec::new(),
                 regalloc: RegAllocPlan::default(),
+                data_sections: Vec::new(),
+                ext_relocs: Vec::new(),
             },
         ];
 

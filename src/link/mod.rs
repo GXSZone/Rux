@@ -126,6 +126,42 @@ pub struct ImageLayoutStats {
     pub function_spans: Vec<(String, usize, usize)>,
 }
 
+/// Machine-code relocation encoding kind for [`DynImportPatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DynImportPatchKind {
+    X64RipDisp32 = 0,
+    X64Rel32Plt = 1,
+    AArch64Bl26 = 2,
+    AArch64AdrpLdr = 3,
+    Abs64 = 4,
+}
+
+/// Code-buffer relocation pointing to `(import_group_idx, sym_idx)` in `LinkedImage::ext_dyn_imports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynImportPatch {
+    pub patch_offset_in_code: usize,
+    pub import_group_idx: u16,
+    pub sym_idx: u16,
+    pub kind: DynImportPatchKind,
+}
+
+/// Dynamic library import group (DLL, shared object, or dylib) and its imported symbols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynImportGroup {
+    pub lib_name: String,
+    pub symbols: Vec<String>,
+    pub patches: Vec<DynImportPatch>,
+}
+
+/// Exported symbol descriptor for `cdylib`/`dylib` containers and `.edata`/`.dynsym`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSymbol {
+    pub name: String,
+    pub offset_in_code: usize,
+    pub is_data: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkedImage {
     pub target: TargetTriple,
@@ -141,6 +177,10 @@ pub struct LinkedImage {
     pub symbol_offsets: HashMap<String, usize>,
     pub icf: IcfReport,
     pub sections: ImageLayoutStats,
+    pub ext_dyn_imports: Vec<DynImportGroup>,
+    pub rw_data: Vec<u8>,
+    pub bss_size: usize,
+    pub exports: Vec<ExportSymbol>,
 }
 
 impl LinkedImage {

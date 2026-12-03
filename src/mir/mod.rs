@@ -193,6 +193,8 @@ impl MirLowerer {
             sym_to_fn,
             name_to_fn,
             vtables,
+            extern_imports: Vec::new(),
+            c_abi_sigs: Vec::new(),
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -264,6 +266,8 @@ impl MirLowerer {
             sym_to_fn,
             name_to_fn,
             vtables,
+            extern_imports: Vec::new(),
+            c_abi_sigs: Vec::new(),
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);

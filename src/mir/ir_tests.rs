@@ -219,6 +219,13 @@ fn test_mir_inst_and_float_op_remain_copy() {
             arg_count: 3,
             ret_flags: CallArgEntry::IS_WIDE64,
         },
+        MirInst::CallExtern {
+            dst: 15,
+            ext_idx: 0,
+            arg_start: 3,
+            arg_count: 2,
+            ret_flags: CallArgEntry::IS_FP,
+        },
         MirInst::VTableAddr {
             dst_slot: 6,
             vtable_idx: 1,
@@ -233,6 +240,22 @@ fn test_mir_inst_and_float_op_remain_copy() {
         let copied = inst;
         assert_eq!(inst, copied);
     }
+    let mut byval_entry = CallArgEntry::new(12, 0, CallArgEntry::KIND_C_BYVAL_COPY);
+    let mut sret_entry = CallArgEntry::new(14, CallArgEntry::IS_PTR, CallArgEntry::KIND_C_SRET);
+    assert!(byval_entry.is_stack_slot());
+    assert!(sret_entry.is_stack_slot());
+    byval_entry.rewrite_vreg(|r| r + 100);
+    sret_entry.rewrite_vreg(|r| r + 100);
+    assert_eq!(byval_entry.reg_or_slot, 12);
+    assert_eq!(sret_entry.reg_or_slot, 14);
+    let ext = MirExternImport {
+        link_name: "puts".to_string(),
+        lib_name: None,
+        abi: ExternAbi::C,
+        c_abi_sig_idx: 0,
+        is_variadic: false,
+    };
+    assert_eq!(ext.abi, ExternAbi::C);
     let vt = MirVTable {
         symbol_name: "__vt".to_string(),
         concrete_size: 16,

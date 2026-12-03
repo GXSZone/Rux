@@ -197,9 +197,15 @@ impl LinearScanRegAlloc {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallExtern {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                        if !entry.is_ptr() {
+                        if !entry.is_stack_slot() {
                             touch(entry.reg_or_slot, i);
                         }
                     }

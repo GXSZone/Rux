@@ -620,6 +620,8 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
                 );
             }
 
+            MirInst::CallExtern { .. } => {}
+
             MirInst::SysCall { dst, op } => {
                 match op {
                     SysIntrinsic::FsWrite {
@@ -1029,6 +1031,8 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         relocs,
         strings: mf.strings.clone(),
         regalloc: plan,
+        data_sections: Vec::new(),
+        ext_relocs: Vec::new(),
     }
 }
 

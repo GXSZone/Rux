@@ -808,6 +808,7 @@ mod a5_tests {
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(),
             is_cold: false,
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
         }
     }
 

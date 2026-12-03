@@ -154,6 +154,13 @@ pub(super) fn collect_fp_vregs(
                 arg_count,
                 ret_flags,
                 ..
+            }
+            | MirInst::CallExtern {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
             } => {
                 if (ret_flags & CallArgEntry::IS_FP) != 0 {
                     fp.entry(dst)

@@ -213,6 +213,14 @@ pub struct CAbiSignature {
     pub fixed_param_count: u16,
 }
 
+impl CAbiSignature {
+    /// Returns `true` when the return value is passed via a hidden `sret` pointer.
+    #[inline]
+    pub const fn has_sret(&self) -> bool {
+        matches!(self.ret, CAbiArgClass::IndirectSret { .. })
+    }
+}
+
 fn classify_scalar(ty: CTypeLayout) -> Option<CAbiArgClass> {
     if ty.size == 0 {
         return Some(CAbiArgClass::Ignore);

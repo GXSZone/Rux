@@ -71,6 +71,10 @@ enum CanonicalTarget {
         signed: bool,
         newline: bool,
     },
+    DynImport {
+        group_idx: u16,
+        sym_idx: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +389,10 @@ fn canonicalize_relocs(
                     newline: *newline,
                 }
             }
+            RelocTarget::DynImport { group_idx, sym_idx } => CanonicalTarget::DynImport {
+                group_idx: *group_idx,
+                sym_idx: *sym_idx,
+            },
         };
         out.push(CanonicalReloc {
             call_offset: reloc.call_offset,
@@ -501,6 +509,11 @@ fn hash_canonical_fn(code: &[u8], relocs: &[CanonicalReloc]) -> u64 {
             }
             CanonicalTarget::RuntimePrintInt64 { signed, newline } => {
                 mix(&[21, u8::from(*signed), u8::from(*newline)]);
+            }
+            CanonicalTarget::DynImport { group_idx, sym_idx } => {
+                mix(&[26]);
+                mix(&group_idx.to_le_bytes());
+                mix(&sym_idx.to_le_bytes());
             }
         }
     }

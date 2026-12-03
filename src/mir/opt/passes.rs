@@ -291,6 +291,25 @@ pub(super) fn pass_local_cse_into(
                     ret_flags,
                 });
             }
+            MirInst::CallExtern {
+                dst,
+                ext_idx,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(|r| canon(r, &alias));
+                }
+                kill_reg(dst, &mut expr_map, &mut alias);
+                out.push(MirInst::CallExtern {
+                    dst,
+                    ext_idx,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                });
+            }
             MirInst::PtrOp(mut pop) => {
                 match &mut pop {
                     crate::mir::MirPtrOp::AddrOfSlot {
@@ -730,6 +749,25 @@ pub(super) fn pass_canonical_renumber_with_pools(
                 MirInst::CallIndirect {
                     dst: d,
                     fn_ptr_slot,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                }
+            }
+            MirInst::CallExtern {
+                dst,
+                ext_idx,
+                arg_start,
+                arg_count,
+                ret_flags,
+            } => {
+                for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                    entry.rewrite_vreg(&mut map_v);
+                }
+                let d = map_v(dst);
+                MirInst::CallExtern {
+                    dst: d,
+                    ext_idx,
                     arg_start,
                     arg_count,
                     ret_flags,

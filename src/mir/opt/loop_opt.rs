@@ -450,6 +450,7 @@ pub(super) fn loop_memory_effects(
         match inst {
             MirInst::Call { .. }
             | MirInst::CallIndirect { .. }
+            | MirInst::CallExtern { .. }
             | MirInst::SysCall { .. }
             | MirInst::InlineAsm { .. }
             | MirInst::AtomicOp(_)
@@ -819,12 +820,19 @@ fn collect_non32_vregs(
                 arg_count,
                 ret_flags,
                 ..
+            }
+            | MirInst::CallExtern {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
             } => {
                 if (ret_flags & (CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64)) != 0 {
                     mark_wide_or_fp(dst);
                 }
                 for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if !entry.is_ptr() && (entry.is_fp() || entry.is_wide64()) {
+                    if !entry.is_stack_slot() && (entry.is_fp() || entry.is_wide64()) {
                         mark_wide_or_fp(entry.reg_or_slot);
                     }
                 }

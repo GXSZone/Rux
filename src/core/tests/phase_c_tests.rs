@@ -330,6 +330,52 @@ fn test_classify_c_abi_win64_sysv64_and_aapcs64() {
         false,
     );
     assert_eq!(win_ret8.ret, CAbiArgClass::DirectGp { bytes: 8 });
+    assert!(ExternAbi::C.is_c_abi());
+    assert!(!ExternAbi::Rust.is_c_abi());
+    assert!(win_sig.has_sret());
+    assert!(!win_ret8.has_sret());
+
+    // Win64 5B/7B aggregates pass IndirectByVal / return IndirectSret; SysV64 { f32, f32 } -> DirectFp(f64).
+    let s5_odd = CTypeLayout::aggregate(
+        5,
+        1,
+        &[
+            CFieldDesc { offset: 0, size: 4, kind: CFieldKind::Int },
+            CFieldDesc { offset: 4, size: 1, kind: CFieldKind::Int },
+        ],
+    );
+    let win_odd5 = classify_c_abi(ExternAbi::C, TargetTriple::X86_64Windows, &[s5_odd], s5_odd, false);
+    assert_eq!(win_odd5.ret, CAbiArgClass::IndirectSret { size: 5, align: 1 });
+    assert_eq!(win_odd5.params, vec![CAbiArgClass::IndirectByVal { size: 5, align: 1 }]);
+
+    let s8_two_f32 = CTypeLayout::aggregate(
+        8,
+        4,
+        &[
+            CFieldDesc { offset: 0, size: 4, kind: CFieldKind::F32 },
+            CFieldDesc { offset: 4, size: 4, kind: CFieldKind::F32 },
+        ],
+    );
+    let s8_unaligned = CTypeLayout::aggregate(
+        8,
+        1,
+        &[CFieldDesc { offset: 1, size: 4, kind: CFieldKind::Int }],
+    );
+    let sysv_edge = classify_c_abi(
+        ExternAbi::C,
+        TargetTriple::X86_64Linux,
+        &[s8_two_f32, s8_unaligned],
+        s8_two_f32,
+        false,
+    );
+    assert_eq!(sysv_edge.ret, CAbiArgClass::DirectFp { is_f64: true });
+    assert_eq!(
+        sysv_edge.params,
+        vec![
+            CAbiArgClass::DirectFp { is_f64: true },
+            CAbiArgClass::IndirectByVal { size: 8, align: 1 },
+        ]
+    );
 
     // SysV64: 16B mixed -> MixedGpFp, >16B sret consumes rdi leaving 5 GP regs so 5th GP + 16B PairGp spills!
     let sysv_sig = classify_c_abi(

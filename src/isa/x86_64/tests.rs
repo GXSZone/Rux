@@ -16,6 +16,7 @@ fn make_test_fn(insts: Vec<MirInst>) -> MirFunction {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     }
 }
 
@@ -83,6 +84,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let obj_win = emit_object(&caller, AbiKind::Win64, true);
@@ -150,6 +152,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let c_win = emit_object(&callee, AbiKind::Win64, false);
@@ -232,6 +235,7 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     for abi in [AbiKind::Win64, AbiKind::SysV64] {
@@ -346,6 +350,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let obj_win = emit_object(&caller16, AbiKind::Win64, true);
@@ -388,6 +393,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let c_win = emit_object(&callee16, AbiKind::Win64, false);
@@ -434,6 +440,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     assert!(!build_spill_only_plan(&leaf_static.insts).has_calls);
     assert!(
@@ -479,6 +486,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     let obj_io = emit_object(&io_static, AbiKind::Win64, true);
     assert!(obj_io.regalloc.has_calls);
@@ -528,6 +536,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     use crate::mir::CallArgEntry;
@@ -593,6 +602,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     for abi in [AbiKind::Win64, AbiKind::SysV64] {
@@ -709,6 +719,7 @@ fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let o0_plan = build_spill_only_plan(&fp_fn.insts);
@@ -894,6 +905,7 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
         ],
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let o0_plan = build_spill_only_plan(&mf.insts);
@@ -1061,6 +1073,7 @@ fn test_x86_64_wave_a3_64bit_plan_zero_bloat_div_cvt_atomic_and_asm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let o0 = super::wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
@@ -1112,6 +1125,7 @@ fn test_x86_64_inline_asm_rejects_unknown_mnemonic() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     let _ = emit_object(&mf, AbiKind::Win64, false);
 }
@@ -1161,6 +1175,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     let mut alu_plan = build_spill_only_plan(&alu_fn.insts);
     alu_plan.locations.insert(0, RegLocation::Phys(0)); // r10d
@@ -1205,6 +1220,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     let mut swap_plan = build_spill_only_plan(&swap_params_fn.insts);
     swap_plan.locations.insert(0, RegLocation::Phys(7)); // esi
@@ -1297,6 +1313,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
 
     let mut fast_plan = build_spill_only_plan(&fast_fn.insts);
@@ -1371,6 +1388,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
     };
     let mut edge_plan = build_spill_only_plan(&edge_fn.insts);
     edge_plan.has_calls = false;

@@ -233,10 +233,16 @@ impl MirVm {
                     arg_start,
                     arg_count,
                     ..
+                }
+                | MirInst::CallExtern {
+                    dst,
+                    arg_start,
+                    arg_count,
+                    ..
                 } => {
                     let mut x = m.max(dst as usize);
                     for entry in mf.call_args(arg_start, arg_count) {
-                        if !entry.is_ptr() {
+                        if !entry.is_stack_slot() {
                             x = x.max(entry.reg_or_slot as usize);
                         }
                     }
@@ -589,6 +595,9 @@ impl MirVm {
                         heap.record_null_deref();
                         rf.set_gp32(dst, 0);
                     }
+                }
+                MirInst::CallExtern { dst, .. } => {
+                    rf.set_gp32(dst, 0);
                 }
                 MirInst::SysCall { dst, op } => {
                     let v = Self::eval_sys_intrinsic(

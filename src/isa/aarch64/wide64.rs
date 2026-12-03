@@ -101,9 +101,15 @@ pub(super) fn visit_inst_vregs(
             arg_start,
             arg_count,
             ..
+        }
+        | MirInst::CallExtern {
+            dst,
+            arg_start,
+            arg_count,
+            ..
         } => {
             for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                if !entry.is_ptr() && !fp_vregs.contains_key(&entry.reg_or_slot) {
+                if !entry.is_stack_slot() && !fp_vregs.contains_key(&entry.reg_or_slot) {
                     on_read(entry.reg_or_slot);
                 }
             }
@@ -339,6 +345,13 @@ pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry
                 ..
             }
             | MirInst::CallIndirect {
+                dst,
+                arg_start,
+                arg_count,
+                ret_flags,
+                ..
+            }
+            | MirInst::CallExtern {
                 dst,
                 arg_start,
                 arg_count,

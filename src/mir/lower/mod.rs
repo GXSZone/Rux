@@ -264,6 +264,9 @@ impl<'a> FnLowerer<'a> {
             opt_stats,
             inline_hint,
             is_cold,
+            c_abi_sig_idx: None,
+            export_symbol: None,
+            c_call_metas: Vec::new(),
         }
     }
 }

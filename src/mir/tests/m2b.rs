@@ -1271,10 +1271,13 @@ fn test_a2_mir_opt_and_regalloc_preserves_ptr_float_byte_ops() {
             ptr_offsets: ptr_offsets.clone(),
             opt_stats: Default::default(),
             inline_hint: Default::default(), is_cold: false,
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
         }],
         entry_index: 0,
         sym_to_fn: std::collections::HashMap::new(),
         name_to_fn: std::iter::once(("main".to_string(), 0)).collect(), vtables: Vec::new(),
+        extern_imports: Vec::new(),
+        c_abi_sigs: Vec::new(),
     };
     let (r_raw, _) = MirVm::execute(&make_mod(raw), &[]);
     let (r_opt, _) = MirVm::execute(&make_mod(opt), &[]);

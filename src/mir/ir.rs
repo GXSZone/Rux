@@ -1,6 +1,8 @@
 ﻿//! Three-address MIR instruction set and function/module container types.
 
+use crate::core::c_abi::{CAbiArgClass, CAbiSignature};
 use crate::core::cold_meta::{AsmDir, AsmOptions, InlineHint};
+use crate::core::ext_meta::ExternAbi;
 use crate::core::{BinaryOp, SymbolId};
 use std::collections::HashMap;
 
@@ -595,6 +597,10 @@ impl CallArgEntry {
     pub const KIND_F32: u8 = 2;
     pub const KIND_F64: u8 = 3;
     pub const KIND_PTR: u8 = 4;
+    /// Stack-allocated by-value C ABI aggregate copy slot (`reg_or_slot` = base agg slot).
+    pub const KIND_C_BYVAL_COPY: u8 = 5;
+    /// Hidden indirect return buffer pointer (`sret`) slot (`reg_or_slot` = base agg slot).
+    pub const KIND_C_SRET: u8 = 6;
 
     #[inline]
     pub const fn new(reg_or_slot: u16, flags: u8, kind: u8) -> Self {
@@ -608,6 +614,11 @@ impl CallArgEntry {
     #[inline]
     pub const fn is_ptr(self) -> bool {
         (self.flags & Self::IS_PTR) != 0
+    }
+
+    #[inline]
+    pub const fn is_stack_slot(self) -> bool {
+        self.is_ptr() || matches!(self.kind, Self::KIND_C_BYVAL_COPY | Self::KIND_C_SRET)
     }
 
     #[inline]
@@ -627,7 +638,7 @@ impl CallArgEntry {
 
     #[inline(always)]
     pub fn rewrite_vreg<F: FnOnce(u16) -> u16>(&mut self, f: F) {
-        if !self.is_ptr() {
+        if !self.is_stack_slot() {
             self.reg_or_slot = f(self.reg_or_slot);
         }
     }
@@ -746,6 +757,14 @@ pub enum MirInst {
         arg_count: u16,
         ret_flags: u8,
     },
+    /// Calls an external native function described by `MirModule::extern_imports[ext_idx]`.
+    CallExtern {
+        dst: u16,
+        ext_idx: u16,
+        arg_start: u32,
+        arg_count: u16,
+        ret_flags: u8,
+    },
     PtrOp(MirPtrOp),
     SysCall {
         dst: u16,
@@ -834,6 +853,9 @@ pub struct MirFunction {
     pub opt_stats: MirOptStats,
     pub inline_hint: InlineHint,
     pub is_cold: bool,
+    pub c_abi_sig_idx: Option<u32>,
+    pub export_symbol: Option<String>,
+    pub c_call_metas: Vec<CAbiArgClass>,
 }
 
 impl MirFunction {
@@ -883,6 +905,16 @@ pub struct MirVTable {
     pub methods: Vec<String>,
 }
 
+/// External native function import referenced by `MirInst::CallExtern { ext_idx, .. }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirExternImport {
+    pub link_name: String,
+    pub lib_name: Option<String>,
+    pub abi: ExternAbi,
+    pub c_abi_sig_idx: u32,
+    pub is_variadic: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
@@ -890,6 +922,8 @@ pub struct MirModule {
     pub sym_to_fn: HashMap<SymbolId, usize>,
     pub name_to_fn: HashMap<String, usize>,
     pub vtables: Vec<MirVTable>,
+    pub extern_imports: Vec<MirExternImport>,
+    pub c_abi_sigs: Vec<CAbiSignature>,
 }
 
 #[cfg(test)]

@@ -717,6 +717,10 @@ mod tests {
                 rodata_bytes: 0,
                 function_spans: vec![("main".to_string(), 0, 6)],
             },
+            ext_dyn_imports: Vec::new(),
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
         };
 
         let bd = PeEmitter::breakdown(&image).unwrap();
@@ -758,6 +762,10 @@ mod tests {
             symbol_offsets: HashMap::from([("main".to_string(), 0)]),
             icf: IcfReport::default(),
             sections: ImageLayoutStats::default(),
+            ext_dyn_imports: Vec::new(),
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
         };
         let patched_bd = PeEmitter::breakdown(&patched_img).unwrap();
         let patched_bin = PeEmitter::emit(&patched_img, 0, 0).unwrap();
@@ -797,6 +805,10 @@ mod tests {
             symbol_offsets: HashMap::from([("main".to_string(), 0)]),
             icf: IcfReport::default(),
             sections: ImageLayoutStats::default(),
+            ext_dyn_imports: Vec::new(),
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
         };
 
         let bd = PeEmitter::breakdown(&cli_image).unwrap();

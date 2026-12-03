@@ -201,6 +201,9 @@ fn make_mir_fn(
         opt_stats: MirOptStats::default(),
         inline_hint: InlineHint::default(),
         is_cold: false,
+        c_abi_sig_idx: None,
+        export_symbol: None,
+        c_call_metas: Vec::new(),
     }
 }
 
@@ -769,7 +772,7 @@ fn test_b2_mir_vm_tagged_fn_handle_callee_table_and_null_guard() {
     sym_to_fn.insert(SymbolId(1), 0);
     sym_to_fn.insert(SymbolId(2), 1);
 
-    let module = MirModule { functions: vec![double_fn, main_fn], entry_index: 1, sym_to_fn, name_to_fn, vtables: Vec::new() };
+    let module = MirModule { functions: vec![double_fn, main_fn], entry_index: 1, sym_to_fn, name_to_fn, vtables: Vec::new(), extern_imports: Vec::new(), c_abi_sigs: Vec::new() };
     let (ret, _, audit) = MirVm::execute_audited(&module, &[]).expect("valid handle");
     assert_eq!(ret, 42);
     assert_eq!(audit.live_allocs, 0);
@@ -797,7 +800,7 @@ fn test_b2_mir_vm_tagged_fn_handle_callee_table_and_null_guard() {
     bad_names.insert("main".to_string(), 0);
     let mut bad_syms = HashMap::new();
     bad_syms.insert(SymbolId(2), 0);
-    let bad_module = MirModule { functions: vec![bad_main], entry_index: 0, sym_to_fn: bad_syms, name_to_fn: bad_names, vtables: Vec::new() };
+    let bad_module = MirModule { functions: vec![bad_main], entry_index: 0, sym_to_fn: bad_syms, name_to_fn: bad_names, vtables: Vec::new(), extern_imports: Vec::new(), c_abi_sigs: Vec::new() };
     let err = MirVm::execute_audited(&bad_module, &[]).expect_err("untagged fn ptr must fail");
     assert!(
         err.contains("null pointer dereference"),

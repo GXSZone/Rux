@@ -527,6 +527,8 @@ impl StaticLinker {
                             rt.print_int64(*signed, *newline)?,
                         )?;
                     }
+
+                    RelocTarget::DynImport { .. } => {}
                 }
             }
         }
@@ -548,6 +550,10 @@ impl StaticLinker {
                 rodata_bytes,
                 function_spans,
             },
+            ext_dyn_imports: Vec::new(),
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
         })
     }
 
@@ -610,7 +616,8 @@ impl StaticLinker {
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::VTableAddr { .. }
                     | RelocTarget::ImageBaseAddr
-                    | RelocTarget::FloatConst { .. } => {}
+                    | RelocTarget::FloatConst { .. }
+                    | RelocTarget::DynImport { .. } => {}
                 }
             }
         }

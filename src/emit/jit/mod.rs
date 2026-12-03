@@ -172,6 +172,10 @@ mod tests {
             symbol_offsets: HashMap::new(),
             icf: IcfReport::default(),
             sections: ImageLayoutStats::default(),
+            ext_dyn_imports: Vec::new(),
+            rw_data: Vec::new(),
+            bss_size: 0,
+            exports: Vec::new(),
         }
     }
 

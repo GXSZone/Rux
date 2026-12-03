@@ -622,6 +622,27 @@ impl MirOptimizer {
                         ret_flags,
                     });
                 }
+                MirInst::CallExtern {
+                    dst,
+                    ext_idx,
+                    arg_start,
+                    arg_count,
+                    ret_flags,
+                } => {
+                    for entry in call_args_slice_mut(call_args_pool, arg_start, arg_count) {
+                        entry.rewrite_vreg(|r| resolve(r, &copies));
+                    }
+                    slot_regs.clear();
+                    slot_consts.clear();
+                    invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
+                    out.push(MirInst::CallExtern {
+                        dst,
+                        ext_idx,
+                        arg_start,
+                        arg_count,
+                        ret_flags,
+                    });
+                }
                 MirInst::PtrOp(mut pop) => {
                     match &mut pop {
                         MirPtrOp::LoadParamPtr { ptr_slot, .. } => {

@@ -497,6 +497,11 @@ fn encode_reloc_target(buf: &mut Vec<u8>, target: &RelocTarget) {
             push_string(buf, fn_name);
         }
         RelocTarget::VTableAddr { vtable_idx } => { buf.push(21); buf.extend_from_slice(&vtable_idx.to_le_bytes()); }
+        RelocTarget::DynImport { group_idx, sym_idx } => {
+            buf.push(22);
+            buf.extend_from_slice(&group_idx.to_le_bytes());
+            buf.extend_from_slice(&sym_idx.to_le_bytes());
+        }
     }
 }
 
@@ -542,6 +547,10 @@ fn decode_reloc_target(cur: &mut ByteCursor<'_>) -> Result<RelocTarget, String> 
             fn_name: cur.read_string()?,
         }),
         21 => Ok(RelocTarget::VTableAddr { vtable_idx: cur.read_u32()? }),
+        22 => Ok(RelocTarget::DynImport {
+            group_idx: cur.read_u16()?,
+            sym_idx: cur.read_u16()?,
+        }),
         _ => Err(format!("Unknown RelocTarget tag {}", tag)),
     }
 }
@@ -721,6 +730,8 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 wide_vregs,
                 has_64bit_vreg,
             },
+            data_sections: Vec::new(),
+            ext_relocs: Vec::new(),
         });
     }
 

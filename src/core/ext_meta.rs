@@ -42,6 +42,12 @@ impl ExternAbi {
             Self::Stdcall => "stdcall",
         }
     }
+
+    /// Returns `true` when this ABI uses an external C-compatible calling convention.
+    #[inline]
+    pub const fn is_c_abi(self) -> bool {
+        !matches!(self, Self::Rust)
+    }
 }
 
 /// Native library linkage kind parsed from `#[link(kind = "...")]` or `-l kind=name`.

@@ -203,6 +203,7 @@ fn compute_pure_functions(module: &MirModule) -> HashSet<usize> {
                 | MirInst::VTableAddr { .. }
                 | MirInst::VTableLoadMethod { .. }
                 | MirInst::CallIndirect { .. }
+                | MirInst::CallExtern { .. }
                 | MirInst::InlineAsm { .. } => false,
                 MirInst::Call {
                     callee_idx,
@@ -277,6 +278,7 @@ fn is_inlinable_leaf(
                 | MirInst::VTableAddr { .. }
                 | MirInst::VTableLoadMethod { .. }
                 | MirInst::CallIndirect { .. }
+                | MirInst::CallExtern { .. }
                 | MirInst::PtrOp(_)
                 | MirInst::SysCall { .. }
                 | MirInst::VecOp(_)
@@ -680,6 +682,7 @@ fn fold_ctfe_calls(
             }
             MirInst::LoadParam { dst, .. }
             | MirInst::CallIndirect { dst, .. }
+            | MirInst::CallExtern { dst, .. }
             | MirInst::LoadByteSlice { dst, .. }
             | MirInst::SliceLen { dst, .. }
             | MirInst::SliceLoadByte { dst, .. }
