@@ -1,6 +1,7 @@
 //! Attribute (`#[repr]`, `#[cfg]`, `#[inline]`, `#[lang]`) and visibility parsing
 //! for `rux::syntax`.
 
+use crate::core::cold_meta::{CrateAttrOp, CrateAttrQuery};
 use crate::core::cold_meta::{InlineHint, LangItem};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
 use crate::core::Span;
@@ -165,7 +166,7 @@ impl<'a> PodParser<'a> {
                             };
                             val == ed
                         }
-                        "feature" => self.table.cold.has_feature(&val),
+                        "feature" => self.table.cold.query_crate_attr(CrateAttrQuery::Feature(&val)),
                         _ => false,
                     };
                     (Some(matched), false)
@@ -179,8 +180,8 @@ impl<'a> PodParser<'a> {
 
     fn parse_inner_attr_item(&mut self, lx: &str) {
         match lx {
-            "no_std" => self.table.cold.set_no_std(true),
-            "no_main" => self.table.cold.set_no_main(true),
+            "no_std" => self.table.cold.apply_crate_attr(CrateAttrOp::NoStd(true)),
+            "no_main" => self.table.cold.apply_crate_attr(CrateAttrOp::NoMain(true)),
             "feature" if self.peek().kind == TokenKind::LParen => {
                 self.advance();
                 let mut pdepth = 1usize;
@@ -191,7 +192,7 @@ impl<'a> PodParser<'a> {
                         TokenKind::RParen => pdepth -= 1,
                         TokenKind::Ident if pdepth == 1 => {
                             let feat = self.lex_at(tidx).to_string();
-                            self.table.cold.add_feature(feat);
+                            self.table.cold.apply_crate_attr(CrateAttrOp::Feature(feat));
                         }
                         _ => {}
                     }

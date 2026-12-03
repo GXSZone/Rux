@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{TraitExtKey};
 use crate::core::cold_meta::{GenericParamKind, LangItem};
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, StmtId, TypeId};
@@ -50,7 +51,7 @@ where
     let send_sym = table.symbols.intern("Send");
     let send_ext = table
         .cold
-        .find_trait_ext(send_sym)
+        .find_trait_ext(TraitExtKey::Name(send_sym))
         .expect("Send TraitDefExt");
     assert!(send_ext.is_auto);
     assert!(!send_ext.is_unsafe);
@@ -58,7 +59,7 @@ where
     let raw_sym = table.symbols.intern("RawMarker");
     let raw_ext = table
         .cold
-        .find_trait_ext(raw_sym)
+        .find_trait_ext(TraitExtKey::Name(raw_sym))
         .expect("RawMarker TraitDefExt");
     assert!(raw_ext.is_unsafe);
 
@@ -74,7 +75,7 @@ where
         "required_push"
     );
 
-    let col_ext = table.cold.trait_ext(col_idx as u32).expect("Collector ext");
+    let col_ext = table.cold.find_trait_ext(TraitExtKey::Index(col_idx as u32)).expect("Collector ext");
     assert_eq!(col_ext.generic_params.len(), 2);
     assert_eq!(col_ext.generic_params[0].kind, GenericParamKind::Type);
     assert!(col_ext.generic_params[0].is_maybe_unsized);
@@ -162,7 +163,7 @@ fn use_tag() -> i64 {
     let table = PodParser::parse_module(src).expect("all impl target variants must parse");
     assert!(table.trait_impls.len() >= 6);
 
-    let exts = table.cold.trait_impl_exts();
+    let exts = table.cold.pools().trait_impl_exts;
     assert!(exts.iter().any(|e| e.target_ty == TypeId::I32
         && e.assoc_types
             .first()
@@ -237,8 +238,8 @@ fn plain_fn(x: i32) -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("projections and impl Trait must parse");
-    assert!(!table.cold.assoc_projs().is_empty());
-    assert!(table.cold.all_impl_trait_bounds().len() >= 2);
+    assert!(!table.cold.pools().assoc_projs.is_empty());
+    assert!(table.cold.pools().impl_trait_bounds.len() >= 2);
 
     let proj_idx = table
         .functions
@@ -249,7 +250,7 @@ fn plain_fn(x: i32) -> i32 {
     assert!(proj_fn.params[0].1.is_assoc_proj());
     assert!(proj_fn.params[1].1.is_assoc_proj());
     assert!(proj_fn.return_ty.is_assoc_proj());
-    assert!(table.cold.fn_has_trait_bounds(proj_idx));
+    assert!(table.cold.fn_trait_bounds(proj_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()));
     assert!(table.signature("m", Some(proj_fn)).has_trait_bounds());
 
     let fbounds = table.cold.fn_trait_bounds(proj_idx).expect("fn_trait_bounds");
@@ -281,7 +282,7 @@ fn plain_fn(x: i32) -> i32 {
         .iter()
         .position(|f| table.symbols.resolve(f.name) == "plain_fn")
         .expect("plain_fn");
-    assert!(!table.cold.fn_has_trait_bounds(plain_idx));
+    assert!(!table.cold.fn_trait_bounds(plain_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()));
     assert!(!table.signature("m", Some(&table.functions[plain_idx])).has_trait_bounds());
 }
 

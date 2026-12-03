@@ -1,4 +1,7 @@
 use super::*;
+use crate::core::cold_meta::{
+    ColdReprTarget, Const64Kind, CrateAttrOp, FnColdAttr, TraitExtEntry,
+};
 use crate::core::StmtId;
 
 #[test]
@@ -603,14 +606,14 @@ fn test_float_lit_unary_neg_and_cold_meta_contract() {
     let mut table = AstTable::default();
     assert_eq!(table.cold.heap_bytes(), 0);
 
-    let pos_zero_idx = table.cold.intern_float(0.0f64.to_bits());
-    let neg_zero_idx = table.cold.intern_float((-0.0f64).to_bits());
+    let pos_zero_idx = table.cold.intern_const64(Const64Kind::Float, 0.0f64.to_bits());
+    let neg_zero_idx = table.cold.intern_const64(Const64Kind::Float, (-0.0f64).to_bits());
     assert_ne!(pos_zero_idx, neg_zero_idx);
-    assert_eq!(table.cold.intern_float(0.0f64.to_bits()), pos_zero_idx);
+    assert_eq!(table.cold.intern_const64(Const64Kind::Float, 0.0f64.to_bits()), pos_zero_idx);
 
     let f32_bits = 3.5f32.to_bits() as u64;
-    let f32_idx = table.cold.intern_float(f32_bits);
-    assert_eq!(table.cold.float_bits(f32_idx), Some(f32_bits));
+    let f32_idx = table.cold.intern_const64(Const64Kind::Float, f32_bits);
+    assert_eq!(table.cold.const64_bits(Const64Kind::Float, f32_idx), Some(f32_bits));
 
     let e_f64 = table.pod.push_expr(
         ExprView::FloatLit {
@@ -773,7 +776,7 @@ fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
     let iface_safe = table.interface_hash();
     assert!(!sig_safe.is_unsafe_fn());
 
-    table.cold.set_fn_unsafe(0, true);
+    table.cold.set_fn_attr(0, FnColdAttr::Unsafe(true));
     let sig_unsafe = table.signature("m", Some(&table.functions[0]));
     let iface_unsafe = table.interface_hash();
     assert!(sig_unsafe.is_unsafe_fn());
@@ -793,9 +796,10 @@ fn test_wave_a2_pod_expr_stmt_and_cold_meta_contracts() {
         span: Span::new(0, 12),
     });
     let iface_with_struct = table.interface_hash();
-    table
-        .cold
-        .set_struct_repr(0, crate::core::layout::ReprSpec::of(crate::core::layout::ReprKind::C));
+    table.cold.set_repr(
+        ColdReprTarget::Struct(0),
+        crate::core::layout::ReprSpec::of(crate::core::layout::ReprKind::C),
+    );
     assert_ne!(iface_with_struct, table.interface_hash());
     let u_ty = TypeId::union_type(table.cold.push_union(UnionDef {
         name: u_sym,
@@ -937,12 +941,12 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
     assert!(!sig_base.is_cold_fn());
     assert!(!sig_base.is_lang_or_intrinsic());
 
-    table.cold.set_no_std(true);
-    table.cold.set_no_main(true);
-    table.cold.set_lang_item(LangItem::Panic, fn_sym);
-    table.cold.set_fn_inline_hint(0, InlineHint::Always);
-    table.cold.set_fn_cold(0, true);
-    table.cold.set_fn_intrinsic(0, true);
+    table.cold.apply_crate_attr(CrateAttrOp::NoStd(true));
+    table.cold.apply_crate_attr(CrateAttrOp::NoMain(true));
+    table.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::Panic, fn_sym));
+    table.cold.set_fn_attr(0, FnColdAttr::Inline(InlineHint::Always));
+    table.cold.set_fn_attr(0, FnColdAttr::Cold(true));
+    table.cold.set_fn_attr(0, FnColdAttr::Intrinsic(true));
 
     let ih_after = table.interface_hash();
     assert_ne!(ih_before, ih_after);
@@ -960,7 +964,7 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
             | FunctionSignature::FN_FLAG_LANG_OR_INTRINSIC
     );
 
-    table.cold.set_fn_inline_hint(0, InlineHint::Never);
+    table.cold.set_fn_attr(0, FnColdAttr::Inline(InlineHint::Never));
     let sig_never = table.signature("m", Some(&table.functions[0]));
     assert!(!sig_never.is_inline_always());
     assert!(sig_never.is_inline_never());
@@ -975,7 +979,7 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
 
     let t_sym = table.symbols.intern("T");
     let clone_sym = table.symbols.intern("Clone");
-    table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 0,
         generic_params: vec![GenericParamSpec {
             name: t_sym,
@@ -995,7 +999,7 @@ fn test_a5_transmute_pod_and_function_signature_flags() {
         }],
         where_clauses: vec![],
         span: Span::new(0, 10),
-    });
+    }));
     let sig_bounded = table.signature("m", Some(&table.functions[0]));
     assert!(sig_bounded.has_trait_bounds());
     assert_ne!(sig_bounded.semantic_hash, sig_never.semantic_hash);

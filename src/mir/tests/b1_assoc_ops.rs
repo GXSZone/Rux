@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{CrateAttrOp};
 use crate::core::cold_meta::{
     AssocProjMeta, ImplTraitBoundsMeta, LangItem, TraitBoundSpec,
 };
@@ -425,9 +426,9 @@ fn test_b1_synthesized_default_method_and_lang_operator_trait_calls() {
     let add_tr = t.symbols.intern("Add");
     let eq_tr = t.symbols.intern("PartialEq");
     let ord_tr = t.symbols.intern("PartialOrd");
-    t.cold.set_lang_item(LangItem::Add, add_tr);
-    t.cold.set_lang_item(LangItem::Eq, eq_tr);
-    t.cold.set_lang_item(LangItem::PartialOrd, ord_tr);
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::Add, add_tr));
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::Eq, eq_tr));
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::PartialOrd, ord_tr));
 
     let out_sym = t.symbols.intern("Output");
     let proj_vec2_out = t.cold.intern_assoc_proj(AssocProjMeta {
@@ -814,7 +815,7 @@ fn test_b1_noninline_sret_assoc_proj_and_partial_ord_lang_call_o0_o2_parity() {
     let mut t = AstTable::default();
     let (vec2_idx, vec2_ty) = register_simple_pair_struct(&mut t, "Vec2", "x", "y");
     let ord_tr = t.symbols.intern("PartialOrd");
-    t.cold.set_lang_item(LangItem::PartialOrd, ord_tr);
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::PartialOrd, ord_tr));
 
     let out_sym = t.symbols.intern("Item");
     let proj_vec2 = t.cold.intern_assoc_proj(AssocProjMeta {

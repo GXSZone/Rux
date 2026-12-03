@@ -457,7 +457,7 @@ fn verify_callee_trait_bounds(
         .iter()
         .map(|&arg| effective_call_arg_ty(table, checker, arg))
         .collect();
-    if table.cold.fn_has_trait_bounds(fn_idx) {
+    if table.cold.fn_trait_bounds(fn_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()) {
         verify_call_trait_bounds_with_mono_suffix(table, fn_idx, &arg_tys, None, sp, report);
     }
     let cname = table.symbols.resolve(callee);
@@ -467,10 +467,10 @@ fn verify_callee_trait_bounds(
             .iter()
             .enumerate()
             .position(|(i, f)| {
-                table.symbols.resolve(f.name) == orig_name && table.cold.fn_has_trait_bounds(i)
+                table.symbols.resolve(f.name) == orig_name && table.cold.fn_trait_bounds(i).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty())
             })
         {
-            if orig_idx != fn_idx && !table.cold.fn_has_trait_bounds(fn_idx) {
+            if orig_idx != fn_idx && !table.cold.fn_trait_bounds(fn_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()) {
                 verify_call_trait_bounds_with_mono_suffix(
                     table,
                     orig_idx,

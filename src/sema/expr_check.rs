@@ -492,7 +492,7 @@ pub(super) fn check_expr_ctx(
             list_len,
         } => {
             for &item in table.pod.expr_list(list_start, list_len) {
-                check_expr(table, view_masks, item, assigned_to, check_stmts, checker, report);
+                check_expr(table, view_masks, item, None, check_stmts, checker, report);
                 let item_view = table.pod.expr_node(item).map(|(v, _)| v);
                 if let Some(item_ty) =
                     match checker.query(table, BorrowQuery::InferExprType(item)) {

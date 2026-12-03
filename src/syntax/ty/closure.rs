@@ -1,6 +1,7 @@
 ﻿//! Free-variable capture analysis, minimal capture-mode inference, AST body
 //! rewriting, and `__ClosureEnv_N` + `Fn`/`FnMut`/`FnOnce` synthesis for `rux::syntax`.
 
+use crate::core::cold_meta::{TraitExtEntry};
 use super::closure_rewrite::rewrite_stmts_for_closure;
 use crate::core::cold_meta::{
     AssocTypeSpec, CaptureMode, ClosureCaptureSpec, ClosureFnKind, ClosureMeta, TraitImplExt,
@@ -537,6 +538,14 @@ impl<'a> PodParser<'a> {
         let mut param_borrows = vec![receiver_borrow];
         param_borrows.extend(params.iter().map(|&(_, ty)| ty.borrow_kind()));
         self.table.set_fn_param_borrows(fn_idx, param_borrows);
+        let self_is_mut = receiver_borrow != Some(BorrowKind::Shared);
+        let mut param_muts = vec![self_is_mut];
+        param_muts.extend(
+            params
+                .iter()
+                .map(|&(_, ty)| ty.borrow_kind() == Some(BorrowKind::Mutable)),
+        );
+        self.table.set_fn_param_muts(fn_idx, param_muts);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -607,7 +616,7 @@ impl<'a> PodParser<'a> {
                 implemented_methods: vec![method_sym],
                 span,
             });
-            self.table.cold.add_trait_impl_ext(TraitImplExt {
+            self.table.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
                 impl_idx,
                 trait_name,
                 trait_args: param_types.to_vec(),
@@ -627,7 +636,7 @@ impl<'a> PodParser<'a> {
                 is_negative: false,
                 is_unsafe: false,
                 span,
-            });
+            }));
         }
     }
 }

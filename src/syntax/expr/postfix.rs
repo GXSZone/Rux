@@ -3,6 +3,7 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
 //! `sugar`, `state`, `parser`, `types`, `super::iter_chain`, and `super::primary`.
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, Span, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
@@ -391,7 +392,7 @@ impl<'a> PodParser<'a> {
                     eid
                 }
                 Some((ExprView::Int64Lit { is_unsigned, pool_idx }, _)) => {
-                    let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+                    let bits = self.table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(0);
                     let is_unsuf = self.unsuffixed_ints.remove(&rhs);
                     if is_unsuf
                         && bits == 0x8000_0000
@@ -401,7 +402,7 @@ impl<'a> PodParser<'a> {
                         self.unsuffixed_ints.insert(eid);
                         return eid;
                     }
-                    let neg_pool = self.table.cold.intern_int64(bits.wrapping_neg());
+                    let neg_pool = self.table.cold.intern_const64(Const64Kind::Int, bits.wrapping_neg());
                     let eid = self.table.pod.push_expr(
                         ExprView::Int64Lit {
                             is_unsigned,
@@ -418,8 +419,8 @@ impl<'a> PodParser<'a> {
                     if let Some((ExprView::Int64Lit { is_unsigned, pool_idx }, _)) =
                         self.table.pod.expr_node(inner)
                     {
-                        let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
-                        let neg_pool = self.table.cold.intern_int64(bits.wrapping_neg());
+                        let bits = self.table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(0);
+                        let neg_pool = self.table.cold.intern_const64(Const64Kind::Int, bits.wrapping_neg());
                         let new_inner = self.table.pod.push_expr(
                             ExprView::Int64Lit {
                                 is_unsigned,
@@ -456,8 +457,12 @@ impl<'a> PodParser<'a> {
                     let inner = self
                         .resolve_expr_type(el)
                         .unwrap_or(TypeId::I32);
-                    let wrapped = TypeId::ref_of_elem(inner, inner_bk);
-                    ty = TypeId::ref_of_elem(wrapped, kind);
+                    let target_ty = if inner.is_explicit_ref() {
+                        inner
+                    } else {
+                        TypeId::ref_of_elem(inner, inner_bk)
+                    };
+                    ty = TypeId::ref_of_elem(target_ty, kind);
                 }
             }
             elem_types.push(ty);

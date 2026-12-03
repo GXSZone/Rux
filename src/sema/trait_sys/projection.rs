@@ -281,7 +281,7 @@ fn normalize_assoc_proj_parts<'a>(
             ProjSolveOutcome::Failed(_) => continue,
         }
 
-        let trait_def_opt = solver.ast_table().cold.find_trait_ext(imp.trait_name);
+        let trait_def_opt = solver.ast_table().cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(imp.trait_name));
         let trait_assoc_opt = trait_def_opt
             .and_then(|tdef| tdef.assoc_types.iter().find(|a| a.name == assoc_name));
         let impl_assoc_opt = imp.assoc_types.iter().find(|a| a.name == assoc_name);
@@ -329,7 +329,7 @@ fn normalize_assoc_proj_parts<'a>(
 
     // 3. Fallback: trait default associated type on `TraitDefExt` if a matching impl exists without overriding it.
     if let Some(tn) = trait_name {
-        if let Some(tdef) = solver.ast_table().cold.find_trait_ext(tn) {
+        if let Some(tdef) = solver.ast_table().cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(tn)) {
             if let Some(trait_assoc) = tdef.assoc_types.iter().find(|a| a.name == assoc_name) {
                 let owner_desc = solver.ast_table().symbols.resolve(tn);
                 if let Some(diag) = validate_gat_arity(
@@ -449,7 +449,7 @@ fn impl_declares_assoc<'a>(
     solver
         .ast_table()
         .cold
-        .find_trait_ext(imp.trait_name)
+        .find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(imp.trait_name))
         .is_some_and(|td| td.assoc_types.iter().any(|a| a.name == assoc_name))
 }
 

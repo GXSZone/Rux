@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{CrateAttrOp, Const64Kind};
 use super::{add_test_fn, push_call};
 use crate::core::pod_ast::{AstTable, ExprView, StmtView, StructDef, StructFieldDef};
 use crate::core::{BinaryOp, BorrowKind, Span, TypeId};
@@ -10,9 +11,9 @@ fn sp() -> Span {
 #[test]
 fn test_a1_sema_float_copy_ops_methods_and_containers_pass() {
     let mut t = AstTable::default();
-    let f64_p = t.cold.intern_float(2.5f64.to_bits());
-    let f32_p = t.cold.intern_float(1.5f32.to_bits() as u64);
-    let bits32 = t.cold.intern_float(0x3F80_0000u64);
+    let f64_p = t.cold.intern_const64(Const64Kind::Float, 2.5f64.to_bits());
+    let f32_p = t.cold.intern_const64(Const64Kind::Float, 1.5f32.to_bits() as u64);
+    let bits32 = t.cold.intern_const64(Const64Kind::Float, 0x3F80_0000u64);
 
     let pt_sym = t.symbols.intern("Point");
     let fx = t.symbols.intern("x");
@@ -238,8 +239,8 @@ fn test_a1_sema_float_copy_ops_methods_and_containers_pass() {
 #[test]
 fn test_a1_sema_rejects_float_mixing_unsigned_neg_and_bad_casts() {
     let mut t = AstTable::default();
-    let f64_p = t.cold.intern_float(1.0f64.to_bits());
-    let f32_p = t.cold.intern_float(2.0f32.to_bits() as u64);
+    let f64_p = t.cold.intern_const64(Const64Kind::Float, 1.0f64.to_bits());
+    let f32_p = t.cold.intern_const64(Const64Kind::Float, 2.0f32.to_bits() as u64);
 
     let e_f64 = t.pod.push_expr(
         ExprView::FloatLit {
@@ -356,7 +357,7 @@ fn test_a1_sema_rejects_float_mixing_unsigned_neg_and_bad_casts() {
 #[test]
 fn test_a1_sema_float_lit_preserves_borrow_view_mask_check() {
     let mut t = AstTable::default();
-    let f64_p = t.cold.intern_float(0.5f64.to_bits());
+    let f64_p = t.cold.intern_const64(Const64Kind::Float, 0.5f64.to_bits());
     let s_sym = t.symbols.intern("BoxF");
     let f_val = t.symbols.intern("val");
     let sty = TypeId::struct_type(t.structs.len() as u32);
@@ -429,8 +430,8 @@ fn test_a1_sema_float_lit_preserves_borrow_view_mask_check() {
 fn test_a3_sema_int64_literals_ops_casts_and_non_copy_atomic() {
     use crate::core::pod_ast::FunctionDef;
     let mut t = AstTable::default();
-    let p_wide = t.cold.intern_int64(0x1_0000_0005);
-    let p_u64 = t.cold.intern_int64(u64::MAX - 5);
+    let p_wide = t.cold.intern_const64(Const64Kind::Int, 0x1_0000_0005);
+    let p_u64 = t.cold.intern_const64(Const64Kind::Int, u64::MAX - 5);
     let x = t.symbols.intern("x");
     let y = t.symbols.intern("y");
     let z = t.symbols.intern("z");
@@ -706,8 +707,8 @@ fn test_a5_sema_transmute_e0133_e0512_and_valid_same_size() {
     let e_vempty = t.pod.push_expr(ExprView::Var(vempty), sp());
     let e_vunk = t.pod.push_expr(ExprView::Var(vunk), sp());
 
-    let e_f32_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: false, pool_idx: t.cold.intern_float(1.5f32.to_bits() as u64) }, sp());
-    let e_f64_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_float(2.5f64.to_bits()) }, sp());
+    let e_f32_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: false, pool_idx: t.cold.intern_const64(Const64Kind::Float, 1.5f32.to_bits() as u64) }, sp());
+    let e_f64_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_const64(Const64Kind::Float, 2.5f64.to_bits()) }, sp());
     let e_1_lit = t.pod.push_expr(ExprView::IntLit(1), sp());
     let e_u8 = t.pod.push_expr(ExprView::Cast { expr: e_1_lit, ty: TypeId::U8 }, sp());
     let (al_s, al_l) = t.pod.push_expr_list(&[e_u8, e_u8, e_u8, e_u8]);
@@ -814,8 +815,8 @@ fn test_a5_sema_intrinsics_unsafe_never_covariance_and_lang_items() {
         implemented_methods: vec![add_method],
         span: sp(),
     });
-    t.cold.set_lang_item(LangItem::Add, add_trait);
-    t.cold.set_lang_item(LangItem::ManuallyDrop, num_sym);
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::Add, add_trait));
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::ManuallyDrop, num_sym));
 
     let p_src = t.symbols.intern("p_src");
     let p_dst = t.symbols.intern("p_dst");
@@ -830,7 +831,7 @@ fn test_a5_sema_intrinsics_unsafe_never_covariance_and_lang_items() {
     let e_1 = t.pod.push_expr(ExprView::IntLit(1), sp());
     let e_2 = t.pod.push_expr(ExprView::IntLit(2), sp());
     let e_true = t.pod.push_expr(ExprView::BoolLit(true), sp());
-    let e_f64 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_float(3.0f64.to_bits()) }, sp());
+    let e_f64 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_const64(Const64Kind::Float, 3.0f64.to_bits()) }, sp());
 
     let c_copy_bad = push_call(&mut t, "intrinsic::copy_nonoverlapping", &[e_ps, e_pd, e_1], sp());
     let c_copy_ov_bad = push_call(&mut t, "intrinsic::copy", &[e_ps, e_pd, e_1], sp());

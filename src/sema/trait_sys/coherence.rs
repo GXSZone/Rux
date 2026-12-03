@@ -1,6 +1,7 @@
 //! Trait coherence checking: RFC 2451 orphan rules (`E0117` / `E0210`),
 //! conflicting implementation unification (`E0119`), and shared type unification.
 
+use crate::core::cold_meta::{TraitExtKey};
 use super::super::diagnostic::{DiagnosticLabel, SemaDiagnostic};
 use super::{format_ty, strip_trait_path, NormalizedImpl};
 use crate::core::cold_meta::{GenericParamKind, GenericParamSpec};
@@ -394,7 +395,7 @@ pub fn is_local_trait(table: &AstTable, trait_name: SymbolId) -> bool {
         return false;
     }
     table.traits.iter().any(|t| t.name == trait_name)
-        || table.cold.find_trait_ext(trait_name).is_some()
+        || table.cold.find_trait_ext(TraitExtKey::Name(trait_name)).is_some()
 }
 
 fn is_builtin_or_foreign_type_name(name: &str) -> bool {
@@ -452,7 +453,7 @@ fn is_local_nominal_type(table: &AstTable, ty: TypeId, fallback_name: SymbolId) 
         }
         return table.structs.iter().any(|st| st.name == fallback_name)
             || table.enums.iter().any(|en| en.name == fallback_name)
-            || table.cold.find_union_index(fallback_name).is_some();
+            || table.cold.pools().unions.iter().position(|u| u.name == fallback_name).is_some();
     }
 
     match ty.classify() {

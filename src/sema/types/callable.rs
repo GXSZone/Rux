@@ -115,14 +115,14 @@ fn check_fn_ptr_coercion(
                 .enumerate()
                 .find(|(_, f)| f.name == sym)
             {
-                let fn_is_unsafe = table.cold.fn_is_unsafe(fn_idx);
+                let fn_is_unsafe = table.cold.fn_attrs(fn_idx).is_unsafe;
                 let params_match = func.params.len() == exp_sig.param_types.len()
                     && func
                         .params
                         .iter()
                         .zip(exp_sig.param_types.iter())
-                        .all(|(&(_, actual_p), &exp_p)| callable_elem_types_compat(table, exp_p, actual_p));
-                let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, func.return_ty);
+                        .all(|(&(_, actual_p), &exp_p)| callable_elem_types_compat(table, exp_p, actual_p, false));
+                let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, func.return_ty, false);
                 let safety_ok = !fn_is_unsafe || exp_sig.is_unsafe;
                 if !params_match || !ret_match || !safety_ok {
                     report.push_simple(
@@ -167,8 +167,8 @@ fn check_closure_to_fn_ptr(
             .param_types
             .iter()
             .zip(exp_sig.param_types.iter())
-            .all(|(&actual_p, &exp_p)| callable_elem_types_compat(table, exp_p, actual_p));
-    let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, cmeta.return_ty);
+            .all(|(&actual_p, &exp_p)| callable_elem_types_compat(table, exp_p, actual_p, false));
+    let ret_match = callable_elem_types_compat(table, exp_sig.return_ty, cmeta.return_ty, false);
     if !params_match || !ret_match {
         report.push_simple(
             "E0308",
@@ -195,8 +195,8 @@ fn fn_sigs_compatible(table: &AstTable, expected: &FnPtrSig, actual: &FnPtrSig) 
         .param_types
         .iter()
         .zip(actual.param_types.iter())
-        .all(|(&e, &a)| callable_elem_types_compat(table, e, a))
-        && callable_elem_types_compat(table, expected.return_ty, actual.return_ty)
+        .all(|(&e, &a)| callable_elem_types_compat(table, e, a, false))
+        && callable_elem_types_compat(table, expected.return_ty, actual.return_ty, false)
 }
 
 fn check_tuple_assign_compat(
@@ -240,13 +240,16 @@ fn check_tuple_assign_compat(
             return;
         }
         if let Some(act_tidx) = act_ty.tuple_idx() {
+            let allow_ref_downgrade = context == "assignment";
             if let Some(act_meta) = table.cold.tuple_meta(act_tidx) {
                 let compat = exp_meta.elem_types.len() == act_meta.elem_types.len()
                     && exp_meta
                         .elem_types
                         .iter()
                         .zip(act_meta.elem_types.iter())
-                        .all(|(&e, &a)| callable_elem_types_compat(table, e, a));
+                        .all(|(&e, &a)| {
+                            callable_elem_types_compat(table, e, a, allow_ref_downgrade)
+                        });
                 if !compat {
                     report.push_simple(
                         "E0308",
@@ -310,11 +313,17 @@ pub(in crate::sema) fn check_value_against_expected(
         return;
     };
     let effective_act = match table.pod.expr_node(actual_expr).map(|(v, _)| v) {
-        Some(ExprView::Borrow { kind, .. }) | Some(ExprView::BorrowField { kind, .. })
-            if !act_ty.is_explicit_ref() =>
-        {
-            TypeId::ref_of_elem(act_ty, kind)
+        Some(ExprView::Borrow { kind, target }) => {
+            let target_ty = if !act_ty.is_explicit_ref() && env.is_ref_var(target) {
+                env.ref_kind(target)
+                    .map(|rk| TypeId::ref_of_elem(act_ty, rk))
+                    .unwrap_or(act_ty)
+            } else {
+                act_ty
+            };
+            TypeId::ref_of_elem(target_ty, kind)
         }
+        Some(ExprView::BorrowField { kind, .. }) => TypeId::ref_of_elem(act_ty, kind),
         Some(ExprView::Var(sym)) if env.is_ref_var(sym) && !act_ty.is_explicit_ref() => {
             env.ref_kind(sym)
                 .map(|rk| TypeId::ref_of_elem(act_ty, rk))
@@ -322,7 +331,8 @@ pub(in crate::sema) fn check_value_against_expected(
         }
         _ => act_ty,
     };
-    if !expr_matches_expected_type(table, expected, effective_act, actual_expr) {
+    let allow_ref_downgrade = context == "assignment";
+    if !expr_matches_expected_type(table, expected, effective_act, actual_expr, allow_ref_downgrade) {
         report.push_simple(
             "E0308",
             format!(
@@ -408,7 +418,12 @@ pub(in crate::sema) fn check_closure_call_sig(
     }
 }
 
-fn callable_elem_types_compat(table: &AstTable, expected: TypeId, actual: TypeId) -> bool {
+fn callable_elem_types_compat(
+    table: &AstTable,
+    expected: TypeId,
+    actual: TypeId,
+    allow_ref_downgrade: bool,
+) -> bool {
     if expected == actual
         || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
         || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
@@ -416,10 +431,15 @@ fn callable_elem_types_compat(table: &AstTable, expected: TypeId, actual: TypeId
         return true;
     }
     if let (Some(ebk), Some(abk)) = (expected.borrow_kind(), actual.borrow_kind()) {
-        if ebk == BorrowKind::Mutable && abk == BorrowKind::Shared {
+        if ebk == BorrowKind::Mutable && abk == BorrowKind::Shared && !allow_ref_downgrade {
             return false;
         }
-        return callable_elem_types_compat(table, expected.strip_one_ref(), actual.strip_one_ref());
+        return callable_elem_types_compat(
+            table,
+            expected.strip_one_ref(),
+            actual.strip_one_ref(),
+            allow_ref_downgrade,
+        );
     }
     if let (Some(et), Some(at)) = (
         expected.tuple_idx().and_then(|i| table.cold.tuple_meta(i)),
@@ -430,7 +450,7 @@ fn callable_elem_types_compat(table: &AstTable, expected: TypeId, actual: TypeId
                 .elem_types
                 .iter()
                 .zip(at.elem_types.iter())
-                .all(|(&e, &a)| callable_elem_types_compat(table, e, a));
+                .all(|(&e, &a)| callable_elem_types_compat(table, e, a, allow_ref_downgrade));
     }
     if let (Some(ef), Some(af)) = (
         expected.fn_ptr_idx().and_then(|i| table.cold.fn_ptr_sig(i)),
@@ -446,8 +466,9 @@ fn expr_matches_expected_type(
     expected: TypeId,
     actual: TypeId,
     actual_expr: ExprId,
+    allow_ref_downgrade: bool,
 ) -> bool {
-    if callable_elem_types_compat(table, expected, actual) {
+    if callable_elem_types_compat(table, expected, actual, allow_ref_downgrade) {
         return true;
     }
     let view = table.pod.expr_node(actual_expr).map(|(v, _)| v);

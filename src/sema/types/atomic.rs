@@ -1,6 +1,7 @@
 //! Atomic builtin type inference, memory-ordering validation, and atomic call
 //! verification for `rux::sema::types`.
 
+use crate::core::cold_meta::{Const64Kind};
 use super::super::diagnostic::SemaReport;
 use super::compat::{describe_type, infer_concrete_ty, SemaBorrowEnv};
 use crate::core::pod_ast::{AstTable, ExprView};
@@ -188,7 +189,7 @@ fn extract_ordering_code(table: &AstTable, eid: ExprId) -> Option<u8> {
         ExprView::IntLit(v) if (0..=4).contains(&v) => Some(v as u8),
         ExprView::IntLit(v) => Some((v as u64).min(255) as u8),
         ExprView::Int64Lit { pool_idx, .. } => {
-            table.cold.int64_bits(pool_idx).map(|v| v.min(255) as u8)
+            table.cold.const64_bits(Const64Kind::Int, pool_idx).map(|v| v.min(255) as u8)
         }
         ExprView::Var(sym) => match table.symbols.resolve(sym) {
             "Ordering::Relaxed"

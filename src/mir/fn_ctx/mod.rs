@@ -648,7 +648,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(in crate::mir) fn find_union_by_name(&self, name: SymbolId) -> Option<(usize, &'a UnionDef)> {
-        if let Some(idx) = self.table.cold.find_union_index(name) {
+        if let Some(idx) = self.table.cold.pools().unions.iter().position(|u| u.name == name) {
             if let Some(d) = self.table.cold.union_def(idx) {
                 return Some((idx, d));
             }

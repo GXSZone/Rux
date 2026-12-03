@@ -2,6 +2,7 @@
 //!
 //! Boundary invariant: depends solely on `crate::core` (never referencing `super::FnLowerer`).
 
+use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind,
 };
@@ -175,7 +176,7 @@ pub(in crate::mir) fn resolve_type_layout_mir_depth(
         }
         TypeKind::Struct(sidx) => {
             let sdef = table.structs.get(sidx)?;
-            let repr = table.cold.struct_repr(sidx);
+            let repr = table.cold.repr(ColdReprTarget::Struct(sidx));
             let mut inputs = Vec::with_capacity(sdef.fields.len());
             for f in &sdef.fields {
                 let (sz, al) = resolve_type_layout_mir_depth(table, all_modules, f.ty, depth + 1)?;
@@ -201,7 +202,7 @@ pub(in crate::mir) fn resolve_type_layout_mir_depth(
         }
         TypeKind::Enum(eidx) => {
             let edef = table.enums.get(eidx)?;
-            let repr = table.cold.enum_repr(eidx);
+            let repr = table.cold.repr(ColdReprTarget::Enum(eidx));
             let mut var_inputs = Vec::with_capacity(edef.variants.len());
             for v in &edef.variants {
                 let mut fields = Vec::with_capacity(v.payload_types.len());
@@ -335,7 +336,7 @@ pub(in crate::mir) fn resolve_composite_field_layout(
                 });
             if let Some((ftable, fsidx, sdef, fi)) = found {
                 let fd = &sdef.fields[fi];
-                let repr = ftable.cold.struct_repr(fsidx);
+                let repr = ftable.cold.repr(ColdReprTarget::Struct(fsidx));
                 let is_packed = repr.packed.is_some();
                 let has_explicit_byte_offsets = sdef.fields.iter().any(|f| {
                     f.offset_bytes > 0 && f.offset_bytes != f.slot_index.saturating_mul(4)

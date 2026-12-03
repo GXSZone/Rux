@@ -3,6 +3,7 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
 //! `macro_exp::legacy_builtin`, `sugar`, `state`, `parser`, `ty`, and `composite`.
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::{ExprView, MatchArm};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{parse_f32_bits_from_lexeme, Token, TokenKind};
@@ -41,7 +42,7 @@ impl<'a> PodParser<'a> {
                 {
                     self.push_int64_expr(bits, exp_ty, tok.span)
                 } else {
-                    let pool_idx = self.table.cold.intern_int64(bits);
+                    let pool_idx = self.table.cold.intern_const64(Const64Kind::Int, bits);
                     let eid = self.table.pod.push_expr(
                         ExprView::Int64Lit {
                             is_unsigned: false,
@@ -55,7 +56,7 @@ impl<'a> PodParser<'a> {
             }
             TokenKind::FloatLit(bits, suffix) => {
                 if suffix == Some(false) {
-                    let pool_idx = self.table.cold.intern_float(bits);
+                    let pool_idx = self.table.cold.intern_const64(Const64Kind::Float, bits);
                     self.table.pod.push_expr(
                         ExprView::FloatLit {
                             is_f64: false,
@@ -65,7 +66,7 @@ impl<'a> PodParser<'a> {
                     )
                 } else if suffix.is_none() && self.expected_float_ty == Some(TypeId::F32) {
                     let f32_bits = parse_f32_bits_from_lexeme(self.lex_at(tok_idx));
-                    let pool_idx = self.table.cold.intern_float(f32_bits);
+                    let pool_idx = self.table.cold.intern_const64(Const64Kind::Float, f32_bits);
                     self.table.pod.push_expr(
                         ExprView::FloatLit {
                             is_f64: false,
@@ -74,7 +75,7 @@ impl<'a> PodParser<'a> {
                         tok.span,
                     )
                 } else {
-                    let pool_idx = self.table.cold.intern_float(bits);
+                    let pool_idx = self.table.cold.intern_const64(Const64Kind::Float, bits);
                     let eid = self.table.pod.push_expr(
                         ExprView::FloatLit {
                             is_f64: true,

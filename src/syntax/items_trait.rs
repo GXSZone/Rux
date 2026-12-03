@@ -2,6 +2,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `stmt`, `parser`, `ty`, `state`, and `lexer`.
 
+use crate::core::cold_meta::{FnColdAttr, CrateAttrOp, TraitExtEntry, ColdEntryUpdate};
 use crate::core::cold_meta::{
     FnTraitBoundsMeta, GenericParamKind, InlineHint, LangItem, TraitDefExt, TraitImplExt,
 };
@@ -409,7 +410,7 @@ impl<'a> PodParser<'a> {
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         if let Some(lang) = lang_item {
-            self.table.cold.set_lang_item(lang, name);
+            self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
 
         let saved_active = self.active_generic_params.clone();
@@ -473,7 +474,7 @@ impl<'a> PodParser<'a> {
             required_methods,
             span,
         });
-        self.table.cold.add_trait_ext(TraitDefExt {
+        self.table.cold.register_trait_ext(TraitExtEntry::Trait(TraitDefExt {
             trait_idx,
             name,
             generic_params,
@@ -484,7 +485,7 @@ impl<'a> PodParser<'a> {
             is_unsafe,
             is_auto,
             span,
-        });
+        }));
     }
 
     pub(super) fn parse_concrete_impl_block(&mut self) {
@@ -497,7 +498,9 @@ impl<'a> PodParser<'a> {
         let _kw = self.expect(TokenKind::KwImpl, "`impl`");
         let saved_active = self.active_generic_params.clone();
         let generic_params = self.parse_generic_params_spec();
-        let has_generic_params = !generic_params.is_empty();
+        let has_type_generic_params = generic_params
+            .iter()
+            .any(|g| g.kind == crate::core::cold_meta::GenericParamKind::Type);
 
         let is_negative = if self.peek().kind == TokenKind::Bang {
             self.advance();
@@ -550,7 +553,11 @@ impl<'a> PodParser<'a> {
             trait_sym = Some(self.table.symbols.intern(&matched_name));
             trait_name_str = Some(matched_name);
             if self.peek().kind == TokenKind::Lt {
-                trait_arg_srcs = self.parse_angle_type_args();
+                trait_arg_srcs = self
+                    .parse_angle_type_args()
+                    .into_iter()
+                    .filter(|s| !s.trim_start().starts_with('\''))
+                    .collect();
                 trait_args = trait_arg_srcs
                     .iter()
                     .map(|s| self.parse_type_from_str(s))
@@ -559,7 +566,7 @@ impl<'a> PodParser<'a> {
             self.expect(TokenKind::KwFor, "`for`");
         }
 
-        let target = self.parse_impl_target_type(has_generic_params);
+        let target = self.parse_impl_target_type(has_type_generic_params);
         let where_clauses = self.parse_where_clauses();
         let struct_exists = target
             .struct_idx
@@ -653,7 +660,7 @@ impl<'a> PodParser<'a> {
                             implemented_methods: Vec::new(),
                             span: copy_span,
                         });
-                        self.table.cold.add_trait_impl_ext(TraitImplExt {
+                        self.table.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
                             impl_idx: copy_idx,
                             trait_name: copy_sym,
                             trait_args: Vec::new(),
@@ -665,7 +672,7 @@ impl<'a> PodParser<'a> {
                             is_negative: false,
                             is_unsafe: false,
                             span: copy_span,
-                        });
+                        }));
                     }
                 }
             }
@@ -676,7 +683,7 @@ impl<'a> PodParser<'a> {
                 implemented_methods,
                 span,
             });
-            self.table.cold.add_trait_impl_ext(TraitImplExt {
+            self.table.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
                 impl_idx,
                 trait_name: tr_sym,
                 trait_args,
@@ -688,7 +695,7 @@ impl<'a> PodParser<'a> {
                 is_negative,
                 is_unsafe,
                 span,
-            });
+            }));
             if target.is_concrete && !is_negative {
                 if let Some(tr_str) = trait_name_str {
                     let t_prefix = target.target_prefix.clone();
@@ -981,7 +988,7 @@ impl<'a> PodParser<'a> {
             }
         } else if let Some(bidx) = return_ty.impl_trait_idx() {
             if let Some(inferred_ty) = self.infer_rpit_concrete_ty(&items) {
-                self.table.cold.set_impl_trait_resolved(bidx, inferred_ty);
+                self.table.cold.update_entry(ColdEntryUpdate::ImplTraitResolved { bound_idx: bidx, resolved_ty: inferred_ty });
             }
         }
         self.current_fn_name = None;
@@ -1005,27 +1012,27 @@ impl<'a> PodParser<'a> {
             span: fn_span,
         });
         if !fn_gen_params.is_empty() || !fn_where_clauses.is_empty() {
-            self.table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+            self.table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
                 fn_idx: fn_idx as u32,
                 generic_params: fn_gen_params,
                 where_clauses: fn_where_clauses,
                 span: fn_span,
-            });
+            }));
         }
         if is_unsafe {
-            self.table.cold.set_fn_unsafe(fn_idx, true);
+            self.table.cold.set_fn_attr(fn_idx, FnColdAttr::Unsafe(true));
         }
         if let Some(lang) = attrs.lang_item {
-            self.table.cold.set_lang_item(lang, name);
+            self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
         if attrs.inline_hint != InlineHint::None {
-            self.table.cold.set_fn_inline_hint(fn_idx, attrs.inline_hint);
+            self.table.cold.set_fn_attr(fn_idx, FnColdAttr::Inline(attrs.inline_hint));
         }
         if attrs.is_cold {
-            self.table.cold.set_fn_cold(fn_idx, true);
+            self.table.cold.set_fn_attr(fn_idx, FnColdAttr::Cold(true));
         }
         if attrs.is_intrinsic {
-            self.table.cold.set_fn_intrinsic(fn_idx, true);
+            self.table.cold.set_fn_attr(fn_idx, FnColdAttr::Intrinsic(true));
         }
         self.table.set_fn_attrs(
             fn_idx,

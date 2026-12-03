@@ -38,6 +38,23 @@ impl<'a> FnLowerer<'a> {
         fty: TypeId,
     ) -> u16 {
         let fty = self.resolve_mir_ty(fty);
+        if fty.borrow_kind() == Some(BorrowKind::Mutable) {
+            if offset_bytes.is_multiple_of(4) {
+                self.emit_store_mut_ptr(eid, dest_base + slot_index);
+            } else {
+                let tmp = self.alloc_agg(2);
+                self.emit_store_mut_ptr(eid, tmp);
+                let bp = self.alloc_agg(2);
+                self.emit_addr_of_slot(bp, dest_base);
+                let op = self.offset_ptr_slot_by_bytes(bp, offset_bytes);
+                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                    ptr_slot: op,
+                    src_slot: tmp,
+                    slot_count: 2,
+                }));
+            }
+            return 0;
+        }
         if fty.is_raw_ptr() {
             if offset_bytes.is_multiple_of(4) {
                 let _ = self.lower_raw_ptr_into_slot(eid, dest_base + slot_index);

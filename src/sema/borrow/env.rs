@@ -685,6 +685,33 @@ impl BorrowChecker {
                     }
                 }
             }
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => {
+                let items = table.pod.expr_list(list_start, list_len);
+                for (fi, &arg_e) in items.iter().enumerate() {
+                    let fsym = table
+                        .symbols
+                        .lookup(&format!("_{}", fi))
+                        .or_else(|| table.symbols.lookup(&fi.to_string()));
+                    if let Some(fsym) = fsym {
+                        prefix.push(fsym);
+                        if let Some(arg_bk) = self.expr_borrowed_kind_with_env(table, arg_e, env, 0) {
+                            out.push((prefix.clone(), arg_bk));
+                        }
+                        self.collect_expr_field_borrows_with_env(
+                            table,
+                            arg_e,
+                            env,
+                            prefix,
+                            out,
+                            depth + 1,
+                        );
+                        prefix.pop();
+                    }
+                }
+            }
             ExprView::Var(src_sym) => {
                 self.env_collect_var_field_borrows(table, env, src_sym, prefix, out);
             }

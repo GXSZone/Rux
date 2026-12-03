@@ -17,6 +17,22 @@ path = "src/lib.rs"
 name = "rux"
 path = "src/main.rs"
 
+[[test]]
+name = "bench_parity_test"
+path = "tests/parity/bench_parity_test.rs"
+
+[[test]]
+name = "core_subset_parity_test"
+path = "tests/parity/core_subset_parity_test.rs"
+
+[[test]]
+name = "float_parity_test"
+path = "tests/parity/float_parity_test.rs"
+
+[[test]]
+name = "macro_rules_parity_test"
+path = "tests/parity/macro_rules_parity_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

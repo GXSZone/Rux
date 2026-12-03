@@ -2,6 +2,7 @@
 //! `where` & inline bound verification (`E0277`), supertrait entailment, and
 //! built-in standard marker rules.
 
+use crate::core::cold_meta::{TraitExtKey};
 use super::super::diagnostic::SemaDiagnostic;
 use super::auto_traits::{classify_marker_trait, eval_marker_with_impls, AutoTraitOutcome};
 use super::coherence::TypeUnifier;
@@ -352,7 +353,7 @@ impl<'a> TraitSolver<'a> {
     }
 
     fn has_custom_required_methods(&self, trait_name: SymbolId) -> bool {
-        if let Some(ext) = self.table.cold.find_trait_ext(trait_name) {
+        if let Some(ext) = self.table.cold.find_trait_ext(TraitExtKey::Name(trait_name)) {
             if ext.methods.iter().any(|m| m.default_body_tokens.is_none()) {
                 return true;
             }
@@ -520,7 +521,7 @@ impl<'a> TraitSolver<'a> {
                 .or_else(|| {
                     self.table
                         .cold
-                        .find_trait_ext(imp.trait_name)
+                        .find_trait_ext(TraitExtKey::Name(imp.trait_name))
                         .and_then(|td| {
                             td.assoc_types
                                 .iter()
@@ -609,7 +610,7 @@ impl<'a> TraitSolver<'a> {
                 }
             }
             // User-declared supertraits from `AstColdMeta::trait_exts`.
-            if let Some(tdef) = self.table.cold.find_trait_ext(cur) {
+            if let Some(tdef) = self.table.cold.find_trait_ext(TraitExtKey::Name(cur)) {
                 for sup in &tdef.super_traits {
                     if !sup.is_negative && !sup.is_maybe {
                         queue.push(sup.trait_name);
@@ -631,7 +632,7 @@ impl<'a> TraitSolver<'a> {
         }
         let max_idx = self.table.traits.len().max(64) as u32;
         for idx in 0..max_idx {
-            if let Some(ext) = self.table.cold.trait_ext(idx) {
+            if let Some(ext) = self.table.cold.find_trait_ext(TraitExtKey::Index(idx)) {
                 if strip_trait_path(self.table.symbols.resolve(ext.name)) == canon {
                     return Some(ext.name);
                 }

@@ -1,6 +1,7 @@
 //! Wave B2 unit tests covering tuples, closure environments, `FnAddr`,
 //! `CallIndirect`, optimizer/regalloc barriers, and `MirVm` O0/O2 parity.
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::cold_meta::{
     CaptureMode, ClosureCaptureSpec, ClosureFnKind, ClosureMeta, FnPtrSig, InlineHint, TupleMeta,
 };
@@ -21,7 +22,7 @@ fn i32_lit(t: &mut AstTable, v: i32) -> ExprId {
 }
 
 fn i64_lit(t: &mut AstTable, v: i64) -> ExprId {
-    let pool_idx = t.cold.intern_int64(v as u64);
+    let pool_idx = t.cold.intern_const64(Const64Kind::Int, v as u64);
     t.pod.push_expr(
         ExprView::Int64Lit {
             is_unsigned: false,
@@ -32,7 +33,7 @@ fn i64_lit(t: &mut AstTable, v: i64) -> ExprId {
 }
 
 fn f64_lit(t: &mut AstTable, v: f64) -> ExprId {
-    let pool_idx = t.cold.intern_float(v.to_bits());
+    let pool_idx = t.cold.intern_const64(Const64Kind::Float, v.to_bits());
     t.pod.push_expr(
         ExprView::FloatLit {
             is_f64: true,
@@ -43,7 +44,7 @@ fn f64_lit(t: &mut AstTable, v: f64) -> ExprId {
 }
 
 fn f32_lit(t: &mut AstTable, v: f32) -> ExprId {
-    let pool_idx = t.cold.intern_float(v.to_bits() as u64);
+    let pool_idx = t.cold.intern_const64(Const64Kind::Float, v.to_bits() as u64);
     t.pod.push_expr(
         ExprView::FloatLit {
             is_f64: false,

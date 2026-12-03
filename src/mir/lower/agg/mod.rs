@@ -5,6 +5,7 @@ mod collections;
 mod inline;
 pub(in crate::mir::lower) mod scan_str;
 
+use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{
@@ -202,7 +203,7 @@ impl<'a> FnLowerer<'a> {
                     dest_ty
                 };
                 let sty_packed = match eff_sty.classify() {
-                    TypeKind::Struct(si) => self.table.cold.struct_repr(si).packed.is_some(),
+                    TypeKind::Struct(si) => self.table.cold.repr(ColdReprTarget::Struct(si)).packed.is_some(),
                     _ => false,
                 };
                 let has_subword_or_packed = sty_packed

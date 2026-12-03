@@ -174,13 +174,12 @@ pub(in crate::sema) fn describe_type(table: &AstTable, ty: TypeId) -> String {
     if let Some(cidx) = ty.closure_idx() {
         return format!("[closure@{}]", cidx);
     }
-    let stripped = ty.strip_ref();
-    if stripped != ty {
+    if ty.is_explicit_ref() {
         let pfx = match ty.borrow_kind() {
             Some(BorrowKind::Mutable) => "&mut ",
             _ => "&",
         };
-        return format!("{}{}", pfx, describe_type(table, stripped));
+        return format!("{}{}", pfx, describe_type(table, ty.strip_one_ref()));
     }
     match ty.classify() {
         TypeKind::Primitive(lbl) => lbl.to_string(),
@@ -548,20 +547,25 @@ pub(in crate::sema) fn step_struct_init_chain(
     fields: &[SymbolId],
 ) -> Option<ExprId> {
     for &fld in fields {
-        let (
+        match table.pod.expr_node(cur)?.0 {
             ExprView::StructInit {
                 struct_name,
                 list_start,
                 list_len,
-            },
-            _,
-        ) = table.pod.expr_node(cur)?
-        else {
-            return None;
-        };
-        let sdef = table.structs.iter().find(|s| s.name == struct_name)?;
-        let fi = sdef.fields.iter().position(|f| f.name == fld)?;
-        cur = *table.pod.expr_list(list_start, list_len).get(fi)?;
+            } => {
+                let sdef = table.structs.iter().find(|s| s.name == struct_name)?;
+                let fi = sdef.fields.iter().position(|f| f.name == fld)?;
+                cur = *table.pod.expr_list(list_start, list_len).get(fi)?;
+            }
+            ExprView::TupleLit {
+                list_start,
+                list_len,
+            } => {
+                let fi = parse_tuple_field_index(table.symbols.resolve(fld))?;
+                cur = *table.pod.expr_list(list_start, list_len).get(fi)?;
+            }
+            _ => return None,
+        }
     }
     Some(cur)
 }

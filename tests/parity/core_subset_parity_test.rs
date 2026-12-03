@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rux::core::cold_meta::{InlineHint, LangItem};
+use rux::core::cold_meta::{CrateAttrQuery, InlineHint, LangItem};
 use rux::core::{OptLevel, TargetTriple};
 use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
 use rux::isa::aarch64::Arm64VerifierVm;
@@ -233,7 +233,7 @@ fn test_core_subset_sample_five_way_plus_rustc_golden_parity() {
     let (table, mir_o0, mir_o2) = compile_checked("core_subset_sample", &src);
 
     // Verify AstColdMeta encapsulation and parsed attributes.
-    assert!(table.cold.is_no_std());
+    assert!(table.cold.query_crate_attr(CrateAttrQuery::NoStd));
     assert_eq!(
         table.cold.lang_item(LangItem::Sized).map(|s| table.symbols.resolve(s)),
         Some("CoreSized")
@@ -256,11 +256,11 @@ fn test_core_subset_sample_five_way_plus_rustc_golden_parity() {
             .position(|f| table.symbols.resolve(f.name) == name)
             .unwrap_or_else(|| panic!("missing fn `{name}`"))
     };
-    assert_eq!(table.cold.fn_inline_hint(fn_idx("fast_mix32")), InlineHint::Always);
-    assert_eq!(table.cold.fn_inline_hint(fn_idx("noinline_accum64")), InlineHint::Never);
+    assert_eq!(table.cold.fn_attrs(fn_idx("fast_mix32")).inline_hint, InlineHint::Always);
+    assert_eq!(table.cold.fn_attrs(fn_idx("noinline_accum64")).inline_hint, InlineHint::Never);
     let cold_idx = fn_idx("cold_fallback");
-    assert_eq!(table.cold.fn_inline_hint(cold_idx), InlineHint::Never);
-    assert!(table.cold.fn_is_cold(cold_idx));
+    assert_eq!(table.cold.fn_attrs(cold_idx).inline_hint, InlineHint::Never);
+    assert!(table.cold.fn_attrs(cold_idx).is_cold);
     assert_eq!(
         table
             .functions

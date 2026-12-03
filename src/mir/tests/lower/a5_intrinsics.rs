@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{FnColdAttr, CrateAttrOp, Const64Kind};
 use crate::core::cold_meta::{InlineHint, LangItem};
 use crate::core::pod_ast::{
     AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef,
@@ -74,8 +75,8 @@ fn test_a5_mir_transmute_lowering_and_vm_execution() {
         span: sp(),
     });
 
-    let f32_bits_1_5 = t.cold.intern_float(1.5f32.to_bits() as u64);
-    let f64_bits_n2_25 = t.cold.intern_float((-2.25f64).to_bits());
+    let f32_bits_1_5 = t.cold.intern_const64(Const64Kind::Float, 1.5f32.to_bits() as u64);
+    let f64_bits_n2_25 = t.cold.intern_const64(Const64Kind::Float, (-2.25f64).to_bits());
     let e_f32 = t.pod.push_expr(ExprView::FloatLit { is_f64: false, pool_idx: f32_bits_1_5 }, sp());
     let e_f64 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: f64_bits_n2_25 }, sp());
     let tm_f32_u32 = t.pod.push_expr(ExprView::Transmute { expr: e_f32, target_ty: TypeId::U32 }, sp());
@@ -190,7 +191,7 @@ fn test_a5_mir_intrinsics_mem_bit_blackbox_needs_drop_and_abort() {
         is_copy: false,
         span: sp(),
     });
-    t.cold.set_lang_item(LangItem::ManuallyDrop, md_sym);
+    t.cold.apply_crate_attr(CrateAttrOp::LangItem(LangItem::ManuallyDrop, md_sym));
 
     let arr_sym = t.symbols.intern("buf");
     let mk_i = |tbl: &mut AstTable, v: i32| tbl.pod.push_expr(ExprView::IntLit(v), sp());
@@ -232,8 +233,8 @@ fn test_a5_mir_intrinsics_mem_bit_blackbox_needs_drop_and_abort() {
     let c_rol = push_call(&mut t, "intrinsic::rol", &[e_rol_in, e1]);
     let c_ror = push_call(&mut t, "intrinsic::ror", &[e3, e1]);
 
-    let p64 = t.cold.intern_int64(0x0102_0304_0506_0708u64);
-    let p64_0 = t.cold.intern_int64(0);
+    let p64 = t.cold.intern_const64(Const64Kind::Int, 0x0102_0304_0506_0708u64);
+    let p64_0 = t.cold.intern_const64(Const64Kind::Int, 0);
     let e64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: true, pool_idx: p64 }, sp());
     let z64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: true, pool_idx: p64_0 }, sp());
     let c_ctlz64_0 = push_call(&mut t, "intrinsic::ctlz", &[z64]);
@@ -313,10 +314,10 @@ fn test_a5_mir_inline_hint_is_cold_and_regalloc_wide64() {
     let sum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: va, rhs: vb }, sp());
 
     let never_idx = push_fn(&mut t, "never_fn", vec![("a", TypeId::I32), ("b", TypeId::I32)], TypeId::I32, &[(StmtView::Return(sum), sp())]);
-    t.cold.set_fn_inline_hint(never_idx, InlineHint::Never);
+    t.cold.set_fn_attr(never_idx, FnColdAttr::Inline(InlineHint::Never));
 
     let cold_idx = push_fn(&mut t, "cold_fn", vec![("a", TypeId::I32), ("b", TypeId::I32)], TypeId::I32, &[(StmtView::Return(sum), sp())]);
-    t.cold.set_fn_cold(cold_idx, true);
+    t.cold.set_fn_attr(cold_idx, FnColdAttr::Cold(true));
 
     let mut always_stmts = Vec::new();
     let acc_sym = t.symbols.intern("acc");
@@ -331,7 +332,7 @@ fn test_a5_mir_inline_hint_is_cold_and_regalloc_wide64() {
     let e_acc = t.pod.push_expr(ExprView::Var(acc_sym), sp());
     always_stmts.push((StmtView::Return(e_acc), sp()));
     let always_idx = push_fn(&mut t, "always_fn", vec![("a", TypeId::I32)], TypeId::I32, &always_stmts);
-    t.cold.set_fn_inline_hint(always_idx, InlineHint::Always);
+    t.cold.set_fn_attr(always_idx, FnColdAttr::Inline(InlineHint::Always));
 
     let x_sym = t.symbols.intern("x");
     let vx = t.pod.push_expr(ExprView::Var(x_sym), sp());

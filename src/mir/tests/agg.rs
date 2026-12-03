@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::{
     AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef,
 };
@@ -389,8 +390,8 @@ fn test_a3_mir_lower_int64_struct_vec_param_print_and_regalloc_o0_o2() {
     });
 
     // main: struct Pair64 + Vec<i64> + shift_add + PrintInt64 + narrowing as i32
-    let p_big = t.cold.intern_int64(((100i64 << 32) | 55) as u64);
-    let p_u64 = t.cold.intern_int64(7);
+    let p_big = t.cold.intern_const64(Const64Kind::Int, ((100i64 << 32) | 55) as u64);
+    let p_u64 = t.cold.intern_const64(Const64Kind::Int, 7);
     let e_big = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_big }, sp());
     let e_u7 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: true, pool_idx: p_u64 }, sp());
     let e_tag = t.pod.push_expr(ExprView::IntLit(3), sp());
@@ -502,8 +503,8 @@ fn test_a3_mir_lower_atomic_cas_ref_param_and_inline_asm_o0_o2() {
     let asm_out = t.symbols.intern("asm_out");
     let e_10 = t.pod.push_expr(ExprView::IntLit(10), sp());
     let e_5 = t.pod.push_expr(ExprView::IntLit(5), sp());
-    let p_100 = t.cold.intern_int64(100);
-    let p_250 = t.cold.intern_int64(250);
+    let p_100 = t.cold.intern_const64(Const64Kind::Int, 100);
+    let p_250 = t.cold.intern_const64(Const64Kind::Int, 250);
     let e_100_64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_100 }, sp());
     let e_250_64 = t.pod.push_expr(ExprView::Int64Lit { is_unsigned: false, pool_idx: p_250 }, sp());
 

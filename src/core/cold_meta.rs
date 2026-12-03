@@ -6,7 +6,7 @@
 
 use crate::core::layout::{ReprKind, ReprSpec};
 use crate::core::{
-    BorrowKind, ExprId, Span, StructFieldDef, SymbolId, TypeId,
+    BorrowKind, ExprId, Span, StructFieldDef, SymbolId, SymbolInterner, TypeId,
 };
 use std::collections::HashMap;
 
@@ -360,6 +360,120 @@ pub struct ClosureMeta {
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
 
+/// Composite kind selector for representation metadata queries and updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdReprTarget {
+    Struct(usize),
+    Enum(usize),
+}
+
+/// Snapshot of per-function cold attributes (`unsafe`, `inline`, `cold`, `intrinsic`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FnColdAttrs {
+    pub is_unsafe: bool,
+    pub inline_hint: InlineHint,
+    pub is_cold: bool,
+    pub is_intrinsic: bool,
+}
+
+/// Single per-function cold attribute update operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnColdAttr {
+    Unsafe(bool),
+    Inline(InlineHint),
+    Cold(bool),
+    Intrinsic(bool),
+}
+
+/// Crate-level cold attribute mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrateAttrOp {
+    NoStd(bool),
+    NoMain(bool),
+    Feature(String),
+    LangItem(LangItem, SymbolId),
+}
+
+/// Crate-level cold attribute predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrateAttrQuery<'a> {
+    NoStd,
+    NoMain,
+    Feature(&'a str),
+    LangItemSymbol(SymbolId),
+}
+
+/// Lookup key for extended trait definitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitExtKey {
+    Index(u32),
+    Name(SymbolId),
+}
+
+/// Trait and function-bound metadata registration operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraitExtEntry {
+    Trait(TraitDefExt),
+    TraitImpl(TraitImplExt),
+    FnBounds(FnTraitBoundsMeta),
+}
+
+/// 64-bit constant pool discriminator (`Float` vs `Int`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Const64Kind {
+    Float,
+    Int,
+}
+
+/// In-place resolution or layout update for an existing cold pool entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColdEntryUpdate {
+    AssocProjResolved {
+        proj_idx: u32,
+        resolved_ty: TypeId,
+    },
+    ImplTraitResolved {
+        bound_idx: u32,
+        resolved_ty: TypeId,
+    },
+    TupleLayout {
+        tuple_idx: u32,
+        elem_offsets: Vec<u32>,
+        size_bytes: u32,
+        align_bytes: u32,
+        is_copy: bool,
+    },
+    ClosureEnv {
+        closure_idx: u32,
+        env_struct_idx: usize,
+        is_copy: bool,
+    },
+}
+
+/// Unified read-only slice view over cold metadata pools.
+#[derive(Debug, Clone, Copy)]
+pub struct ColdPools<'a> {
+    pub features: &'a [String],
+    pub unions: &'a [UnionDef],
+    pub inline_asms: &'a [InlineAsmSpec],
+    pub trait_exts: &'a [TraitDefExt],
+    pub trait_impl_exts: &'a [TraitImplExt],
+    pub assoc_projs: &'a [AssocProjMeta],
+    pub fn_trait_bounds: &'a [FnTraitBoundsMeta],
+    pub impl_trait_bounds: &'a [ImplTraitBoundsMeta],
+    pub tuples: &'a [TupleMeta],
+    pub fn_ptrs: &'a [FnPtrSig],
+    pub closures: &'a [ClosureMeta],
+}
+
+/// Stream encoding target within `crate::core`.
+pub(in crate::core) enum ColdStreamKind<'a> {
+    Semantic,
+    UnionInterface(&'a SymbolInterner),
+    CrateTraitInterface(&'a SymbolInterner),
+    Repr(ReprSpec),
+}
+
 /// Cold metadata storage attached to `AstTable`.
 ///
 /// All backing vectors initialize empty with zero heap allocation until populated.
@@ -411,6 +525,13 @@ pub struct AstColdMeta {
     closures: Vec<ClosureMeta>,
 }
 
+fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
+    if vec.len() <= idx {
+        vec.resize(idx + 1, default);
+    }
+    vec[idx] = val;
+}
+
 impl AstColdMeta {
     /// Creates an empty cold metadata pool with zero upfront heap allocation.
     #[inline]
@@ -418,126 +539,122 @@ impl AstColdMeta {
         Self::default()
     }
 
+    /// Returns a unified read-only slice view over all cold metadata pools.
     #[inline]
-    pub fn struct_repr(&self, struct_idx: usize) -> ReprSpec {
-        self.struct_reprs
-            .get(struct_idx)
+    pub fn pools(&self) -> ColdPools<'_> {
+        ColdPools {
+            features: &self.features,
+            unions: &self.unions,
+            inline_asms: &self.inline_asms,
+            trait_exts: &self.trait_exts,
+            trait_impl_exts: &self.trait_impl_exts,
+            assoc_projs: &self.assoc_projs,
+            fn_trait_bounds: &self.fn_trait_bounds,
+            impl_trait_bounds: &self.impl_trait_bounds,
+            tuples: &self.tuples,
+            fn_ptrs: &self.fn_ptrs,
+            closures: &self.closures,
+        }
+    }
+
+    /// Returns the representation spec for a struct or enum target, defaulting to `ReprKind::Rust`.
+    #[inline]
+    pub fn repr(&self, target: ColdReprTarget) -> ReprSpec {
+        let slice = match target {
+            ColdReprTarget::Struct(_) => &self.struct_reprs,
+            ColdReprTarget::Enum(_) => &self.enum_reprs,
+        };
+        let idx = match target {
+            ColdReprTarget::Struct(i) | ColdReprTarget::Enum(i) => i,
+        };
+        slice
+            .get(idx)
             .copied()
             .unwrap_or_else(|| ReprSpec::of(ReprKind::Rust))
     }
 
-    pub fn set_struct_repr(&mut self, struct_idx: usize, repr: ReprSpec) {
-        if self.struct_reprs.len() <= struct_idx {
-            self.struct_reprs
-                .resize(struct_idx + 1, ReprSpec::of(ReprKind::Rust));
+    /// Sets the representation spec for a struct or enum target, growing storage on demand.
+    pub fn set_repr(&mut self, target: ColdReprTarget, repr: ReprSpec) {
+        let default = ReprSpec::of(ReprKind::Rust);
+        match target {
+            ColdReprTarget::Struct(idx) => set_vec_slot(&mut self.struct_reprs, idx, default, repr),
+            ColdReprTarget::Enum(idx) => set_vec_slot(&mut self.enum_reprs, idx, default, repr),
         }
-        self.struct_reprs[struct_idx] = repr;
     }
 
-    #[inline]
-    pub fn enum_repr(&self, enum_idx: usize) -> ReprSpec {
-        self.enum_reprs
-            .get(enum_idx)
-            .copied()
-            .unwrap_or_else(|| ReprSpec::of(ReprKind::Rust))
-    }
-
-    pub fn set_enum_repr(&mut self, enum_idx: usize, repr: ReprSpec) {
-        if self.enum_reprs.len() <= enum_idx {
-            self.enum_reprs
-                .resize(enum_idx + 1, ReprSpec::of(ReprKind::Rust));
-        }
-        self.enum_reprs[enum_idx] = repr;
-    }
-
+    /// Resolves a declared union descriptor by pool index.
     #[inline]
     pub fn union_def(&self, union_idx: usize) -> Option<&UnionDef> {
         self.unions.get(union_idx)
     }
 
-    #[inline]
-    pub fn find_union_index(&self, name: SymbolId) -> Option<usize> {
-        self.unions.iter().position(|u| u.name == name)
-    }
-
-    #[inline]
-    pub(super) fn last_union_span_end(&self) -> Option<u32> {
-        self.unions.last().map(|u| u.span.end)
-    }
-
+    /// Appends a union descriptor and returns its pool index.
     pub fn push_union(&mut self, def: UnionDef) -> usize {
         let idx = self.unions.len();
         self.unions.push(def);
         idx
     }
 
+    /// Returns all per-function cold attributes (`unsafe`, `inline`, `cold`, `intrinsic`) for `fn_idx`.
     #[inline]
-    pub fn fn_is_unsafe(&self, fn_idx: usize) -> bool {
-        self.fn_is_unsafe.get(fn_idx).copied().unwrap_or(false)
-    }
-
-    pub fn set_fn_unsafe(&mut self, fn_idx: usize, is_unsafe: bool) {
-        if self.fn_is_unsafe.len() <= fn_idx {
-            self.fn_is_unsafe.resize(fn_idx + 1, false);
+    pub fn fn_attrs(&self, fn_idx: usize) -> FnColdAttrs {
+        FnColdAttrs {
+            is_unsafe: self.fn_is_unsafe.get(fn_idx).copied().unwrap_or(false),
+            inline_hint: self
+                .fn_inline_hints
+                .get(fn_idx)
+                .copied()
+                .unwrap_or(InlineHint::None),
+            is_cold: self.fn_is_cold.get(fn_idx).copied().unwrap_or(false),
+            is_intrinsic: self.fn_is_intrinsic.get(fn_idx).copied().unwrap_or(false),
         }
-        self.fn_is_unsafe[fn_idx] = is_unsafe;
     }
 
-    /// Marks the crate as `#![no_std]`.
-    #[inline]
-    pub fn set_no_std(&mut self, enabled: bool) {
+    /// Updates a single per-function cold attribute for `fn_idx`, growing storage on demand.
+    pub fn set_fn_attr(&mut self, fn_idx: usize, attr: FnColdAttr) {
+        match attr {
+            FnColdAttr::Unsafe(v) => set_vec_slot(&mut self.fn_is_unsafe, fn_idx, false, v),
+            FnColdAttr::Inline(h) => {
+                set_vec_slot(&mut self.fn_inline_hints, fn_idx, InlineHint::None, h)
+            }
+            FnColdAttr::Cold(v) => set_vec_slot(&mut self.fn_is_cold, fn_idx, false, v),
+            FnColdAttr::Intrinsic(v) => set_vec_slot(&mut self.fn_is_intrinsic, fn_idx, false, v),
+        }
+    }
+
+    fn set_crate_flag(&mut self, mask: u8, enabled: bool) {
         if enabled {
-            self.crate_flags |= CRATE_FLAG_NO_STD;
+            self.crate_flags |= mask;
         } else {
-            self.crate_flags &= !CRATE_FLAG_NO_STD;
+            self.crate_flags &= !mask;
         }
     }
 
-    /// Returns whether `#![no_std]` is enabled.
-    #[inline]
-    pub fn is_no_std(&self) -> bool {
-        (self.crate_flags & CRATE_FLAG_NO_STD) != 0
-    }
-
-    /// Marks the crate as `#![no_main]`.
-    #[inline]
-    pub fn set_no_main(&mut self, enabled: bool) {
-        if enabled {
-            self.crate_flags |= CRATE_FLAG_NO_MAIN;
-        } else {
-            self.crate_flags &= !CRATE_FLAG_NO_MAIN;
+    /// Applies a crate-level cold attribute mutation (`no_std`, `no_main`, `feature`, `lang_item`).
+    pub fn apply_crate_attr(&mut self, op: CrateAttrOp) {
+        match op {
+            CrateAttrOp::NoStd(enabled) => self.set_crate_flag(CRATE_FLAG_NO_STD, enabled),
+            CrateAttrOp::NoMain(enabled) => self.set_crate_flag(CRATE_FLAG_NO_MAIN, enabled),
+            CrateAttrOp::Feature(feat) => {
+                if !self.features.iter().any(|f| f == &feat) {
+                    self.features.push(feat);
+                }
+            }
+            CrateAttrOp::LangItem(item, sym) => {
+                self.lang_items.insert(item, sym);
+            }
         }
     }
 
-    /// Returns whether `#![no_main]` is enabled.
+    /// Evaluates a crate-level cold attribute predicate.
     #[inline]
-    pub fn is_no_main(&self) -> bool {
-        (self.crate_flags & CRATE_FLAG_NO_MAIN) != 0
-    }
-
-    /// Registers a `#![feature(...)]` flag if not already present.
-    pub fn add_feature(&mut self, feature: String) {
-        if !self.features.iter().any(|f| f == &feature) {
-            self.features.push(feature);
+    pub fn query_crate_attr(&self, query: CrateAttrQuery<'_>) -> bool {
+        match query {
+            CrateAttrQuery::NoStd => (self.crate_flags & CRATE_FLAG_NO_STD) != 0,
+            CrateAttrQuery::NoMain => (self.crate_flags & CRATE_FLAG_NO_MAIN) != 0,
+            CrateAttrQuery::Feature(feat) => self.features.iter().any(|f| f == feat),
+            CrateAttrQuery::LangItemSymbol(sym) => self.lang_items.values().any(|&s| s == sym),
         }
-    }
-
-    /// Returns whether `feature` is registered via `#![feature(...)]`.
-    #[inline]
-    pub fn has_feature(&self, feature: &str) -> bool {
-        self.features.iter().any(|f| f == feature)
-    }
-
-    /// Returns all registered `#![feature(...)]` flags in declaration order.
-    #[inline]
-    pub fn features(&self) -> &[String] {
-        &self.features
-    }
-
-    /// Registers a `#[lang = "..."]` item symbol.
-    #[inline]
-    pub fn set_lang_item(&mut self, item: LangItem, sym: SymbolId) {
-        self.lang_items.insert(item, sym);
     }
 
     /// Resolves the symbol registered for `item`, if any.
@@ -546,115 +663,46 @@ impl AstColdMeta {
         self.lang_items.get(&item).copied()
     }
 
-    /// Returns whether `sym` is registered as any `#[lang = "..."]` item.
-    #[inline]
-    pub fn is_lang_item_symbol(&self, sym: SymbolId) -> bool {
-        self.lang_items.values().any(|&s| s == sym)
-    }
-
-    /// Returns the inline hint for `fn_idx`, defaulting to [`InlineHint::None`].
-    #[inline]
-    pub fn fn_inline_hint(&self, fn_idx: usize) -> InlineHint {
-        self.fn_inline_hints
-            .get(fn_idx)
-            .copied()
-            .unwrap_or(InlineHint::None)
-    }
-
-    /// Sets the inline hint for `fn_idx`, growing the backing vector on demand.
-    pub fn set_fn_inline_hint(&mut self, fn_idx: usize, hint: InlineHint) {
-        if self.fn_inline_hints.len() <= fn_idx {
-            self.fn_inline_hints.resize(fn_idx + 1, InlineHint::None);
+    /// Registers or updates an extended trait, trait-impl, or function-bound descriptor.
+    pub fn register_trait_ext(&mut self, entry: TraitExtEntry) -> usize {
+        match entry {
+            TraitExtEntry::Trait(ext) => {
+                if let Some(pos) = self.trait_exts.iter().position(|t| t.trait_idx == ext.trait_idx) {
+                    self.trait_exts[pos] = ext;
+                    return pos;
+                }
+                let idx = self.trait_exts.len();
+                self.trait_exts.push(ext);
+                idx
+            }
+            TraitExtEntry::TraitImpl(ext) => {
+                if let Some(pos) = self.trait_impl_exts.iter().position(|i| i.impl_idx == ext.impl_idx) {
+                    self.trait_impl_exts[pos] = ext;
+                    return pos;
+                }
+                let idx = self.trait_impl_exts.len();
+                self.trait_impl_exts.push(ext);
+                idx
+            }
+            TraitExtEntry::FnBounds(meta) => {
+                if let Some(pos) = self.fn_trait_bounds.iter().position(|f| f.fn_idx == meta.fn_idx) {
+                    self.fn_trait_bounds[pos] = meta;
+                    return pos;
+                }
+                let idx = self.fn_trait_bounds.len();
+                self.fn_trait_bounds.push(meta);
+                idx
+            }
         }
-        self.fn_inline_hints[fn_idx] = hint;
     }
 
-    /// Returns whether `fn_idx` is marked `#[cold]`.
+    /// Finds extended trait metadata by storage trait index or trait symbol name.
     #[inline]
-    pub fn fn_is_cold(&self, fn_idx: usize) -> bool {
-        self.fn_is_cold.get(fn_idx).copied().unwrap_or(false)
-    }
-
-    /// Marks whether `fn_idx` has `#[cold]`, growing the backing vector on demand.
-    pub fn set_fn_cold(&mut self, fn_idx: usize, is_cold: bool) {
-        if self.fn_is_cold.len() <= fn_idx {
-            self.fn_is_cold.resize(fn_idx + 1, false);
+    pub fn find_trait_ext(&self, key: TraitExtKey) -> Option<&TraitDefExt> {
+        match key {
+            TraitExtKey::Index(idx) => self.trait_exts.iter().find(|t| t.trait_idx == idx),
+            TraitExtKey::Name(name) => self.trait_exts.iter().find(|t| t.name == name),
         }
-        self.fn_is_cold[fn_idx] = is_cold;
-    }
-
-    /// Returns whether `fn_idx` is an intrinsic function.
-    #[inline]
-    pub fn fn_is_intrinsic(&self, fn_idx: usize) -> bool {
-        self.fn_is_intrinsic.get(fn_idx).copied().unwrap_or(false)
-    }
-
-    /// Marks whether `fn_idx` is an intrinsic function, growing the backing vector on demand.
-    pub fn set_fn_intrinsic(&mut self, fn_idx: usize, is_intrinsic: bool) {
-        if self.fn_is_intrinsic.len() <= fn_idx {
-            self.fn_is_intrinsic.resize(fn_idx + 1, false);
-        }
-        self.fn_is_intrinsic[fn_idx] = is_intrinsic;
-    }
-
-    /// Registers an extended trait declaration and returns its storage index.
-    pub fn add_trait_ext(&mut self, ext: TraitDefExt) -> usize {
-        if let Some(pos) = self.trait_exts.iter().position(|t| t.trait_idx == ext.trait_idx) {
-            self.trait_exts[pos] = ext;
-            return pos;
-        }
-        let idx = self.trait_exts.len();
-        self.trait_exts.push(ext);
-        idx
-    }
-
-    /// Resolves extended trait metadata by `AstTable::traits` index.
-    #[inline]
-    pub fn trait_ext(&self, trait_idx: u32) -> Option<&TraitDefExt> {
-        self.trait_exts.iter().find(|t| t.trait_idx == trait_idx)
-    }
-
-    /// Returns all registered extended trait declarations.
-    #[inline]
-    pub fn trait_exts(&self) -> &[TraitDefExt] {
-        &self.trait_exts
-    }
-
-    /// Finds extended trait metadata by trait symbol name.
-    #[inline]
-    pub fn find_trait_ext(&self, name: SymbolId) -> Option<&TraitDefExt> {
-        self.trait_exts.iter().find(|t| t.name == name)
-    }
-
-    /// Registers an extended trait implementation and returns its storage index.
-    pub fn add_trait_impl_ext(&mut self, ext: TraitImplExt) -> usize {
-        if let Some(pos) = self.trait_impl_exts.iter().position(|i| i.impl_idx == ext.impl_idx) {
-            self.trait_impl_exts[pos] = ext;
-            return pos;
-        }
-        let idx = self.trait_impl_exts.len();
-        self.trait_impl_exts.push(ext);
-        idx
-    }
-
-    /// Resolves extended trait impl metadata by `AstTable::trait_impls` index.
-    #[inline]
-    pub fn trait_impl_ext(&self, impl_idx: u32) -> Option<&TraitImplExt> {
-        self.trait_impl_exts.iter().find(|i| i.impl_idx == impl_idx)
-    }
-
-    /// Returns all registered extended trait implementations.
-    #[inline]
-    pub fn trait_impl_exts(&self) -> &[TraitImplExt] {
-        &self.trait_impl_exts
-    }
-
-    /// Collects all extended trait implementations matching `trait_name`.
-    pub fn find_trait_impl_exts(&self, trait_name: SymbolId) -> Vec<&TraitImplExt> {
-        self.trait_impl_exts
-            .iter()
-            .filter(|i| i.trait_name == trait_name)
-            .collect()
     }
 
     /// Interns an associated type projection descriptor and returns its `TypeId::assoc_proj` handle.
@@ -674,41 +722,11 @@ impl AstColdMeta {
         TypeId::assoc_proj(idx)
     }
 
-    /// Resolves an associated type projection descriptor by projection pool index.
-    #[inline]
-    pub fn assoc_proj(&self, proj_idx: u32) -> Option<&AssocProjMeta> {
-        self.assoc_projs.get(proj_idx as usize)
-    }
-
     /// Resolves an associated type projection descriptor directly from a `TypeId`.
     #[inline]
     pub fn find_assoc_proj_by_type(&self, ty: TypeId) -> Option<&AssocProjMeta> {
-        ty.assoc_proj_idx().and_then(|idx| self.assoc_proj(idx))
-    }
-
-    /// Records the normalized concrete type for an associated type projection.
-    pub fn set_assoc_proj_resolved(&mut self, proj_idx: u32, resolved_ty: TypeId) -> bool {
-        if let Some(entry) = self.assoc_projs.get_mut(proj_idx as usize) {
-            entry.resolved_ty = Some(resolved_ty);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns all interned associated type projection descriptors.
-    #[inline]
-    pub fn assoc_projs(&self) -> &[AssocProjMeta] {
-        &self.assoc_projs
-    }
-
-    /// Records or updates generic parameters and `where` clauses for `meta.fn_idx`.
-    pub fn set_fn_trait_bounds(&mut self, meta: FnTraitBoundsMeta) {
-        if let Some(existing) = self.fn_trait_bounds.iter_mut().find(|f| f.fn_idx == meta.fn_idx) {
-            *existing = meta;
-        } else {
-            self.fn_trait_bounds.push(meta);
-        }
+        let idx = ty.assoc_proj_idx()?;
+        self.assoc_projs.get(idx as usize)
     }
 
     /// Returns trait bounds metadata attached to `fn_idx`, if any.
@@ -716,19 +734,6 @@ impl AstColdMeta {
     pub fn fn_trait_bounds(&self, fn_idx: usize) -> Option<&FnTraitBoundsMeta> {
         let idx = u32::try_from(fn_idx).ok()?;
         self.fn_trait_bounds.iter().find(|f| f.fn_idx == idx)
-    }
-
-    /// Returns whether `fn_idx` has non-empty generic parameters or `where` clauses recorded.
-    #[inline]
-    pub fn fn_has_trait_bounds(&self, fn_idx: usize) -> bool {
-        self.fn_trait_bounds(fn_idx)
-            .is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty())
-    }
-
-    /// Returns all recorded per-function trait bound descriptors.
-    #[inline]
-    pub fn all_fn_trait_bounds(&self) -> &[FnTraitBoundsMeta] {
-        &self.fn_trait_bounds
     }
 
     /// Interns an `impl Trait` bound descriptor and returns its `TypeId::impl_trait` handle.
@@ -746,68 +751,89 @@ impl AstColdMeta {
         TypeId::impl_trait(idx)
     }
 
-    /// Resolves an `impl Trait` bound descriptor by bound pool index.
-    #[inline]
-    pub fn impl_trait_bounds(&self, bound_idx: u32) -> Option<&ImplTraitBoundsMeta> {
-        self.impl_trait_bounds.get(bound_idx as usize)
-    }
-
     /// Resolves an `impl Trait` bound descriptor directly from a `TypeId`.
     #[inline]
     pub fn find_impl_trait_by_type(&self, ty: TypeId) -> Option<&ImplTraitBoundsMeta> {
-        ty.impl_trait_idx()
-            .and_then(|idx| self.impl_trait_bounds(idx))
+        let idx = ty.impl_trait_idx()?;
+        self.impl_trait_bounds.get(idx as usize)
     }
 
-    /// Records the monomorphized concrete type for an opaque `impl Trait` descriptor.
-    pub fn set_impl_trait_resolved(&mut self, bound_idx: u32, resolved_ty: TypeId) -> bool {
-        if let Some(entry) = self.impl_trait_bounds.get_mut(bound_idx as usize) {
-            entry.resolved_ty = Some(resolved_ty);
-            true
-        } else {
-            false
+    /// Updates an existing cold pool entry (resolved projection/opaque type, tuple layout, or closure env).
+    pub fn update_entry(&mut self, update: ColdEntryUpdate) -> bool {
+        match update {
+            ColdEntryUpdate::AssocProjResolved {
+                proj_idx,
+                resolved_ty,
+            } => {
+                let Some(entry) = self.assoc_projs.get_mut(proj_idx as usize) else {
+                    return false;
+                };
+                entry.resolved_ty = Some(resolved_ty);
+                true
+            }
+            ColdEntryUpdate::ImplTraitResolved {
+                bound_idx,
+                resolved_ty,
+            } => {
+                let Some(entry) = self.impl_trait_bounds.get_mut(bound_idx as usize) else {
+                    return false;
+                };
+                entry.resolved_ty = Some(resolved_ty);
+                true
+            }
+            ColdEntryUpdate::TupleLayout {
+                tuple_idx,
+                elem_offsets,
+                size_bytes,
+                align_bytes,
+                is_copy,
+            } => {
+                let Some(entry) = self.tuples.get_mut(tuple_idx as usize) else {
+                    return false;
+                };
+                entry.elem_offsets = elem_offsets;
+                entry.size_bytes = size_bytes;
+                entry.align_bytes = align_bytes;
+                entry.is_copy = is_copy;
+                true
+            }
+            ColdEntryUpdate::ClosureEnv {
+                closure_idx,
+                env_struct_idx,
+                is_copy,
+            } => {
+                let Some(entry) = self.closures.get_mut(closure_idx as usize) else {
+                    return false;
+                };
+                entry.env_struct_idx = Some(env_struct_idx);
+                entry.is_copy = is_copy;
+                true
+            }
         }
     }
 
-    /// Returns all interned `impl Trait` bound descriptors.
-    #[inline]
-    pub fn all_impl_trait_bounds(&self) -> &[ImplTraitBoundsMeta] {
-        &self.impl_trait_bounds
-    }
-
-    /// Interns an IEEE-754 bit pattern into `float_consts`, preserving exact bit identity
-    /// (so `+0.0`, `-0.0`, and distinct NaN payloads never collide).
-    pub fn intern_float(&mut self, bits: u64) -> u32 {
-        if let Some(pos) = self.float_consts.iter().position(|&existing| existing == bits) {
-            return u32::try_from(pos).expect("Float constant pool exceeded u32 index space");
+    /// Interns a 64-bit float or integer bit pattern with exact bit identity deduplication.
+    pub fn intern_const64(&mut self, kind: Const64Kind, bits: u64) -> u32 {
+        let pool = match kind {
+            Const64Kind::Float => &mut self.float_consts,
+            Const64Kind::Int => &mut self.attr_blobs,
+        };
+        if let Some(pos) = pool.iter().position(|&existing| existing == bits) {
+            return u32::try_from(pos).expect("Const64 cold pool exceeded u32 index space");
         }
-        let idx = u32::try_from(self.float_consts.len())
-            .expect("Float constant pool exceeded u32 index space");
-        self.float_consts.push(bits);
+        let idx = u32::try_from(pool.len()).expect("Const64 cold pool exceeded u32 index space");
+        pool.push(bits);
         idx
     }
 
-    /// Resolves the interned 64-bit IEEE-754 pattern for a `FloatLit` pool index.
+    /// Resolves an interned 64-bit float or integer bit pattern by pool index.
     #[inline]
-    pub fn float_bits(&self, pool_idx: u32) -> Option<u64> {
-        self.float_consts.get(pool_idx as usize).copied()
-    }
-
-    /// Interns a 64-bit integer bit pattern into `attr_blobs`, deduplicating identical patterns.
-    pub fn intern_int64(&mut self, bits: u64) -> u32 {
-        if let Some(pos) = self.attr_blobs.iter().position(|&existing| existing == bits) {
-            return u32::try_from(pos).expect("Int64 constant pool exceeded u32 index space");
-        }
-        let idx = u32::try_from(self.attr_blobs.len())
-            .expect("Int64 constant pool exceeded u32 index space");
-        self.attr_blobs.push(bits);
-        idx
-    }
-
-    /// Resolves the interned 64-bit integer pattern for an `Int64Lit` pool index.
-    #[inline]
-    pub fn int64_bits(&self, pool_idx: u32) -> Option<u64> {
-        self.attr_blobs.get(pool_idx as usize).copied()
+    pub fn const64_bits(&self, kind: Const64Kind, pool_idx: u32) -> Option<u64> {
+        let pool = match kind {
+            Const64Kind::Float => &self.float_consts,
+            Const64Kind::Int => &self.attr_blobs,
+        };
+        pool.get(pool_idx as usize).copied()
     }
 
     /// Appends an out-of-line `InlineAsmSpec` and returns its pool index for `ExprView::InlineAsm`.

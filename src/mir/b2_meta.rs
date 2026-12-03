@@ -4,7 +4,7 @@
 use crate::core::cold_meta::{CaptureMode, ClosureMeta, FnPtrSig};
 use crate::core::layout::{FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprSpec};
 use crate::core::pod_ast::{AstTable, StructDef};
-use crate::core::{SymbolId, TypeId};
+use crate::core::{BorrowKind, SymbolId, TypeId};
 
 const TYPE_INTERNED_TAG: u32 = 0x8000_0000;
 
@@ -100,7 +100,18 @@ where
     let mut inputs = Vec::with_capacity(meta.elem_types.len());
     for &raw_ty in &meta.elem_types {
         let elem_ty = resolve_assoc_ty_local(src_table, raw_ty);
-        let (sz, al) = resolve_elem_layout(src_table, elem_ty, depth + 1).unwrap_or((4, 4));
+        let (mut sz, mut al) = resolve_elem_layout(src_table, elem_ty, depth + 1).unwrap_or((4, 4));
+        if elem_ty.borrow_kind() == Some(BorrowKind::Shared) {
+            let inner = elem_ty.strip_ref();
+            if inner != elem_ty {
+                if let Some((isz, ial)) = resolve_elem_layout(src_table, inner, depth + 1) {
+                    if isz > sz {
+                        sz = isz;
+                        al = al.max(ial);
+                    }
+                }
+            }
+        }
         elem_sizes.push((elem_ty, sz, al.max(1)));
         inputs.push(FieldLayoutInput::new(elem_ty, sz, al.max(1)));
     }

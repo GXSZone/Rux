@@ -2,7 +2,9 @@
 //!
 //! Extracted from `pod_ast.rs` to keep modules concise while preserving `AstTable` encapsulation.
 
-use crate::core::cold_meta::{AstColdMeta, InlineHint};
+use crate::core::cold_meta::{
+    ColdReprTarget, ColdStreamKind, Const64Kind, CrateAttrQuery, FnColdAttrs, InlineHint,
+};
 use crate::core::hash::fnv1a_64;
 use crate::core::pod_ast::{
     AstTable, EnumDef, ExprView, FnAttrFlags, FunctionDef, FunctionSignature, ImportDecl, StmtView,
@@ -61,7 +63,8 @@ impl AstTable {
         buf.push(b'S');
         for (idx, sdef) in self.structs.iter().enumerate() {
             self.write_struct_bytes(&mut buf, sdef);
-            AstColdMeta::append_repr_bytes(&mut buf, self.cold.struct_repr(idx));
+            self.cold
+                .append_stream(ColdStreamKind::Repr(self.cold.repr(ColdReprTarget::Struct(idx))), &mut buf);
             buf.push(u8::from(self.struct_has_drop(idx)));
             for fi in 0..sdef.fields.len() {
                 let bcode = match self.struct_field_borrow(idx, fi) {
@@ -75,10 +78,12 @@ impl AstTable {
         buf.push(b'E');
         for (idx, edef) in self.enums.iter().enumerate() {
             self.write_enum_bytes(&mut buf, edef);
-            AstColdMeta::append_repr_bytes(&mut buf, self.cold.enum_repr(idx));
+            self.cold
+                .append_stream(ColdStreamKind::Repr(self.cold.repr(ColdReprTarget::Enum(idx))), &mut buf);
         }
         buf.push(b'U');
-        self.cold.append_union_interface_stream(&self.symbols, &mut buf);
+        self.cold
+            .append_stream(ColdStreamKind::UnionInterface(&self.symbols), &mut buf);
         buf.push(b'T');
         for tdef in &self.traits {
             self.write_trait_bytes(&mut buf, tdef);
@@ -93,7 +98,7 @@ impl AstTable {
         }
         buf.push(b'K');
         self.cold
-            .append_crate_trait_interface_stream(&self.symbols, &mut buf);
+            .append_stream(ColdStreamKind::CrateTraitInterface(&self.symbols), &mut buf);
         fnv1a_64(&buf)
     }
 
@@ -162,14 +167,14 @@ impl AstTable {
         buf.extend_from_slice(scope_name.as_bytes());
         buf.extend_from_slice(&self.interface_hash().to_le_bytes());
         self.pod.append_semantic_stream(&mut buf);
-        self.cold.append_semantic_stream(&mut buf);
+        self.cold.append_stream(ColdStreamKind::Semantic, &mut buf);
         let (expr_cnt, stmt_cnt, _) = self.pod.footprint();
         let span_end = self
             .structs
             .last()
             .map(|s| s.span.end)
             .or_else(|| self.enums.last().map(|e| e.span.end))
-            .or_else(|| self.cold.last_union_span_end())
+            .or_else(|| self.cold.pools().unions.last().map(|u| u.span.end))
             .unwrap_or(0);
         sig.semantic_hash = fnv1a_64(&buf);
         sig.expr_count = expr_cnt as u32;
@@ -426,7 +431,7 @@ impl AstTable {
                 ExprView::FloatLit { is_f64, pool_idx } => {
                     out.push(24);
                     out.push(u8::from(is_f64));
-                    if let Some(bits) = self.cold.float_bits(pool_idx) {
+                    if let Some(bits) = self.cold.const64_bits(Const64Kind::Float, pool_idx) {
                         out.push(1);
                         out.extend_from_slice(&bits.to_le_bytes());
                     } else {
@@ -509,7 +514,7 @@ impl AstTable {
                 } => {
                     out.push(32);
                     out.push(u8::from(is_unsigned));
-                    if let Some(bits) = self.cold.int64_bits(pool_idx) {
+                    if let Some(bits) = self.cold.const64_bits(Const64Kind::Int, pool_idx) {
                         out.extend_from_slice(&bits.to_le_bytes());
                     } else {
                         out.extend_from_slice(&pool_idx.to_le_bytes());
@@ -719,14 +724,21 @@ impl AstTable {
         for &(_, ty) in func.params.iter().skip(4) {
             extra_hash = extra_hash.wrapping_mul(16777619) ^ ty.0;
         }
-        let is_unsafe = fn_idx.is_some_and(|i| self.cold.fn_is_unsafe(i));
-        let inline_hint = fn_idx
-            .map(|i| self.cold.fn_inline_hint(i))
-            .unwrap_or(InlineHint::None);
-        let is_cold = fn_idx.is_some_and(|i| self.cold.fn_is_cold(i));
-        let is_intrinsic = fn_idx.is_some_and(|i| self.cold.fn_is_intrinsic(i));
-        let is_lang = self.cold.is_lang_item_symbol(func.name);
-        let has_trait_bounds = fn_idx.is_some_and(|i| self.cold.fn_has_trait_bounds(i));
+        let fn_cold = fn_idx
+            .map(|i| self.cold.fn_attrs(i))
+            .unwrap_or_else(FnColdAttrs::default);
+        let is_unsafe = fn_cold.is_unsafe;
+        let inline_hint = fn_cold.inline_hint;
+        let is_cold = fn_cold.is_cold;
+        let is_intrinsic = fn_cold.is_intrinsic;
+        let is_lang = self
+            .cold
+            .query_crate_attr(CrateAttrQuery::LangItemSymbol(func.name));
+        let has_trait_bounds = fn_idx.is_some_and(|i| {
+            self.cold
+                .fn_trait_bounds(i)
+                .is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty())
+        });
         let fn_flags = u16::from(attrs.is_test)
             | (u16::from(attrs.is_cfg_test) << 1)
             | if is_unsafe { FunctionSignature::FN_FLAG_UNSAFE } else { 0 }
@@ -776,21 +788,22 @@ impl AstTable {
         out.push(u8::from(func.is_generic));
         out.push(u8::from(attrs.is_test));
         out.push(u8::from(attrs.is_cfg_test));
-        out.push(u8::from(fn_idx != usize::MAX && self.cold.fn_is_unsafe(fn_idx)));
-        out.push(if fn_idx != usize::MAX {
-            self.cold.fn_inline_hint(fn_idx).as_u8()
+        let fn_cold = if fn_idx != usize::MAX {
+            self.cold.fn_attrs(fn_idx)
         } else {
-            0
-        });
-        out.push(u8::from(fn_idx != usize::MAX && self.cold.fn_is_cold(fn_idx)));
-        out.push(u8::from(
-            fn_idx != usize::MAX && self.cold.fn_is_intrinsic(fn_idx),
-        ));
-        if fn_idx != usize::MAX && self.cold.fn_has_trait_bounds(fn_idx) {
-            out.push(b'B');
+            FnColdAttrs::default()
+        };
+        out.push(u8::from(fn_cold.is_unsafe));
+        out.push(fn_cold.inline_hint.as_u8());
+        out.push(u8::from(fn_cold.is_cold));
+        out.push(u8::from(fn_cold.is_intrinsic));
+        if fn_idx != usize::MAX {
             if let Some(bounds) = self.cold.fn_trait_bounds(fn_idx) {
-                out.extend_from_slice(&(bounds.generic_params.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(bounds.where_clauses.len() as u32).to_le_bytes());
+                if !bounds.generic_params.is_empty() || !bounds.where_clauses.is_empty() {
+                    out.push(b'B');
+                    out.extend_from_slice(&(bounds.generic_params.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&(bounds.where_clauses.len() as u32).to_le_bytes());
+                }
             }
         }
         match func.receiver_struct {

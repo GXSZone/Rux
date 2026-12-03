@@ -376,7 +376,7 @@ pub(super) fn verify_module_gat_impls<'a>(
         if imp.is_negative {
             continue;
         }
-        let Some(tdef) = table.cold.find_trait_ext(imp.trait_name) else {
+        let Some(tdef) = table.cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(imp.trait_name)) else {
             continue;
         };
         let tname = table.symbols.resolve(tdef.name);
@@ -510,13 +510,13 @@ fn find_trait_assoc_for_proj<'a>(
     ap: &AssocProjMeta,
 ) -> Option<(&'a TraitDefExt, &'a AssocTypeSpec)> {
     if let Some(tn) = ap.trait_name {
-        let tdef = table.cold.find_trait_ext(tn)?;
+        let tdef = table.cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(tn))?;
         let assoc = tdef.assoc_types.iter().find(|a| a.name == ap.assoc_name)?;
         return Some((tdef, assoc));
     }
     let mut found: Option<(&TraitDefExt, &AssocTypeSpec)> = None;
     for td in &table.traits {
-        let Some(tdef) = table.cold.find_trait_ext(td.name) else {
+        let Some(tdef) = table.cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(td.name)) else {
             continue;
         };
         if let Some(assoc) = tdef.assoc_types.iter().find(|a| a.name == ap.assoc_name) {

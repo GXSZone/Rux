@@ -1,6 +1,7 @@
 //! Wave B2 parser and frontend lowering tests: GATs, HRTBs, real closure
 //! environments (`Fn`/`FnMut`/`FnOnce`), general tuples, and `fn(...)` pointers.
 
+use crate::core::cold_meta::{TraitExtKey};
 use crate::core::cold_meta::{CaptureMode, ClosureFnKind, GenericParamKind};
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{StmtId, SymbolId, TypeId, TypeKind};
@@ -59,7 +60,7 @@ impl Bag {
         .expect("trait idx");
     let trait_ext = table
         .cold
-        .trait_ext(trait_idx as u32)
+        .find_trait_ext(TraitExtKey::Index(trait_idx as u32))
         .expect("TraitDefExt");
     let item_spec = trait_ext
         .assoc_types
@@ -77,14 +78,14 @@ impl Bag {
         .expect("Wrapper trait");
     let wrapper_ext = table
         .cold
-        .trait_ext(wrapper_trait_idx as u32)
+        .find_trait_ext(TraitExtKey::Index(wrapper_trait_idx as u32))
         .expect("Wrapper TraitDefExt");
     let wrap_spec = &wrapper_ext.assoc_types[0];
     assert_eq!(wrap_spec.generic_params.len(), 2);
     assert_eq!(wrap_spec.generic_params[0].kind, GenericParamKind::Lifetime);
     assert_eq!(wrap_spec.generic_params[1].kind, GenericParamKind::Type);
 
-    let has_impl_gat_with_where = table.cold.trait_impl_exts().iter().any(|ext| {
+    let has_impl_gat_with_where = table.cold.pools().trait_impl_exts.iter().any(|ext| {
         table.symbols.resolve(ext.trait_name) == "LendingIter"
             && ext.assoc_types.iter().any(|a| {
                 table.symbols.resolve(a.name) == "Item"
@@ -97,7 +98,7 @@ impl Bag {
 
     let has_proj_with_gat_args = table
         .cold
-        .assoc_projs()
+        .pools().assoc_projs
         .iter()
         .any(|p| table.symbols.resolve(p.assoc_name) == "Wrap" && p.gat_args == [TypeId::I64]);
     assert!(has_proj_with_gat_args, "expected AssocTypeProjMeta with gat_args");
@@ -254,7 +255,7 @@ fn demo() -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("real closures across types must parse");
-    let closures = table.cold.closures();
+    let closures = table.cold.pools().closures;
     assert_eq!(closures.len(), 4, "expected 4 ClosureMeta records");
 
     let c_read = &closures[0];
@@ -346,7 +347,7 @@ fn test_hof_and_iter() -> i32 {
 
     let zero_cap = table
         .cold
-        .closures()
+        .pools().closures
         .iter()
         .find(|c| c.captures.is_empty() && c.fn_ptr_adapter_name != SymbolId::NONE)
         .expect("zero-capture fn-ptr coercible closure");
@@ -442,17 +443,17 @@ fn tuple_and_fnptr_demo() -> i32 {
     let table = PodParser::parse_module(src).expect("general tuples and fn pointers must parse");
 
     assert!(
-        table.cold.tuples().iter().any(|t| t.elem_types == [TypeId::I32]),
+        table.cold.pools().tuples.iter().any(|t| t.elem_types == [TypeId::I32]),
         "expected 1-tuple (i32,) TupleMeta"
     );
     assert!(
-        table.cold.tuples().iter().any(|t| t.elem_types == [TypeId::I32, TypeId::F64]),
+        table.cold.pools().tuples.iter().any(|t| t.elem_types == [TypeId::I32, TypeId::F64]),
         "expected 2-tuple (i32, f64) TupleMeta"
     );
     assert!(
         table
             .cold
-            .tuples()
+            .pools().tuples
             .iter()
             .any(|t| t.elem_types == [TypeId::I32, TypeId::STR, TypeId::BOOL]),
         "expected 3-tuple (i32, &str, bool) TupleMeta"
@@ -465,17 +466,17 @@ fn tuple_and_fnptr_demo() -> i32 {
     assert!(
         table
             .cold
-            .fn_ptrs()
+            .pools().fn_ptrs
             .iter()
             .any(|s| s.param_types == [TypeId::I32, TypeId::I32] && s.return_ty == TypeId::I32),
         "expected fn(i32, i32) -> i32 signature"
     );
     assert!(
-        table.cold.fn_ptrs().iter().any(|s| s.is_unsafe),
+        table.cold.pools().fn_ptrs.iter().any(|s| s.is_unsafe),
         "expected unsafe fn(...) signature"
     );
     assert!(
-        table.cold.fn_ptrs().iter().any(|s| s.hrtb_lifetimes.len() == 1),
+        table.cold.pools().fn_ptrs.iter().any(|s| s.hrtb_lifetimes.len() == 1),
         "expected for<'a> fn(...) HRTB lifetimes"
     );
 

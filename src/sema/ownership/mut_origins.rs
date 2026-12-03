@@ -6,6 +6,7 @@
 
 use super::super::borrow::{BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp, MutBorrowOrigin};
 use super::super::diagnostic::SemaReport;
+use super::super::types::parse_tuple_field_index;
 use crate::core::pod_ast::{AstTable, ExprView, MatchArm};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
@@ -21,6 +22,12 @@ fn ty_may_contain_mut_ref(table: &AstTable, ty: TypeId, depth: usize) -> bool {
     }
     if ty.borrow_kind() == Some(BorrowKind::Mutable) {
         return true;
+    }
+    if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        return tmeta
+            .elem_types
+            .iter()
+            .any(|&e| ty_may_contain_mut_ref(table, e, depth + 1));
     }
     match ty.classify() {
         TypeKind::Vec(e) | TypeKind::Array(e, _) => ty_may_contain_mut_ref(table, e, depth + 1),
@@ -179,6 +186,10 @@ fn collect_expr_mut_origins(
             }
         }
         ExprView::ArrayLit {
+            list_start,
+            list_len,
+        }
+        | ExprView::TupleLit {
             list_start,
             list_len,
         }
@@ -429,6 +440,13 @@ fn path_has_deref_or_mut_ref_prefix(
                         BorrowQueryResult::Type(t) => t,
                         _ => None,
                     } {
+                        if let Some(tmeta) = bty.strip_ref().tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+                            if let Some(idx) = parse_tuple_field_index(table.symbols.resolve(field)) {
+                                if tmeta.elem_types.get(idx).and_then(|t| t.borrow_kind()) == Some(BorrowKind::Mutable) {
+                                    return true;
+                                }
+                            }
+                        }
                         if let TypeKind::Struct(sidx) = bty.classify() {
                             if let Some(sdef) = table.structs.get(sidx) {
                                 if let Some(fi) = sdef.fields.iter().position(|f| f.name == field) {

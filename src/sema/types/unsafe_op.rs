@@ -8,7 +8,7 @@
 use super::super::diagnostic::SemaReport;
 use super::compat::{describe_type, infer_concrete_ty as infer_ty, is_type_copy, SemaBorrowEnv};
 use super::float::check_float_pair_strict;
-use crate::core::cold_meta::AsmDir;
+use crate::core::cold_meta::{AsmDir, ColdReprTarget};
 use crate::core::layout::{
     primitive_size_align, FieldLayoutInput, LayoutEngine, LayoutOptions, ReprKind, ReprTarget,
 };
@@ -72,7 +72,7 @@ pub(in crate::sema) fn fnv1a_64_str(s: &str) -> u64 {
 /// every `union` field implements `Copy`.
 pub(in crate::sema) fn validate_repr_and_unions(table: &AstTable, report: &mut SemaReport) {
     for (sidx, sdef) in table.structs.iter().enumerate() {
-        let repr = table.cold.struct_repr(sidx);
+        let repr = table.cold.repr(ColdReprTarget::Struct(sidx));
         if let Err(msg) = repr.validate_for(ReprTarget::Struct) {
             report.push_simple("E0517", msg, sdef.span);
             continue;
@@ -95,7 +95,7 @@ pub(in crate::sema) fn validate_repr_and_unions(table: &AstTable, report: &mut S
     }
 
     for (eidx, edef) in table.enums.iter().enumerate() {
-        let repr = table.cold.enum_repr(eidx);
+        let repr = table.cold.repr(ColdReprTarget::Enum(eidx));
         if let Err(msg) = repr.validate_for(ReprTarget::Enum) {
             report.push_simple("E0517", msg, edef.span);
             continue;
@@ -193,7 +193,7 @@ fn resolve_layout_for_sema(table: &AstTable, ty: TypeId, depth: usize) -> Option
             if sdef.size_bytes > 0 {
                 return Some((sdef.size_bytes, sdef.align_bytes.max(1)));
             }
-            let repr = table.cold.struct_repr(sidx);
+            let repr = table.cold.repr(ColdReprTarget::Struct(sidx));
             let opts = LayoutOptions {
                 preserve_decl_order: repr.kind == ReprKind::C,
             };
@@ -226,7 +226,7 @@ fn resolve_layout_for_sema(table: &AstTable, ty: TypeId, depth: usize) -> Option
             }
             let refs: Vec<&[FieldLayoutInput]> = v_inputs.iter().map(|v| v.as_slice()).collect();
             let layout =
-                LayoutEngine::compute_enum_layout(table.cold.enum_repr(eidx), &refs).ok()?;
+                LayoutEngine::compute_enum_layout(table.cold.repr(ColdReprTarget::Enum(eidx)), &refs).ok()?;
             Some((layout.size_bytes, layout.align_bytes))
         }
         _ => None,
@@ -372,7 +372,7 @@ pub(super) fn check_union_init(
     sp: Span,
     report: &mut SemaReport,
 ) {
-    let Some(uidx) = table.cold.find_union_index(union_name) else {
+    let Some(uidx) = table.cold.pools().unions.iter().position(|u| u.name == union_name) else {
         report.push_simple(
             "E0422",
             format!(
@@ -462,7 +462,7 @@ pub(super) fn check_unsafe_and_ptr_call(
         .functions
         .iter()
         .position(|f| f.name == callee)
-        .is_some_and(|idx| table.cold.fn_is_unsafe(idx))
+        .is_some_and(|idx| table.cold.fn_attrs(idx).is_unsafe)
         || is_ext_unsafe_callee(cname);
     if fn_is_unsafe && !env.is_in_unsafe() {
         emit_e0133(report, &format!("call to unsafe function `{}`", cname), sp);

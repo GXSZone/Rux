@@ -552,7 +552,7 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn lookup_union(&self, sym: SymbolId) -> Option<(usize, &UnionDef)> {
-        let idx = self.table.cold.find_union_index(sym)?;
+        let idx = self.table.cold.pools().unions.iter().position(|u| u.name == sym)?;
         self.table.cold.union_def(idx).map(|d| (idx, d))
     }
 

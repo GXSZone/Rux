@@ -11,11 +11,27 @@ pub(in crate::syntax::ty) struct CaptureAnalysis {
     pub(in crate::syntax::ty) fn_kind: ClosureFnKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessUsage {
-    Read = 0,
-    Mutate = 1,
-    Consume = 2,
+    Read,
+    Mutate,
+    Consume,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct VarUsageFlags {
+    mutated: bool,
+    consumed: bool,
+}
+
+impl VarUsageFlags {
+    fn record(&mut self, usage: AccessUsage) {
+        match usage {
+            AccessUsage::Read => {}
+            AccessUsage::Mutate => self.mutated = true,
+            AccessUsage::Consume => self.consumed = true,
+        }
+    }
 }
 
 impl<'a> PodParser<'a> {
@@ -28,7 +44,7 @@ impl<'a> PodParser<'a> {
     ) -> CaptureAnalysis {
         let mut bound: HashSet<SymbolId> = params.iter().map(|&(s, _)| s).collect();
         let mut order: Vec<SymbolId> = Vec::new();
-        let mut usages: HashMap<SymbolId, AccessUsage> = HashMap::new();
+        let mut usages: HashMap<SymbolId, VarUsageFlags> = HashMap::new();
         for &(stmt, _) in stmts {
             self.scan_stmt_usage(stmt, outer_locals, &mut bound, &mut usages, &mut order);
         }
@@ -37,29 +53,23 @@ impl<'a> PodParser<'a> {
         let mut captures = Vec::with_capacity(order.len());
         for sym in order {
             let cap_ty = outer_locals.get(&sym).copied().unwrap_or(TypeId::I32);
-            let usage = usages.get(&sym).copied().unwrap_or(AccessUsage::Read);
+            let flags = usages.get(&sym).copied().unwrap_or_default();
             let is_copy = self.is_copy_type_syntax(cap_ty);
 
-            match usage {
-                AccessUsage::Consume if !is_copy => {
-                    fn_kind = ClosureFnKind::FnOnce;
-                }
-                AccessUsage::Mutate => {
-                    if fn_kind == ClosureFnKind::Fn {
-                        fn_kind = ClosureFnKind::FnMut;
-                    }
-                }
-                _ => {}
+            if flags.consumed && !is_copy {
+                fn_kind = ClosureFnKind::FnOnce;
+            } else if flags.mutated && fn_kind == ClosureFnKind::Fn {
+                fn_kind = ClosureFnKind::FnMut;
             }
 
             let mode = if is_move {
                 CaptureMode::ByMove
+            } else if flags.consumed && !is_copy {
+                CaptureMode::ByMove
+            } else if flags.mutated {
+                CaptureMode::ByMutRef
             } else {
-                match usage {
-                    AccessUsage::Consume if !is_copy => CaptureMode::ByMove,
-                    AccessUsage::Mutate => CaptureMode::ByMutRef,
-                    _ => CaptureMode::ByRef,
-                }
+                CaptureMode::ByRef
             };
             captures.push((sym, cap_ty, mode));
         }
@@ -70,7 +80,7 @@ impl<'a> PodParser<'a> {
     fn record_usage(
         outer_locals: &HashMap<SymbolId, TypeId>,
         bound: &HashSet<SymbolId>,
-        usages: &mut HashMap<SymbolId, AccessUsage>,
+        usages: &mut HashMap<SymbolId, VarUsageFlags>,
         order: &mut Vec<SymbolId>,
         sym: SymbolId,
         usage: AccessUsage,
@@ -78,17 +88,11 @@ impl<'a> PodParser<'a> {
         if bound.contains(&sym) || !outer_locals.contains_key(&sym) {
             return;
         }
-        match usages.get_mut(&sym) {
-            Some(prev) => {
-                if usage > *prev {
-                    *prev = usage;
-                }
-            }
-            None => {
-                usages.insert(sym, usage);
-                order.push(sym);
-            }
-        }
+        let entry = usages.entry(sym).or_insert_with(|| {
+            order.push(sym);
+            VarUsageFlags::default()
+        });
+        entry.record(usage);
     }
 
     fn root_var_of_expr(&self, mut eid: ExprId) -> Option<SymbolId> {
@@ -113,7 +117,7 @@ impl<'a> PodParser<'a> {
         stmt: StmtView,
         outer_locals: &HashMap<SymbolId, TypeId>,
         bound: &mut HashSet<SymbolId>,
-        usages: &mut HashMap<SymbolId, AccessUsage>,
+        usages: &mut HashMap<SymbolId, VarUsageFlags>,
         order: &mut Vec<SymbolId>,
     ) {
         match stmt {
@@ -271,7 +275,7 @@ impl<'a> PodParser<'a> {
         len: usize,
         outer_locals: &HashMap<SymbolId, TypeId>,
         bound: &mut HashSet<SymbolId>,
-        usages: &mut HashMap<SymbolId, AccessUsage>,
+        usages: &mut HashMap<SymbolId, VarUsageFlags>,
         order: &mut Vec<SymbolId>,
     ) {
         for idx in start..(start + len) {
@@ -362,7 +366,7 @@ impl<'a> PodParser<'a> {
         ctx_usage: AccessUsage,
         outer_locals: &HashMap<SymbolId, TypeId>,
         bound: &HashSet<SymbolId>,
-        usages: &mut HashMap<SymbolId, AccessUsage>,
+        usages: &mut HashMap<SymbolId, VarUsageFlags>,
         order: &mut Vec<SymbolId>,
     ) {
         if eid == ExprId::NONE {

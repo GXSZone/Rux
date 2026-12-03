@@ -665,7 +665,7 @@ fn test_all() -> i32 {
 
     let tup_meta = table
         .cold
-        .tuples()
+        .pools().tuples
         .iter()
         .find(|t| t.elem_types == [TypeId::I32, TypeId::STR])
         .expect("(i32, &str) TupleMeta");

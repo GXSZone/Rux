@@ -1,6 +1,7 @@
 //! Pure Wave A3 metadata helpers for `core::sync::atomic` parsing, `Ordering` decoding,
 //! and atomic call type inference without upward dependencies on `infer` or `lower`.
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{ExprId, TypeId};
 use crate::mir::AtomicOrdering;
@@ -122,7 +123,7 @@ pub(in crate::mir) fn extract_ordering_mir(table: &AstTable, eid: ExprId) -> Ato
             _ => AtomicOrdering::SeqCst,
         },
         ExprView::Int64Lit { pool_idx, .. } => {
-            match table.cold.int64_bits(pool_idx).unwrap_or(4) {
+            match table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(4) {
                 0 => AtomicOrdering::Relaxed,
                 1 => AtomicOrdering::Acquire,
                 2 => AtomicOrdering::Release,

@@ -10,6 +10,7 @@ pub(in crate::syntax) mod layout;
 pub(in crate::syntax) mod state;
 pub(in crate::syntax) mod sugar;
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{parse_f32_bits_from_lexeme, TokenKind};
@@ -295,7 +296,7 @@ impl<'a> PodParser<'a> {
                 .get(lit_sp.start as usize..lit_sp.end as usize)
                 .unwrap_or("0.0");
             let bits = parse_f32_bits_from_lexeme(lexeme);
-            let pool_idx = self.table.cold.intern_float(bits);
+            let pool_idx = self.table.cold.intern_const64(Const64Kind::Float, bits);
             return self.table.pod.push_expr(
                 ExprView::FloatLit {
                     is_f64: false,
@@ -404,7 +405,7 @@ impl<'a> PodParser<'a> {
         ty: TypeId,
         span: Span,
     ) -> ExprId {
-        let pool_idx = self.table.cold.intern_int64(bits);
+        let pool_idx = self.table.cold.intern_const64(Const64Kind::Int, bits);
         let lit = self.table.pod.push_expr(
             ExprView::Int64Lit {
                 is_unsigned: ty.is_unsigned(),
@@ -435,7 +436,7 @@ impl<'a> PodParser<'a> {
                     return self.push_int64_expr((v as i64) as u64, target_ty, lit_sp);
                 }
                 Some((ExprView::Int64Lit { pool_idx, .. }, lit_sp)) => {
-                    let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+                    let bits = self.table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(0);
                     return self.push_int64_expr(bits, target_ty, lit_sp);
                 }
                 _ => {}

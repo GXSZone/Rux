@@ -327,13 +327,13 @@ impl<'a> PodParser<'a> {
         }
         self.consume_gt_token();
         let mut end_pos = self.previous_tok_end(lt_tok.span.end);
-        let assoc_name = if self.peek().kind == TokenKind::ColonColon {
+        let (assoc_str, assoc_sym) = if self.peek().kind == TokenKind::ColonColon {
             self.advance();
             let (at_tok, at_idx) = self.expect_idx(TokenKind::Ident, "associated type name");
             end_pos = at_tok.span.end;
-            self.intern_at(at_idx)
+            (self.lex_at(at_idx).to_string(), self.intern_at(at_idx))
         } else {
-            self.table.symbols.intern("Item")
+            ("Item".to_string(), self.table.symbols.intern("Item"))
         };
         let gat_args = if self.peek().kind == TokenKind::Lt {
             let args = self.parse_gat_type_args();
@@ -342,15 +342,57 @@ impl<'a> PodParser<'a> {
         } else {
             Vec::new()
         };
-        self.table.cold.intern_assoc_proj(AssocProjMeta {
+        let resolved_ty = if !matches!(self_ty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::SELF_TYPE)
+        {
+            self.known_impl_assoc_srcs
+                .get(&(self_ty, assoc_str))
+                .cloned()
+                .and_then(|(bound_src, gat_param_names)| {
+                    self.substitute_and_parse_gat_src(&bound_src, &gat_param_names, &gat_args)
+                })
+        } else {
+            None
+        };
+        let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
             self_ty,
             trait_name,
             trait_args,
-            assoc_name,
+            assoc_name: assoc_sym,
             gat_args,
-            resolved_ty: None,
+            resolved_ty,
             span: Span::new(lt_tok.span.start, end_pos),
-        })
+        });
+        resolved_ty.unwrap_or(proj_ty)
+    }
+
+    fn substitute_and_parse_gat_src(
+        &mut self,
+        bound_src: &str,
+        gat_param_names: &[String],
+        gat_args: &[TypeId],
+    ) -> Option<TypeId> {
+        if gat_args.len() != gat_param_names.len() {
+            return None;
+        }
+        let ty = if !gat_args.is_empty() {
+            let mut substituted = String::with_capacity(bound_src.len());
+            for tok in bound_src.split_whitespace() {
+                if !substituted.is_empty() {
+                    substituted.push(' ');
+                }
+                if let Some(pidx) = gat_param_names.iter().position(|p| p == tok) {
+                    if let Some(&arg_ty) = gat_args.get(pidx) {
+                        substituted.push_str(&self.type_id_to_rust_src(arg_ty));
+                        continue;
+                    }
+                }
+                substituted.push_str(tok);
+            }
+            self.parse_type_from_str(&substituted)
+        } else {
+            self.parse_type_from_str(bound_src)
+        };
+        (ty != TypeId::UNKNOWN).then_some(ty)
     }
 
     fn parse_impl_trait_type(&mut self) -> TypeId {
@@ -650,25 +692,8 @@ impl<'a> PodParser<'a> {
                         .cloned()
                         .or_else(|| known.map(|(_, p)| p.clone()))
                         .unwrap_or_default();
-                    let resolved_ty = bound_src.as_deref().map(|s| {
-                        if !gat_args.is_empty() && !gat_param_names.is_empty() {
-                            let mut substituted = String::with_capacity(s.len());
-                            for tok in s.split_whitespace() {
-                                if !substituted.is_empty() {
-                                    substituted.push(' ');
-                                }
-                                if let Some(pidx) = gat_param_names.iter().position(|p| p == tok) {
-                                    if let Some(&arg_ty) = gat_args.get(pidx) {
-                                        substituted.push_str(&self.type_id_to_rust_src(arg_ty));
-                                        continue;
-                                    }
-                                }
-                                substituted.push_str(tok);
-                            }
-                            self.parse_type_from_str(&substituted)
-                        } else {
-                            self.parse_type_from_str(s)
-                        }
+                    let resolved_ty = bound_src.as_deref().and_then(|s| {
+                        self.substitute_and_parse_gat_src(s, &gat_param_names, &gat_args)
                     });
                     let trait_sym = ctx
                         .trait_name
@@ -751,15 +776,29 @@ impl<'a> PodParser<'a> {
                         } else {
                             Vec::new()
                         };
+                        let resolved_ty = self
+                            .known_impl_assoc_srcs
+                            .get(&(self_ty, assoc_name_str.clone()))
+                            .cloned()
+                            .and_then(|(bound_src, gat_param_names)| {
+                                self.substitute_and_parse_gat_src(
+                                    &bound_src,
+                                    &gat_param_names,
+                                    &gat_args,
+                                )
+                            });
                         let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
                             self_ty,
                             trait_name: None,
                             trait_args: Vec::new(),
                             assoc_name: assoc_sym,
                             gat_args,
-                            resolved_ty: None,
+                            resolved_ty,
                             span: Span::new(path_start, last_end),
                         });
+                        if let Some(rty) = resolved_ty {
+                            return (rty, rty.borrow_kind());
+                        }
                         return (proj_ty, None);
                     }
                 }

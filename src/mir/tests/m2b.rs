@@ -1,4 +1,5 @@
 ﻿use crate::core::cold_meta::UnionDef;
+use crate::core::cold_meta::{ColdReprTarget, FnColdAttr, Const64Kind};
 use crate::core::layout::{ReprKind, ReprSpec};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, ExprView, FunctionDef, StmtView, StructDef,
@@ -596,9 +597,9 @@ fn test_a1_mir_lower_and_vm_floats_structs_arrays_vecs_methods_o0_and_o2() {
     use crate::core::pod_ast::{StructDef, StructFieldDef};
 
     let mut t = AstTable::default();
-    let c_two = t.cold.intern_float(2.0f64.to_bits());
-    let c_nine = t.cold.intern_float(9.0f64.to_bits());
-    let c_neg_half = t.cold.intern_float((-0.5f32).to_bits() as u64);
+    let c_two = t.cold.intern_const64(Const64Kind::Float, 2.0f64.to_bits());
+    let c_nine = t.cold.intern_const64(Const64Kind::Float, 9.0f64.to_bits());
+    let c_neg_half = t.cold.intern_const64(Const64Kind::Float, (-0.5f32).to_bits() as u64);
 
     // Struct with mixed i32 (1 slot) + f64 (2 slots) + f32 (1 slot) = 4 slots.
     let s_sym = t.symbols.intern("Sample");
@@ -728,15 +729,12 @@ fn test_a2_sizeof_alignof_packed_struct_and_union_o0_and_o2() {
         is_copy: true,
         span: sp(),
     });
-    t.cold.set_struct_repr(
-        packed_idx,
-        ReprSpec {
+    t.cold.set_repr(ColdReprTarget::Struct(packed_idx), ReprSpec {
             kind: ReprKind::C,
             packed: Some(1),
             align: None,
             int_repr: None,
-        },
-    );
+        });
     let packed_ty = TypeId::struct_type(packed_idx as u32);
 
     let f_i = t.symbols.intern("i");
@@ -808,7 +806,7 @@ fn test_a2_sizeof_alignof_packed_struct_and_union_o0_and_o2() {
     let u_sym = t.symbols.intern("u");
     let u_var = t.pod.push_expr(ExprView::Var(u_sym), sp());
     let u_i = t.pod.push_expr(ExprView::FieldAccess { base: u_var, field: f_i }, sp());
-    let pool_2_5 = t.cold.intern_float((2.5f32).to_bits() as u64);
+    let pool_2_5 = t.cold.intern_const64(Const64Kind::Float, (2.5f32).to_bits() as u64);
     let lit_2_5 = t.pod.push_expr(
         ExprView::FloatLit {
             is_f64: false,
@@ -933,15 +931,12 @@ fn test_a2_raw_ptr_arith_deref_noninline_call_and_regalloc_o0_o2() {
         is_copy: true,
         span: sp(),
     });
-    t.cold.set_struct_repr(
-        pk_idx,
-        ReprSpec {
+    t.cold.set_repr(ColdReprTarget::Struct(pk_idx), ReprSpec {
             kind: ReprKind::C,
             packed: Some(1),
             align: None,
             int_repr: None,
-        },
-    );
+        });
     let pk_ty = TypeId::struct_type(pk_idx as u32);
     let mut_pk_ptr = TypeId::raw_ptr_of(pk_ty, true);
     let const_i32_ptr = TypeId::raw_ptr_of(TypeId::I32, false);
@@ -980,7 +975,7 @@ fn test_a2_raw_ptr_arith_deref_noninline_call_and_regalloc_o0_o2() {
         const_i32_ptr,
         fn_stmts,
     );
-    t.cold.set_fn_unsafe(helper_idx, true);
+    t.cold.set_fn_attr(helper_idx, FnColdAttr::Unsafe(true));
 
     let null_p = call(&mut t, "core::ptr::null", &[]);
     let null_is_null = call(&mut t, "ptr::is_null", &[null_p]);

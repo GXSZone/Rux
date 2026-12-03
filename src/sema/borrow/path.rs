@@ -147,6 +147,23 @@ impl BorrowChecker {
         if depth >= 16 {
             return;
         }
+        if let Some(tmeta) = ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+            for (fi, &elem_ty) in tmeta.elem_types.iter().enumerate() {
+                let fsym = table
+                    .symbols
+                    .lookup(&format!("_{}", fi))
+                    .or_else(|| table.symbols.lookup(&fi.to_string()));
+                if let Some(fsym) = fsym {
+                    prefix.push(fsym);
+                    if let Some(bk) = elem_ty.borrow_kind() {
+                        out.push((prefix.clone(), bk));
+                    }
+                    Self::collect_struct_type_field_borrows(table, elem_ty, prefix, out, depth + 1);
+                    prefix.pop();
+                }
+            }
+            return;
+        }
         let TypeKind::Struct(sidx) = ty.classify() else {
             return;
         };

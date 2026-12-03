@@ -1,5 +1,6 @@
 //! Scalar expression lowering methods for [super::super::fn_ctx::FnLowerer].
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use super::super::agg_help::{
@@ -48,7 +49,7 @@ impl<'a> FnLowerer<'a> {
             ExprView::Int64Lit { pool_idx, .. } => self.lower_int64_lit(pool_idx),
             ExprView::InlineAsm(asm_idx) => self.lower_inline_asm(asm_idx),
             ExprView::FloatLit { is_f64, pool_idx } => {
-                let bits = self.table.cold.float_bits(pool_idx).unwrap_or(0);
+                let bits = self.table.cold.const64_bits(Const64Kind::Float, pool_idx).unwrap_or(0);
                 self.emit_float_const(bits, is_f64)
             }
             ExprView::UnaryNeg(inner) => {

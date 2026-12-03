@@ -4,6 +4,7 @@
 //! Eliminates `core::fmt::Formatter` vtable bloat by decomposing standard Rust format strings
 //! (`"fib = {}, total = {:?}"`) into flat `StmtView::Print` sequences at parse time.
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId};
 use std::collections::HashMap;
@@ -58,7 +59,7 @@ pub(in crate::syntax) fn eval_const_expr64(
     };
     match view {
         ExprView::IntLit(v) => (v as i64) as u64,
-        ExprView::Int64Lit { pool_idx, .. } => table.cold.int64_bits(pool_idx).unwrap_or(0),
+        ExprView::Int64Lit { pool_idx, .. } => table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(0),
         ExprView::BoolLit(b) => u64::from(b),
         ExprView::Var(s) => const_int64_values
             .get(&s)

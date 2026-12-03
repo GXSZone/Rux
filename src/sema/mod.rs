@@ -135,7 +135,7 @@ impl SemaAnalyzer {
                 &mut checker,
             );
             let prev_ret_ty = CURRENT_FN_RET_TY.with(|c| c.replace(func.return_ty));
-            let fn_is_unsafe = table.cold.fn_is_unsafe(fn_idx);
+            let fn_is_unsafe = table.cold.fn_attrs(fn_idx).is_unsafe;
             if fn_is_unsafe {
                 checker.flow(FlowOp::EnterUnsafe);
             }

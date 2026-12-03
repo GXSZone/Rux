@@ -891,6 +891,11 @@ impl SymbolInterner {
         id
     }
 
+    #[inline]
+    pub fn lookup(&self, text: &str) -> Option<SymbolId> {
+        self.map.get(text).copied()
+    }
+
     pub fn resolve(&self, id: SymbolId) -> &str {
         self.strings
             .get(id.0 as usize)

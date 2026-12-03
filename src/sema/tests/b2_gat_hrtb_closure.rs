@@ -7,6 +7,7 @@
 //!   move semantics, `TraitSolver` callable bounds), `TupleLit` element typing /
 //!   destructuring, `FnPtrCall` checks, and capturing closure coercion (`E0308`).
 
+use crate::core::cold_meta::{TraitExtEntry};
 use super::*;
 use crate::core::cold_meta::{
     AssocBindingSpec, AssocProjMeta, AssocTypeSpec, CaptureMode, ClosureCaptureSpec, ClosureFnKind,
@@ -105,7 +106,7 @@ fn reg_trait(
         required_methods: Vec::new(),
         span: sp(),
     });
-    table.cold.add_trait_ext(TraitDefExt {
+    table.cold.register_trait_ext(TraitExtEntry::Trait(TraitDefExt {
         trait_idx,
         name,
         generic_params,
@@ -116,7 +117,7 @@ fn reg_trait(
         is_unsafe: false,
         is_auto: false,
         span: sp(),
-    });
+    }));
 }
 
 fn reg_impl(
@@ -135,7 +136,7 @@ fn reg_impl(
         implemented_methods: Vec::new(),
         span: sp(),
     });
-    table.cold.add_trait_impl_ext(TraitImplExt {
+    table.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
         impl_idx,
         trait_name,
         trait_args: Vec::new(),
@@ -147,7 +148,7 @@ fn reg_impl(
         is_negative: false,
         is_unsafe: false,
         span: sp(),
-    });
+    }));
 }
 
 fn has_code(diags: &[crate::sema::SemaDiagnostic], code: &str) -> bool {
@@ -482,7 +483,7 @@ fn test_b2_hrtb_for_a_trait_bounds_pass_and_e0277_static_only_impl() {
     let x_sym = table.symbols.intern("x");
     let accept_fn_idx = add_fn_ret(&mut table, "accept", vec![(x_sym, TypeId::GENERIC_T)], TypeId::UNIT, vec![]);
     table.functions[accept_fn_idx].is_generic = true;
-    table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: accept_fn_idx as u32,
         generic_params: vec![make_gp(f_param, GenericParamKind::Type)],
         where_clauses: vec![WherePredicateSpec {
@@ -494,7 +495,7 @@ fn test_b2_hrtb_for_a_trait_bounds_pass_and_e0277_static_only_impl() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
 
     let g_name = table.symbols.intern("g");
     let b_name = table.symbols.intern("b");
@@ -544,7 +545,7 @@ fn test_b2_hrtb_return_lifetime_escape_e0312() {
 
     let bad_fn = add_fn_ret(&mut table, "escape_ret", vec![(f_arg, TypeId::GENERIC_T)], ref_i32, vec![]);
     table.functions[bad_fn].is_generic = true;
-    table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: bad_fn as u32,
         generic_params: vec![make_gp(f_sym, GenericParamKind::Type)],
         where_clauses: vec![WherePredicateSpec {
@@ -564,7 +565,7 @@ fn test_b2_hrtb_return_lifetime_escape_e0312() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     assert!(has_code(&verify_trait_impls(&table), "E0312"));
 }
 
@@ -739,7 +740,7 @@ fn test_b2_closure_by_move_fnonce_fnmut_and_solver_bounds() {
     let g_fn_arg = table_mut.symbols.intern("cb");
     let req_fn = add_fn_ret(&mut table_mut, "require_fn", vec![(g_fn_arg, TypeId::GENERIC_T)], TypeId::UNIT, vec![]);
     table_mut.functions[req_fn].is_generic = true;
-    table_mut.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    table_mut.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: req_fn as u32,
         generic_params: vec![make_gp(f_param, GenericParamKind::Type)],
         where_clauses: vec![WherePredicateSpec {
@@ -751,7 +752,7 @@ fn test_b2_closure_by_move_fnonce_fnmut_and_solver_bounds() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     let (fm_e, fm_t) = push_closure_expr(&mut table_mut, 0, ClosureFnKind::FnMut, false, vec![], TypeId::UNIT, vec![]);
     let fv1 = push_expr(&mut table_mut, ExprView::Var(f_sym));
     let fcall = push_expr(&mut table_mut, ExprView::FnPtrCall { fn_expr: fv1, list_start: 0, arg_count: 0 });

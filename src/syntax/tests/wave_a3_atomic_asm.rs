@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::cold_meta::{AsmDir, AsmOptions};
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, TypeId, TypeKind};
@@ -88,7 +89,7 @@ fn check_64() -> u64 {
     assert_eq!(let_nodes["a"].0, TypeId::U64);
     match table.pod.expr_node(let_nodes["a"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: true, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some(5_000_000_000));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(5_000_000_000));
         }
         other => panic!("expected unsigned Int64Lit for `a`, got {other:?}"),
     }
@@ -96,28 +97,28 @@ fn check_64() -> u64 {
     assert_eq!(let_nodes["b"].0, TypeId::I64);
     match table.pod.expr_node(let_nodes["b"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: false, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some((-5_000_000_000i64) as u64));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some((-5_000_000_000i64) as u64));
         }
         other => panic!("expected signed Int64Lit for `b`, got {other:?}"),
     }
 
     match table.pod.expr_node(let_nodes["min_v"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: false, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some(i64::MIN as u64));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(i64::MIN as u64));
         }
         other => panic!("expected i64::MIN Int64Lit for `min_v`, got {other:?}"),
     }
 
     match table.pod.expr_node(let_nodes["max_u"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: true, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some(u64::MAX));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(u64::MAX));
         }
         other => panic!("expected u64::MAX Int64Lit for `max_u`, got {other:?}"),
     }
 
     match table.pod.expr_node(let_nodes["small_u64"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: true, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some(42));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(42));
         }
         other => panic!("expected unsigned Int64Lit(42) for `small_u64`, got {other:?}"),
     }
@@ -128,7 +129,7 @@ fn check_64() -> u64 {
     );
     match table.pod.expr_node(let_nodes["neg64"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: false, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some((-2_147_483_648i64) as u64));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some((-2_147_483_648i64) as u64));
         }
         other => panic!("expected i64 Int64Lit for `neg64`, got {other:?}"),
     }
@@ -138,7 +139,7 @@ fn check_64() -> u64 {
         Some(ExprView::Binary { op: BinaryOp::Add, lhs, .. }) => {
             match table.pod.expr_node(lhs).map(|(v, _)| v) {
                 Some(ExprView::Int64Lit { is_unsigned: true, pool_idx }) => {
-                    assert_eq!(table.cold.int64_bits(pool_idx), Some(1));
+                    assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(1));
                 }
                 other => panic!("expected retyped lhs Int64Lit(1) in `sum`, got {other:?}"),
             }
@@ -153,7 +154,7 @@ fn check_64() -> u64 {
 
     match table.pod.expr_node(let_nodes["c_use"].1).map(|(v, _)| v) {
         Some(ExprView::Int64Lit { is_unsigned: true, pool_idx }) => {
-            assert_eq!(table.cold.int64_bits(pool_idx), Some(5_000_000_000));
+            assert_eq!(table.cold.const64_bits(Const64Kind::Int, pool_idx), Some(5_000_000_000));
         }
         other => panic!("expected 64-bit const expansion for `c_use`, got {other:?}"),
     }

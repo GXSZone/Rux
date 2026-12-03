@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, TypeId, TypeKind};
 use crate::syntax::PodParser;
@@ -174,7 +175,7 @@ fn check_literals() -> f64 {
                         panic!("expected FloatLit for a");
                     };
                     assert!(!is_f64);
-                    assert_eq!(table.cold.float_bits(pool_idx), Some(expected_f32_bits));
+                    assert_eq!(table.cold.const64_bits(Const64Kind::Float, pool_idx), Some(expected_f32_bits));
                 }
                 "b" => {
                     seen_b = true;
@@ -188,7 +189,7 @@ fn check_literals() -> f64 {
                         panic!("expected inner FloatLit for b");
                     };
                     assert!(!is_f64);
-                    assert_eq!(table.cold.float_bits(pool_idx), Some(expected_f32_bits));
+                    assert_eq!(table.cold.const64_bits(Const64Kind::Float, pool_idx), Some(expected_f32_bits));
                 }
                 "d" => {
                     seen_d = true;
@@ -206,7 +207,7 @@ fn check_literals() -> f64 {
                         panic!("expected FloatLit arg for take_f32");
                     };
                     assert!(!is_f64);
-                    assert_eq!(table.cold.float_bits(pool_idx), Some(expected_f32_bits));
+                    assert_eq!(table.cold.const64_bits(Const64Kind::Float, pool_idx), Some(expected_f32_bits));
                 }
                 "e" => {
                     seen_e = true;
@@ -242,7 +243,7 @@ fn check_literals() -> f64 {
                         panic!("expected FloatLit inside UnaryNeg for -0.0");
                     };
                     assert!(is_f64);
-                    assert_eq!(table.cold.float_bits(pool_idx), Some(expected_pos_zero_f64));
+                    assert_eq!(table.cold.const64_bits(Const64Kind::Float, pool_idx), Some(expected_pos_zero_f64));
                 }
                 "neg_var" => {
                     seen_neg_var = true;

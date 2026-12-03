@@ -943,6 +943,21 @@ impl MirOptimizer {
                 }
                 MirInst::FloatOp(fop) => {
                     let rewritten = rewrite_float_op_gp_uses(fop, &mut |r| resolve(r, &copies));
+                    if let crate::mir::MirFloatOp::StackStore {
+                        base_slot,
+                        has_index,
+                        is_f64,
+                        ..
+                    } = rewritten
+                    {
+                        if has_index {
+                            slot_regs.clear();
+                            slot_consts.clear();
+                        } else {
+                            let count = if is_f64 { 2 } else { 1 };
+                            invalidate_slot_range(base_slot, count, &mut slot_regs, &mut slot_consts);
+                        }
+                    }
                     if let Some(dst) = float_op_gp_dst(rewritten) {
                         invalidate(dst, &mut consts, &mut copies, &mut slot_regs);
                     }

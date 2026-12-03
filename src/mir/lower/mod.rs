@@ -235,9 +235,9 @@ impl<'a> FnLowerer<'a> {
             .position(|f| std::ptr::eq(f, func))
             .or_else(|| table.functions.iter().position(|f| f.name == func.name));
         let inline_hint = fn_idx
-            .map(|i| table.cold.fn_inline_hint(i))
+            .map(|i| table.cold.fn_attrs(i).inline_hint)
             .unwrap_or_default();
-        let is_cold = fn_idx.is_some_and(|i| table.cold.fn_is_cold(i));
+        let is_cold = fn_idx.is_some_and(|i| table.cold.fn_attrs(i).is_cold);
 
         MirFunction {
             name_sym: func.name,

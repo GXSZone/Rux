@@ -624,7 +624,7 @@ fn bound_implies_marker(table: &AstTable, trait_name: SymbolId, kind: AutoTraitK
     {
         return true;
     }
-    if let Some(tdef) = table.cold.find_trait_ext(trait_name) {
+    if let Some(tdef) = table.cold.find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(trait_name)) {
         return tdef.super_traits.iter().any(|sup| {
             !sup.is_negative && !sup.is_maybe && bound_implies_marker(table, sup.trait_name, kind)
         });

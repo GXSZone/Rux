@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{CrateAttrQuery};
 use crate::core::cold_meta::{InlineHint, LangItem};
 use crate::core::pod_ast::{ExprView, FunctionSignature, StmtView};
 use crate::core::{ExprId, StmtId, TypeId};
@@ -133,10 +134,10 @@ fn caller() -> i32 {
 }
 "#;
     let table = PodParser::parse_module(src).expect("crate and item attributes must parse");
-    assert!(table.cold.is_no_std());
-    assert!(table.cold.is_no_main());
+    assert!(table.cold.query_crate_attr(CrateAttrQuery::NoStd));
+    assert!(table.cold.query_crate_attr(CrateAttrQuery::NoMain));
     assert_eq!(
-        table.cold.features(),
+        table.cold.pools().features,
         &["core_intrinsics".to_string(), "lang_items".to_string()]
     );
 
@@ -165,7 +166,7 @@ fn caller() -> i32 {
     };
 
     let add_idx = idx_of("lang_add");
-    assert_eq!(table.cold.fn_inline_hint(add_idx), InlineHint::Always);
+    assert_eq!(table.cold.fn_attrs(add_idx).inline_hint, InlineHint::Always);
     let add_sig = table.signature("m", Some(&table.functions[add_idx]));
     assert!(add_sig.is_inline_always());
     assert!(add_sig.is_lang_or_intrinsic());
@@ -179,26 +180,26 @@ fn caller() -> i32 {
     );
 
     let def_idx = idx_of("inline_default");
-    assert_eq!(table.cold.fn_inline_hint(def_idx), InlineHint::Always);
+    assert_eq!(table.cold.fn_attrs(def_idx).inline_hint, InlineHint::Always);
     assert!(table
         .signature("m", Some(&table.functions[def_idx]))
         .is_inline_always());
 
     let cold_idx = idx_of("cold_error_path");
-    assert_eq!(table.cold.fn_inline_hint(cold_idx), InlineHint::Never);
-    assert!(table.cold.fn_is_cold(cold_idx));
+    assert_eq!(table.cold.fn_attrs(cold_idx).inline_hint, InlineHint::Never);
+    assert!(table.cold.fn_attrs(cold_idx).is_cold);
     let cold_sig = table.signature("m", Some(&table.functions[cold_idx]));
     assert!(cold_sig.is_inline_never());
     assert!(cold_sig.is_cold_fn());
 
     let intr_idx = idx_of("custom_intrinsic_stub");
-    assert!(table.cold.fn_is_intrinsic(intr_idx));
+    assert!(table.cold.fn_attrs(intr_idx).is_intrinsic);
     let intr_sig = table.signature("m", Some(&table.functions[intr_idx]));
     assert!(intr_sig.is_unsafe_fn());
     assert!(intr_sig.is_lang_or_intrinsic());
 
     let mono_idx = idx_of("generic_fast__mono__i32");
-    assert_eq!(table.cold.fn_inline_hint(mono_idx), InlineHint::Always);
+    assert_eq!(table.cold.fn_attrs(mono_idx).inline_hint, InlineHint::Always);
 }
 
 #[test]

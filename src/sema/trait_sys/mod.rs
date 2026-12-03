@@ -10,6 +10,7 @@ pub mod hrtb;
 pub mod projection;
 pub mod solver;
 
+use crate::core::cold_meta::{TraitExtKey, ColdEntryUpdate};
 use super::diagnostic::{DiagnosticLabel, SemaDiagnostic, SemaReport};
 use crate::core::cold_meta::{
     AssocTypeSpec, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, TraitBoundSpec,
@@ -316,7 +317,7 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
     let mut covered_ext_indices = HashSet::new();
 
     for (idx, imp) in table.trait_impls.iter().enumerate() {
-        if let Some(ext) = table.cold.trait_impl_ext(idx as u32) {
+        if let Some(ext) = table.cold.pools().trait_impl_exts.iter().find(|i| i.impl_idx == idx as u32) {
             covered_ext_indices.insert(ext.impl_idx);
             let target_ty = if ext.target_ty != TypeId::UNKNOWN {
                 ext.target_ty
@@ -359,7 +360,7 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
     let mut extra_idx = table.trait_impls.len() as u32;
     let mut misses = 0u32;
     while misses < 16 {
-        if let Some(ext) = table.cold.trait_impl_ext(extra_idx) {
+        if let Some(ext) = table.cold.pools().trait_impl_exts.iter().find(|i| i.impl_idx == extra_idx) {
             misses = 0;
             if !covered_ext_indices.contains(&ext.impl_idx) {
                 covered_ext_indices.insert(ext.impl_idx);
@@ -398,7 +399,7 @@ pub(in crate::sema) fn struct_has_cold_drop_impl(table: &AstTable, struct_idx: u
     let sty = TypeId::struct_type(struct_idx as u32);
     let max_idx = table.trait_impls.len().max(32) as u32;
     for idx in 0..max_idx {
-        if let Some(ext) = table.cold.trait_impl_ext(idx) {
+        if let Some(ext) = table.cold.pools().trait_impl_exts.iter().find(|i| i.impl_idx == idx) {
             if !ext.is_negative
                 && strip_trait_path(table.symbols.resolve(ext.trait_name)) == "Drop"
                 && (ext.target_ty == sty || ext.target_name == sdef.name)
@@ -593,7 +594,7 @@ fn verify_impl_completeness(
         };
 
         let trait_def = table.traits.iter().find(|t| t.name == imp.trait_name);
-        let trait_ext = table.cold.find_trait_ext(imp.trait_name);
+        let trait_ext = table.cold.find_trait_ext(TraitExtKey::Name(imp.trait_name));
 
         let mut missing_items: Vec<String> = Vec::new();
         let mut trait_span = trait_def.map(|t| t.name_span).or_else(|| trait_ext.map(|t| t.span));
@@ -703,7 +704,7 @@ fn verify_module_bounds_and_projections(
             continue;
         }
         let env = ParamEnv::from_generic_and_where(table, imp.generic_params, imp.where_clauses);
-        if let Some(tdef) = table.cold.find_trait_ext(imp.trait_name) {
+        if let Some(tdef) = table.cold.find_trait_ext(TraitExtKey::Name(imp.trait_name)) {
             if !tdef.super_traits.is_empty()
                 && imp.target_ty != TypeId::UNKNOWN
                 && !imp.target_ty.is_self_type()
@@ -942,7 +943,7 @@ pub fn normalize_and_record_projections(table: &mut AstTable) -> Vec<SemaDiagnos
     for (idx, res) in resolved_pairs {
         match res {
             Ok(resolved_ty) => {
-                let _ = table.cold.set_assoc_proj_resolved(idx, resolved_ty);
+                let _ = table.cold.update_entry(ColdEntryUpdate::AssocProjResolved { proj_idx: idx, resolved_ty: resolved_ty });
             }
             Err(diag) => {
                 diags.push(diag);

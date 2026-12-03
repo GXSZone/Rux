@@ -318,7 +318,7 @@ fn infer_expr_type_depth(
         ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
         ExprView::UnionInit { union_name, .. } => table
             .cold
-            .find_union_index(union_name)
+            .pools().unions.iter().position(|u| u.name == union_name)
             .map(|uidx| TypeId::union_type(uidx as u32)),
         ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),

@@ -165,7 +165,7 @@ fn demo() -> i32 {
 "#;
         let table = PodParser::parse_module(src).expect("M1-B2B showcase must parse cleanly");
         assert!(
-            table.cold.tuples().iter().any(|t| t.elem_types == [TypeId::I32, TypeId::I32]),
+            table.cold.pools().tuples.iter().any(|t| t.elem_types == [TypeId::I32, TypeId::I32]),
             "Expected interned (i32, i32) TupleMeta"
         );
         let demo_fn = table

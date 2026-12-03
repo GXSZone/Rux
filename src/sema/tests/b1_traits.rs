@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{TraitExtEntry};
 use super::{
     add_fn_ret, AstTable, BorrowKind, ExprView, FunctionDef, Span, StmtView, StructDef,
     StructFieldDef, SymbolId, TraitImplDef, TypeId, SemaAnalyzer,
@@ -122,7 +123,7 @@ fn add_local_trait(
             span: sp(),
         });
     }
-    table.cold.add_trait_ext(TraitDefExt {
+    table.cold.register_trait_ext(TraitExtEntry::Trait(TraitDefExt {
         trait_idx,
         name: tsym,
         generic_params: Vec::new(),
@@ -133,7 +134,7 @@ fn add_local_trait(
         is_unsafe: false,
         is_auto: false,
         span: sp(),
-    });
+    }));
     tsym
 }
 
@@ -156,7 +157,7 @@ fn add_trait_impl_ext_entry(
         implemented_methods,
         span: sp(),
     });
-    table.cold.add_trait_impl_ext(TraitImplExt {
+    table.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
         impl_idx,
         trait_name,
         trait_args,
@@ -168,7 +169,7 @@ fn add_trait_impl_ext_entry(
         is_negative,
         is_unsafe: false,
         span: sp(),
-    });
+    }));
     impl_idx
 }
 
@@ -568,7 +569,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
         stmt_len: l0,
         span: sp(),
     });
-    table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 0,
         generic_params: vec![gp],
         where_clauses: vec![WherePredicateSpec {
@@ -579,7 +580,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
 
     // Caller `bad_caller(p: *const i32)` calls `spawn_task(p)` -> E0277!
     let p_sym = table.symbols.intern("p");
@@ -655,7 +656,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
         },
     );
     // Verify `T: Eq + PartialOrd + PartialEq + Base` via solver and `f64` rejects `Eq`.
-    sup_table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    sup_table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 1,
         generic_params: Vec::new(),
         where_clauses: vec![WherePredicateSpec {
@@ -666,7 +667,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     let sup_diags = verify_trait_impls(&sup_table);
     assert!(sup_diags.iter().any(|d| d.code == "E0277"), "Expected f64: Eq to fail with E0277, got: {:?}", sup_diags);
 
@@ -695,7 +696,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
         false,
     );
     // Force evaluation of `CycleFoo: CycleTr` via a function `where` predicate -> must hit depth limit 64 (`E0275`).
-    rec_table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    rec_table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 2,
         generic_params: Vec::new(),
         where_clauses: vec![WherePredicateSpec {
@@ -706,7 +707,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     let rec_diags = verify_trait_impls(&rec_table);
     assert!(
         rec_diags.iter().any(|d| d.code == "E0275"),
@@ -746,7 +747,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
             is_return_position: true,
             span: sp(),
         });
-        env_table.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+        env_table.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
             fn_idx: 1,
             generic_params: Vec::new(),
             where_clauses: vec![WherePredicateSpec {
@@ -757,7 +758,7 @@ fn test_b1_solver_call_bounds_e0277_supertraits_and_recursion_limit_e0275() {
                 span: sp(),
             }],
             span: sp(),
-        });
+        }));
         let diags = verify_trait_impls(&env_table);
         assert!(diags.is_empty(), "Supertrait entailment failed: {:?}", diags);
     }
@@ -993,7 +994,7 @@ fn test_b1_depth_64_nested_vec_e0275_and_ref_copy_call_check_e0277() {
     for _ in 0..30 {
         ty_30 = TypeId::vec_of(ty_30);
     }
-    depth_tbl.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    depth_tbl.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 0,
         generic_params: Vec::new(),
         where_clauses: vec![WherePredicateSpec {
@@ -1004,14 +1005,14 @@ fn test_b1_depth_64_nested_vec_e0275_and_ref_copy_call_check_e0277() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     assert!(verify_trait_impls(&depth_tbl).is_empty());
 
     let mut ty_65 = TypeId::I32;
     for _ in 0..65 {
         ty_65 = TypeId::vec_of(ty_65);
     }
-    depth_tbl.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    depth_tbl.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 1,
         generic_params: Vec::new(),
         where_clauses: vec![WherePredicateSpec {
@@ -1022,7 +1023,7 @@ fn test_b1_depth_64_nested_vec_e0275_and_ref_copy_call_check_e0277() {
             span: sp(),
         }],
         span: sp(),
-    });
+    }));
     let diags_65 = verify_trait_impls(&depth_tbl);
     assert!(
         diags_65.iter().any(|d| d.code == "E0275"),
@@ -1051,12 +1052,12 @@ fn test_b1_depth_64_nested_vec_e0275_and_ref_copy_call_check_e0277() {
         stmt_len: l0,
         span: sp(),
     });
-    call_tbl.cold.set_fn_trait_bounds(FnTraitBoundsMeta {
+    call_tbl.cold.register_trait_ext(TraitExtEntry::FnBounds(FnTraitBoundsMeta {
         fn_idx: 0,
         generic_params: vec![gp_copy],
         where_clauses: Vec::new(),
         span: sp(),
-    });
+    }));
 
     let n_sym = call_tbl.symbols.intern("n");
     let lit = call_tbl.pod.push_expr(ExprView::IntLit(42), sp());

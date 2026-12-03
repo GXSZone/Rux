@@ -1,5 +1,6 @@
 //! 64-bit integer and inline assembly expression lowering helpers for [super::super::fn_ctx::FnLowerer].
 
+use crate::core::cold_meta::{Const64Kind};
 use crate::core::cold_meta::AsmDir;
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, SymbolId, TypeId};
@@ -8,7 +9,7 @@ use super::super::ir::{MirAsmOperand, MirAsmSpec, MirInst, MirPtrOp};
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn lower_int64_lit(&mut self, pool_idx: u32) -> u16 {
-        let bits = self.table.cold.int64_bits(pool_idx).unwrap_or(0);
+        let bits = self.table.cold.const64_bits(Const64Kind::Int, pool_idx).unwrap_or(0);
         let dst = self.alloc_reg();
         self.insts.push(MirInst::LoadImm64 {
             dst,

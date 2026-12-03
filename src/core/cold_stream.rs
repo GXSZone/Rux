@@ -4,9 +4,10 @@
 //! its fields encapsulated while avoiding oversized source files.
 
 use crate::core::cold_meta::{
-    AssocProjMeta, AssocTypeSpec, AstColdMeta, ClosureMeta, FnPtrSig, FnTraitBoundsMeta,
-    GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec, TraitBoundSpec,
-    TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, WherePredicateSpec,
+    AssocProjMeta, AssocTypeSpec, AstColdMeta, ClosureMeta, ColdStreamKind, CrateAttrQuery,
+    FnPtrSig, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta,
+    InlineAsmSpec, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
+    WherePredicateSpec,
 };
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::{SymbolId, SymbolInterner, TypeId};
@@ -32,32 +33,6 @@ impl AstColdMeta {
         self.tuples.get(tuple_idx as usize)
     }
 
-    /// Updates computed layout and `Copy` flag for an existing tuple descriptor.
-    pub fn set_tuple_layout(
-        &mut self,
-        tuple_idx: u32,
-        elem_offsets: Vec<u32>,
-        size_bytes: u32,
-        align_bytes: u32,
-        is_copy: bool,
-    ) -> bool {
-        if let Some(entry) = self.tuples.get_mut(tuple_idx as usize) {
-            entry.elem_offsets = elem_offsets;
-            entry.size_bytes = size_bytes;
-            entry.align_bytes = align_bytes;
-            entry.is_copy = is_copy;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns all interned tuple descriptors.
-    #[inline]
-    pub fn tuples(&self) -> &[TupleMeta] {
-        &self.tuples
-    }
-
     /// Interns a bare function-pointer signature and returns its `TypeId::fn_ptr` handle.
     pub fn intern_fn_ptr(&mut self, sig: FnPtrSig) -> TypeId {
         if let Some(pos) = self.fn_ptrs.iter().position(|existing| {
@@ -79,12 +54,6 @@ impl AstColdMeta {
         self.fn_ptrs.get(fn_sig_idx as usize)
     }
 
-    /// Returns all interned bare function-pointer signatures.
-    #[inline]
-    pub fn fn_ptrs(&self) -> &[FnPtrSig] {
-        &self.fn_ptrs
-    }
-
     /// Appends a closure descriptor and returns `(closure_idx, TypeId::closure_ty(closure_idx))`.
     pub fn push_closure(&mut self, mut meta: ClosureMeta) -> (u32, TypeId) {
         let idx = u32::try_from(self.closures.len())
@@ -94,32 +63,24 @@ impl AstColdMeta {
         (idx, TypeId::closure_ty(idx))
     }
 
-    /// Binds the lowered environment struct index and `Copy` flag to a closure descriptor.
-    pub fn update_closure_env(
-        &mut self,
-        closure_idx: u32,
-        env_struct_idx: usize,
-        is_copy: bool,
-    ) -> bool {
-        if let Some(entry) = self.closures.get_mut(closure_idx as usize) {
-            entry.env_struct_idx = Some(env_struct_idx);
-            entry.is_copy = is_copy;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Resolves a closure descriptor by `closure_idx`.
     #[inline]
     pub fn closure_meta(&self, closure_idx: u32) -> Option<&ClosureMeta> {
         self.closures.get(closure_idx as usize)
     }
 
-    /// Returns all registered closure descriptors.
-    #[inline]
-    pub fn closures(&self) -> &[ClosureMeta] {
-        &self.closures
+    /// Encodes a cold metadata or interface stream within `crate::core`.
+    pub(in crate::core) fn append_stream(&self, kind: ColdStreamKind<'_>, out: &mut Vec<u8>) {
+        match kind {
+            ColdStreamKind::Semantic => self.append_semantic_stream(out),
+            ColdStreamKind::UnionInterface(symbols) => {
+                self.append_union_interface_stream(symbols, out);
+            }
+            ColdStreamKind::CrateTraitInterface(symbols) => {
+                self.append_crate_trait_interface_stream(symbols, out);
+            }
+            ColdStreamKind::Repr(repr) => Self::append_repr_bytes(out, repr),
+        }
     }
     fn append_union_interface_item(
         symbols: &SymbolInterner,
@@ -138,11 +99,7 @@ impl AstColdMeta {
         }
     }
 
-    pub(in crate::core) fn append_union_interface_stream(
-        &self,
-        symbols: &SymbolInterner,
-        out: &mut Vec<u8>,
-    ) {
+    fn append_union_interface_stream(&self, symbols: &SymbolInterner, out: &mut Vec<u8>) {
         self.unions
             .iter()
             .for_each(|udef| Self::append_union_interface_item(symbols, out, udef));
@@ -174,8 +131,8 @@ impl AstColdMeta {
         symbols: &SymbolInterner,
         out: &mut Vec<u8>,
     ) {
-        out.push(u8::from(self.is_no_std()));
-        out.push(u8::from(self.is_no_main()));
+        out.push(u8::from(self.query_crate_attr(CrateAttrQuery::NoStd)));
+        out.push(u8::from(self.query_crate_attr(CrateAttrQuery::NoMain)));
         self.append_crate_features(out);
         self.append_lang_items_named(symbols, out);
     }
@@ -204,7 +161,7 @@ impl AstColdMeta {
         }
     }
 
-    pub(in crate::core) fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
+    fn append_repr_bytes(out: &mut Vec<u8>, repr: ReprSpec) {
         out.push(Self::repr_kind_tag(repr.kind));
         Self::push_opt_u32(out, repr.packed);
         Self::push_opt_u32(out, repr.align);
@@ -507,11 +464,7 @@ impl AstColdMeta {
         Self::append_impl_trait_bounds_bytes(out, &self.impl_trait_bounds);
     }
 
-    pub(in crate::core) fn append_crate_trait_interface_stream(
-        &self,
-        symbols: &SymbolInterner,
-        out: &mut Vec<u8>,
-    ) {
+    fn append_crate_trait_interface_stream(&self, symbols: &SymbolInterner, out: &mut Vec<u8>) {
         self.append_crate_interface_stream(symbols, out);
         self.append_trait_interface_stream(out);
     }
@@ -591,7 +544,7 @@ impl AstColdMeta {
     }
 
     /// Appends canonical cold metadata bytes into a semantic hash stream.
-    pub(in crate::core) fn append_semantic_stream(&self, out: &mut Vec<u8>) {
+    fn append_semantic_stream(&self, out: &mut Vec<u8>) {
         if !self.has_any_cold_meta() {
             return;
         }
@@ -608,8 +561,8 @@ impl AstColdMeta {
         self.inline_asms
             .iter()
             .for_each(|s| Self::append_inline_asm_bytes(out, s));
-        out.push(u8::from(self.is_no_std()));
-        out.push(u8::from(self.is_no_main()));
+        out.push(u8::from(self.query_crate_attr(CrateAttrQuery::NoStd)));
+        out.push(u8::from(self.query_crate_attr(CrateAttrQuery::NoMain)));
         Self::push_u32(out, self.features.len() as u32);
         self.features
             .iter()

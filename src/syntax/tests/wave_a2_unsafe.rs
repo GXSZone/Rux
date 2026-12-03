@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
 use crate::core::pod_ast::{ExprView, FunctionSignature, StmtView};
 use crate::core::{StmtId, TypeId, TypeKind};
@@ -100,7 +101,7 @@ struct PackedTwo {
         .enumerate()
         .find(|(_, s)| table.symbols.resolve(s.name) == "MixedC")
         .expect("MixedC");
-    assert_eq!(table.cold.struct_repr(mixed.0), ReprSpec::of(ReprKind::C));
+    assert_eq!(table.cold.repr(ColdReprTarget::Struct(mixed.0)), ReprSpec::of(ReprKind::C));
     assert_eq!(mixed.1.fields[0].offset_bytes, 0);
     assert_eq!(mixed.1.fields[1].offset_bytes, 4);
     assert_eq!(mixed.1.fields[2].offset_bytes, 8);
@@ -116,7 +117,7 @@ struct PackedTwo {
         .find(|(_, s)| table.symbols.resolve(s.name) == "PackedC")
         .expect("PackedC");
     assert_eq!(
-        table.cold.struct_repr(packed.0),
+        table.cold.repr(ColdReprTarget::Struct(packed.0)),
         ReprSpec {
             kind: ReprKind::C,
             packed: Some(1),
@@ -140,7 +141,7 @@ struct PackedTwo {
         .find(|(_, s)| table.symbols.resolve(s.name) == "AlignedC")
         .expect("AlignedC");
     assert_eq!(
-        table.cold.struct_repr(aligned.0),
+        table.cold.repr(ColdReprTarget::Struct(aligned.0)),
         ReprSpec {
             kind: ReprKind::C,
             packed: None,
@@ -160,7 +161,7 @@ struct PackedTwo {
         .find(|(_, s)| table.symbols.resolve(s.name) == "TransparentWrap")
         .expect("TransparentWrap");
     assert_eq!(
-        table.cold.struct_repr(trans.0),
+        table.cold.repr(ColdReprTarget::Struct(trans.0)),
         ReprSpec::of(ReprKind::Transparent)
     );
     assert_eq!(trans.1.size_bytes, 8);
@@ -182,7 +183,7 @@ struct PackedTwo {
         .iter()
         .position(|e| table.symbols.resolve(e.name) == "SmallTag")
         .expect("SmallTag");
-    assert_eq!(table.cold.enum_repr(eidx).int_repr, Some(ReprInt::U8));
+    assert_eq!(table.cold.repr(ColdReprTarget::Enum(eidx)).int_repr, Some(ReprInt::U8));
     assert_eq!(table.enums[eidx].total_slots, 1);
 
     let bad_conflict = "#[repr(packed, align(4))] struct Bad { x: u8 }";
@@ -290,9 +291,9 @@ fn safe_driver() -> usize {
 "#;
     let table = PodParser::parse_module(src).expect("unsafe fn, blocks, raw ptrs, size_of must parse");
 
-    assert!(table.cold.fn_is_unsafe(0));
-    assert!(table.cold.fn_is_unsafe(1));
-    assert!(!table.cold.fn_is_unsafe(2));
+    assert!(table.cold.fn_attrs(0).is_unsafe);
+    assert!(table.cold.fn_attrs(1).is_unsafe);
+    assert!(!table.cold.fn_attrs(2).is_unsafe);
     assert_eq!(
         table.functions[0].params[0].1.classify(),
         TypeKind::RawPtr {

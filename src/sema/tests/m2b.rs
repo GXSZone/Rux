@@ -1,3 +1,4 @@
+use crate::core::cold_meta::{ColdReprTarget, FnColdAttr};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
 use crate::core::{BinaryOp, ExprId, Span, TypeId};
 use crate::sema::SemaAnalyzer;
@@ -226,7 +227,7 @@ fn push_simple_fn(
         span: sp,
     });
     if is_unsafe {
-        table.cold.set_fn_unsafe(fn_idx, true);
+        table.cold.set_fn_attr(fn_idx, FnColdAttr::Unsafe(true));
     }
     fn_idx
 }
@@ -490,7 +491,7 @@ fn test_a2_raw_ptr_casts_coercion_repr_and_union_copy() {
         is_copy: true,
         span: sp,
     });
-    t.cold.set_struct_repr(0, ReprSpec::of(ReprKind::Transparent));
+    t.cold.set_repr(ColdReprTarget::Struct(0), ReprSpec::of(ReprKind::Transparent));
 
     let x = t.symbols.intern("x");
     let p_mut = t.symbols.intern("p_mut");

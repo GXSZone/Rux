@@ -140,7 +140,7 @@ fn main() {
         .return_ty
         .tuple_idx()
         .expect("Expected swapped tuple return");
-    let ret_tuple = &table.cold.tuples()[ret_tidx as usize];
+    let ret_tuple = &table.cold.pools().tuples[ret_tidx as usize];
     assert_eq!(ret_tuple.elem_types, vec![TypeId::STR, TypeId::I32]);
 }
 

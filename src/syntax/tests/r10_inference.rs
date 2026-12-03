@@ -280,7 +280,7 @@ fn move_tup(s: String) -> i32 {
     let table = PodParser::parse_module(src).expect("R18 tuple borrow syntax must parse");
     let mut has_shared_tup = false;
     let mut has_mut_tup = false;
-    for t in table.cold.tuples() {
+    for t in table.cold.pools().tuples {
         if t.elem_types.len() == 2 && t.elem_types[0] == TypeId::I32 {
             if t.elem_types[1].borrow_kind() == Some(BorrowKind::Shared)
                 && matches!(t.elem_types[1].strip_ref().classify(), TypeKind::Vec(TypeId::STRING))

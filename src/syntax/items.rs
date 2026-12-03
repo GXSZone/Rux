@@ -4,7 +4,7 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `ty`,
 //! `state`, `items_trait`, and `lexer` (zero cyclic imports).
 
-use crate::core::cold_meta::LangItem;
+use crate::core::cold_meta::{ColdReprTarget, CrateAttrOp, LangItem};
 use crate::core::layout::{FieldLayoutInput, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, ImportDecl, StructFieldDef,
@@ -374,7 +374,7 @@ impl<'a> PodParser<'a> {
             let name = self.lex_at(name_idx).to_string();
             if let Some(lang) = attrs.lang_item {
                 let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
-                self.table.cold.set_lang_item(lang, sym);
+                self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, sym));
             }
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
@@ -404,7 +404,7 @@ impl<'a> PodParser<'a> {
             let name = self.lex_at(name_idx).to_string();
             if let Some(lang) = attrs.lang_item {
                 let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
-                self.table.cold.set_lang_item(lang, sym);
+                self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, sym));
             }
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
@@ -487,7 +487,7 @@ impl<'a> PodParser<'a> {
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         if let Some(lang) = lang_item {
-            self.table.cold.set_lang_item(lang, name);
+            self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
         let sidx = self.table.structs.len();
         if !self.mod_stack.is_empty() {
@@ -553,7 +553,7 @@ impl<'a> PodParser<'a> {
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         if let Some(lang) = lang_item {
-            self.table.cold.set_lang_item(lang, name);
+            self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
         let repr = repr_opt.unwrap_or_else(|| ReprSpec::of(ReprKind::Rust));
         if let Err(msg) = repr.validate_for(ReprTarget::Union) {
@@ -608,7 +608,7 @@ impl<'a> PodParser<'a> {
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
         if let Some(lang) = lang_item {
-            self.table.cold.set_lang_item(lang, name);
+            self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
         let eidx = self.table.enums.len();
         if !self.mod_stack.is_empty() {
@@ -667,7 +667,7 @@ impl<'a> PodParser<'a> {
         let rb = self.expect(TokenKind::RBrace, "`}`");
         let mut total_slots = 1 + max_payload_slots;
         if repr != ReprSpec::of(ReprKind::Rust) {
-            self.table.cold.set_enum_repr(eidx, repr);
+            self.table.cold.set_repr(ColdReprTarget::Enum(eidx), repr);
             total_slots = self.compute_enum_total_slots(repr, &variants, total_slots);
         }
         self.table.enums.push(EnumDef {

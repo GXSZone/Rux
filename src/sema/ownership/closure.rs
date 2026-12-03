@@ -146,7 +146,7 @@ pub(in crate::sema) fn check_fn_ptr_call(
     if let Some((ExprView::Var(sym), _)) = table.pod.expr_node(fn_expr) {
         if let Some((fn_idx, func)) = table.functions.iter().enumerate().find(|(_, f)| f.name == sym)
         {
-            if table.cold.fn_is_unsafe(fn_idx) && !checker.is_in_unsafe() {
+            if table.cold.fn_attrs(fn_idx).is_unsafe && !checker.is_in_unsafe() {
                 report.push_simple(
                     "E0133",
                     format!(

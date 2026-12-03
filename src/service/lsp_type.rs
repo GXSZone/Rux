@@ -101,7 +101,10 @@ pub(super) fn infer_expr_type(
         ExprView::SizeOf(_) | ExprView::AlignOf(_) => TypeId::USIZE,
         ExprView::UnionInit { union_name, .. } => ast
             .cold
-            .find_union_index(union_name)
+            .pools()
+            .unions
+            .iter()
+            .position(|u| u.name == union_name)
             .map(|i| TypeId::union_type(i as u32))
             .unwrap_or(TypeId::UNIT),
         ExprView::Int64Lit { is_unsigned, .. } => {

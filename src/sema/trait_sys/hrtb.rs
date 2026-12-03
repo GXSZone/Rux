@@ -564,7 +564,7 @@ fn impl_universally_quantified_for_skolem(
         // (e.g. `impl Trait<'static> for Foo`) cannot satisfy `for<'a>`.
         let trait_has_lt_param = table
             .cold
-            .find_trait_ext(bound.trait_name)
+            .find_trait_ext(crate::core::cold_meta::TraitExtKey::Name(bound.trait_name))
             .is_some_and(|td| td.generic_params.iter().any(|p| p.kind == GenericParamKind::Lifetime));
         if trait_has_lt_param && impl_lts.is_empty() {
             return false;

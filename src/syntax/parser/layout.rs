@@ -3,6 +3,7 @@
 //!
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, and `state`.
 
+use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::cold_meta::{FnPtrSig, TupleMeta, UnionDef};
 use crate::core::layout::{
     resolve_type_size_align, ComputedLayout, FieldLayoutInput, LayoutEngine, LayoutOptions,
@@ -53,7 +54,7 @@ impl<'a> PodParser<'a> {
                 .map(|u| (u.size_bytes, u.align_bytes.max(1))),
             TypeKind::Enum(eidx) => {
                 let ed = self.table.enums.get(eidx)?;
-                let repr = self.table.cold.enum_repr(eidx);
+                let repr = self.table.cold.repr(ColdReprTarget::Enum(eidx));
                 if repr == ReprSpec::of(ReprKind::Rust) {
                     return Some((ed.total_slots * 4, 4));
                 }
@@ -122,7 +123,7 @@ impl<'a> PodParser<'a> {
         match ty.classify() {
             TypeKind::Array(elem, _) => self.contains_sub_word_type(elem, depth + 1),
             TypeKind::Struct(sidx) => {
-                self.table.cold.struct_repr(sidx) != ReprSpec::of(ReprKind::Rust)
+                self.table.cold.repr(ColdReprTarget::Struct(sidx)) != ReprSpec::of(ReprKind::Rust)
                     || self.table.structs.get(sidx).is_some_and(|s| {
                         s.size_bytes % 4 != 0
                             || s.fields
@@ -132,7 +133,7 @@ impl<'a> PodParser<'a> {
             }
             TypeKind::Union(_) => true,
             TypeKind::Enum(eidx) => {
-                self.table.cold.enum_repr(eidx) != ReprSpec::of(ReprKind::Rust)
+                self.table.cold.repr(ColdReprTarget::Enum(eidx)) != ReprSpec::of(ReprKind::Rust)
             }
             _ => false,
         }
@@ -266,7 +267,7 @@ impl<'a> PodParser<'a> {
             span: full_span,
         });
         if repr != ReprSpec::of(ReprKind::Rust) {
-            self.table.cold.set_struct_repr(sidx, repr);
+            self.table.cold.set_repr(ColdReprTarget::Struct(sidx), repr);
         }
         if field_borrows.iter().any(|b| b.is_some()) {
             self.table.set_struct_field_borrows(sidx, field_borrows);
@@ -629,7 +630,17 @@ impl<'a> PodParser<'a> {
         let inputs: Vec<FieldLayoutInput> = elem_types
             .iter()
             .map(|&et| {
-                let (sz, al) = self.resolve_field_size_align(et, None);
+                let (mut sz, mut al) = self.resolve_field_size_align(et, None);
+                if et.borrow_kind() == Some(BorrowKind::Shared) {
+                    let inner = et.strip_ref();
+                    if inner != et {
+                        let (isz, ial) = self.resolve_field_size_align(inner, None);
+                        if isz > sz {
+                            sz = isz;
+                            al = al.max(ial);
+                        }
+                    }
+                }
                 FieldLayoutInput::new(et, sz, al)
             })
             .collect();
@@ -693,7 +704,7 @@ impl<'a> PodParser<'a> {
         } else {
             fdef.return_ty
         };
-        let is_unsafe = self.table.cold.fn_is_unsafe(fn_idx);
+        let is_unsafe = self.table.cold.fn_attrs(fn_idx).is_unsafe;
         let span = fdef.span;
         let fp_ty = self.table.cold.intern_fn_ptr(FnPtrSig {
             param_types,
