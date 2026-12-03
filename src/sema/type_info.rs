@@ -268,7 +268,7 @@ fn infer_expr_type_depth(
             .cold
             .find_union_index(union_name)
             .map(|uidx| TypeId::union_type(uidx as u32)),
-        ExprView::Cast { ty, .. } => Some(ty),
+        ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => Some(ty),
         ExprView::IntLit(_) | ExprView::SliceLen(_) => Some(TypeId::I32),
         ExprView::Int64Lit { is_unsigned, .. } => {
             Some(if is_unsigned { TypeId::U64 } else { TypeId::I64 })
@@ -432,49 +432,25 @@ fn infer_expr_type_depth(
                 "ptr::write" | "core::ptr::write" | "std::ptr::write" => Some(TypeId::UNIT),
                 "ptr::read" | "core::ptr::read" | "std::ptr::read" => {
                     let arg0 = *table.pod.expr_list(list_start, arg_count).first()?;
-                    let pty = infer_expr_type_depth(
-                        table,
-                        var_types,
-                        var_structs,
-                        var_enums,
-                        arg0,
-                        depth + 1,
-                    )?;
+                    let pty = infer_expr_type_depth(table, var_types, var_structs, var_enums, arg0, depth + 1)?;
                     pty.strip_one_raw_ptr().map(|(inner, _)| inner)
                 }
-                "ptr::add"
-                | "ptr::sub"
-                | "ptr::offset"
-                | "ptr::byte_add"
-                | "ptr::byte_sub"
-                | "core::ptr::add"
-                | "core::ptr::sub"
-                | "core::ptr::offset"
-                | "core::ptr::byte_add"
-                | "core::ptr::byte_sub"
-                | "std::ptr::add"
-                | "std::ptr::sub"
-                | "std::ptr::offset"
-                | "std::ptr::byte_add"
-                | "std::ptr::byte_sub" => {
+                "ptr::add" | "ptr::sub" | "ptr::offset" | "ptr::byte_add" | "ptr::byte_sub"
+                | "core::ptr::add" | "core::ptr::sub" | "core::ptr::offset" | "core::ptr::byte_add" | "core::ptr::byte_sub"
+                | "std::ptr::add" | "std::ptr::sub" | "std::ptr::offset" | "std::ptr::byte_add" | "std::ptr::byte_sub" => {
                     let arg0 = *table.pod.expr_list(list_start, arg_count).first()?;
-                    infer_expr_type_depth(
-                        table,
-                        var_types,
-                        var_structs,
-                        var_enums,
-                        arg0,
-                        depth + 1,
-                    )
+                    infer_expr_type_depth(table, var_types, var_structs, var_enums, arg0, depth + 1)
                 }
-                "size_of"
-                | "mem::size_of"
-                | "core::mem::size_of"
-                | "std::mem::size_of"
-                | "align_of"
-                | "mem::align_of"
-                | "core::mem::align_of"
-                | "std::mem::align_of" => Some(TypeId::USIZE),
+                "intrinsic::copy_nonoverlapping" | "intrinsic::copy" | "intrinsic::write_bytes" => Some(TypeId::UNIT),
+                "intrinsic::abort" => Some(TypeId::NEVER),
+                "intrinsic::needs_drop" | "intrinsic::likely" | "intrinsic::unlikely" => Some(TypeId::BOOL),
+                "intrinsic::ctlz" | "intrinsic::cttz" | "intrinsic::ctpop" => Some(TypeId::U32),
+                "intrinsic::bswap" | "intrinsic::rol" | "intrinsic::ror" | "intrinsic::black_box" => {
+                    let arg0 = *table.pod.expr_list(list_start, arg_count).first()?;
+                    infer_expr_type_depth(table, var_types, var_structs, var_enums, arg0, depth + 1)
+                }
+                "size_of" | "mem::size_of" | "core::mem::size_of" | "std::mem::size_of"
+                | "align_of" | "mem::align_of" | "core::mem::align_of" | "std::mem::align_of" => Some(TypeId::USIZE),
                 "__rux_str_trim" => {
                     let args = table.pod.expr_list(list_start, arg_count);
                     if let Some(&arg0) = args.first() {
@@ -695,28 +671,20 @@ fn infer_expr_type_depth(
             else_expr,
             has_else,
             ..
-        } => infer_expr_type_depth(
-            table,
-            var_types,
-            var_structs,
-            var_enums,
-            then_expr,
-            depth + 1,
-        )
-        .or_else(|| {
+        } => {
+            let tty = infer_expr_type_depth(table, var_types, var_structs, var_enums, then_expr, depth + 1);
             if has_else && else_expr != ExprId::NONE {
-                infer_expr_type_depth(
-                    table,
-                    var_types,
-                    var_structs,
-                    var_enums,
-                    else_expr,
-                    depth + 1,
-                )
+                let ety = infer_expr_type_depth(table, var_types, var_structs, var_enums, else_expr, depth + 1);
+                match (tty, ety) {
+                    (Some(TypeId::NEVER), Some(e)) => Some(e),
+                    (Some(t), _) if t != TypeId::NEVER => Some(t),
+                    (_, Some(e)) => Some(e),
+                    _ => tty,
+                }
             } else {
-                None
+                tty
             }
-        }),
+        }
         ExprView::Try(inner) => {
             if let Some(ty) =
                 infer_expr_type_depth(table, var_types, var_structs, var_enums, inner, depth + 1)
@@ -988,10 +956,10 @@ fn infer_expr_type_depth(
                         table.pod.expr_node(arm.body).map(|(v, _)| v),
                         Some(ExprView::IntLit(0))
                     );
-                    if !is_dummy_zero || ty != TypeId::I32 {
+                    if ty != TypeId::NEVER && (!is_dummy_zero || ty != TypeId::I32) {
                         return Some(ty);
                     }
-                    if fallback.is_none() {
+                    if fallback.is_none() || fallback == Some(TypeId::NEVER) {
                         fallback = Some(ty);
                     }
                 }

@@ -196,11 +196,17 @@ pub(super) fn resolve_layout_for_sema(
     ty: TypeId,
     depth: usize,
 ) -> Option<(u32, u32)> {
-    if depth >= 32 {
+    if depth >= 32 || matches!(ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
         return None;
     }
     if let Some(pair) = primitive_size_align(ty) {
         return Some(pair);
+    }
+    if ty.strip_ref() == TypeId::ORDERING {
+        return Some((4, 4));
+    }
+    if let Some((_, w)) = ty.strip_ref().atomic_info() {
+        return Some((w as u32, w as u32));
     }
     match ty.classify() {
         TypeKind::Array(elem, len) => {
@@ -210,26 +216,36 @@ pub(super) fn resolve_layout_for_sema(
         }
         TypeKind::Struct(sidx) => {
             let sdef = table.structs.get(sidx)?;
-            if sdef.size_bytes > 0 || sdef.fields.is_empty() {
-                Some((sdef.size_bytes, sdef.align_bytes.max(1)))
-            } else {
-                let mut inputs = Vec::with_capacity(sdef.fields.len());
-                for f in &sdef.fields {
-                    let (sz, al) = resolve_layout_for_sema(table, f.ty, depth + 1)?;
-                    inputs.push(FieldLayoutInput::new(f.ty, sz, al));
-                }
-                let layout = LayoutEngine::compute_struct_layout(
-                    table.cold.struct_repr(sidx),
-                    &inputs,
-                    LayoutOptions::default(),
-                )
-                .ok()?;
-                Some((layout.size_bytes, layout.align_bytes))
+            if sdef.fields.is_empty() {
+                return Some((sdef.size_bytes, sdef.align_bytes.max(1)));
             }
+            let mut inputs = Vec::with_capacity(sdef.fields.len());
+            for f in &sdef.fields {
+                let (sz, al) = resolve_layout_for_sema(table, f.ty, depth + 1)?;
+                inputs.push(FieldLayoutInput::new(f.ty, sz, al));
+            }
+            if sdef.size_bytes > 0 {
+                return Some((sdef.size_bytes, sdef.align_bytes.max(1)));
+            }
+            let repr = table.cold.struct_repr(sidx);
+            let opts = LayoutOptions {
+                preserve_decl_order: repr.kind == ReprKind::C,
+            };
+            let layout = LayoutEngine::compute_struct_layout(repr, &inputs, opts).ok()?;
+            Some((layout.size_bytes, layout.align_bytes))
         }
         TypeKind::Union(uidx) => {
             let udef = table.cold.union_def(uidx)?;
-            Some((udef.size_bytes, udef.align_bytes.max(1)))
+            let mut inputs = Vec::with_capacity(udef.fields.len());
+            for f in &udef.fields {
+                let (sz, al) = resolve_layout_for_sema(table, f.ty, depth + 1)?;
+                inputs.push(FieldLayoutInput::new(f.ty, sz, al));
+            }
+            if udef.size_bytes > 0 {
+                return Some((udef.size_bytes, udef.align_bytes.max(1)));
+            }
+            let layout = LayoutEngine::compute_union_layout(udef.repr, &inputs).ok()?;
+            Some((layout.size_bytes, layout.align_bytes))
         }
         TypeKind::Enum(eidx) => {
             let edef = table.enums.get(eidx)?;
@@ -579,8 +595,8 @@ pub(super) fn check_raw_ptr_pair_compat(
     context: &str,
     report: &mut SemaReport,
 ) {
-    if matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T)
-        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T)
+    if matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
+        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
         || expected == actual
     {
         return;
@@ -636,6 +652,9 @@ pub(super) fn check_raw_ptr_cast(
     let Some(src_ty) = effective_expr_ty_with_ref(table, checker, inner) else {
         return;
     };
+    if src_ty == TypeId::NEVER {
+        return;
+    }
     let src_is_ptr = src_ty.is_raw_ptr();
     let dst_is_ptr = target_ty.is_raw_ptr();
     if !src_is_ptr && !dst_is_ptr {
@@ -1207,5 +1226,113 @@ pub(super) fn check_inline_asm(
                 report,
             );
         }
+    }
+}
+
+pub(super) fn check_transmute(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    expr: ExprId,
+    target_ty: TypeId,
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    if !is_in_unsafe(checker, table) {
+        emit_e0133(report, "call to `core::mem::transmute`", sp);
+    }
+    let src_ty = effective_expr_ty_with_ref(table, checker, expr);
+    let src_layout = src_ty.and_then(|t| resolve_layout_for_sema(table, t, 0));
+    let dst_layout = resolve_layout_for_sema(table, target_ty, 0);
+    match (src_layout, dst_layout) {
+        (Some((src_sz, _)), Some((dst_sz, _))) if src_sz == dst_sz => {}
+        (Some((src_sz, _)), Some((dst_sz, _))) => {
+            let src_name = src_ty
+                .map(|t| describe_type(table, t))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let dst_name = describe_type(table, target_ty);
+            report.push_simple(
+                "E0512",
+                format!(
+                    "E0512: cannot transmute between types of different sizes, or dependently-sized types: transmute called with types of different sizes (`{}` is {} bytes, `{}` is {} bytes)",
+                    src_name, src_sz, dst_name, dst_sz
+                ),
+                sp,
+            );
+        }
+        _ => {
+            let src_name = src_ty
+                .map(|t| describe_type(table, t))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let dst_name = describe_type(table, target_ty);
+            report.push_simple(
+                "E0512",
+                format!(
+                    "E0512: cannot transmute between types of different sizes, or dependently-sized types: transmute called with types of different sizes or unresolved layout (`{}` to `{}`)",
+                    src_name, dst_name
+                ),
+                sp,
+            );
+        }
+    }
+}
+
+pub(super) fn check_intrinsic_call(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    cname: &str,
+    args: &[ExprId],
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    let requires_unsafe = matches!(
+        cname,
+        "intrinsic::copy_nonoverlapping"
+            | "intrinsic::copy"
+            | "intrinsic::write_bytes"
+            | "intrinsic::abort"
+    );
+    if requires_unsafe && !is_in_unsafe(checker, table) {
+        emit_e0133(report, &format!("call to unsafe intrinsic `{}`", cname), sp);
+    }
+
+    let expected_arity = match cname {
+        "intrinsic::copy_nonoverlapping" | "intrinsic::copy" | "intrinsic::write_bytes" => {
+            Some(3usize)
+        }
+        "intrinsic::rol" | "intrinsic::ror" => Some(2usize),
+        "intrinsic::ctlz"
+        | "intrinsic::cttz"
+        | "intrinsic::ctpop"
+        | "intrinsic::bswap"
+        | "intrinsic::likely"
+        | "intrinsic::unlikely"
+        | "intrinsic::black_box" => Some(1usize),
+        "intrinsic::abort" => Some(0usize),
+        "intrinsic::needs_drop" => None,
+        _ => None,
+    };
+    if let Some(exp) = expected_arity {
+        if args.len() != exp {
+            report.push_simple(
+                "E0061",
+                format!(
+                    "Intrinsic `{}` expects {} argument(s), but {} were supplied",
+                    cname,
+                    exp,
+                    args.len()
+                ),
+                sp,
+            );
+        }
+    } else if cname == "intrinsic::needs_drop" && args.len() > 1 {
+        report.push_simple(
+            "E0061",
+            format!(
+                "Intrinsic `{}` expects at most 1 type-carrier argument, but {} were supplied",
+                cname,
+                args.len()
+            ),
+            sp,
+        );
     }
 }

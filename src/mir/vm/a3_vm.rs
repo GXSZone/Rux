@@ -2,12 +2,16 @@
 
 use super::float_vm::VmRegFile;
 use super::ptr_vm::{
-    decode_bytes_i64, is_stack_ptr_tag, stack_ptr_abs_bytes, stack_read_byte, stack_write_byte,
+    decode_bytes_i64, is_stack_ptr_tag, read_ptr_bytes, stack_ptr_abs_bytes, stack_read_byte,
+    stack_write_byte, write_ptr_bytes,
 };
 use super::VmHeapState;
 use crate::core::cold_meta::AsmDir;
 use crate::core::BinaryOp;
-use crate::mir::{AtomicOrdering, AtomicRmwOp, MirAsmSpec, MirAtomicOp, MirInst};
+use crate::mir::{
+    AtomicOrdering, AtomicRmwOp, BitIntrinsicKind, MirAsmSpec, MirAtomicOp, MirInst,
+    MirIntrinsicOp,
+};
 use std::fmt::Write as _;
 use std::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
 
@@ -336,12 +340,107 @@ pub(super) fn exec_wave_a3_inst(
             }
         }
         MirInst::AtomicOp(aop) => exec_atomic_op(aop, rf, vm_stack, heap, frame_base, stack_cap),
+        MirInst::Intrinsic(iop) => {
+            exec_intrinsic_op(iop, rf, vm_stack, heap, frame_base, stack_cap);
+        }
         MirInst::InlineAsm { spec_idx } => {
             if let Some(spec) = inline_asms.get(spec_idx as usize) {
                 exec_inline_asm(spec, rf);
             }
         }
         _ => {}
+    }
+}
+
+fn exec_intrinsic_op(
+    iop: MirIntrinsicOp,
+    rf: &mut VmRegFile,
+    vm_stack: &mut [i32],
+    heap: &mut VmHeapState,
+    frame_base: usize,
+    stack_cap: usize,
+) {
+    match iop {
+        MirIntrinsicOp::MemCopy {
+            dst_ptr_slot,
+            src_ptr_slot,
+            count_reg,
+            elem_bytes,
+            ..
+        } => {
+            let total = (rf.read_u64(count_reg) as usize)
+                .saturating_mul(elem_bytes as usize)
+                .min(16 * 1024 * 1024);
+            if total == 0 {
+                return;
+            }
+            let sp = frame_base + (src_ptr_slot as usize).min(stack_cap.saturating_sub(2));
+            let dp = frame_base + (dst_ptr_slot as usize).min(stack_cap.saturating_sub(2));
+            let (slo, shi) = (vm_stack[sp], vm_stack[sp + 1]);
+            let (dlo, dhi) = (vm_stack[dp], vm_stack[dp + 1]);
+            let mut buf = vec![0u8; total];
+            read_ptr_bytes(vm_stack, heap, slo, shi, 0, &mut buf);
+            write_ptr_bytes(vm_stack, heap, dlo, dhi, 0, &buf);
+        }
+        MirIntrinsicOp::MemWriteBytes {
+            dst_ptr_slot,
+            byte_reg,
+            count_reg,
+            elem_bytes,
+        } => {
+            let total = (rf.read_u64(count_reg) as usize)
+                .saturating_mul(elem_bytes as usize)
+                .min(16 * 1024 * 1024);
+            if total == 0 {
+                return;
+            }
+            let dp = frame_base + (dst_ptr_slot as usize).min(stack_cap.saturating_sub(2));
+            let (dlo, dhi) = (vm_stack[dp], vm_stack[dp + 1]);
+            let byte_val = rf.read_u64(byte_reg) as u8;
+            let buf = vec![byte_val; total];
+            write_ptr_bytes(vm_stack, heap, dlo, dhi, 0, &buf);
+        }
+        MirIntrinsicOp::BitOp {
+            op,
+            is_64,
+            dst,
+            src,
+            shift_reg,
+        } => {
+            let sh = rf.read_u64(shift_reg) as u32;
+            if is_64 {
+                let v = rf.read_u64(src);
+                match op {
+                    BitIntrinsicKind::Ctlz => rf.set_gp32(dst, v.leading_zeros() as i32),
+                    BitIntrinsicKind::Cttz => rf.set_gp32(dst, v.trailing_zeros() as i32),
+                    BitIntrinsicKind::Ctpop => rf.set_gp32(dst, v.count_ones() as i32),
+                    BitIntrinsicKind::Bswap => rf.set_gp64(dst, v.swap_bytes() as i64),
+                    BitIntrinsicKind::Rol => rf.set_gp64(dst, v.rotate_left(sh) as i64),
+                    BitIntrinsicKind::Ror => rf.set_gp64(dst, v.rotate_right(sh) as i64),
+                }
+            } else {
+                let v = rf.read_u64(src) as u32;
+                let res = match op {
+                    BitIntrinsicKind::Ctlz => v.leading_zeros(),
+                    BitIntrinsicKind::Cttz => v.trailing_zeros(),
+                    BitIntrinsicKind::Ctpop => v.count_ones(),
+                    BitIntrinsicKind::Bswap => v.swap_bytes(),
+                    BitIntrinsicKind::Rol => v.rotate_left(sh),
+                    BitIntrinsicKind::Ror => v.rotate_right(sh),
+                };
+                rf.set_gp32(dst, res as i32);
+            }
+        }
+        MirIntrinsicOp::BlackBox { dst, src, is_64 } => {
+            if is_64 {
+                rf.set_gp64(dst, rf.read_i64(src));
+            } else {
+                rf.set_gp32(dst, rf.read_u64(src) as i32);
+            }
+        }
+        MirIntrinsicOp::Abort => {
+            heap.record_assertion_failed(0);
+        }
     }
 }
 

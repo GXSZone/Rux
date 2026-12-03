@@ -435,6 +435,7 @@ fn scan_expr_for_reassigned(
         | ExprView::UnionInit { value, .. }
         | ExprView::RawAddrOf { target: value, .. }
         | ExprView::Cast { expr: value, .. }
+        | ExprView::Transmute { expr: value, .. }
         | ExprView::Deref(value) => {
             scan_expr_for_reassigned(table, value, out, depth + 1);
         }
@@ -756,7 +757,7 @@ fn scan_expr_mut_capture(
                 depth + 1,
             );
         }
-        ExprView::Cast { expr, ty } => {
+        ExprView::Cast { expr, ty } | ExprView::Transmute { expr, target_ty: ty } => {
             if ty.is_raw_ptr() {
                 if let Some((
                     ExprView::Borrow { target, .. } | ExprView::BorrowField { base: target, .. },

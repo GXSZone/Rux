@@ -151,6 +151,7 @@ impl<'a> FnLowerer<'a> {
                     | ExprView::UnsafeBlock { .. }
                     | ExprView::RawAddrOf { .. }
                     | ExprView::Cast { .. }
+                    | ExprView::Transmute { .. }
                     | ExprView::If { .. }
                     | ExprView::Match { .. }
                     | ExprView::Try(_)
@@ -201,6 +202,9 @@ impl<'a> FnLowerer<'a> {
             ExprView::Cast { ty, .. } if ty.is_raw_ptr() => {
                 let _ = self.lower_raw_ptr_into_slot(expr_id, dest_base);
                 0
+            }
+            ExprView::Transmute { expr, target_ty } => {
+                self.lower_transmute_agg(expr, dest_base, target_ty)
             }
             ExprView::UnionInit {
                 union_name,
@@ -1146,6 +1150,9 @@ impl<'a> FnLowerer<'a> {
                 let cname = self.table.symbols.resolve(callee);
                 if let Some(ares) = self.try_lower_atomic_agg_call(cname, &exprs, dest_base) {
                     return ares;
+                }
+                if let Some(ires) = self.try_lower_intrinsic_agg(cname, &exprs, dest_base, dest_ty) {
+                    return ires;
                 }
                 if let Some(pm) = strip_ptr_callee_prefix(cname) {
                     match pm {

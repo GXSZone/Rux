@@ -14,6 +14,7 @@ use std::collections::HashMap;
 #[inline]
 pub(super) fn is_builtin_callee(cname: &str) -> bool {
     cname.starts_with("__rux_")
+        || cname.starts_with("intrinsic::")
         || matches!(
             cname,
             "fs_write"
@@ -273,6 +274,7 @@ fn scan_expr(
         | ExprView::FieldAccess { base: t, .. }
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
+        | ExprView::Transmute { expr: t, .. }
         | ExprView::Cast { expr: t, .. } => {
             scan_expr(table, t, stmt_idx, depth_anchors, sym_depths, checker);
         }
@@ -690,6 +692,38 @@ pub(super) fn extract_field_path(
     extract_field_path_shared(table, expr_id)
 }
 
+fn expr_diverges(table: &AstTable, expr_id: ExprId, depth: usize) -> bool {
+    if expr_id == ExprId::NONE || depth >= 16 {
+        return false;
+    }
+    let Some((view, _)) = table.pod.expr_node(expr_id) else {
+        return false;
+    };
+    match view {
+        ExprView::Call { callee, .. } => table.symbols.resolve(callee) == "intrinsic::abort",
+        ExprView::UnsafeBlock(inner) => expr_diverges(table, inner, depth + 1),
+        ExprView::Block {
+            stmt_start,
+            stmt_len,
+            tail,
+        } => {
+            stmts_diverge(table, stmt_start as usize, stmt_len as usize)
+                || expr_diverges(table, tail, depth + 1)
+        }
+        ExprView::If {
+            then_expr,
+            else_expr,
+            has_else,
+            ..
+        } => {
+            has_else
+                && expr_diverges(table, then_expr, depth + 1)
+                && expr_diverges(table, else_expr, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn stmts_diverge(table: &AstTable, start: usize, len: usize) -> bool {
     for idx in start..(start + len) {
         let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
@@ -697,6 +731,7 @@ pub(super) fn stmts_diverge(table: &AstTable, start: usize, len: usize) -> bool 
         };
         match stmt {
             StmtView::Return(_) | StmtView::Break | StmtView::Continue => return true,
+            StmtView::Expr(eid) if expr_diverges(table, eid, 0) => return true,
             StmtView::IfStmt {
                 cond,
                 then_start,

@@ -5,8 +5,8 @@
 use crate::core::cold_meta::AsmDir;
 use crate::core::IsaKind;
 use crate::mir::{
-    call_args_slice, CallArgEntry, FloatCvtKind, MirAsmSpec, MirAtomicOp, MirFloatOp,
-    MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic,
+    call_args_slice, BitIntrinsicKind, CallArgEntry, FloatCvtKind, MirAsmSpec, MirAtomicOp,
+    MirFloatOp, MirFunction, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -130,6 +130,7 @@ impl LinearScanRegAlloc {
                     | MirInst::PrintInt64 { .. }
                     | MirInst::PrintStr { .. }
                     | MirInst::FloatOp(MirFloatOp::Print { .. })
+                    | MirInst::Intrinsic(MirIntrinsicOp::Abort)
             )
         });
         let gp_pool_size = match (isa, has_calls) {
@@ -598,6 +599,23 @@ impl LinearScanRegAlloc {
                         wide[expected_reg as usize] = true;
                         wide[new_reg as usize] = true;
                         any = true;
+                    }
+                    _ => {}
+                },
+                MirInst::Intrinsic(iop) => match iop {
+                    MirIntrinsicOp::MemCopy { count_reg, .. }
+                    | MirIntrinsicOp::MemWriteBytes { count_reg, .. } => {
+                        wide[count_reg as usize] = true; any = true;
+                    }
+                    MirIntrinsicOp::BitOp { op, is_64: true, dst, src, .. } => {
+                        wide[src as usize] = true;
+                        if matches!(op, BitIntrinsicKind::Bswap | BitIntrinsicKind::Rol | BitIntrinsicKind::Ror) {
+                            wide[dst as usize] = true;
+                        }
+                        any = true;
+                    }
+                    MirIntrinsicOp::BlackBox { dst, src, is_64: true } => {
+                        wide[src as usize] = true; wide[dst as usize] = true; any = true;
                     }
                     _ => {}
                 },

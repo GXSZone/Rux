@@ -1,12 +1,18 @@
 //! Built-in dynamic String, slice, Vec, and OS intrinsic MIR lowering methods
 //! for [super::super::fn_ctx::FnLowerer].
 
+use crate::core::cold_meta::LangItem;
 use crate::core::pod_ast::ExprView;
 use crate::core::{ExprId, TypeId, TypeKind};
-use super::super::agg_help::{is_str_like_ty, resolve_nested_agg_slot};
+use super::super::agg_help::{
+    is_str_like_ty, resolve_nested_agg_slot, resolve_type_layout_mir,
+};
 use super::super::drop_lower::DropScopeTracker;
 use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{MirFloatOp, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
+use super::super::ir::{
+    BitIntrinsicKind, FloatCvtKind, MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp,
+    SysIntrinsic,
+};
 use super::super::rt::{MapEmitOp, RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
@@ -411,6 +417,514 @@ impl<'a> FnLowerer<'a> {
         }
         self.emit_print_int_for_expr(value, vr, newline);
         vr
+    }
+
+    fn resolve_transmute_src_ty(&self, expr: ExprId) -> Option<TypeId> {
+        if let Some((agg_ty, _)) = self.infer_expr_agg_info(expr) {
+            return Some(agg_ty);
+        }
+        if let Some(sc_ty) = self.infer_expr_scalar_ty(expr, 0) {
+            return Some(sc_ty);
+        }
+        match self.table.pod.expr_node(expr).map(|(v, _)| v)? {
+            ExprView::IntLit(_) => Some(TypeId::I32),
+            ExprView::StrLit(_) => Some(TypeId::STR),
+            ExprView::ByteStrLit(_) => Some(TypeId::BYTES),
+            _ => None,
+        }
+    }
+
+    pub(super) fn lower_transmute_scalar(&mut self, expr: ExprId, target_ty: TypeId) -> u16 {
+        if target_ty.is_raw_ptr() {
+            let ptr_slot = self.alloc_agg(2);
+            let _ = self.lower_transmute_agg(expr, ptr_slot, target_ty);
+            return 0;
+        }
+        if self.is_agg_ty(target_ty) {
+            let slots = self.agg_type_slots(target_ty).max(1);
+            let tmp = self.alloc_agg(slots);
+            let _ = self.lower_transmute_agg(expr, tmp, target_ty);
+            return 0;
+        }
+        let src_ty = self.resolve_transmute_src_ty(expr).unwrap_or(TypeId::I32);
+        let src_bare = src_ty.strip_ref();
+        let dst_bare = target_ty.strip_ref();
+
+        if src_bare == TypeId::F32 && matches!(dst_bare, TypeId::I32 | TypeId::U32 | TypeId::CHAR) {
+            let src = (self.eval_expr_cb)(self, expr);
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F32ToBits,
+                dst,
+                src,
+            }));
+            return dst;
+        }
+        if matches!(src_bare, TypeId::I32 | TypeId::U32 | TypeId::CHAR) && dst_bare == TypeId::F32 {
+            let src = (self.eval_expr_cb)(self, expr);
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F32FromBits,
+                dst,
+                src,
+            }));
+            return dst;
+        }
+        if src_bare == TypeId::F64 && dst_bare.is_64bit_int() {
+            let src = (self.eval_expr_cb)(self, expr);
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64ToBits,
+                dst,
+                src,
+            }));
+            return dst;
+        }
+        if src_bare.is_64bit_int() && dst_bare == TypeId::F64 {
+            let src = self.coerce_reg_for_64(expr, TypeId::U64);
+            let dst = self.alloc_reg();
+            self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                kind: FloatCvtKind::F64FromBits,
+                dst,
+                src,
+            }));
+            return dst;
+        }
+        if src_bare.is_raw_ptr() {
+            let ptr_slot = self.alloc_agg(2);
+            let _ = self.lower_raw_ptr_into_slot(expr, ptr_slot);
+            let addr = self.alloc_reg();
+            self.insts
+                .push(MirInst::PtrOp(MirPtrOp::PtrToInt { dst: addr, ptr_slot }));
+            if dst_bare == TypeId::F64 {
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                    kind: FloatCvtKind::F64FromBits,
+                    dst,
+                    src: addr,
+                }));
+                return dst;
+            }
+            return addr;
+        }
+        if (matches!(src_bare, TypeId::I32 | TypeId::U32 | TypeId::CHAR)
+            && matches!(dst_bare, TypeId::I32 | TypeId::U32 | TypeId::CHAR))
+            || (src_bare.is_64bit_int() && dst_bare.is_64bit_int())
+            || src_bare == dst_bare
+        {
+            if dst_bare.is_64bit_int() {
+                return self.coerce_reg_for_64(expr, dst_bare);
+            }
+            return (self.eval_expr_cb)(self, expr);
+        }
+
+        if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(expr) {
+            if let Some(&(src_slot, _)) = self.agg_vars.get(&sym) {
+                return self.emit_stack_load_bytes_exact(src_slot, 0, target_ty, false);
+            }
+        }
+        let slots = resolve_type_layout_mir(self.table, self.all_modules, target_ty)
+            .0
+            .div_ceil(4)
+            .max(1) as u16;
+        let tmp = self.alloc_agg(slots);
+        if self.is_agg_ty(src_ty) {
+            let prev_own = self.own_agg_dest;
+            self.own_agg_dest = false;
+            let _ = (self.eval_agg_cb)(self, expr, tmp, src_ty);
+            self.own_agg_dest = prev_own;
+        } else {
+            let r = (self.eval_expr_cb)(self, expr);
+            self.emit_stack_store_bytes_exact(tmp, 0, r, src_ty, false);
+        }
+        self.emit_stack_load_bytes_exact(tmp, 0, target_ty, false)
+    }
+
+    pub(in crate::mir) fn lower_transmute_agg(
+        &mut self,
+        expr: ExprId,
+        dest_base: u16,
+        dest_ty: TypeId,
+    ) -> u16 {
+        let src_ty = self.resolve_transmute_src_ty(expr).unwrap_or(dest_ty);
+        let src_bare = src_ty.strip_ref();
+        if dest_ty.is_raw_ptr() {
+            if src_bare.is_raw_ptr() {
+                let _ = self.lower_raw_ptr_into_slot(expr, dest_base);
+                return 0;
+            }
+            let addr_reg = if src_bare == TypeId::F64 {
+                let f = (self.eval_expr_cb)(self, expr);
+                let r = self.alloc_reg();
+                self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                    kind: FloatCvtKind::F64ToBits,
+                    dst: r,
+                    src: f,
+                }));
+                r
+            } else if src_bare.is_64bit_int() {
+                self.coerce_reg_for_64(expr, TypeId::USIZE)
+            } else {
+                let tmp = self.alloc_agg(2);
+                let prev_own = self.own_agg_dest;
+                self.own_agg_dest = false;
+                let _ = (self.eval_agg_cb)(self, expr, tmp, src_ty);
+                self.own_agg_dest = prev_own;
+                let r = self.alloc_reg();
+                self.insts.push(MirInst::StackLoad64 {
+                    dst: r,
+                    base_slot: tmp,
+                    index_reg: 0,
+                    has_index: false,
+                });
+                r
+            };
+            self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                dst_ptr_slot: dest_base,
+                addr_reg,
+            }));
+            return 0;
+        }
+        if src_bare.is_raw_ptr() {
+            let ptr_slot = self.alloc_agg(2);
+            let _ = self.lower_raw_ptr_into_slot(expr, ptr_slot);
+            let addr_reg = self.alloc_reg();
+            self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                dst: addr_reg,
+                ptr_slot,
+            }));
+            self.insts.push(MirInst::StackStore64 {
+                base_slot: dest_base,
+                index_reg: 0,
+                has_index: false,
+                src: addr_reg,
+            });
+            return 0;
+        }
+        if self.is_agg_ty(src_ty) {
+            let prev_own = self.own_agg_dest;
+            self.own_agg_dest = false;
+            let r = (self.eval_agg_cb)(self, expr, dest_base, src_ty);
+            self.own_agg_dest = prev_own;
+            return r;
+        }
+        let r = (self.eval_expr_cb)(self, expr);
+        let zr = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+        self.insts.push(MirInst::StackStore {
+            base_slot: dest_base,
+            index_reg: 0,
+            has_index: false,
+            src: zr,
+        });
+        self.emit_stack_store_bytes_exact(dest_base, 0, r, src_ty, false);
+        r
+    }
+
+    fn resolve_intrinsic_ptr_elem_bytes(&self, args: &[ExprId], ptr_arg_idx: usize) -> u32 {
+        if let Some(&arg) = args.get(ptr_arg_idx) {
+            if let Some((pty, _)) = self.infer_expr_agg_info(arg) {
+                if let Some((pointee, _)) = pty.strip_one_raw_ptr() {
+                    return resolve_type_layout_mir(self.table, self.all_modules, pointee).0;
+                }
+            }
+        }
+        1
+    }
+
+    fn ty_needs_drop_mir(&self, ty: TypeId) -> bool {
+        self.ty_needs_drop_depth(ty, 0)
+    }
+
+    fn ty_needs_drop_depth(&self, ty: TypeId, depth: usize) -> bool {
+        if depth >= 16 || ty.is_explicit_ref() || ty.is_raw_ptr() {
+            return false;
+        }
+        if ty == TypeId::STRING {
+            return true;
+        }
+        if matches!(
+            ty,
+            TypeId::STR
+                | TypeId::BYTES
+                | TypeId::UNIT
+                | TypeId::NEVER
+                | TypeId::BOOL
+                | TypeId::CHAR
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::ORDERING
+                | TypeId::UNKNOWN
+                | TypeId::GENERIC_T
+        ) || ty.is_integer()
+            || ty.is_atomic()
+        {
+            return false;
+        }
+        match ty.classify() {
+            TypeKind::Vec(_) | TypeKind::Map(_, _) => true,
+            TypeKind::Array(elem, _) => self.ty_needs_drop_depth(elem, depth + 1),
+            TypeKind::Struct(sidx) => {
+                let Some(sdef) = self.table.structs.get(sidx) else {
+                    return false;
+                };
+                if self
+                    .table
+                    .cold
+                    .lang_item(LangItem::ManuallyDrop)
+                    .is_some_and(|sym| sdef.name == sym)
+                    || self
+                        .table
+                        .cold
+                        .lang_item(LangItem::PhantomData)
+                        .is_some_and(|sym| sdef.name == sym)
+                {
+                    return false;
+                }
+                if self.struct_has_direct_drop(sidx) {
+                    return true;
+                }
+                sdef.fields.iter().enumerate().any(|(fi, f)| {
+                    !self.struct_field_skips_drop(sidx, fi, f.ty)
+                        && self.ty_needs_drop_depth(f.ty, depth + 1)
+                })
+            }
+            TypeKind::Enum(eidx) => self.table.enums.get(eidx).is_some_and(|edef| {
+                edef.variants.iter().any(|v| {
+                    v.payload_types
+                        .iter()
+                        .any(|&pty| self.ty_needs_drop_depth(pty, depth + 1))
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn try_lower_intrinsic_call(
+        &mut self,
+        cname: &str,
+        args: &[ExprId],
+    ) -> Option<u16> {
+        if !cname.starts_with("intrinsic::") {
+            return None;
+        }
+        match cname {
+            "intrinsic::copy_nonoverlapping" | "intrinsic::copy" if args.len() >= 3 => {
+                let nonoverlapping = cname == "intrinsic::copy_nonoverlapping";
+                let elem_bytes = self.resolve_intrinsic_ptr_elem_bytes(args, 0);
+                let src_ptr_slot = self.alloc_agg(2);
+                let _ = self.lower_raw_ptr_into_slot(args[0], src_ptr_slot);
+                let dst_ptr_slot = self.alloc_agg(2);
+                let _ = self.lower_raw_ptr_into_slot(args[1], dst_ptr_slot);
+                let count_reg = self.coerce_reg_for_64(args[2], TypeId::USIZE);
+                if elem_bytes > 0 {
+                    self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::MemCopy {
+                        dst_ptr_slot,
+                        src_ptr_slot,
+                        count_reg,
+                        elem_bytes,
+                        nonoverlapping,
+                    }));
+                }
+                Some(0)
+            }
+            "intrinsic::write_bytes" if args.len() >= 3 => {
+                let elem_bytes = self.resolve_intrinsic_ptr_elem_bytes(args, 0);
+                let dst_ptr_slot = self.alloc_agg(2);
+                let _ = self.lower_raw_ptr_into_slot(args[0], dst_ptr_slot);
+                let byte_reg = (self.eval_expr_cb)(self, args[1]);
+                let count_reg = self.coerce_reg_for_64(args[2], TypeId::USIZE);
+                if elem_bytes > 0 {
+                    self.insts
+                        .push(MirInst::Intrinsic(MirIntrinsicOp::MemWriteBytes {
+                            dst_ptr_slot,
+                            byte_reg,
+                            count_reg,
+                            elem_bytes,
+                        }));
+                }
+                Some(0)
+            }
+            "intrinsic::ctlz"
+            | "intrinsic::cttz"
+            | "intrinsic::ctpop"
+            | "intrinsic::bswap"
+            | "intrinsic::rol"
+            | "intrinsic::ror"
+                if !args.is_empty() =>
+            {
+                let op = match cname {
+                    "intrinsic::ctlz" => BitIntrinsicKind::Ctlz,
+                    "intrinsic::cttz" => BitIntrinsicKind::Cttz,
+                    "intrinsic::ctpop" => BitIntrinsicKind::Ctpop,
+                    "intrinsic::bswap" => BitIntrinsicKind::Bswap,
+                    "intrinsic::rol" => BitIntrinsicKind::Rol,
+                    _ => BitIntrinsicKind::Ror,
+                };
+                let arg_ty = self
+                    .infer_expr_scalar_ty(args[0], 0)
+                    .map(|t| t.strip_ref())
+                    .unwrap_or(TypeId::U32);
+                let is_64 = arg_ty.is_64bit_int();
+                let src = if is_64 {
+                    self.coerce_reg_for_64(args[0], arg_ty)
+                } else {
+                    (self.eval_expr_cb)(self, args[0])
+                };
+                let shift_reg = if matches!(op, BitIntrinsicKind::Rol | BitIntrinsicKind::Ror)
+                    && args.len() >= 2
+                {
+                    (self.eval_expr_cb)(self, args[1])
+                } else {
+                    0
+                };
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::BitOp {
+                    op,
+                    is_64,
+                    dst,
+                    src,
+                    shift_reg,
+                }));
+                Some(dst)
+            }
+            "intrinsic::likely" | "intrinsic::unlikely" if !args.is_empty() => {
+                Some((self.eval_expr_cb)(self, args[0]))
+            }
+            "intrinsic::black_box" if !args.is_empty() => {
+                if let Some((agg_ty, slots)) = self.infer_expr_agg_info(args[0]) {
+                    if agg_ty.is_raw_ptr() {
+                        let ptr_slot = self.alloc_agg(2);
+                        let _ = self.lower_raw_ptr_into_slot(args[0], ptr_slot);
+                        let r0 = self.alloc_reg();
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                            dst: r0,
+                            ptr_slot,
+                        }));
+                        let r1 = self.alloc_reg();
+                        self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+                            dst: r1,
+                            src: r0,
+                            is_64: true,
+                        }));
+                        return Some(r1);
+                    }
+                    let tmp = self.alloc_agg(slots.max(1));
+                    let _ = (self.eval_agg_cb)(self, args[0], tmp, agg_ty);
+                    return Some(0);
+                }
+                let arg_ty = self
+                    .infer_expr_scalar_ty(args[0], 0)
+                    .map(|t| t.strip_ref())
+                    .unwrap_or(TypeId::I32);
+                if arg_ty.is_float() {
+                    let is_f64 = arg_ty == TypeId::F64;
+                    let fsrc = (self.eval_expr_cb)(self, args[0]);
+                    let bits = self.alloc_reg();
+                    self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                        kind: if is_f64 {
+                            FloatCvtKind::F64ToBits
+                        } else {
+                            FloatCvtKind::F32ToBits
+                        },
+                        dst: bits,
+                        src: fsrc,
+                    }));
+                    let bb = self.alloc_reg();
+                    self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+                        dst: bb,
+                        src: bits,
+                        is_64: is_f64,
+                    }));
+                    let fdst = self.alloc_reg();
+                    self.insts.push(MirInst::FloatOp(MirFloatOp::Cvt {
+                        kind: if is_f64 {
+                            FloatCvtKind::F64FromBits
+                        } else {
+                            FloatCvtKind::F32FromBits
+                        },
+                        dst: fdst,
+                        src: bb,
+                    }));
+                    return Some(fdst);
+                }
+                let is_64 = arg_ty.is_64bit_int();
+                let src = if is_64 {
+                    self.coerce_reg_for_64(args[0], arg_ty)
+                } else {
+                    (self.eval_expr_cb)(self, args[0])
+                };
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+                    dst,
+                    src,
+                    is_64,
+                }));
+                Some(dst)
+            }
+            "intrinsic::abort" => {
+                self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::Abort));
+                Some(0)
+            }
+            "intrinsic::needs_drop" => {
+                let carrier_ty = args.first().and_then(|&arg| {
+                    match self.table.pod.expr_node(arg).map(|(v, _)| v) {
+                        Some(ExprView::Cast { ty, .. }) => Some(ty),
+                        _ => self
+                            .infer_expr_agg_info(arg)
+                            .map(|(t, _)| t)
+                            .or_else(|| self.infer_expr_scalar_ty(arg, 0)),
+                    }
+                });
+                let has_drop = carrier_ty.is_some_and(|ty| self.ty_needs_drop_mir(ty));
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm {
+                    dst,
+                    imm: i32::from(has_drop),
+                });
+                Some(dst)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_lower_intrinsic_agg(
+        &mut self,
+        cname: &str,
+        args: &[ExprId],
+        dest_base: u16,
+        dest_ty: TypeId,
+    ) -> Option<u16> {
+        match cname {
+            "intrinsic::black_box" if !args.is_empty() => {
+                if dest_ty.is_raw_ptr() {
+                    let ptr_slot = self.alloc_agg(2);
+                    let _ = self.lower_raw_ptr_into_slot(args[0], ptr_slot);
+                    let r0 = self.alloc_reg();
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                        dst: r0,
+                        ptr_slot,
+                    }));
+                    let r1 = self.alloc_reg();
+                    self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::BlackBox {
+                        dst: r1,
+                        src: r0,
+                        is_64: true,
+                    }));
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                        dst_ptr_slot: dest_base,
+                        addr_reg: r1,
+                    }));
+                    return Some(0);
+                }
+                Some((self.eval_agg_cb)(self, args[0], dest_base, dest_ty))
+            }
+            "intrinsic::abort" => {
+                self.insts.push(MirInst::Intrinsic(MirIntrinsicOp::Abort));
+                Some(0)
+            }
+            _ => None,
+        }
     }
 }
 

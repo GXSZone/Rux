@@ -792,6 +792,7 @@ fn scan_expr_for_self(
         | ExprView::UnionInit { value: t, .. }
         | ExprView::SliceLen(t)
         | ExprView::Try(t)
+        | ExprView::Transmute { expr: t, .. }
         | ExprView::Cast { expr: t, .. } => {
             scan_expr_for_self(table, sidx, self_sym, t, footprint, edges);
         }

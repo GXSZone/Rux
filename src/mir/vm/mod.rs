@@ -164,6 +164,10 @@ impl VmHeapState {
         }
     }
 
+    fn has_assertion_failed(&self) -> bool {
+        self.assertion_failed.is_some()
+    }
+
     fn alloc_bytes(&mut self, bytes: Vec<u8>, cap: usize) -> (i32, usize) {
         let len = bytes.len();
         let vid = self.alloc(cap);
@@ -1137,6 +1141,10 @@ impl MirVm {
                             stdout,
                             depth + 1,
                         );
+                        if heap.has_assertion_failed() {
+                            vm_stack.truncate(frame_base);
+                            return (101, 101, false, false);
+                        }
                         if r_fp {
                             rf.set_fp(dst, ru);
                         } else if r_64 {
@@ -1401,6 +1409,10 @@ impl MirVm {
                         &mf.inline_asms,
                         stdout,
                     );
+                    if heap.has_assertion_failed() {
+                        vm_stack.truncate(frame_base);
+                        return (101, 101, false, false);
+                    }
                 }
             }
             pc += 1;

@@ -5,8 +5,8 @@ use super::flat::RegBitSet;
 use super::float_fold::{float_op_dst, float_op_max_vreg, float_op_uses};
 use crate::core::cold_meta::AsmDir;
 use crate::mir::{
-    call_args_slice, CallArgEntry, MirAsmSpec, MirAtomicOp, MirInst, MirPtrOp, MirVecOp,
-    SysIntrinsic,
+    call_args_slice, BitIntrinsicKind, CallArgEntry, MirAsmSpec, MirAtomicOp, MirInst,
+    MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic,
 };
 
 /// Returns `([def0, def1], [use0, use1])` GP VRegs for Wave A3 64-bit, atomic, and inline-asm instructions.
@@ -56,6 +56,33 @@ pub(super) fn wave_a3_defs_uses(inst: MirInst) -> ([Option<u16>; 2], [Option<u16
                 [Some(expected_reg), Some(new_reg)],
             ),
             MirAtomicOp::Fence { .. } => ([None, None], [None, None]),
+        },
+        MirInst::Intrinsic(iop) => match iop {
+            MirIntrinsicOp::MemCopy { count_reg, .. } => ([None, None], [Some(count_reg), None]),
+            MirIntrinsicOp::MemWriteBytes {
+                byte_reg,
+                count_reg,
+                ..
+            } => ([None, None], [Some(byte_reg), Some(count_reg)]),
+            MirIntrinsicOp::BitOp {
+                op,
+                dst,
+                src,
+                shift_reg,
+                ..
+            } => (
+                [Some(dst), None],
+                [
+                    Some(src),
+                    if matches!(op, BitIntrinsicKind::Rol | BitIntrinsicKind::Ror) {
+                        Some(shift_reg)
+                    } else {
+                        None
+                    },
+                ],
+            ),
+            MirIntrinsicOp::BlackBox { dst, src, .. } => ([Some(dst), None], [Some(src), None]),
+            MirIntrinsicOp::Abort => ([None, None], [None, None]),
         },
         MirInst::InlineAsm { .. } => ([None, None], [None, None]),
         _ => ([None, None], [None, None]),
@@ -146,6 +173,10 @@ pub(super) fn rewrite_a3_inst_uses(
             }
             MirInst::AtomicOp(aop)
         }
+        MirInst::Intrinsic(mut iop) => {
+            iop.rewrite_vregs(false, |r| map_use(r));
+            MirInst::Intrinsic(iop)
+        }
         other => other,
     }
 }
@@ -156,7 +187,12 @@ pub(super) fn wave_a3_barrier_flags(
     inline_asms: Option<&[MirAsmSpec]>,
 ) -> (bool, bool) {
     match inst {
-        MirInst::StackStore64 { .. } | MirInst::AtomicOp(_) => (false, true),
+        MirInst::StackStore64 { .. }
+        | MirInst::AtomicOp(_)
+        | MirInst::Intrinsic(
+            MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. },
+        ) => (false, true),
+        MirInst::Intrinsic(MirIntrinsicOp::Abort) => (true, true),
         MirInst::InlineAsm { spec_idx } => {
             if let Some(spec) = inline_asms.and_then(|s| s.get(spec_idx as usize)) {
                 if spec.options.nomem && spec.options.pure {

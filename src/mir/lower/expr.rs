@@ -445,6 +445,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::Cast { expr, ty } => self.lower_cast_expr(expr, ty),
+            ExprView::Transmute { expr, target_ty } => self.lower_transmute_scalar(expr, target_ty),
             ExprView::Binary { op, lhs, rhs } => {
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && (self
@@ -786,6 +787,9 @@ impl<'a> FnLowerer<'a> {
                 }
                 if let Some(fdst) = self.try_lower_float_call(callee_name, &exprs) {
                     return fdst;
+                }
+                if let Some(idst) = self.try_lower_intrinsic_call(callee_name, &exprs) {
+                    return idst;
                 }
                 if let Some(sys_dst) = self.try_lower_sys_intrinsic(callee_name, &exprs) {
                     return sys_dst;

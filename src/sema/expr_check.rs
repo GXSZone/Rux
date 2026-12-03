@@ -20,10 +20,10 @@ use super::ownership::{
 };
 use super::type_info::{describe_type, is_type_copy};
 use super::unsafe_check::{
-    check_atomic_call, check_inline_asm, check_raw_addr_of, check_raw_ptr_binary,
-    check_raw_ptr_cast, check_raw_ptr_pair_compat, check_union_borrow_field,
-    check_union_field_read, check_union_init, check_unsafe_and_ptr_call, check_unsafe_deref,
-    effective_expr_ty_with_ref, is_atomic_builtin_callee,
+    check_atomic_call, check_inline_asm, check_intrinsic_call, check_raw_addr_of,
+    check_raw_ptr_binary, check_raw_ptr_cast, check_raw_ptr_pair_compat, check_transmute,
+    check_union_borrow_field, check_union_field_read, check_union_init, check_unsafe_and_ptr_call,
+    check_unsafe_deref, effective_expr_ty_with_ref, is_atomic_builtin_callee,
 };
 use super::view_mask::ViewMaskIndex;
 use crate::core::cold_meta::AsmDir;
@@ -142,8 +142,8 @@ pub(super) fn array_elem_types_compatible(
     act_eid: ExprId,
 ) -> bool {
     if expected == actual
-        || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T)
-        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T)
+        || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
+        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
     {
         return true;
     }
@@ -373,6 +373,10 @@ pub(super) fn check_expr_ctx(
             check_float_cast(table, checker, inner, ty, sp, report);
             check_raw_ptr_cast(table, checker, inner, ty, sp, report);
             check_int64_cast(table, checker, inner, ty, sp, report);
+        }
+        ExprView::Transmute { expr: inner, target_ty } => {
+            check_expr(table, view_masks, inner, None, check_stmts, checker, report);
+            check_transmute(table, checker, inner, target_ty, sp, report);
         }
         ExprView::FloatLit { .. } => {}
         ExprView::UnaryNeg(inner) => {
@@ -636,6 +640,17 @@ pub(super) fn check_expr_ctx(
                     check_expr(table, view_masks, item, None, check_stmts, checker, report);
                 }
                 check_atomic_call(table, checker, callee, cname, call_args, sp, report);
+                return;
+            }
+            if cname.starts_with("intrinsic::")
+                && !table.functions.iter().any(|f| f.name == callee)
+            {
+                if cname != "intrinsic::needs_drop" {
+                    for &item in call_args {
+                        check_expr(table, view_masks, item, None, check_stmts, checker, report);
+                    }
+                }
+                check_intrinsic_call(table, checker, cname, call_args, sp, report);
                 return;
             }
             if matches!(

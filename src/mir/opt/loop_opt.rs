@@ -8,8 +8,8 @@ use super::a3_opt::{compute_live_out, find_max_vreg, inst_defined_vregs, visit_i
 use crate::core::BinaryOp;
 use crate::mir::vm::MirVm;
 use crate::mir::{
-    call_args_slice, CallArgEntry, MirAsmSpec, MirFloatOp, MirInst, MirOptStats, MirPtrOffsetSpec,
-    MirPtrOp, MirVecOp,
+    call_args_slice, BitIntrinsicKind, CallArgEntry, MirAsmSpec, MirFloatOp, MirInst,
+    MirIntrinsicOp, MirOptStats, MirPtrOffsetSpec, MirPtrOp, MirVecOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -94,6 +94,7 @@ fn collect_block_entry_consts(mir: &[MirInst], before_idx: usize) -> HashMap<u16
                 | MirInst::JumpIfZero { .. }
                 | MirInst::Ret { .. }
                 | MirInst::InlineAsm { .. }
+                | MirInst::Intrinsic(MirIntrinsicOp::Abort)
         ) {
             start = i + 1;
             break;
@@ -449,7 +450,8 @@ fn loop_memory_effects(
             MirInst::Call { .. }
             | MirInst::SysCall { .. }
             | MirInst::InlineAsm { .. }
-            | MirInst::AtomicOp(_) => {
+            | MirInst::AtomicOp(_)
+            | MirInst::Intrinsic(MirIntrinsicOp::MemCopy { .. } | MirIntrinsicOp::MemWriteBytes { .. } | MirIntrinsicOp::Abort) => {
                 has_opaque_mem = true;
             }
             MirInst::PtrOp(pop) => match pop {
@@ -734,6 +736,7 @@ fn prove_reg_non_negative_before(mir: &[MirInst], before_idx: usize, target_reg:
                 | MirInst::JumpIfZero { .. }
                 | MirInst::Ret { .. }
                 | MirInst::InlineAsm { .. }
+                | MirInst::Intrinsic(MirIntrinsicOp::Abort)
         ) {
             start = i + 1;
             break;
@@ -1172,41 +1175,31 @@ fn collect_non32_vregs(
                 mark_wide_or_fp(rhs);
                 if !matches!(
                     op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::ULt
-                        | BinaryOp::ULe
-                        | BinaryOp::UGt
-                        | BinaryOp::UGe
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                        | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::ULt | BinaryOp::ULe
+                        | BinaryOp::UGt | BinaryOp::UGe
                 ) {
                     mark_wide_or_fp(dst);
                 }
             }
-            MirInst::IntCvt {
-                dst,
-                src,
-                src_bits,
-                dst_bits,
-                ..
-            } => {
-                if src_bits == 64 {
-                    mark_wide_or_fp(src);
-                }
-                if dst_bits == 64 {
-                    mark_wide_or_fp(dst);
-                }
+            MirInst::IntCvt { dst, src, src_bits, dst_bits, .. } => {
+                if src_bits == 64 { mark_wide_or_fp(src); }
+                if dst_bits == 64 { mark_wide_or_fp(dst); }
             }
             MirInst::InlineAsm { spec_idx } => {
                 if let Some(spec) = inline_asms.get(spec_idx as usize) {
-                    for op in &spec.operands {
-                        mark_wide_or_fp(op.vreg);
-                    }
+                    for op in &spec.operands { mark_wide_or_fp(op.vreg); }
                 }
             }
+            MirInst::Intrinsic(iop) => match iop {
+                MirIntrinsicOp::MemCopy { count_reg, .. } | MirIntrinsicOp::MemWriteBytes { count_reg, .. } => mark_wide_or_fp(count_reg),
+                MirIntrinsicOp::BitOp { op, is_64: true, dst, src, .. } => {
+                    mark_wide_or_fp(src);
+                    if matches!(op, BitIntrinsicKind::Bswap | BitIntrinsicKind::Rol | BitIntrinsicKind::Ror) { mark_wide_or_fp(dst); }
+                }
+                MirIntrinsicOp::BlackBox { dst, src, is_64: true } => { mark_wide_or_fp(src); mark_wide_or_fp(dst); }
+                _ => {}
+            },
             _ => {}
         }
     }

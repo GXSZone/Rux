@@ -1206,6 +1206,20 @@ impl MirOptimizer {
                     | crate::mir::MirAtomicOp::Rmw { ptr_slot, .. } => mark_range(&mut forbidden, ptr_slot, 2),
                     crate::mir::MirAtomicOp::Fence { .. } => {}
                 },
+                MirInst::Intrinsic(iop) => match iop {
+                    crate::mir::MirIntrinsicOp::MemCopy {
+                        dst_ptr_slot,
+                        src_ptr_slot,
+                        ..
+                    } => {
+                        mark_range(&mut forbidden, dst_ptr_slot, 2);
+                        mark_range(&mut forbidden, src_ptr_slot, 2);
+                    }
+                    crate::mir::MirIntrinsicOp::MemWriteBytes { dst_ptr_slot, .. } => {
+                        mark_range(&mut forbidden, dst_ptr_slot, 2);
+                    }
+                    _ => {}
+                },
                 MirInst::FloatOp(
                     MirFloatOp::StackLoad { base_slot, has_index, .. }
                     | MirFloatOp::StackStore { base_slot, has_index, .. },

@@ -546,9 +546,9 @@ impl<'a> FnLowerer<'a> {
                     .strip_ref();
                 Some((TypeId::raw_ptr_of(inner_ty, is_mut), 2))
             }
-            ExprView::Cast { ty, .. } => {
-                if ty.is_raw_ptr() {
-                    Some((ty, 2))
+            ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => {
+                if self.is_agg_ty(ty) {
+                    Some((ty, self.agg_type_slots(ty)))
                 } else {
                     None
                 }
@@ -785,6 +785,12 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                     return None;
+                }
+                if cname == "intrinsic::black_box" {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count);
+                    return exprs
+                        .first()
+                        .and_then(|&a| self.infer_expr_agg_info_masked(a, masked, depth + 1));
                 }
                 if let Some(res) = super::a3_meta::infer_atomic_agg_info(
                     self.table,
@@ -1252,7 +1258,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::BoolLit(_) => Some(TypeId::BOOL),
             ExprView::UnaryNeg(inner) => self.infer_expr_scalar_ty(inner, depth + 1),
-            ExprView::Cast { ty, .. } => Some(ty),
+            ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => Some(ty),
             ExprView::Var(sym) => self
                 .var_tys
                 .get(&sym)
@@ -1329,6 +1335,14 @@ impl<'a> FnLowerer<'a> {
                     "f64::abs" | "f64::sqrt" | "f64::from_bits" => Some(TypeId::F64),
                     "f32::to_bits" => Some(TypeId::U32),
                     "f64::to_bits" => Some(TypeId::U64),
+                    "intrinsic::ctlz" | "intrinsic::cttz" | "intrinsic::ctpop" => Some(TypeId::U32),
+                    "intrinsic::needs_drop" | "intrinsic::likely" | "intrinsic::unlikely" => Some(TypeId::BOOL),
+                    "intrinsic::abort" => Some(TypeId::NEVER),
+                    "intrinsic::copy_nonoverlapping" | "intrinsic::copy" | "intrinsic::write_bytes" => Some(TypeId::UNIT),
+                    "intrinsic::bswap" | "intrinsic::rol" | "intrinsic::ror" | "intrinsic::black_box" => {
+                        let exprs = self.table.pod.expr_list(list_start, 1);
+                        exprs.first().and_then(|&a| self.infer_expr_scalar_ty(a, depth + 1))
+                    }
                     "size_of" | "core::mem::size_of" | "std::mem::size_of" | "align_of"
                     | "core::mem::align_of" | "std::mem::align_of" => Some(TypeId::USIZE),
                     _ => {
@@ -1389,27 +1403,37 @@ impl<'a> FnLowerer<'a> {
                 else_expr,
                 has_else,
                 ..
-            } => self.infer_expr_scalar_ty(then_expr, depth + 1).or_else(|| {
+            } => {
+                let tty = self.infer_expr_scalar_ty(then_expr, depth + 1);
                 if has_else {
-                    self.infer_expr_scalar_ty(else_expr, depth + 1)
+                    let ety = self.infer_expr_scalar_ty(else_expr, depth + 1);
+                    match (tty, ety) {
+                        (Some(TypeId::NEVER), Some(e)) => Some(e),
+                        (Some(t), _) if t != TypeId::NEVER => Some(t),
+                        (_, Some(e)) => Some(e),
+                        _ => tty,
+                    }
                 } else {
-                    None
+                    tty
                 }
-            }),
+            }
             ExprView::Match {
                 arm_start,
                 arm_count,
                 ..
             } => {
                 let arms = self.table.pod.match_arms(arm_start, arm_count);
+                let mut never_fb = None;
                 for arm in arms {
                     if let Some(t) = self.infer_expr_scalar_ty(arm.body, depth + 1) {
-                        if t != TypeId::UNKNOWN {
+                        if t == TypeId::NEVER {
+                            never_fb = Some(t);
+                        } else if t != TypeId::UNKNOWN {
                             return Some(t);
                         }
                     }
                 }
-                None
+                never_fb
             }
             _ => None,
         }

@@ -233,7 +233,8 @@ impl<'a> FnLowerer<'a> {
         let fn_idx = table
             .functions
             .iter()
-            .position(|f| std::ptr::eq(f, func));
+            .position(|f| std::ptr::eq(f, func))
+            .or_else(|| table.functions.iter().position(|f| f.name == func.name));
         let inline_hint = fn_idx
             .map(|i| table.cold.fn_inline_hint(i))
             .unwrap_or_default();

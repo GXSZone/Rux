@@ -655,3 +655,238 @@ fn test_a3_sema_inline_asm_e0133_and_operand_mutability() {
     );
     assert_eq!(rep.diagnostics.len(), 2, "Expected exactly E0133 and E0384/E0596, got: {:?}", rep.diagnostics);
 }
+
+#[test]
+fn test_a5_sema_transmute_e0133_e0512_and_valid_same_size() {
+    use crate::core::pod_ast::FunctionDef;
+    let mut t = AstTable::default();
+    let pair16 = t.symbols.intern("Pair16");
+    let fa = t.symbols.intern("a");
+    let fb = t.symbols.intern("b");
+    let pair_ty = TypeId::struct_type(t.structs.len() as u32);
+    t.structs.push(StructDef {
+        name: pair16,
+        name_span: sp(),
+        fields: vec![
+            StructFieldDef { name: fa, ty: TypeId::U16, offset_bytes: 0, slot_index: 0, span: sp() },
+            StructFieldDef { name: fb, ty: TypeId::U16, offset_bytes: 2, slot_index: 0, span: sp() },
+        ],
+        size_bytes: 4,
+        align_bytes: 2,
+        total_slots: 1,
+        is_copy: true,
+        span: sp(),
+    });
+    let empty_sym = t.symbols.intern("EmptyZst");
+    let empty_ty = TypeId::struct_type(t.structs.len() as u32);
+    t.structs.push(StructDef {
+        name: empty_sym,
+        name_span: sp(),
+        fields: Vec::new(),
+        size_bytes: 0,
+        align_bytes: 1,
+        total_slots: 0,
+        is_copy: true,
+        span: sp(),
+    });
+
+    let vf = t.symbols.intern("vf");
+    let vd = t.symbols.intern("vd");
+    let varr = t.symbols.intern("varr");
+    let vptr = t.symbols.intern("vptr");
+    let vpair = t.symbols.intern("vpair");
+    let vempty = t.symbols.intern("vempty");
+    let vunk = t.symbols.intern("vunk");
+
+    let e_vf = t.pod.push_expr(ExprView::Var(vf), sp());
+    let e_vd = t.pod.push_expr(ExprView::Var(vd), sp());
+    let e_varr = t.pod.push_expr(ExprView::Var(varr), sp());
+    let e_vptr = t.pod.push_expr(ExprView::Var(vptr), sp());
+    let e_vpair = t.pod.push_expr(ExprView::Var(vpair), sp());
+    let e_vempty = t.pod.push_expr(ExprView::Var(vempty), sp());
+    let e_vunk = t.pod.push_expr(ExprView::Var(vunk), sp());
+
+    let e_f32_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: false, pool_idx: t.cold.intern_float(1.5f32.to_bits() as u64) }, sp());
+    let e_f64_lit = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_float(2.5f64.to_bits()) }, sp());
+    let e_1_lit = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_u8 = t.pod.push_expr(ExprView::Cast { expr: e_1_lit, ty: TypeId::U8 }, sp());
+    let (al_s, al_l) = t.pod.push_expr_list(&[e_u8, e_u8, e_u8, e_u8]);
+    let e_arr_init = t.pod.push_expr(ExprView::ArrayLit { list_start: al_s, list_len: al_l }, sp());
+    let e_null = push_call(&mut t, "core::ptr::null", &[], sp());
+    let e_3_lit = t.pod.push_expr(ExprView::IntLit(3), sp());
+    let e_u16 = t.pod.push_expr(ExprView::Cast { expr: e_3_lit, ty: TypeId::U16 }, sp());
+    let (ps, pl) = t.pod.push_expr_list(&[e_u16, e_u16]);
+    let e_pair_init = t.pod.push_expr(ExprView::StructInit { struct_name: pair16, list_start: ps, list_len: pl }, sp());
+    let (es, el) = t.pod.push_expr_list(&[]);
+    let e_empty_init = t.pod.push_expr(ExprView::StructInit { struct_name: empty_sym, list_start: es, list_len: el }, sp());
+    let e_zero = t.pod.push_expr(ExprView::IntLit(0), sp());
+
+    let tm_safe_e0133 = t.pod.push_expr(ExprView::Transmute { expr: e_vf, target_ty: TypeId::U32 }, sp());
+    let r_1 = t.pod.push_expr(ExprView::Transmute { expr: e_vf, target_ty: TypeId::U32 }, sp());
+    let tm_ok_1 = t.pod.push_expr(ExprView::UnsafeBlock(r_1), sp());
+    let r_2 = t.pod.push_expr(ExprView::Transmute { expr: e_vd, target_ty: TypeId::I64 }, sp());
+    let tm_ok_2 = t.pod.push_expr(ExprView::UnsafeBlock(r_2), sp());
+    let r_3 = t.pod.push_expr(ExprView::Transmute { expr: e_varr, target_ty: TypeId::U32 }, sp());
+    let tm_ok_3 = t.pod.push_expr(ExprView::UnsafeBlock(r_3), sp());
+    let r_4 = t.pod.push_expr(ExprView::Transmute { expr: e_vptr, target_ty: TypeId::USIZE }, sp());
+    let tm_ok_4 = t.pod.push_expr(ExprView::UnsafeBlock(r_4), sp());
+    let r_5 = t.pod.push_expr(ExprView::Transmute { expr: e_vpair, target_ty: TypeId::U32 }, sp());
+    let tm_ok_5 = t.pod.push_expr(ExprView::UnsafeBlock(r_5), sp());
+    let r_6 = t.pod.push_expr(ExprView::Transmute { expr: e_vempty, target_ty: TypeId::UNIT }, sp());
+    let tm_ok_6 = t.pod.push_expr(ExprView::UnsafeBlock(r_6), sp());
+
+    let b_1 = t.pod.push_expr(ExprView::Transmute { expr: e_vf, target_ty: TypeId::U64 }, sp());
+    let tm_bad_sz1 = t.pod.push_expr(ExprView::UnsafeBlock(b_1), sp());
+    let b_2 = t.pod.push_expr(ExprView::Transmute { expr: e_vpair, target_ty: TypeId::U64 }, sp());
+    let tm_bad_sz2 = t.pod.push_expr(ExprView::UnsafeBlock(b_2), sp());
+    let b_3 = t.pod.push_expr(ExprView::Transmute { expr: e_vunk, target_ty: TypeId::GENERIC_T }, sp());
+    let tm_bad_unk = t.pod.push_expr(ExprView::UnsafeBlock(b_3), sp());
+
+    let (ss, sl) = t.pod.push_stmts(&[
+        (StmtView::Let { name: vf, mutable: false, ty: TypeId::F32, init: e_f32_lit }, sp()),
+        (StmtView::Let { name: vd, mutable: false, ty: TypeId::F64, init: e_f64_lit }, sp()),
+        (StmtView::Let { name: varr, mutable: false, ty: TypeId::array_of(TypeId::U8, 4), init: e_arr_init }, sp()),
+        (StmtView::Let { name: vptr, mutable: false, ty: TypeId::raw_ptr_of(TypeId::U8, false), init: e_null }, sp()),
+        (StmtView::Let { name: vpair, mutable: false, ty: pair_ty, init: e_pair_init }, sp()),
+        (StmtView::Let { name: vempty, mutable: false, ty: empty_ty, init: e_empty_init }, sp()),
+        (StmtView::Let { name: vunk, mutable: false, ty: TypeId::UNKNOWN, init: e_zero }, sp()),
+        (StmtView::Expr(tm_safe_e0133), sp()),
+        (StmtView::Expr(tm_ok_1), sp()),
+        (StmtView::Expr(tm_ok_2), sp()),
+        (StmtView::Expr(tm_ok_3), sp()),
+        (StmtView::Expr(tm_ok_4), sp()),
+        (StmtView::Expr(tm_ok_5), sp()),
+        (StmtView::Expr(tm_ok_6), sp()),
+        (StmtView::Expr(tm_bad_sz1), sp()),
+        (StmtView::Expr(tm_bad_sz2), sp()),
+        (StmtView::Expr(tm_bad_unk), sp()),
+    ]);
+    t.functions.push(FunctionDef {
+        name: t.symbols.intern("main"),
+        name_span: sp(),
+        params: Vec::new(),
+        return_ty: TypeId::UNIT,
+        is_generic: false,
+        receiver_struct: None,
+        receiver_borrow: None,
+        self_read_mask: 0,
+        self_write_mask: 0,
+        stmt_start: ss,
+        stmt_len: sl,
+        span: sp(),
+    });
+    let rep = SemaAnalyzer::analyze(&t);
+    assert_eq!(rep.diagnostics.iter().filter(|d| d.code == "E0133").count(), 1, "{:?}", rep.diagnostics);
+    let e0512: Vec<_> = rep.diagnostics.iter().filter(|d| d.code == "E0512").collect();
+    assert_eq!(e0512.len(), 3, "Expected 3 E0512 diagnostics: {:?}", rep.diagnostics);
+    assert!(e0512.iter().all(|d| d.message.contains("transmute called with types of different sizes")), "{:?}", e0512);
+    assert_eq!(rep.diagnostics.len(), 4, "No unexpected diagnostics allowed: {:?}", rep.diagnostics);
+}
+
+#[test]
+fn test_a5_sema_intrinsics_unsafe_never_covariance_and_lang_items() {
+    use crate::core::cold_meta::LangItem;
+    use crate::core::pod_ast::{TraitDef, TraitImplDef};
+    let mut t = AstTable::default();
+    let add_trait = t.symbols.intern("Add");
+    let add_method = t.symbols.intern("add");
+    let num_sym = t.symbols.intern("Num");
+    let num_ty = TypeId::struct_type(t.structs.len() as u32);
+    t.structs.push(StructDef {
+        name: num_sym,
+        name_span: sp(),
+        fields: vec![StructFieldDef { name: t.symbols.intern("v"), ty: TypeId::I32, offset_bytes: 0, slot_index: 0, span: sp() }],
+        size_bytes: 4,
+        align_bytes: 4,
+        total_slots: 1,
+        is_copy: true,
+        span: sp(),
+    });
+    t.traits.push(TraitDef {
+        name: add_trait,
+        name_span: sp(),
+        required_methods: vec![add_method],
+        span: sp(),
+    });
+    t.trait_impls.push(TraitImplDef {
+        trait_name: add_trait,
+        struct_name: num_sym,
+        implemented_methods: vec![add_method],
+        span: sp(),
+    });
+    t.cold.set_lang_item(LangItem::Add, add_trait);
+    t.cold.set_lang_item(LangItem::ManuallyDrop, num_sym);
+
+    let p_src = t.symbols.intern("p_src");
+    let p_dst = t.symbols.intern("p_dst");
+    let x = t.symbols.intern("x");
+    let b = t.symbols.intern("b");
+    let e_null = push_call(&mut t, "core::ptr::null", &[], sp());
+    let e_null_mut = push_call(&mut t, "core::ptr::null_mut", &[], sp());
+    let e_ps = t.pod.push_expr(ExprView::Var(p_src), sp());
+    let e_pd = t.pod.push_expr(ExprView::Var(p_dst), sp());
+    let e_x = t.pod.push_expr(ExprView::Var(x), sp());
+    let e_b = t.pod.push_expr(ExprView::Var(b), sp());
+    let e_1 = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_2 = t.pod.push_expr(ExprView::IntLit(2), sp());
+    let e_true = t.pod.push_expr(ExprView::BoolLit(true), sp());
+    let e_f64 = t.pod.push_expr(ExprView::FloatLit { is_f64: true, pool_idx: t.cold.intern_float(3.0f64.to_bits()) }, sp());
+
+    let c_copy_bad = push_call(&mut t, "intrinsic::copy_nonoverlapping", &[e_ps, e_pd, e_1], sp());
+    let c_copy_ov_bad = push_call(&mut t, "intrinsic::copy", &[e_ps, e_pd, e_1], sp());
+    let c_wb_bad = push_call(&mut t, "intrinsic::write_bytes", &[e_pd, e_1, e_2], sp());
+    let c_abort_bad = push_call(&mut t, "intrinsic::abort", &[], sp());
+
+    let c_ctlz = push_call(&mut t, "intrinsic::ctlz", &[e_x], sp());
+    let c_cttz = push_call(&mut t, "intrinsic::cttz", &[e_x], sp());
+    let c_ctpop = push_call(&mut t, "intrinsic::ctpop", &[e_x], sp());
+    let c_bswap = push_call(&mut t, "intrinsic::bswap", &[e_x], sp());
+    let c_rol = push_call(&mut t, "intrinsic::rol", &[e_x, e_2], sp());
+    let c_ror = push_call(&mut t, "intrinsic::ror", &[e_x, e_2], sp());
+    let c_likely = push_call(&mut t, "intrinsic::likely", &[e_b], sp());
+    let c_unlikely = push_call(&mut t, "intrinsic::unlikely", &[e_b], sp());
+    let c_bb = push_call(&mut t, "intrinsic::black_box", &[e_x], sp());
+    let e_nd_arg = t.pod.push_expr(ExprView::Cast { expr: e_1, ty: num_ty }, sp());
+    let c_nd = push_call(&mut t, "intrinsic::needs_drop", &[e_nd_arg], sp());
+
+    let c_abort_raw = push_call(&mut t, "intrinsic::abort", &[], sp());
+    let c_abort_unsafe = t.pod.push_expr(ExprView::UnsafeBlock(c_abort_raw), sp());
+    let c_copy_raw = push_call(&mut t, "intrinsic::copy_nonoverlapping", &[e_ps, e_pd, e_1], sp());
+    let c_copy_unsafe = t.pod.push_expr(ExprView::UnsafeBlock(c_copy_raw), sp());
+    let e_if_never_f64 = t.pod.push_expr(
+        ExprView::If { cond: e_b, then_expr: e_f64, else_expr: c_abort_unsafe, has_else: true },
+        sp(),
+    );
+    let e_if_never_ptr = t.pod.push_expr(
+        ExprView::If { cond: e_b, then_expr: e_ps, else_expr: c_abort_unsafe, has_else: true },
+        sp(),
+    );
+    let _ = num_ty;
+    let stmts = vec![
+        (StmtView::Let { name: p_src, mutable: false, ty: TypeId::raw_ptr_of(TypeId::U8, false), init: e_null }, sp()),
+        (StmtView::Let { name: p_dst, mutable: false, ty: TypeId::raw_ptr_of(TypeId::U8, true), init: e_null_mut }, sp()),
+        (StmtView::Let { name: x, mutable: false, ty: TypeId::U32, init: e_1 }, sp()),
+        (StmtView::Let { name: b, mutable: false, ty: TypeId::BOOL, init: e_true }, sp()),
+        (StmtView::Expr(c_copy_bad), sp()),
+        (StmtView::Expr(c_copy_ov_bad), sp()),
+        (StmtView::Expr(c_wb_bad), sp()),
+        (StmtView::Expr(c_abort_bad), sp()),
+        (StmtView::Expr(c_ctlz), sp()),
+        (StmtView::Expr(c_cttz), sp()),
+        (StmtView::Expr(c_ctpop), sp()),
+        (StmtView::Expr(c_bswap), sp()),
+        (StmtView::Expr(c_rol), sp()),
+        (StmtView::Expr(c_ror), sp()),
+        (StmtView::Expr(c_likely), sp()),
+        (StmtView::Expr(c_unlikely), sp()),
+        (StmtView::Expr(c_bb), sp()),
+        (StmtView::Expr(c_nd), sp()),
+        (StmtView::Expr(c_copy_unsafe), sp()),
+        (StmtView::Let { name: t.symbols.intern("nf"), mutable: false, ty: TypeId::F64, init: e_if_never_f64 }, sp()),
+        (StmtView::Let { name: t.symbols.intern("np"), mutable: false, ty: TypeId::raw_ptr_of(TypeId::U8, false), init: e_if_never_ptr }, sp()),
+    ];
+    add_test_fn(&mut t, "main", Vec::new(), TypeId::UNIT, false, stmts);
+    let rep = SemaAnalyzer::analyze(&t);
+    assert_eq!(rep.diagnostics.iter().filter(|d| d.code == "E0133").count(), 4, "{:?}", rep.diagnostics);
+    assert_eq!(rep.diagnostics.len(), 4, "Safe intrinsics, NEVER covariance, and #[lang] must emit 0 false positives: {:?}", rep.diagnostics);
+}

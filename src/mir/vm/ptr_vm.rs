@@ -81,7 +81,7 @@ pub(super) fn decode_bytes_i64(buf: &[u8; 8], width_bytes: u8, signed: bool) -> 
     }
 }
 
-fn read_ptr_bytes(
+pub(super) fn read_ptr_bytes(
     vm_stack: &[i32],
     heap: &mut VmHeapState,
     lo: i32,
@@ -103,7 +103,7 @@ fn read_ptr_bytes(
     }
 }
 
-fn write_ptr_bytes(
+pub(super) fn write_ptr_bytes(
     vm_stack: &mut [i32],
     heap: &mut VmHeapState,
     lo: i32,

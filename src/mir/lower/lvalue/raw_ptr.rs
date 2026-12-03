@@ -212,6 +212,10 @@ impl<'a> FnLowerer<'a> {
                     .strip_ref();
                 Some(TypeId::raw_ptr_of(inner_ty, is_mut))
             }
+            ExprView::Transmute { target_ty, .. } => {
+                let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, target_ty);
+                Some(target_ty)
+            }
             ExprView::Cast { expr, ty } => {
                 if let Some((src_view, _)) = self.table.pod.expr_node(expr) {
                     if matches!(src_view, ExprView::IntLit(0)) {

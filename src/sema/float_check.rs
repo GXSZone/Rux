@@ -34,8 +34,8 @@ pub(super) fn check_float_pair_strict(
     context: &str,
     report: &mut SemaReport,
 ) {
-    if matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T)
-        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T)
+    if matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
+        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
     {
         return;
     }
