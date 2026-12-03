@@ -1048,6 +1048,11 @@ impl<'a> FnLowerer<'a> {
                 } else if Self::is_pin_passthrough_callee(cname) && !exprs.is_empty() {
                     return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
                 }
+                if let Some(res) =
+                    self.try_lower_extern_or_c_call(callee, cname, &exprs, Some(dest_base))
+                {
+                    return res;
+                }
                 0
             }
             ExprView::If {

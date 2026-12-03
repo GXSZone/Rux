@@ -366,6 +366,10 @@ impl<'a> FnLowerer<'a> {
         let _ = self.lower_agg_into_slots(fn_expr, fn_ptr_slot, fn_ptr_ty);
 
         let exprs = self.table.pod.expr_list(list_start, arg_count).to_vec();
+        if let Some(res) = self.try_lower_c_fn_ptr_call(fn_ptr_ty, fn_ptr_slot, &exprs, sret_dest)
+        {
+            return res;
+        }
         let cnt = exprs.len().min(255);
         let mut entries = vec![CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32); cnt];
         let mut call_writebacks: Vec<ElemBorrowOrigin> = Vec::new();

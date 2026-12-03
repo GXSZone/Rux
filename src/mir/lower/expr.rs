@@ -896,6 +896,11 @@ impl<'a> FnLowerer<'a> {
                 {
                     return self.lower_expr(exprs[0]);
                 }
+                if let Some(res) =
+                    self.try_lower_extern_or_c_call(callee, callee_name, &exprs, None)
+                {
+                    return res;
+                }
                 return self.lower_noninline_call(callee_name, callee, &exprs, None);
             }
             ExprView::UnsafeBlock(inner) => self.lower_expr(inner),

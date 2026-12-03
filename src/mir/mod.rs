@@ -138,17 +138,39 @@ impl MirLowerer {
         Self::lower_module_with_prefix(table, None, opt)
     }
 
+    /// Lowers a single `AstTable` module targeting an explicit C-ABI `TargetTriple`.
+    pub fn lower_module_for_target(
+        table: &AstTable,
+        opt: OptLevel,
+        target: crate::core::TargetTriple,
+    ) -> MirModule {
+        Self::lower_module_inner(table, None, opt, target)
+    }
+
     /// Lowers a module with an optional namespace prefix (used for separate per-module compilation in DAG builds).
     pub fn lower_module_with_prefix(
         table: &AstTable,
         module_prefix: Option<&str>,
         opt: OptLevel,
     ) -> MirModule {
+        let target = lower::c_abi::CAbiLowerCtx::resolve_target_from_module(table);
+        Self::lower_module_inner(table, module_prefix, opt, target)
+    }
+
+    fn lower_module_inner(
+        table: &AstTable,
+        module_prefix: Option<&str>,
+        opt: OptLevel,
+        target: crate::core::TargetTriple,
+    ) -> MirModule {
         let mut functions = Vec::with_capacity(table.functions.len());
         let mut fn_sources: Vec<&FunctionDef> = Vec::with_capacity(table.functions.len());
         let mut sym_to_fn = HashMap::new();
         let mut name_to_fn = HashMap::new();
         let mut entry_index = 0usize;
+        let mut c_abi_ctx = lower::c_abi::CAbiLowerCtx::new(target);
+        c_abi_ctx.prepopulate_module(table, &[]);
+        c_abi_ctx.preregister_module_c_fns(table, &[], module_prefix);
 
         for func in &table.functions {
             if func.is_generic {
@@ -158,7 +180,17 @@ impl MirLowerer {
             if table.symbols.resolve(func.name) == "main" {
                 entry_index = idx;
             }
-            let mf = lower::compile_fn(table, &[], module_prefix, func, TypeId::I32, opt, true, 0);
+            let mf = lower::compile_fn(
+                table,
+                &[],
+                module_prefix,
+                func,
+                TypeId::I32,
+                opt,
+                true,
+                0,
+                Some(&mut c_abi_ctx),
+            );
             sym_to_fn.insert(func.name, idx);
             name_to_fn.insert(mf.symbol_name.clone(), idx);
             functions.push(mf);
@@ -181,6 +213,7 @@ impl MirLowerer {
                         opt,
                         false,
                         0,
+                        Some(&mut c_abi_ctx),
                     );
                 }
             }
@@ -193,8 +226,8 @@ impl MirLowerer {
             sym_to_fn,
             name_to_fn,
             vtables,
-            extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            extern_imports: c_abi_ctx.extern_imports,
+            c_abi_sigs: c_abi_ctx.c_abi_sigs,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -208,12 +241,31 @@ impl MirLowerer {
         modules: &[(String, AstTable)],
         opt: OptLevel,
     ) -> MirModule {
+        let target = lower::c_abi::CAbiLowerCtx::resolve_target_from_program(modules);
+        Self::lower_program_for_target(entry_module, modules, opt, target)
+    }
+
+    /// Lowers a multi-module DAG program targeting an explicit C-ABI `TargetTriple`.
+    pub fn lower_program_for_target(
+        entry_module: &str,
+        modules: &[(String, AstTable)],
+        opt: OptLevel,
+        target: crate::core::TargetTriple,
+    ) -> MirModule {
         let mut functions = Vec::new();
         let mut fn_sources: Vec<(&AstTable, Option<&str>, &FunctionDef, u32)> = Vec::new();
         let mut sym_to_fn = HashMap::new();
         let mut name_to_fn = HashMap::new();
         let mut vtables = Vec::new();
         let mut entry_index = 0usize;
+        let mut c_abi_ctx = lower::c_abi::CAbiLowerCtx::new(target);
+
+        for (mod_name, table) in modules {
+            let is_entry = mod_name == entry_module;
+            let prefix = if is_entry { None } else { Some(mod_name.as_str()) };
+            c_abi_ctx.prepopulate_module(table, modules);
+            c_abi_ctx.preregister_module_c_fns(table, modules, prefix);
+        }
 
         for (mod_name, table) in modules {
             let is_entry = mod_name == entry_module;
@@ -228,8 +280,17 @@ impl MirLowerer {
                 if is_entry && table.symbols.resolve(func.name) == "main" {
                     entry_index = idx;
                 }
-                let mf =
-                    lower::compile_fn(table, modules, prefix, func, TypeId::I32, opt, true, vt_base);
+                let mf = lower::compile_fn(
+                    table,
+                    modules,
+                    prefix,
+                    func,
+                    TypeId::I32,
+                    opt,
+                    true,
+                    vt_base,
+                    Some(&mut c_abi_ctx),
+                );
                 if is_entry {
                     sym_to_fn.insert(func.name, idx);
                 }
@@ -255,6 +316,7 @@ impl MirLowerer {
                         opt,
                         false,
                         vt_base,
+                        Some(&mut c_abi_ctx),
                     );
                 }
             }
@@ -266,8 +328,8 @@ impl MirLowerer {
             sym_to_fn,
             name_to_fn,
             vtables,
-            extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            extern_imports: c_abi_ctx.extern_imports,
+            c_abi_sigs: c_abi_ctx.c_abi_sigs,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -281,6 +343,6 @@ impl MirLowerer {
         concrete_ty: TypeId,
         opt: OptLevel,
     ) -> MirFunction {
-        lower::compile_fn(table, &[], None, func, concrete_ty, opt, true, 0)
+        lower::compile_fn(table, &[], None, func, concrete_ty, opt, true, 0, None)
     }
 }
