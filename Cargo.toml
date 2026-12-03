@@ -41,6 +41,10 @@ path = "tests/parity/dyn_trait_vtable_test.rs"
 name = "async_await_parity_test"
 path = "tests/parity/async_await_parity_test.rs"
 
+[[test]]
+name = "phase_b_parity_test"
+path = "tests/parity/phase_b_parity_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

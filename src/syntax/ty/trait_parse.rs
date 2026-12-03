@@ -153,29 +153,20 @@ impl<'a> PodParser<'a> {
 
     fn try_consume_self_receiver(&mut self) -> Option<(Option<BorrowKind>, bool)> {
         if self.peek().kind == TokenKind::Amp {
-            let is_lt_tok = matches!(self.peek_n(1).kind, TokenKind::IntLit(_))
-                && self.peek_n_lex(1).starts_with('\'');
-            let mut off = 1usize;
-            if is_lt_tok {
+            let saved = self.cursor;
+            self.advance();
+            let _ = self.try_parse_lifetime_sym();
+            if self.peek().kind == TokenKind::KwMut && self.peek_lex() == "mut" && self.peek_n_lex(1) == "self" {
                 self.advance();
-                let _ = self.try_parse_lifetime_sym();
-                off = 0usize;
-            }
-            if self.peek_n(off).kind == TokenKind::KwMut && self.peek_n_lex(off + 1) == "self" {
-                for _ in 0..=off + 1 {
-                    self.advance();
-                }
+                self.advance();
                 return Some((Some(BorrowKind::Mutable), false));
             }
-            if self.peek_n_lex(off) == "self" {
-                for _ in 0..=off {
-                    self.advance();
-                }
+            if self.peek_lex() == "self" {
+                self.advance();
                 return Some((Some(BorrowKind::Shared), false));
             }
-            if is_lt_tok {
-                return None;
-            }
+            self.cursor = saved;
+            return None;
         }
         if self.peek_lex() == "self" {
             self.advance();

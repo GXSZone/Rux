@@ -931,30 +931,30 @@ impl<'a> PodParser<'a> {
         else {
             return false;
         };
-        let self_match = if self.peek().kind == TokenKind::Amp {
-            if self.peek_n(1).kind == TokenKind::KwMut && self.peek_n_lex(2) == "self" {
-                Some((2usize, Some(BorrowKind::Mutable), true))
-            } else if self.peek_n_lex(1) == "self" {
-                Some((1usize, Some(BorrowKind::Shared), false))
+        let saved = self.cursor;
+        let (bkind, is_mut_recv) = if self.peek().kind == TokenKind::Amp {
+            self.advance();
+            let _ = self.try_parse_lifetime_sym();
+            if self.peek().kind == TokenKind::KwMut && self.peek_n_lex(1) == "self" {
+                self.advance();
+                (Some(BorrowKind::Mutable), true)
+            } else if self.peek_lex() == "self" {
+                (Some(BorrowKind::Shared), false)
             } else {
-                None
+                self.cursor = saved;
+                return false;
             }
         } else if self.peek_lex() == "self" && self.peek_n(1).kind != TokenKind::Colon {
-            Some((0usize, None, false))
+            (None, false)
         } else if self.peek().kind == TokenKind::KwMut
             && self.peek_n_lex(1) == "self"
             && self.peek_n(2).kind != TokenKind::Colon
         {
-            Some((1usize, None, true))
+            self.advance();
+            (None, true)
         } else {
-            None
-        };
-        let Some((skip_cnt, bkind, is_mut_recv)) = self_match else {
             return false;
         };
-        for _ in 0..skip_cnt {
-            self.advance();
-        }
         let (_, self_idx) = self.advance_idx();
         let self_sym = self.intern_at(self_idx);
         if let Some(bk) = bkind {

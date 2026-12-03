@@ -1,0 +1,5 @@
+[package]
+name = "serde_subset"
+version = "0.1.0"
+edition = "2021"
+description = "True #![no_std] Phase B golden sample exercising derive(Serialize, Deserialize), GAT, HRTB, dyn Trait, closures/iterators, and async/await"
