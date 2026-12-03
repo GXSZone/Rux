@@ -4,6 +4,7 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `types`, `state`,
 //! `generics`, and `lexer` (zero cyclic imports).
 
+use crate::core::cold_meta::{InlineHint, LangItem};
 use crate::core::layout::{FieldLayoutInput, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, FnAttrFlags, FunctionDef, ImportDecl, StmtView,
@@ -77,14 +78,18 @@ impl<'a> PodParser<'a> {
             }
 
             let attrs = std::mem::take(&mut pending_attrs);
+            if attrs.cfg_disabled {
+                self.skip_prescan_item();
+                continue;
+            }
             match self.peek().kind {
                 TokenKind::KwMod => self.parse_mod_decl(attrs),
                 TokenKind::KwUse => self.parse_use_decl(),
                 TokenKind::KwConst => self.parse_const_decl(),
-                TokenKind::KwTrait => self.parse_trait_decl(),
-                TokenKind::KwStruct => self.parse_top_struct(attrs.derive_copy, attrs.repr),
-                TokenKind::KwUnion => self.parse_concrete_union(attrs.repr),
-                TokenKind::KwEnum => self.parse_top_enum(attrs.repr),
+                TokenKind::KwTrait => self.parse_trait_decl(attrs.lang_item),
+                TokenKind::KwStruct => self.parse_top_struct(attrs),
+                TokenKind::KwUnion => self.parse_concrete_union(attrs.repr, attrs.lang_item),
+                TokenKind::KwEnum => self.parse_top_enum(attrs),
                 TokenKind::KwImpl => self.parse_top_impl(),
                 TokenKind::KwFn | TokenKind::KwUnsafe => self.parse_function(attrs),
                 TokenKind::Ident if self.peek_lex() == "extern" => self.parse_function(attrs),
@@ -147,6 +152,7 @@ impl<'a> PodParser<'a> {
     }
 
     fn register_std_use(&mut self, joined: &str, alias: Option<&str>) {
+        let joined = joined.strip_suffix("::self").unwrap_or(joined);
         let mapped: Option<&'static str> = match joined {
             "std::fs::write" => Some("fs_write"),
             "std::process::exit" => Some("process_exit"),
@@ -164,10 +170,26 @@ impl<'a> PodParser<'a> {
             self.use_aliases.insert(al.to_string(), joined.to_string());
         } else if joined.starts_with("core::sync::atomic::")
             || joined.starts_with("std::sync::atomic::")
+            || joined.starts_with("core::intrinsics::")
+            || joined.starts_with("std::intrinsics::")
+            || joined.starts_with("core::mem::")
+            || joined.starts_with("std::mem::")
+            || joined.starts_with("core::ptr::")
+            || joined.starts_with("std::ptr::")
+            || joined.starts_with("core::hint::")
+            || joined.starts_with("std::hint::")
             || matches!(
                 joined,
                 "core::sync::atomic"
                     | "std::sync::atomic"
+                    | "core::intrinsics"
+                    | "std::intrinsics"
+                    | "core::mem"
+                    | "std::mem"
+                    | "core::ptr"
+                    | "std::ptr"
+                    | "core::hint"
+                    | "std::hint"
                     | "core::arch::asm"
                     | "std::arch::asm"
                     | "core::arch"
@@ -380,6 +402,10 @@ impl<'a> PodParser<'a> {
                 break;
             }
             let attrs = std::mem::take(&mut pending_attrs);
+            if attrs.cfg_disabled {
+                self.skip_prescan_item();
+                continue;
+            }
             let mut fn_off = 0usize;
             if self.peek().kind == TokenKind::KwUnsafe {
                 fn_off += 1;
@@ -394,7 +420,7 @@ impl<'a> PodParser<'a> {
                 && self.peek_n(fn_off + 1).kind == TokenKind::Ident
                 && self.peek_n(fn_off + 2).kind == TokenKind::Lt
             {
-                self.capture_generic_fn_template(attrs.is_cfg_test || self.in_cfg_test_mod);
+                self.capture_generic_fn_template(attrs);
                 continue;
             }
             self.skip_prescan_item();
@@ -498,7 +524,8 @@ impl<'a> PodParser<'a> {
         out
     }
 
-    fn capture_generic_fn_template(&mut self, is_cfg_test: bool) {
+    fn capture_generic_fn_template(&mut self, attrs: ParsedAttrFlags) {
+        let is_cfg_test = attrs.is_cfg_test || self.in_cfg_test_mod;
         let mut is_unsafe = false;
         if self.peek().kind == TokenKind::KwUnsafe {
             is_unsafe = true;
@@ -587,6 +614,9 @@ impl<'a> PodParser<'a> {
                 impl_struct,
                 is_cfg_test,
                 is_unsafe,
+                inline_hint: attrs.inline_hint,
+                is_cold: attrs.is_cold,
+                is_intrinsic: attrs.is_intrinsic,
                 type_params,
                 param_type_tokens,
                 fn_tokens,
@@ -615,11 +645,15 @@ impl<'a> PodParser<'a> {
         )
     }
 
-    fn parse_top_struct(&mut self, is_copy: bool, repr_opt: Option<ReprSpec>) {
+    fn parse_top_struct(&mut self, attrs: ParsedAttrFlags) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwStruct, "`struct`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
             let name = self.lex_at(name_idx).to_string();
+            if let Some(lang) = attrs.lang_item {
+                let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
+                self.table.cold.set_lang_item(lang, sym);
+            }
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
@@ -629,7 +663,7 @@ impl<'a> PodParser<'a> {
                 name.clone(),
                 GenericTemplate {
                     name,
-                    is_copy,
+                    is_copy: attrs.derive_copy,
                     is_enum: false,
                     type_params,
                     body_tokens,
@@ -638,14 +672,18 @@ impl<'a> PodParser<'a> {
             );
             return;
         }
-        self.parse_concrete_struct(is_copy, repr_opt);
+        self.parse_concrete_struct(attrs.derive_copy, attrs.repr, attrs.lang_item);
     }
 
-    fn parse_top_enum(&mut self, repr_opt: Option<ReprSpec>) {
+    fn parse_top_enum(&mut self, attrs: ParsedAttrFlags) {
         if self.peek_n(2).kind == TokenKind::Lt {
             let _kw = self.expect(TokenKind::KwEnum, "`enum`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
             let name = self.lex_at(name_idx).to_string();
+            if let Some(lang) = attrs.lang_item {
+                let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
+                self.table.cold.set_lang_item(lang, sym);
+            }
             let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
@@ -664,7 +702,7 @@ impl<'a> PodParser<'a> {
             );
             return;
         }
-        self.parse_concrete_enum(repr_opt);
+        self.parse_concrete_enum(attrs.repr, attrs.lang_item);
     }
 
     fn parse_top_impl(&mut self) {
@@ -724,10 +762,16 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             let attrs = std::mem::take(&mut pending_attrs);
+            if attrs.cfg_disabled {
+                sub.skip_prescan_item();
+                continue;
+            }
             match sub.peek().kind {
-                TokenKind::KwStruct => sub.parse_concrete_struct(attrs.derive_copy, attrs.repr),
-                TokenKind::KwUnion => sub.parse_concrete_union(attrs.repr),
-                TokenKind::KwEnum => sub.parse_concrete_enum(attrs.repr),
+                TokenKind::KwStruct => {
+                    sub.parse_concrete_struct(attrs.derive_copy, attrs.repr, attrs.lang_item)
+                }
+                TokenKind::KwUnion => sub.parse_concrete_union(attrs.repr, attrs.lang_item),
+                TokenKind::KwEnum => sub.parse_concrete_enum(attrs.repr, attrs.lang_item),
                 TokenKind::KwImpl => sub.parse_concrete_impl_block(),
                 TokenKind::KwFn | TokenKind::KwUnsafe => sub.parse_function(attrs),
                 _ => {
@@ -737,12 +781,20 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_concrete_struct(&mut self, is_copy: bool, repr_opt: Option<ReprSpec>) {
+    fn parse_concrete_struct(
+        &mut self,
+        is_copy: bool,
+        repr_opt: Option<ReprSpec>,
+        lang_item: Option<LangItem>,
+    ) {
         let kw = self.expect(TokenKind::KwStruct, "`struct`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
         let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
+        if let Some(lang) = lang_item {
+            self.table.cold.set_lang_item(lang, name);
+        }
         let sidx = self.table.structs.len();
         if !self.mod_stack.is_empty() {
             self.mod_local_structs.insert(raw_name, sidx);
@@ -800,12 +852,15 @@ impl<'a> PodParser<'a> {
         );
     }
 
-    fn parse_concrete_union(&mut self, repr_opt: Option<ReprSpec>) {
+    fn parse_concrete_union(&mut self, repr_opt: Option<ReprSpec>, lang_item: Option<LangItem>) {
         let kw = self.expect(TokenKind::KwUnion, "`union`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "union name");
         let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
+        if let Some(lang) = lang_item {
+            self.table.cold.set_lang_item(lang, name);
+        }
         let repr = repr_opt.unwrap_or_else(|| ReprSpec::of(ReprKind::Rust));
         if let Err(msg) = repr.validate_for(ReprTarget::Union) {
             self.errors.push(ParseError {
@@ -852,10 +907,13 @@ impl<'a> PodParser<'a> {
         );
     }
 
-    fn parse_trait_decl(&mut self) {
+    fn parse_trait_decl(&mut self, lang_item: Option<LangItem>) {
         let kw = self.expect(TokenKind::KwTrait, "`trait`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "trait name");
         let name = self.intern_at(name_idx);
+        if let Some(lang) = lang_item {
+            self.table.cold.set_lang_item(lang, name);
+        }
         self.skip_angle_args();
         self.expect(TokenKind::LBrace, "`{`");
         let mut required_methods = Vec::new();
@@ -963,6 +1021,11 @@ impl<'a> PodParser<'a> {
                 continue;
             }
             self.skip_visibility();
+            if pending_attrs.cfg_disabled {
+                pending_attrs = ParsedAttrFlags::default();
+                self.skip_prescan_item();
+                continue;
+            }
             if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe) {
                 let m_off = if self.peek().kind == TokenKind::KwUnsafe { 2 } else { 1 };
                 let m_tok = self.peek_n(m_off);
@@ -997,12 +1060,15 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_concrete_enum(&mut self, repr_opt: Option<ReprSpec>) {
+    fn parse_concrete_enum(&mut self, repr_opt: Option<ReprSpec>, lang_item: Option<LangItem>) {
         let kw = self.expect(TokenKind::KwEnum, "`enum`");
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
         let raw_name = self.lex_at(name_idx).to_string();
         let qual_name = self.qualify_in_mod(&raw_name);
         let name = self.table.symbols.intern(&qual_name);
+        if let Some(lang) = lang_item {
+            self.table.cold.set_lang_item(lang, name);
+        }
         let eidx = self.table.enums.len();
         if !self.mod_stack.is_empty() {
             self.mod_local_enums.insert(raw_name, eidx);
@@ -1102,6 +1168,7 @@ impl<'a> PodParser<'a> {
         self.expected_int_ty = None;
         self.expected_atomic_ty = None;
         self.expected_ptr_ty = None;
+        self.expected_transmute_ty = None;
         let mut is_unsafe = false;
         let mut fn_start_span = self.peek().span;
         if self.peek().kind == TokenKind::KwUnsafe {
@@ -1131,7 +1198,7 @@ impl<'a> PodParser<'a> {
             };
             if !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
-                self.capture_generic_fn_template(attrs.is_cfg_test || self.in_cfg_test_mod);
+                self.capture_generic_fn_template(attrs);
                 if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {
                     tmpl.is_unsafe |= is_unsafe;
                 }
@@ -1320,6 +1387,18 @@ impl<'a> PodParser<'a> {
         });
         if is_unsafe {
             self.table.cold.set_fn_unsafe(fn_idx, true);
+        }
+        if let Some(lang) = attrs.lang_item {
+            self.table.cold.set_lang_item(lang, name);
+        }
+        if attrs.inline_hint != InlineHint::None {
+            self.table.cold.set_fn_inline_hint(fn_idx, attrs.inline_hint);
+        }
+        if attrs.is_cold {
+            self.table.cold.set_fn_cold(fn_idx, true);
+        }
+        if attrs.is_intrinsic {
+            self.table.cold.set_fn_intrinsic(fn_idx, true);
         }
         self.table.set_fn_attrs(
             fn_idx,

@@ -1,6 +1,7 @@
 //! Zero-dependency token-level generic monomorphization (`struct<T>`, `enum<T>`, `impl<T>`)
 //! and free-variable capture analysis for zero-cost Rust closures.
 
+use crate::core::cold_meta::InlineHint;
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView, StructDef, StructFieldDef};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
@@ -13,6 +14,9 @@ pub(super) struct GenericFnTemplate {
     pub(super) impl_struct: Option<(usize, String)>,
     pub(super) is_cfg_test: bool,
     pub(super) is_unsafe: bool,
+    pub(super) inline_hint: InlineHint,
+    pub(super) is_cold: bool,
+    pub(super) is_intrinsic: bool,
     pub(super) type_params: Vec<String>,
     pub(super) param_type_tokens: Vec<Vec<(bool, String)>>,
     pub(super) fn_tokens: Vec<(bool, String)>,
@@ -500,6 +504,17 @@ pub(super) fn build_monomorphized_fn_source(
     if tmpl.is_cfg_test {
         out.push_str("#[cfg(test)]\n");
     }
+    match tmpl.inline_hint {
+        InlineHint::Always => out.push_str("#[inline(always)]\n"),
+        InlineHint::Never => out.push_str("#[inline(never)]\n"),
+        InlineHint::None => {}
+    }
+    if tmpl.is_cold {
+        out.push_str("#[cold]\n");
+    }
+    if tmpl.is_intrinsic {
+        out.push_str("#[rustc_intrinsic]\n");
+    }
     let tokens = &tmpl.fn_tokens;
     if tokens.len() < 2 {
         return out;
@@ -664,7 +679,8 @@ fn scan_expr_free(
         | ExprView::UnsafeBlock(e)
         | ExprView::RawAddrOf { target: e, .. }
         | ExprView::UnionInit { value: e, .. }
-        | ExprView::Cast { expr: e, .. } => {
+        | ExprView::Cast { expr: e, .. }
+        | ExprView::Transmute { expr: e, .. } => {
             scan_expr_free(table, e, scoped_scalars, bound, seen_out, out);
         }
         ExprView::FieldAccess { base, .. } => {

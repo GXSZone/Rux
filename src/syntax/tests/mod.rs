@@ -8,6 +8,7 @@ mod unit_core;
 mod wave_a1_float;
 mod wave_a2_unsafe;
 mod wave_a3_atomic_asm;
+mod wave_a5_attrs_intrinsics;
 
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{ExprId, StmtId};
@@ -90,7 +91,8 @@ fn collect_expr_calls(table: &AstTable, eid: ExprId, callees: &mut Vec<String>) 
         | ExprView::UnsafeBlock(inner)
         | ExprView::RawAddrOf { target: inner, .. }
         | ExprView::UnionInit { value: inner, .. }
-        | ExprView::Cast { expr: inner, .. } => collect_expr_calls(table, inner, callees),
+        | ExprView::Cast { expr: inner, .. }
+        | ExprView::Transmute { expr: inner, .. } => collect_expr_calls(table, inner, callees),
         ExprView::Binary { lhs, rhs, .. }
         | ExprView::SliceIndex { base: lhs, index: rhs } => {
             collect_expr_calls(table, lhs, callees);

@@ -861,7 +861,10 @@ impl<'a> PodParser<'a> {
                 return lowered;
             }
             if self.peek().kind == TokenKind::LParen {
-                let expected_params = self.lookup_fn_param_types(&joined, false);
+                let mut expected_params = self.lookup_fn_param_types(&joined, false);
+                if expected_params.is_empty() {
+                    expected_params = self.expected_params_for_intrinsic(&joined, &explicit_targs);
+                }
                 let (args, end_p) = self.parse_paren_args_with_expected(&expected_params);
                 let call_sp = Span::new(tok.span.start, end_p);
                 if let Some(intrinsic) =
@@ -927,7 +930,11 @@ impl<'a> PodParser<'a> {
             } else {
                 let target_name = self.resolve_unqualified_call_name(&resolved_ident);
                 let norm = normalize_std_path(&target_name, &self.std_fn_aliases);
-                self.lookup_fn_param_types(&norm, false)
+                let mut params = self.lookup_fn_param_types(&norm, false);
+                if params.is_empty() {
+                    params = self.expected_params_for_intrinsic(&target_name, &explicit_targs);
+                }
+                params
             };
             let (mut args, end_p) = self.parse_paren_args_with_expected(&expected_params);
             let call_sp = Span::new(tok.span.start, end_p);

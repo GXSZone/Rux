@@ -403,6 +403,9 @@ impl<'a> PodParser<'a> {
                 .resolve_expr_type_inner(target, overrides, depth + 1)
                 .map(|t| TypeId::raw_ptr_of(t, is_mut)),
             ExprView::SizeOf(_) | ExprView::AlignOf(_) => Some(TypeId::USIZE),
+            ExprView::Transmute { target_ty, .. } => {
+                (target_ty != TypeId::UNKNOWN).then_some(target_ty)
+            }
             ExprView::InlineAsm(_) => Some(TypeId::UNIT),
             ExprView::UnsafeBlock(inner) => self.resolve_expr_type_inner(inner, overrides, depth + 1),
             ExprView::FieldAccess { base, field } => {
@@ -577,7 +580,26 @@ impl<'a> PodParser<'a> {
                         self.resolve_expr_type_inner(recv, overrides, depth + 1)
                             .and_then(|t| t.strip_one_raw_ptr().map(|(inner, _)| inner))
                     }
-                    "ptr::write" => Some(TypeId::UNIT),
+                    "ptr::write"
+                    | "intrinsic::copy_nonoverlapping"
+                    | "intrinsic::copy"
+                    | "intrinsic::write_bytes" => Some(TypeId::UNIT),
+                    "intrinsic::needs_drop"
+                    | "intrinsic::likely"
+                    | "intrinsic::unlikely" => Some(TypeId::BOOL),
+                    "intrinsic::ctlz" | "intrinsic::cttz" | "intrinsic::ctpop" => {
+                        Some(TypeId::U32)
+                    }
+                    "intrinsic::bswap"
+                    | "intrinsic::rol"
+                    | "intrinsic::ror"
+                    | "intrinsic::black_box"
+                        if arg_count >= 1 =>
+                    {
+                        let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
+                        self.resolve_expr_type_inner(arg0, overrides, depth + 1)
+                    }
+                    "intrinsic::abort" => Some(TypeId::NEVER),
                     "atomic::new::AtomicBool" => Some(TypeId::ATOMIC_BOOL),
                     "atomic::new::AtomicI32" => Some(TypeId::ATOMIC_I32),
                     "atomic::new::AtomicU32" => Some(TypeId::ATOMIC_U32),

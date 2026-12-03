@@ -1,6 +1,6 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
-use crate::core::cold_meta::UnionDef;
+use crate::core::cold_meta::{InlineHint, LangItem, UnionDef};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -29,6 +29,11 @@ pub(super) struct ParsedAttrFlags {
     pub(super) derive_copy: bool,
     pub(super) is_test: bool,
     pub(super) is_cfg_test: bool,
+    pub(super) cfg_disabled: bool,
+    pub(super) is_cold: bool,
+    pub(super) is_intrinsic: bool,
+    pub(super) inline_hint: InlineHint,
+    pub(super) lang_item: Option<LangItem>,
     pub(super) repr: Option<ReprSpec>,
 }
 
@@ -37,6 +42,15 @@ impl ParsedAttrFlags {
         self.derive_copy |= other.derive_copy;
         self.is_test |= other.is_test;
         self.is_cfg_test |= other.is_cfg_test;
+        self.cfg_disabled |= other.cfg_disabled;
+        self.is_cold |= other.is_cold;
+        self.is_intrinsic |= other.is_intrinsic;
+        if other.inline_hint != InlineHint::None {
+            self.inline_hint = other.inline_hint;
+        }
+        if other.lang_item.is_some() {
+            self.lang_item = other.lang_item;
+        }
         if let Some(repr) = other.repr {
             match self.repr {
                 Some(ref mut existing) => {
@@ -100,6 +114,7 @@ pub struct PodParser<'a> {
     pub(super) expected_int_ty: Option<TypeId>,
     pub(super) expected_atomic_ty: Option<TypeId>,
     pub(super) expected_ptr_ty: Option<TypeId>,
+    pub(super) expected_transmute_ty: Option<TypeId>,
     pub(super) unsuffixed_floats: HashMap<ExprId, Span>,
     pub(super) unsuffixed_ints: HashSet<ExprId>,
     pub(super) pending_close_gt: bool,
@@ -185,6 +200,7 @@ impl<'a> PodParser<'a> {
             expected_int_ty: None,
             expected_atomic_ty: None,
             expected_ptr_ty: None,
+            expected_transmute_ty: None,
             unsuffixed_floats: HashMap::new(),
             unsuffixed_ints: HashSet::new(),
             pending_close_gt: false,
@@ -481,82 +497,352 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    /// Parses `#[...]` or `#![...]` attributes and extracts `Copy`, `test`, and `cfg(test)` flags.
-    pub(super) fn parse_attribute_flags(&mut self) -> ParsedAttrFlags {
-        self.advance(); // `#`
-        if self.peek().kind == TokenKind::Bang {
-            self.advance(); // `#!`
+    fn strip_attr_quotes(raw: &str) -> &str {
+        raw.trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw)
+    }
+
+    fn skip_balanced_parens(&mut self) {
+        if self.peek().kind != TokenKind::LParen {
+            return;
         }
-        let mut flags = ParsedAttrFlags::default();
-        if self.peek().kind == TokenKind::LBracket {
-            self.advance();
-            let mut depth = 1usize;
-            let mut paren_depth = 0usize;
-            let mut in_derive = false;
-            let mut in_cfg = false;
-            let mut not_depth: Option<usize> = None;
-            let mut top_idents: Vec<String> = Vec::new();
-            while !self.is_eof() && depth > 0 {
-                let (tok, tok_idx) = self.advance_idx();
-                match tok.kind {
-                    TokenKind::LBracket => depth += 1,
-                    TokenKind::RBracket => depth -= 1,
-                    TokenKind::LParen if depth == 1 => {
-                        paren_depth += 1;
+        self.advance();
+        let mut pdepth = 1usize;
+        while !self.is_eof() && pdepth > 0 {
+            match self.advance().kind {
+                TokenKind::LParen => pdepth += 1,
+                TokenKind::RParen => pdepth -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn eval_cfg_predicate(&mut self) -> (Option<bool>, bool) {
+        let (tok, tok_idx) = self.advance_idx();
+        let key = self.lex_at(tok_idx).to_string();
+        if tok.kind != TokenKind::Ident {
+            return (Some(false), false);
+        }
+        match key.as_str() {
+            "all" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let mut has_unknown_test = false;
+                let mut disabled = false;
+                let mut saw_test = false;
+                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        continue;
                     }
-                    TokenKind::RParen if depth == 1 => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        if not_depth.is_some_and(|nd| paren_depth < nd) {
-                            not_depth = None;
-                        }
-                        if paren_depth == 0 {
-                            in_derive = false;
-                            in_cfg = false;
-                            not_depth = None;
-                        }
+                    let (res, is_t) = self.eval_cfg_predicate();
+                    saw_test |= is_t;
+                    match res {
+                        Some(false) => disabled = true,
+                        None => has_unknown_test = true,
+                        Some(true) => {}
                     }
-                    TokenKind::Ident if depth == 1 => {
-                        let lx = self.lex_at(tok_idx).to_string();
-                        if paren_depth == 0 {
-                            if lx == "repr" && self.peek().kind == TokenKind::LParen {
-                                if let Some(spec) = self.parse_repr_attr_args(tok.span) {
-                                    match flags.repr {
-                                        Some(ref mut existing) => {
-                                            if let Err(msg) = existing.merge(spec) {
-                                                self.errors.push(ParseError {
-                                                    message: msg,
-                                                    span: tok.span,
-                                                });
-                                            }
-                                        }
-                                        None => flags.repr = Some(spec),
-                                    }
-                                }
-                                top_idents.push(lx);
-                                continue;
-                            }
-                            if lx == "derive" {
-                                in_derive = true;
-                            } else if lx == "cfg" {
-                                in_cfg = true;
-                            }
-                            top_idents.push(lx);
-                        } else if in_derive && lx == "Copy" {
-                            flags.derive_copy = true;
-                        } else if in_cfg && lx == "not" {
-                            not_depth = Some(paren_depth + 1);
-                        } else if in_cfg && lx == "test" && not_depth.is_none() {
-                            flags.is_cfg_test = true;
-                        }
-                    }
-                    _ => {}
+                }
+                if self.peek().kind == TokenKind::RParen {
+                    self.advance();
+                }
+                if disabled {
+                    (Some(false), false)
+                } else if has_unknown_test {
+                    (None, saw_test)
+                } else {
+                    (Some(true), false)
                 }
             }
-            if top_idents.last().map(|s| s.as_str()) == Some("test") && !in_cfg && !in_derive {
-                flags.is_test = true;
+            "any" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let mut enabled = false;
+                let mut has_unknown_test = false;
+                let mut saw_test = false;
+                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        continue;
+                    }
+                    let (res, is_t) = self.eval_cfg_predicate();
+                    saw_test |= is_t;
+                    match res {
+                        Some(true) => enabled = true,
+                        None => has_unknown_test = true,
+                        Some(false) => {}
+                    }
+                }
+                if self.peek().kind == TokenKind::RParen {
+                    self.advance();
+                }
+                if enabled {
+                    (Some(true), false)
+                } else if has_unknown_test {
+                    (None, saw_test)
+                } else {
+                    (Some(false), false)
+                }
+            }
+            "not" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let (inner, _) = if self.peek().kind != TokenKind::RParen {
+                    self.eval_cfg_predicate()
+                } else {
+                    (Some(false), false)
+                };
+                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
+                    self.advance();
+                }
+                if self.peek().kind == TokenKind::RParen {
+                    self.advance();
+                }
+                match inner {
+                    Some(b) => (Some(!b), false),
+                    None => (None, false),
+                }
+            }
+            "test" => (None, true),
+            "true" => (Some(true), false),
+            "false" => (Some(false), false),
+            "windows" => (Some(cfg!(windows)), false),
+            "unix" => (Some(cfg!(unix)), false),
+            "linux" => (Some(std::env::consts::OS == "linux"), false),
+            "macos" => (Some(std::env::consts::OS == "macos"), false),
+            "debug_assertions" => (Some(cfg!(debug_assertions)), false),
+            _ => {
+                if self.peek().kind == TokenKind::Eq {
+                    self.advance();
+                    let (vtok, vidx) = self.advance_idx();
+                    let val = if vtok.kind == TokenKind::StrLit {
+                        Self::strip_attr_quotes(self.lex_at(vidx)).to_string()
+                    } else {
+                        self.lex_at(vidx).to_string()
+                    };
+                    let matched = match key.as_str() {
+                        "target_arch" => val == std::env::consts::ARCH,
+                        "target_os" => val == std::env::consts::OS,
+                        "target_family" => val == std::env::consts::FAMILY,
+                        "target_pointer_width" => {
+                            let pw = if cfg!(target_pointer_width = "64") {
+                                "64"
+                            } else {
+                                "32"
+                            };
+                            val == pw
+                        }
+                        "target_endian" => {
+                            let ed = if cfg!(target_endian = "little") {
+                                "little"
+                            } else {
+                                "big"
+                            };
+                            val == ed
+                        }
+                        "feature" => self.table.cold.features.iter().any(|f| f == &val),
+                        _ => false,
+                    };
+                    (Some(matched), false)
+                } else {
+                    self.skip_balanced_parens();
+                    (Some(false), false)
+                }
             }
         }
-        flags
+    }
+
+    fn parse_inner_attr_item(&mut self, lx: &str) {
+        match lx {
+            "no_std" => self.table.cold.no_std = true,
+            "no_main" => self.table.cold.no_main = true,
+            "feature" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let mut pdepth = 1usize;
+                while !self.is_eof() && pdepth > 0 {
+                    let (t, tidx) = self.advance_idx();
+                    match t.kind {
+                        TokenKind::LParen => pdepth += 1,
+                        TokenKind::RParen => pdepth -= 1,
+                        TokenKind::Ident if pdepth == 1 => {
+                            let feat = self.lex_at(tidx).to_string();
+                            if !self.table.cold.features.iter().any(|f| f == &feat) {
+                                self.table.cold.features.push(feat);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                if self.peek().kind == TokenKind::LParen {
+                    self.skip_balanced_parens();
+                } else if self.peek().kind == TokenKind::Eq {
+                    self.advance();
+                    if !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                        self.advance();
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_outer_attr_item(
+        &mut self,
+        lx: &str,
+        span: Span,
+        flags: &mut ParsedAttrFlags,
+    ) {
+        match lx {
+            "repr" if self.peek().kind == TokenKind::LParen => {
+                if let Some(spec) = self.parse_repr_attr_args(span) {
+                    match flags.repr {
+                        Some(ref mut existing) => {
+                            if let Err(msg) = existing.merge(spec) {
+                                self.errors.push(ParseError { message: msg, span });
+                            }
+                        }
+                        None => flags.repr = Some(spec),
+                    }
+                }
+            }
+            "derive" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let mut pdepth = 1usize;
+                while !self.is_eof() && pdepth > 0 {
+                    let (t, tidx) = self.advance_idx();
+                    match t.kind {
+                        TokenKind::LParen => pdepth += 1,
+                        TokenKind::RParen => pdepth -= 1,
+                        TokenKind::Ident if pdepth == 1 && self.lex_at(tidx) == "Copy" => {
+                            flags.derive_copy = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "cfg" if self.peek().kind == TokenKind::LParen => {
+                self.advance();
+                let (res, is_test_cfg) = self.eval_cfg_predicate();
+                let mut pdepth = 1usize;
+                while !self.is_eof() && pdepth > 0 {
+                    match self.advance().kind {
+                        TokenKind::LParen => pdepth += 1,
+                        TokenKind::RParen => pdepth -= 1,
+                        _ => {}
+                    }
+                }
+                if res == Some(false) {
+                    flags.cfg_disabled = true;
+                } else if is_test_cfg {
+                    flags.is_cfg_test = true;
+                }
+            }
+            "inline" => {
+                if self.peek().kind == TokenKind::LParen {
+                    self.advance();
+                    let mut pdepth = 1usize;
+                    let mut hint = InlineHint::Always;
+                    while !self.is_eof() && pdepth > 0 {
+                        let (t, tidx) = self.advance_idx();
+                        match t.kind {
+                            TokenKind::LParen => pdepth += 1,
+                            TokenKind::RParen => pdepth -= 1,
+                            TokenKind::Ident if pdepth == 1 => {
+                                if self.lex_at(tidx) == "never" {
+                                    hint = InlineHint::Never;
+                                } else if self.lex_at(tidx) == "always" {
+                                    hint = InlineHint::Always;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    flags.inline_hint = hint;
+                } else {
+                    flags.inline_hint = InlineHint::Always;
+                }
+            }
+            "cold" => flags.is_cold = true,
+            "rustc_intrinsic" => flags.is_intrinsic = true,
+            "lang" if self.peek().kind == TokenKind::Eq => {
+                self.advance();
+                if self.peek().kind == TokenKind::StrLit {
+                    let (_, vidx) = self.advance_idx();
+                    let val = Self::strip_attr_quotes(self.lex_at(vidx));
+                    flags.lang_item = LangItem::parse(val);
+                }
+            }
+            "test" => flags.is_test = true,
+            _ => {
+                if self.peek().kind == TokenKind::LParen {
+                    self.skip_balanced_parens();
+                } else if self.peek().kind == TokenKind::Eq {
+                    self.advance();
+                    if !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                        self.advance();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses `#[...]` or `#![...]` attributes and extracts Wave A2/A5 crate and item flags.
+    pub(super) fn parse_attribute_flags(&mut self) -> ParsedAttrFlags {
+        self.advance(); // `#`
+        let is_inner = if self.peek().kind == TokenKind::Bang {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let mut flags = ParsedAttrFlags::default();
+        if self.peek().kind != TokenKind::LBracket {
+            return flags;
+        }
+        self.advance(); // `[`
+        while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+            let (tok, tok_idx) = self.advance_idx();
+            match tok.kind {
+                TokenKind::Comma => continue,
+                TokenKind::LBracket => {
+                    let mut bdepth = 1usize;
+                    while !self.is_eof() && bdepth > 0 {
+                        match self.advance().kind {
+                            TokenKind::LBracket => bdepth += 1,
+                            TokenKind::RBracket => bdepth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                TokenKind::LParen => {
+                    let mut pdepth = 1usize;
+                    while !self.is_eof() && pdepth > 0 {
+                        match self.advance().kind {
+                            TokenKind::LParen => pdepth += 1,
+                            TokenKind::RParen => pdepth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                TokenKind::Ident => {
+                    let lx = self.lex_at(tok_idx).to_string();
+                    if is_inner {
+                        self.parse_inner_attr_item(&lx);
+                    } else {
+                        self.parse_outer_attr_item(&lx, tok.span, &mut flags);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.peek().kind == TokenKind::RBracket {
+            self.advance();
+        }
+        if is_inner {
+            ParsedAttrFlags::default()
+        } else {
+            flags
+        }
     }
 
     fn parse_repr_attr_args(&mut self, attr_span: Span) -> Option<ReprSpec> {

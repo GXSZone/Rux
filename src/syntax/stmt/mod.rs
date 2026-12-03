@@ -129,6 +129,7 @@ impl<'a> PodParser<'a> {
                 let prev_exp_int = self.expected_int_ty;
                 let prev_exp_ptr = self.expected_ptr_ty;
                 let prev_exp_atomic = self.expected_atomic_ty;
+                let prev_exp_transmute = self.expected_transmute_ty;
                 self.expected_float_ty = if self.current_return_ty == TypeId::F32 {
                     Some(TypeId::F32)
                 } else {
@@ -145,11 +146,15 @@ impl<'a> PodParser<'a> {
                     .atomic_info()
                     .is_some()
                     .then_some(self.current_return_ty);
+                self.expected_transmute_ty = (self.current_return_ty != TypeId::UNKNOWN
+                    && self.current_return_ty != TypeId::UNIT)
+                    .then_some(self.current_return_ty);
                 let val = self.parse_expr(0);
                 self.expected_float_ty = prev_exp_float;
                 self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
                 self.expected_atomic_ty = prev_exp_atomic;
+                self.expected_transmute_ty = prev_exp_transmute;
                 let semi = self.expect(TokenKind::Semi, "`;`");
                 out.extend(self.pending_stmts.drain(..));
                 out.push((
@@ -1034,6 +1039,7 @@ impl<'a> PodParser<'a> {
         let prev_exp_int = self.expected_int_ty;
         let prev_exp_ptr = self.expected_ptr_ty;
         let prev_exp_atomic = self.expected_atomic_ty;
+        let prev_exp_transmute = self.expected_transmute_ty;
         self.expected_float_ty = match ty.classify() {
             TypeKind::Primitive(_) if ty == TypeId::F32 => Some(TypeId::F32),
             TypeKind::Array(elem, _) | TypeKind::Vec(elem) if elem == TypeId::F32 => {
@@ -1050,11 +1056,13 @@ impl<'a> PodParser<'a> {
         };
         self.expected_ptr_ty = ty.is_raw_ptr().then_some(ty);
         self.expected_atomic_ty = ty.atomic_info().is_some().then_some(ty);
+        self.expected_transmute_ty = (ty != TypeId::UNKNOWN).then_some(ty);
         let init = self.parse_expr(0);
         self.expected_float_ty = prev_exp_float;
         self.expected_int_ty = prev_exp_int;
         self.expected_ptr_ty = prev_exp_ptr;
         self.expected_atomic_ty = prev_exp_atomic;
+        self.expected_transmute_ty = prev_exp_transmute;
         self.expected_struct_name = prev_expected;
         out.extend(self.pending_stmts.drain(..));
 

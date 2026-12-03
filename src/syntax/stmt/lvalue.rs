@@ -15,6 +15,7 @@ impl<'a> PodParser<'a> {
         let prev_float = self.expected_float_ty;
         let prev_int = self.expected_int_ty;
         let prev_ptr = self.expected_ptr_ty;
+        let prev_transmute = self.expected_transmute_ty;
         self.expected_float_ty = if lhs_ty == Some(TypeId::F32) {
             Some(TypeId::F32)
         } else {
@@ -22,10 +23,12 @@ impl<'a> PodParser<'a> {
         };
         self.expected_int_ty = lhs_ty.filter(|&t| Self::is_64bit_int_ty(t));
         self.expected_ptr_ty = lhs_ty.filter(|t| t.is_raw_ptr());
+        self.expected_transmute_ty = lhs_ty.filter(|&t| t != TypeId::UNKNOWN);
         let rhs = self.parse_expr(0);
         self.expected_float_ty = prev_float;
         self.expected_int_ty = prev_int;
         self.expected_ptr_ty = prev_ptr;
+        self.expected_transmute_ty = prev_transmute;
         rhs
     }
 
@@ -527,7 +530,16 @@ impl<'a> PodParser<'a> {
     }
 
     pub(super) fn parse_tail_or_expr_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
+        let prev_transmute = self.expected_transmute_ty;
+        if !self.in_expr_block
+            && self.expected_transmute_ty.is_none()
+            && self.current_return_ty != TypeId::UNKNOWN
+            && self.current_return_ty != TypeId::UNIT
+        {
+            self.expected_transmute_ty = Some(self.current_return_ty);
+        }
         let expr = self.parse_expr(0);
+        self.expected_transmute_ty = prev_transmute;
         out.extend(self.pending_stmts.drain(..));
         if Self::is_assign_or_compound_token(self.peek().kind) {
             let (eq_tok, eq_idx) = self.advance_idx();

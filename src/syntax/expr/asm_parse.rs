@@ -283,10 +283,12 @@ impl<'a> PodParser<'a> {
         let prev_exp_int = self.expected_int_ty;
         let prev_exp_ptr = self.expected_ptr_ty;
         let prev_exp_atomic = self.expected_atomic_ty;
+        let prev_exp_transmute = self.expected_transmute_ty;
         self.expected_float_ty = None;
         self.expected_int_ty = None;
         self.expected_ptr_ty = None;
         self.expected_atomic_ty = None;
+        self.expected_transmute_ty = None;
 
         let mut tmpl_parts: Vec<String> = Vec::new();
         while !self.is_eof() && self.peek().kind == TokenKind::StrLit {
@@ -333,6 +335,7 @@ impl<'a> PodParser<'a> {
         self.expected_int_ty = prev_exp_int;
         self.expected_ptr_ty = prev_exp_ptr;
         self.expected_atomic_ty = prev_exp_atomic;
+        self.expected_transmute_ty = prev_exp_transmute;
 
         let spec = InlineAsmSpec {
             template: tmpl_parts.join("\n"),

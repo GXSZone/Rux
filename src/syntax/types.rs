@@ -38,6 +38,7 @@ pub(super) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
         "AtomicIsize" => Some(TypeId::ATOMIC_ISIZE),
         "AtomicUsize" => Some(TypeId::ATOMIC_USIZE),
         "Ordering" => Some(TypeId::ORDERING),
+        "!" => Some(TypeId::NEVER),
         _ => None,
     }
 }
@@ -767,6 +768,10 @@ impl<'a> PodParser<'a> {
     }
 
     pub(super) fn parse_type_with_borrow(&mut self) -> (TypeId, Option<BorrowKind>) {
+        if self.peek().kind == TokenKind::Bang {
+            self.advance();
+            return (TypeId::NEVER, None);
+        }
         if self.peek().kind == TokenKind::Star {
             let star_tok = self.advance();
             let mutable = match self.peek().kind {

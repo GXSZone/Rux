@@ -27,6 +27,7 @@ impl<'a> PodParser<'a> {
         let prev_exp_int = self.expected_int_ty;
         let prev_exp_ptr = self.expected_ptr_ty;
         let prev_exp_atomic = self.expected_atomic_ty;
+        let prev_exp_transmute = self.expected_transmute_ty;
         let expr_hook = self.parse_expr_hook;
         let mut args = Vec::new();
         let mut idx = 0usize;
@@ -40,6 +41,7 @@ impl<'a> PodParser<'a> {
             self.expected_int_ty = exp.filter(|&t| Self::is_64bit_int_ty(t));
             self.expected_ptr_ty = exp.filter(|t| t.is_raw_ptr());
             self.expected_atomic_ty = exp.filter(|t| t.atomic_info().is_some());
+            self.expected_transmute_ty = exp.filter(|&t| t != TypeId::UNKNOWN);
             args.push(expr_hook(self, 0));
             idx += 1;
             if self.peek().kind == TokenKind::Comma {
@@ -50,6 +52,7 @@ impl<'a> PodParser<'a> {
         self.expected_int_ty = prev_exp_int;
         self.expected_ptr_ty = prev_exp_ptr;
         self.expected_atomic_ty = prev_exp_atomic;
+        self.expected_transmute_ty = prev_exp_transmute;
         let rp = self.expect(TokenKind::RParen, "`)`");
         (args, rp.span.end)
     }
@@ -706,6 +709,20 @@ impl<'a> PodParser<'a> {
                     let _ = self.ensure_result_enum(inner_ty, inner_ty);
                 }
                 return Some(self.push_recv_call(&format!("atomic::{}", mname), expr, args, sp));
+            }
+        }
+        if self.resolve_expr_type(expr).is_some_and(|t| t.is_integer()) {
+            let bit_op = match (mname, args.len()) {
+                ("leading_zeros", 0) => Some("intrinsic::ctlz"),
+                ("trailing_zeros", 0) => Some("intrinsic::cttz"),
+                ("count_ones", 0) => Some("intrinsic::ctpop"),
+                ("swap_bytes", 0) => Some("intrinsic::bswap"),
+                ("rotate_left", 1) => Some("intrinsic::rol"),
+                ("rotate_right", 1) => Some("intrinsic::ror"),
+                _ => None,
+            };
+            if let Some(callee) = bit_op {
+                return Some(self.push_recv_call(callee, expr, args, sp));
             }
         }
         if matches!(mname, "copied" | "cloned") && args.is_empty() {

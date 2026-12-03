@@ -91,6 +91,7 @@ impl<'a> PodParser<'a> {
                 let prev_exp_int = self.expected_int_ty;
                 let prev_exp_ptr = self.expected_ptr_ty;
                 let prev_exp_atomic = self.expected_atomic_ty;
+                let prev_exp_transmute = self.expected_transmute_ty;
                 let field_ty = expected_fields.and_then(|fs| {
                     fs.iter().find(|&&(k, _)| k == f_sym).map(|&(_, ty)| ty)
                 });
@@ -102,11 +103,13 @@ impl<'a> PodParser<'a> {
                 self.expected_int_ty = field_ty.filter(|&t| Self::is_64bit_int_ty(t));
                 self.expected_ptr_ty = field_ty.filter(|t| t.is_raw_ptr());
                 self.expected_atomic_ty = field_ty.filter(|t| t.atomic_info().is_some());
+                self.expected_transmute_ty = field_ty.filter(|&t| t != TypeId::UNKNOWN);
                 let v = expr_hook(self, 0);
                 self.expected_float_ty = prev_exp_float;
                 self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
                 self.expected_atomic_ty = prev_exp_atomic;
+                self.expected_transmute_ty = prev_exp_transmute;
                 v
             } else {
                 self.table.pod.push_expr(ExprView::Var(f_sym), f_tok.span)
@@ -158,6 +161,46 @@ impl<'a> PodParser<'a> {
         )
     }
 
+    fn is_transmute_path(full_name: &str) -> bool {
+        matches!(
+            full_name,
+            "transmute"
+                | "mem::transmute"
+                | "core::mem::transmute"
+                | "std::mem::transmute"
+                | "intrinsics::transmute"
+                | "core::intrinsics::transmute"
+                | "std::intrinsics::transmute"
+        )
+    }
+
+    pub(super) fn expected_params_for_intrinsic(
+        &mut self,
+        full_name: &str,
+        explicit_targs: &[String],
+    ) -> Vec<TypeId> {
+        if Self::is_transmute_path(full_name) && explicit_targs.len() >= 2 {
+            let src = explicit_targs[0].trim();
+            if !src.is_empty() && src != "_" {
+                return vec![self.parse_type_from_str(src)];
+            }
+        }
+        Vec::new()
+    }
+
+    fn push_intrinsic_call(&mut self, name: &str, args: &[ExprId], span: Span) -> ExprId {
+        let callee = self.table.symbols.intern(name);
+        let (list_start, arg_count) = self.table.pod.push_expr_list(args);
+        self.table.pod.push_expr(
+            ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            },
+            span,
+        )
+    }
+
     pub(super) fn try_lower_intrinsic_call(
         &mut self,
         full_name: &str,
@@ -165,6 +208,29 @@ impl<'a> PodParser<'a> {
         args: &[ExprId],
         span: Span,
     ) -> Option<ExprId> {
+        if Self::is_transmute_path(full_name) && args.len() == 1 {
+            let explicit_dst = explicit_targs
+                .last()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "_");
+            let target_ty = match explicit_dst {
+                Some(dst_src) => self.parse_type_from_str(dst_src),
+                None => self
+                    .expected_transmute_ty
+                    .or(self.expected_ptr_ty)
+                    .or(self.expected_float_ty)
+                    .or(self.expected_int_ty)
+                    .or(self.expected_atomic_ty)
+                    .unwrap_or(TypeId::UNKNOWN),
+            };
+            return Some(self.table.pod.push_expr(
+                ExprView::Transmute {
+                    expr: args[0],
+                    target_ty,
+                },
+                span,
+            ));
+        }
         if args.is_empty()
             && explicit_targs.len() == 1
             && matches!(
@@ -184,6 +250,27 @@ impl<'a> PodParser<'a> {
         {
             let ty = self.parse_type_from_str(&explicit_targs[0]);
             return Some(self.table.pod.push_expr(ExprView::AlignOf(ty), span));
+        }
+        if args.is_empty()
+            && explicit_targs.len() == 1
+            && matches!(
+                full_name,
+                "needs_drop"
+                    | "mem::needs_drop"
+                    | "core::mem::needs_drop"
+                    | "std::mem::needs_drop"
+                    | "intrinsics::needs_drop"
+                    | "core::intrinsics::needs_drop"
+                    | "std::intrinsics::needs_drop"
+            )
+        {
+            let ty = self.parse_type_from_str(&explicit_targs[0]);
+            let zero = self.table.pod.push_expr(ExprView::IntLit(0), span);
+            let marker = self
+                .table
+                .pod
+                .push_expr(ExprView::Cast { expr: zero, ty }, span);
+            return Some(self.push_intrinsic_call("intrinsic::needs_drop", &[marker], span));
         }
         if args.is_empty()
             && matches!(
@@ -215,19 +302,95 @@ impl<'a> PodParser<'a> {
                         .push_expr(ExprView::Cast { expr: zero, ty: exp_ty }, span),
                 );
             }
-            let callee = self.table.symbols.intern(if is_mut {
-                "core::ptr::null_mut"
-            } else {
-                "core::ptr::null"
-            });
-            return Some(self.table.pod.push_expr(
-                ExprView::Call {
-                    callee,
-                    list_start: 0,
-                    arg_count: 0,
-                },
+            return Some(self.push_intrinsic_call(
+                if is_mut { "core::ptr::null_mut" } else { "core::ptr::null" },
+                &[],
                 span,
             ));
+        }
+        if args.len() == 3 {
+            let mem_op = match full_name {
+                "copy_nonoverlapping"
+                | "intrinsics::copy_nonoverlapping"
+                | "core::intrinsics::copy_nonoverlapping"
+                | "std::intrinsics::copy_nonoverlapping"
+                | "ptr::copy_nonoverlapping"
+                | "core::ptr::copy_nonoverlapping"
+                | "std::ptr::copy_nonoverlapping" => Some("intrinsic::copy_nonoverlapping"),
+                "intrinsics::copy"
+                | "core::intrinsics::copy"
+                | "std::intrinsics::copy"
+                | "ptr::copy"
+                | "core::ptr::copy"
+                | "std::ptr::copy" => Some("intrinsic::copy"),
+                "write_bytes"
+                | "intrinsics::write_bytes"
+                | "core::intrinsics::write_bytes"
+                | "std::intrinsics::write_bytes"
+                | "ptr::write_bytes"
+                | "core::ptr::write_bytes"
+                | "std::ptr::write_bytes" => Some("intrinsic::write_bytes"),
+                _ => None,
+            };
+            if let Some(callee) = mem_op {
+                return Some(self.push_intrinsic_call(callee, args, span));
+            }
+        }
+        if args.len() == 1 {
+            let unary_op = match full_name {
+                "ctlz" | "intrinsics::ctlz" | "core::intrinsics::ctlz"
+                | "std::intrinsics::ctlz" => Some("intrinsic::ctlz"),
+                "cttz" | "intrinsics::cttz" | "core::intrinsics::cttz"
+                | "std::intrinsics::cttz" => Some("intrinsic::cttz"),
+                "ctpop" | "intrinsics::ctpop" | "core::intrinsics::ctpop"
+                | "std::intrinsics::ctpop" => Some("intrinsic::ctpop"),
+                "bswap" | "intrinsics::bswap" | "core::intrinsics::bswap"
+                | "std::intrinsics::bswap" => Some("intrinsic::bswap"),
+                "likely" | "intrinsics::likely" | "core::intrinsics::likely"
+                | "std::intrinsics::likely" => Some("intrinsic::likely"),
+                "unlikely" | "intrinsics::unlikely" | "core::intrinsics::unlikely"
+                | "std::intrinsics::unlikely" => Some("intrinsic::unlikely"),
+                "black_box" | "hint::black_box" | "core::hint::black_box"
+                | "std::hint::black_box" | "intrinsics::black_box"
+                | "core::intrinsics::black_box" | "std::intrinsics::black_box" => {
+                    Some("intrinsic::black_box")
+                }
+                _ => None,
+            };
+            if let Some(callee) = unary_op {
+                return Some(self.push_intrinsic_call(callee, args, span));
+            }
+        }
+        if args.len() == 2 {
+            let rot_op = match full_name {
+                "rotate_left"
+                | "intrinsics::rotate_left"
+                | "core::intrinsics::rotate_left"
+                | "std::intrinsics::rotate_left" => Some("intrinsic::rol"),
+                "rotate_right"
+                | "intrinsics::rotate_right"
+                | "core::intrinsics::rotate_right"
+                | "std::intrinsics::rotate_right" => Some("intrinsic::ror"),
+                _ => None,
+            };
+            if let Some(callee) = rot_op {
+                return Some(self.push_intrinsic_call(callee, args, span));
+            }
+        }
+        if args.is_empty()
+            && matches!(
+                full_name,
+                "abort"
+                    | "intrinsics::abort"
+                    | "core::intrinsics::abort"
+                    | "std::intrinsics::abort"
+                    | "unreachable_unchecked"
+                    | "hint::unreachable_unchecked"
+                    | "core::hint::unreachable_unchecked"
+                    | "std::hint::unreachable_unchecked"
+            )
+        {
+            return Some(self.push_intrinsic_call("intrinsic::abort", &[], span));
         }
         None
     }
