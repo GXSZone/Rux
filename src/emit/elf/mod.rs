@@ -1,28 +1,40 @@
-//! Linux x86_64 and AArch64 ultra-compact static ELF64 executable emitter.
+//! Linux x86_64 and AArch64 ELF64 executable emitter.
+//!
+//! Preserves a zero-bloat 120-byte header single-`PT_LOAD` static `ET_EXEC` fast path
+//! when `ext_dyn_imports`, `rw_data`, `bss_size`, and `exports` are empty, and emits
+//! full dynamic `PT_INTERP` / `PT_DYNAMIC` / `.rela.plt` / `.plt` / `.got.plt` images
+//! when dynamic linking or RW data is required.
 //!
 //! Boundary invariant: depends strictly on `crate::core` and `crate::link::LinkedImage`
 //! (plus parent `EmittedBinary`), maintaining zero cross-coupling with sibling `emit` backends.
+
+mod dyn_elf;
+mod tables;
+
+#[cfg(test)]
+mod tests;
 
 use crate::core::TargetTriple;
 use crate::link::LinkedImage;
 
 use super::{ContainerBreakdown, EmittedBinary};
-
-const BASE_VADDR: u64 = 0x0040_0000;
-const EHDR_SIZE: usize = 64;
-const PHDR_SIZE: usize = 56;
-const HEADER_TOTAL_SIZE: usize = EHDR_SIZE + PHDR_SIZE; // 120 Bytes (0x78)
-
-const EM_X86_64: u16 = 62;
-const EM_AARCH64: u16 = 183;
-
-const PT_LOAD: u32 = 1;
-const PF_X: u32 = 1;
-const PF_R: u32 = 4;
+use tables::{
+    write_ehdr, write_phdr, BASE_VADDR, EM_AARCH64, EM_X86_64, HEADER_TOTAL_SIZE, PF_R, PF_X,
+    PT_LOAD,
+};
 
 pub struct ElfEmitter;
 
 impl ElfEmitter {
+    /// Returns true when `image` needs zero dynamic tables, RW `.data`/`.bss`, or exports.
+    #[inline]
+    fn is_static_fast_path(image: &LinkedImage) -> bool {
+        image.ext_dyn_imports.is_empty()
+            && image.rw_data.is_empty()
+            && image.bss_size == 0
+            && image.exports.is_empty()
+    }
+
     /// Returns the exact ELF64 container byte breakdown for `image`.
     pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
         if !image.code.is_empty() && image.entry_offset >= image.code.len() {
@@ -42,6 +54,9 @@ impl ElfEmitter {
                 ));
             }
         };
+        if !Self::is_static_fast_path(image) {
+            return dyn_elf::dynamic_breakdown(image, &stub);
+        }
         let startup_stub_bytes = stub.len();
         let text_section_raw = startup_stub_bytes + image.code.len();
         let total_bytes = HEADER_TOTAL_SIZE + text_section_raw;
@@ -59,11 +74,11 @@ impl ElfEmitter {
         })
     }
 
-    /// Packages a relocated `LinkedImage` into a zero-libc static ELF64 executable.
+    /// Packages a relocated `LinkedImage` into a Linux ELF64 executable.
     ///
-    /// - `X86_64Linux`: `EM_X86_64 = 62`, SysV `_start` parsing `argc`/`argv[1..=2]` from `[rsp]`, `SYS_exit = 60`.
-    /// - `AArch64Linux`: `EM_AARCH64 = 183`, AAPCS64 `_start` parsing `argc`/`argv[1..=2]` from `[sp]`, `SYS_exit = 93`.
-    /// - Entry virtual address is fixed at `0x400078` immediately following the 64B `Ehdr` + 56B `Phdr`.
+    /// - Fast path (zero dynamic imports, RW data, BSS, or exports): emits a zero-libc
+    ///   120-byte header single-`PT_LOAD` static `ET_EXEC` at `0x400078`.
+    /// - Dynamic/RW path: delegates to `dyn_elf::emit_dynamic`.
     pub fn emit(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedBinary, String> {
         if !image.code.is_empty() && image.entry_offset >= image.code.len() {
             return Err(format!(
@@ -90,48 +105,27 @@ impl ElfEmitter {
                 ));
             }
         };
+        if !Self::is_static_fast_path(image) {
+            return dyn_elf::emit_dynamic(image, &stub);
+        }
 
         let entry_vaddr = BASE_VADDR + (HEADER_TOTAL_SIZE as u64);
         let total_size = HEADER_TOTAL_SIZE + stub.len() + image.code.len();
 
         let mut out = Vec::with_capacity(total_size);
-
-        // 1. Elf64_Ehdr (64 Bytes)
-        out.extend_from_slice(&[
-            0x7F, b'E', b'L', b'F', // Magic
-            2,    // EI_CLASS = ELFCLASS64
-            1,    // EI_DATA = ELFDATA2LSB
-            1,    // EI_VERSION = EV_CURRENT
-            0,    // EI_OSABI = ELFOSABI_NONE (SYSV)
-            0, 0, 0, 0, 0, 0, 0, 0, // EI_PAD
-        ]);
-        out.extend_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC
-        out.extend_from_slice(&e_machine.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&entry_vaddr.to_le_bytes());
-        out.extend_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
-        out.extend_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        debug_assert_eq!(out.len(), EHDR_SIZE);
-
-        // 2. Elf64_Phdr (56 Bytes, single PT_LOAD RX segment)
-        out.extend_from_slice(&PT_LOAD.to_le_bytes());
-        out.extend_from_slice(&(PF_R | PF_X).to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&BASE_VADDR.to_le_bytes());
-        out.extend_from_slice(&BASE_VADDR.to_le_bytes());
-        out.extend_from_slice(&(total_size as u64).to_le_bytes());
-        out.extend_from_slice(&(total_size as u64).to_le_bytes());
-        out.extend_from_slice(&p_align.to_le_bytes());
+        write_ehdr(&mut out, e_machine, entry_vaddr, 1);
+        write_phdr(
+            &mut out,
+            PT_LOAD,
+            PF_R | PF_X,
+            0,
+            BASE_VADDR,
+            total_size as u64,
+            total_size as u64,
+            p_align,
+        );
         debug_assert_eq!(out.len(), HEADER_TOTAL_SIZE);
 
-        // 3. `_start` stub + relocated `LinkedImage::code`
         out.extend_from_slice(&stub);
         out.extend_from_slice(&image.code);
         debug_assert_eq!(out.len(), total_size);
@@ -144,7 +138,7 @@ impl ElfEmitter {
     }
 
     /// Synthesizes the Linux x86_64 SysV `_start` stub with `argc`/`argv[1..=2]` integer parsing.
-    fn build_x86_64_start_stub(
+    pub(super) fn build_x86_64_start_stub(
         entry_offset: usize,
         arg0: i32,
         arg1: i32,
@@ -274,7 +268,7 @@ impl ElfEmitter {
     }
 
     /// Synthesizes the Linux AArch64 AAPCS64 `_start` stub with `argc`/`argv[1..=2]` integer parsing.
-    fn build_aarch64_start_stub(
+    pub(super) fn build_aarch64_start_stub(
         entry_offset: usize,
         arg0: i32,
         arg1: i32,
