@@ -221,6 +221,22 @@ fn test_ast_cold_meta_zero_heap_cost_for_ext_meta_and_cfg_env() {
     assert!(cold.heap_bytes() > 0);
     assert!(cold.ext.heap_bytes() > 0);
 
+    let view = cold.pools().ext.view();
+    assert_eq!(view.link_libs.len(), 1);
+    assert_eq!(view.extern_fns.len(), 1);
+    assert_eq!(view.extern_statics.len(), 1);
+    assert_eq!(view.fn_exports.len(), 1);
+    assert!(view.cfg_env.is_some());
+    assert_eq!(view.crate_type, Some(CrateType::Cdylib));
+    assert_eq!(view.std_mode, Some(StdTierMode::NoStd));
+
+    cold.pools_mut()
+        .ext
+        .apply_config(crate::core::ext_meta::ExtConfigOp::SetCrateType(Some(
+            CrateType::Staticlib,
+        )));
+    assert_eq!(cold.pools().ext.view().crate_type, Some(CrateType::Staticlib));
+
     let mut populated_stream = Vec::new();
     cold.append_stream(ColdStreamKind::Semantic, &mut populated_stream);
     assert!(!populated_stream.is_empty());

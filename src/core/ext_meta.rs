@@ -230,6 +230,27 @@ pub enum StdTierMode {
     StdTiered = 1,
 }
 
+/// Read-only slice view over all Phase C extension metadata pools.
+#[derive(Debug, Clone, Copy)]
+pub struct AstExtView<'a> {
+    pub link_libs: &'a [ExternLinkLib],
+    pub extern_fns: &'a [ExternFnDecl],
+    pub extern_statics: &'a [ExternStaticDecl],
+    pub fn_exports: &'a [FnExportMeta],
+    pub fn_ptr_abis: &'a [(u32, ExternAbi, bool)],
+    pub cfg_env: Option<&'a CfgEnv>,
+    pub crate_type: Option<CrateType>,
+    pub std_mode: Option<StdTierMode>,
+}
+
+/// Multi-variant configuration update operation for `AstExtMeta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtConfigOp {
+    SetCfgEnv(Option<CfgEnv>),
+    SetCrateType(Option<CrateType>),
+    SetStdMode(Option<StdTierMode>),
+}
+
 /// Deep Phase C extension metadata facade attached to `AstColdMeta`.
 ///
 /// Initializes with zero heap allocations so `#![no_std]` programs without FFI pay zero cost.
@@ -246,64 +267,29 @@ pub struct AstExtMeta {
 }
 
 impl AstExtMeta {
-    /// Returns the registered native library link directives.
+    /// Returns a methodless read-only view over all Phase C extension metadata pools.
     #[inline]
-    pub fn link_libs(&self) -> &[ExternLinkLib] {
-        &self.link_libs
+    pub fn view(&self) -> AstExtView<'_> {
+        AstExtView {
+            link_libs: &self.link_libs,
+            extern_fns: &self.extern_fns,
+            extern_statics: &self.extern_statics,
+            fn_exports: &self.fn_exports,
+            fn_ptr_abis: &self.fn_ptr_abis,
+            cfg_env: self.cfg_env.as_ref(),
+            crate_type: self.crate_type,
+            std_mode: self.std_mode,
+        }
     }
 
-    /// Returns the registered external function declarations.
+    /// Applies a crate-level Phase C configuration update (`cfg_env`, `crate_type`, `std_mode`).
     #[inline]
-    pub fn extern_fns(&self) -> &[ExternFnDecl] {
-        &self.extern_fns
-    }
-
-    /// Returns the registered external static declarations.
-    #[inline]
-    pub fn extern_statics(&self) -> &[ExternStaticDecl] {
-        &self.extern_statics
-    }
-
-    /// Returns the registered function export metadata entries.
-    #[inline]
-    pub fn fn_exports(&self) -> &[FnExportMeta] {
-        &self.fn_exports
-    }
-
-    /// Returns the configured target `#[cfg(...)]` environment, if any.
-    #[inline]
-    pub fn cfg_env(&self) -> Option<&CfgEnv> {
-        self.cfg_env.as_ref()
-    }
-
-    /// Replaces the target `#[cfg(...)]` environment.
-    #[inline]
-    pub fn set_cfg_env(&mut self, env: Option<CfgEnv>) {
-        self.cfg_env = env;
-    }
-
-    /// Returns the overridden crate output type, if any.
-    #[inline]
-    pub fn crate_type(&self) -> Option<CrateType> {
-        self.crate_type
-    }
-
-    /// Sets or clears the crate output type override.
-    #[inline]
-    pub fn set_crate_type(&mut self, ct: Option<CrateType>) {
-        self.crate_type = ct;
-    }
-
-    /// Returns the crate standard library tier mode, if explicitly set.
-    #[inline]
-    pub fn std_mode(&self) -> Option<StdTierMode> {
-        self.std_mode
-    }
-
-    /// Sets or clears the crate standard library tier mode.
-    #[inline]
-    pub fn set_std_mode(&mut self, mode: Option<StdTierMode>) {
-        self.std_mode = mode;
+    pub fn apply_config(&mut self, op: ExtConfigOp) {
+        match op {
+            ExtConfigOp::SetCfgEnv(env) => self.cfg_env = env,
+            ExtConfigOp::SetCrateType(ct) => self.crate_type = ct,
+            ExtConfigOp::SetStdMode(mode) => self.std_mode = mode,
+        }
     }
 
     /// Registers a native library link directive, deduplicating by `(name, kind)`.

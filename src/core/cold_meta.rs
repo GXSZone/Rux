@@ -685,18 +685,6 @@ impl AstColdMeta {
         Self::default()
     }
 
-    /// Returns a read-only reference to Phase C extension metadata.
-    #[inline]
-    pub fn ext_meta(&self) -> &AstExtMeta {
-        &self.ext
-    }
-
-    /// Returns a mutable reference to Phase C extension metadata.
-    #[inline]
-    pub fn ext_meta_mut(&mut self) -> &mut AstExtMeta {
-        &mut self.ext
-    }
-
     /// Returns a unified read-only slice view over all cold metadata pools.
     #[inline]
     pub fn pools(&self) -> ColdPools<'_> {
