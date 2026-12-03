@@ -421,3 +421,64 @@ fn test_mir_catch_unwind_raii_drop_and_panic_abort_diff() {
     let (abort_code, _, _) = lower_and_run_diff(&t_abort);
     assert_eq!(abort_code, 101);
 }
+
+#[test]
+fn test_mir_vec_and_array_as_ptr_lowering_diff() {
+    let mut t = AstTable::default();
+    t.cold.pools_mut().ext.apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::StdTiered)));
+    t.cold.pools_mut().ext.apply_config(ExtConfigOp::SetStdMask(StdModuleMask::ALL));
+
+    let v_sym = t.symbols.intern("v");
+    let a_sym = t.symbols.intern("arr");
+    let pv_sym = t.symbols.intern("pv");
+    let pa_sym = t.symbols.intern("pa");
+    let v_new = t.symbols.intern("Vec::new");
+    let v_push = t.symbols.intern("Vec::push");
+    let v_as_mut_ptr = t.symbols.intern("Vec::as_mut_ptr");
+    let a_as_ptr = t.symbols.intern("Array::as_ptr");
+
+    let e_vnew = t.pod.push_expr(ExprView::Call { callee: v_new, list_start: 0, arg_count: 0 }, sp());
+    let e_k41 = t.pod.push_expr(ExprView::IntLit(41), sp());
+    let e_k1 = t.pod.push_expr(ExprView::IntLit(1), sp());
+    let e_k0 = t.pod.push_expr(ExprView::IntLit(0), sp());
+    let arr_lits = t.pod.push_expr_list(&[e_k1, e_k41]);
+    let e_arr = t.pod.push_expr(ExprView::ArrayLit { list_start: arr_lits.0, list_len: arr_lits.1 }, sp());
+
+    let ev = t.pod.push_expr(ExprView::Var(v_sym), sp());
+    let l_push = t.pod.push_expr_list(&[ev, e_k41]);
+    let call_push = t.pod.push_expr(ExprView::Call { callee: v_push, list_start: l_push.0, arg_count: l_push.1 }, sp());
+
+    let ev2 = t.pod.push_expr(ExprView::Var(v_sym), sp());
+    let l_vp = t.pod.push_expr_list(&[ev2]);
+    let call_vp = t.pod.push_expr(ExprView::Call { callee: v_as_mut_ptr, list_start: l_vp.0, arg_count: l_vp.1 }, sp());
+
+    let ea = t.pod.push_expr(ExprView::Var(a_sym), sp());
+    let l_ap = t.pod.push_expr_list(&[ea]);
+    let call_ap = t.pod.push_expr(ExprView::Call { callee: a_as_ptr, list_start: l_ap.0, arg_count: l_ap.1 }, sp());
+
+    let epv = t.pod.push_expr(ExprView::Var(pv_sym), sp());
+    let epa = t.pod.push_expr(ExprView::Var(pa_sym), sp());
+    let d_pv = t.pod.push_expr(ExprView::Deref(epv), sp());
+    let d_pa = t.pod.push_expr(ExprView::Deref(epa), sp());
+    let sum = t.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: d_pv, rhs: d_pa }, sp());
+    let _ = e_k0;
+
+    add_fn(
+        &mut t,
+        "main",
+        Vec::new(),
+        TypeId::I32,
+        vec![
+            (StmtView::Let { name: v_sym, mutable: true, ty: TypeId::vec_of(TypeId::I32), init: e_vnew }, sp()),
+            (StmtView::Expr(call_push), sp()),
+            (StmtView::Let { name: a_sym, mutable: false, ty: TypeId::array_of(TypeId::I32, 2), init: e_arr }, sp()),
+            (StmtView::Let { name: pv_sym, mutable: false, ty: TypeId::raw_ptr_of(TypeId::I32, true), init: call_vp }, sp()),
+            (StmtView::Let { name: pa_sym, mutable: false, ty: TypeId::raw_ptr_of(TypeId::I32, false), init: call_ap }, sp()),
+            (StmtView::Return(sum), sp()),
+        ],
+    );
+
+    let (res, _, audit) = lower_and_run_diff(&t);
+    assert_eq!(res, 42);
+    assert_eq!(audit.live_allocs, 0);
+}

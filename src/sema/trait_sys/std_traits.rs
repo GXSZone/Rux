@@ -796,6 +796,10 @@ pub(in crate::sema) fn is_std_builtin_callee(cname: &str) -> bool {
         canon,
         "Vec::capacity"
             | "Vec::is_empty"
+            | "Vec::as_ptr"
+            | "Vec::as_mut_ptr"
+            | "Array::as_ptr"
+            | "Array::as_mut_ptr"
             | "String::capacity"
             | "String::is_empty"
             | "String::with_capacity"
@@ -923,6 +927,19 @@ pub(in crate::sema) fn infer_std_call_ty(
         | "alloc::realloc"
         | "Box::as_mut_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, true)),
         "Box::as_ptr" | "String::as_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, false)),
+        "Vec::as_ptr" | "Vec::as_mut_ptr" | "Array::as_ptr" | "Array::as_mut_ptr" => {
+            let is_mut = canon.ends_with("as_mut_ptr");
+            let elem = args
+                .first()
+                .and_then(|&a| infer_arg(a))
+                .map(|t| match t.strip_ref().classify() {
+                    TypeKind::Vec(e) | TypeKind::Array(e, _) => e,
+                    TypeKind::ArrayI32(_) => TypeId::I32,
+                    _ => TypeId::U8,
+                })
+                .unwrap_or(TypeId::U8);
+            Some(TypeId::raw_ptr_of(elem, is_mut))
+        }
         "__rux_rt_dealloc"
         | "__rux_rt_unwind_pop"
         | "__rux_eprint"

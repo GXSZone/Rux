@@ -451,7 +451,7 @@ impl<'a> TraitSolver<'a> {
             let mut unifier = TypeUnifier::new();
             if !unifier.unify_types(
                 self.table,
-                imp.target_ty,
+                super::coherence::impl_head_target_ty(&imp),
                 imp.target_name,
                 has_gen,
                 target_ty,
@@ -1017,7 +1017,15 @@ pub(in crate::sema) fn resolve_future_output_ty(table: &AstTable, ty: TypeId) ->
         }
         let mut unifier = TypeUnifier::new();
         let has_gen = imp.generic_params.iter().any(|g| g.kind == GenericParamKind::Type);
-        if !unifier.unify_types(table, imp.target_ty, imp.target_name, has_gen, ty, SymbolId::NONE, false) {
+        if !unifier.unify_types(
+            table,
+            super::coherence::impl_head_target_ty(imp),
+            imp.target_name,
+            has_gen,
+            ty,
+            SymbolId::NONE,
+            false,
+        ) {
             continue;
         }
         if let Some(raw_out) = imp

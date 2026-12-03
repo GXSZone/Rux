@@ -489,7 +489,7 @@ fn unify_impl_target<'a>(
     let mut unifier = TypeUnifier::new();
     if !unifier.unify_types(
         solver.ast_table(),
-        imp.target_ty,
+        super::coherence::impl_head_target_ty(imp),
         imp.target_name,
         has_gen,
         concrete_self,

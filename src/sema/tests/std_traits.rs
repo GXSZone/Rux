@@ -3,15 +3,16 @@
 
 use super::*;
 use crate::core::cold_meta::{
-    CaptureMode, ClosureCaptureSpec, ClosureFnKind, ClosureMeta, TraitBoundSpec,
+    CaptureMode, ClosureCaptureSpec, ClosureFnKind, ClosureMeta, GenericParamKind,
+    GenericParamSpec, TraitBoundSpec, TraitExtEntry, TraitImplExt,
 };
 use crate::core::ext_meta::{ExtConfigOp, StdModuleMask, StdTierMode};
 use crate::core::pod_ast::AstTable;
-use crate::core::TypeId;
+use crate::core::{ExprId, TypeId};
 use crate::sema::trait_sys::auto_traits::{satisfies_marker, AutoTraitKind, AutoTraitOutcome};
 use crate::sema::trait_sys::{
     infer_std_call_ty, is_std_builtin_callee, is_std_rt_enabled, verify_dyn_coerce_bounds,
-    verify_std_closure_call_bounds, ParamEnv,
+    verify_std_closure_call_bounds, verify_trait_impls, ParamEnv,
 };
 
 fn sp() -> Span {
@@ -297,4 +298,129 @@ fn test_sema_no_std_disables_std_traits_and_builtins() {
     assert!(infer_std_call_ty(&t, "std::sync::Arc::new", &[], &mut |_| None).is_none());
     let arc_ty = add_std_struct(&mut t, "std::sync::Arc", vec![("ptr", TypeId::raw_ptr_of(TypeId::I32, true))]);
     assert!(!solve_trait_ok(&mut t, arc_ty, "Debug"));
+}
+
+#[test]
+fn test_sema_generic_nominal_drop_impls_no_false_e0119_e0117_and_vec_as_ptr() {
+    let mut t = AstTable::default();
+    t.cold
+        .pools_mut()
+        .ext
+        .apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::StdTiered)));
+    t.cold
+        .pools_mut()
+        .ext
+        .apply_config(ExtConfigOp::SetStdMask(StdModuleMask::ALL));
+
+    // Marker injected std function so generic std templates are recognized as injected stdlib.
+    add_fn_ret(&mut t, "std::boxed::Box::new", Vec::new(), TypeId::UNIT, Vec::new());
+
+    let drop_sym = t.symbols.intern("Drop");
+    let t_param = GenericParamSpec {
+        name: t.symbols.intern("T"),
+        kind: GenericParamKind::Type,
+        is_maybe_unsized: false,
+        bounds: Vec::new(),
+        default_ty: None,
+        span: sp(),
+    };
+
+    for (idx, target) in ["Box", "Rc", "Arc", "MutexGuard"].iter().enumerate() {
+        let tgt_sym = t.symbols.intern(target);
+        t.trait_impls.push(TraitImplDef {
+            struct_name: tgt_sym,
+            trait_name: drop_sym,
+            implemented_methods: Vec::new(),
+            span: sp(),
+        });
+        t.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
+            impl_idx: idx as u32,
+            trait_name: drop_sym,
+            trait_args: Vec::new(),
+            target_ty: TypeId::UNKNOWN,
+            target_name: tgt_sym,
+            generic_params: vec![t_param.clone()],
+            where_clauses: Vec::new(),
+            assoc_types: Vec::new(),
+            is_negative: false,
+            is_unsafe: false,
+            span: sp(),
+        }));
+    }
+
+    let trace_ty = add_std_struct(&mut t, "TraceDrop", vec![("id", TypeId::I32)]);
+    let trace_sym = t.symbols.intern("TraceDrop");
+    t.trait_impls.push(TraitImplDef {
+        struct_name: trace_sym,
+        trait_name: drop_sym,
+        implemented_methods: Vec::new(),
+        span: sp(),
+    });
+    t.cold.register_trait_ext(TraitExtEntry::TraitImpl(TraitImplExt {
+        impl_idx: 4,
+        trait_name: drop_sym,
+        trait_args: Vec::new(),
+        target_ty: trace_ty,
+        target_name: trace_sym,
+        generic_params: Vec::new(),
+        where_clauses: Vec::new(),
+        assoc_types: Vec::new(),
+        is_negative: false,
+        is_unsafe: false,
+        span: sp(),
+    }));
+
+    let diags = verify_trait_impls(&t);
+    assert!(
+        diags.is_empty(),
+        "generic nominal Drop impls (Box/Rc/Arc/MutexGuard + TraceDrop) must not emit E0119/E0117, got: {diags:?}"
+    );
+
+    assert!(is_std_builtin_callee("Vec::as_ptr"));
+    assert!(is_std_builtin_callee("Vec::as_mut_ptr"));
+    assert!(is_std_builtin_callee("Array::as_ptr"));
+    assert!(is_std_builtin_callee("Array::as_mut_ptr"));
+    let v_u16 = TypeId::vec_of(TypeId::U16);
+    let arr_u8 = TypeId::array_of(TypeId::U8, 16);
+    let e0 = ExprId(0);
+    assert_eq!(
+        infer_std_call_ty(&t, "Vec::as_ptr", &[e0], &mut |_| Some(v_u16)),
+        Some(Some(TypeId::raw_ptr_of(TypeId::U16, false)))
+    );
+    assert_eq!(
+        infer_std_call_ty(&t, "Vec::as_mut_ptr", &[e0], &mut |_| Some(v_u16)),
+        Some(Some(TypeId::raw_ptr_of(TypeId::U16, true)))
+    );
+    assert_eq!(
+        infer_std_call_ty(&t, "Array::as_mut_ptr", &[e0], &mut |_| Some(arr_u8)),
+        Some(Some(TypeId::raw_ptr_of(TypeId::U8, true)))
+    );
+
+    // std::string::String field fallback vs invalid field E0609
+    let _str_s = add_std_struct(
+        &mut t,
+        "std::string::String",
+        vec![
+            ("ptr", TypeId::raw_ptr_of(TypeId::U8, true)),
+            ("len", TypeId::USIZE),
+            ("cap", TypeId::USIZE),
+        ],
+    );
+    let s_sym = t.symbols.intern("s");
+    let len_sym = t.symbols.intern("len");
+    let vs = t.pod.push_expr(ExprView::Var(s_sym), sp());
+    let s_len = t.pod.push_expr(ExprView::FieldAccess { base: vs, field: len_sym }, sp());
+    add_fn_ret(
+        &mut t,
+        "read_str_len",
+        vec![(s_sym, TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Shared))],
+        TypeId::USIZE,
+        vec![(StmtView::Return(s_len), sp())],
+    );
+    let rep = SemaAnalyzer::analyze(&t);
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "E0609"),
+        "injected std::string::String fields must not emit E0609, got: {:?}",
+        rep.diagnostics
+    );
 }

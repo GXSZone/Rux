@@ -215,8 +215,83 @@ impl<'a> FnLowerer<'a> {
             {
                 Some(self.lower_vec_is_empty_or_capacity(args[0], canon.ends_with("is_empty")))
             }
+            "Vec::as_ptr"
+            | "Vec::as_mut_ptr"
+            | "vec::Vec::as_ptr"
+            | "vec::Vec::as_mut_ptr"
+            | "Array::as_ptr"
+            | "Array::as_mut_ptr"
+            | "String::as_ptr"
+            | "string::String::as_ptr"
+                if !args.is_empty() =>
+            {
+                Some(self.lower_vec_or_array_as_ptr(args[0], dest_base))
+            }
             _ => None,
         }
+    }
+
+    fn lower_vec_or_array_as_ptr(&mut self, receiver: ExprId, dest_base: Option<u16>) -> u16 {
+        let ptr_slot = dest_base.unwrap_or_else(|| self.alloc_agg(2));
+        let (bslot, bty) = if let Some((slot, ty)) =
+            resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, receiver)
+        {
+            (slot, ty.strip_ref())
+        } else if let Some((ind_ptr, bare_ty)) = self.resolve_indirect_target(receiver) {
+            let clean_ty = bare_ty.strip_ref();
+            if matches!(clean_ty.classify(), TypeKind::Array(_, _) | TypeKind::ArrayI32(_)) {
+                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
+                    dst_ptr_slot: ptr_slot,
+                    src_ptr_slot: ind_ptr,
+                }));
+                let dst = self.alloc_reg();
+                self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                    dst,
+                    ptr_slot,
+                }));
+                return dst;
+            }
+            let slots = self.agg_type_slots(clean_ty).max(4);
+            let tmp = self.alloc_agg(slots);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: tmp,
+                ptr_slot: ind_ptr,
+                slot_count: slots,
+            }));
+            (tmp, clean_ty)
+        } else {
+            let ety = self.resolve_val_ty(receiver).strip_ref();
+            let slots = self.agg_type_slots(ety).max(4);
+            let tmp = self.alloc_agg(slots);
+            let _ = (self.eval_agg_cb)(self, receiver, tmp, ety);
+            (tmp, ety)
+        };
+        if matches!(
+            bty.classify(),
+            TypeKind::Array(_, _) | TypeKind::ArrayI32(_)
+        ) {
+            self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+                ptr_slot,
+                base_slot: bslot,
+                index_reg: 0,
+                has_index: false,
+            }));
+        } else {
+            let zr = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+            self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfVecElem {
+                ptr_slot,
+                vec_slot: bslot,
+                index_reg: zr,
+                stride_slots: 1,
+            }));
+        }
+        let dst = self.alloc_reg();
+        self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+            dst,
+            ptr_slot,
+        }));
+        dst
     }
 
     fn lower_vec_is_empty_or_capacity(&mut self, receiver: ExprId, is_empty: bool) -> u16 {

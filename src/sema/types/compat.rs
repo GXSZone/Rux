@@ -437,6 +437,16 @@ pub(super) fn lookup_composite_field_ty(
             .find(|c| c.name == field)
             .map(|c| c.ty);
     }
+    if base == TypeId::STRING {
+        if let Some(sdef) = table.structs.iter().find(|sd| {
+            matches!(
+                table.symbols.resolve(sd.name),
+                "std::string::String" | "alloc::string::String"
+            )
+        }) {
+            return sdef.fields.iter().find(|f| f.name == field).map(|f| f.ty);
+        }
+    }
     match base.classify() {
         TypeKind::Struct(sidx) => table
             .structs

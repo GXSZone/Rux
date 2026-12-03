@@ -120,6 +120,7 @@ impl TypeUnifier {
 
     fn to_term(
         &self,
+        table: &AstTable,
         ty: TypeId,
         name: SymbolId,
         side: UnifySide,
@@ -129,7 +130,18 @@ impl TypeUnifier {
             return self.walk(Term::Var(side, 0));
         }
         if ty == TypeId::UNKNOWN && name != SymbolId::NONE {
-            if has_generics {
+            let s = table.symbols.resolve(name);
+            let is_nominal = s.contains("::")
+                || super::std_traits::classify_std_type_name(s).is_some()
+                || table.structs.iter().any(|st| {
+                    let sn = table.symbols.resolve(st.name);
+                    sn == s || sn.rsplit("::").next() == Some(s)
+                })
+                || table.enums.iter().any(|en| {
+                    let en_s = table.symbols.resolve(en.name);
+                    en_s == s || en_s.rsplit("::").next() == Some(s)
+                });
+            if has_generics && !is_nominal {
                 return self.walk(Term::Var(side, 0));
             }
             return Term::Named(name);
@@ -207,8 +219,8 @@ impl TypeUnifier {
         rhs_name: SymbolId,
         rhs_has_generics: bool,
     ) -> bool {
-        let t1 = self.to_term(lhs, lhs_name, UnifySide::Left, lhs_has_generics);
-        let t2 = self.to_term(rhs, rhs_name, UnifySide::Right, rhs_has_generics);
+        let t1 = self.to_term(table, lhs, lhs_name, UnifySide::Left, lhs_has_generics);
+        let t2 = self.to_term(table, rhs, rhs_name, UnifySide::Right, rhs_has_generics);
         self.unify_terms(table, t1, UnifySide::Left, t2, UnifySide::Right, 0)
     }
 
@@ -276,10 +288,11 @@ impl TypeUnifier {
                 true
             }
             (Term::Named(n1), Term::Named(n2)) => {
-                n1 == n2 || table.symbols.resolve(n1) == table.symbols.resolve(n2)
+                n1 == n2
+                    || nominal_names_match(table.symbols.resolve(n1), table.symbols.resolve(n2))
             }
             (Term::Named(n), Term::Concrete(ty)) | (Term::Concrete(ty), Term::Named(n)) => {
-                table.symbols.resolve(n) == format_ty(table, ty)
+                nominal_names_match(table.symbols.resolve(n), &format_ty(table, ty))
             }
             (Term::Concrete(a), Term::Concrete(b)) => {
                 if a == b {
@@ -445,18 +458,76 @@ fn is_imported_symbol(table: &AstTable, sym: SymbolId) -> bool {
     sym != SymbolId::NONE && table.imports.iter().any(|imp| imp.item_name == Some(sym))
 }
 
+#[inline]
+fn nominal_names_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.contains("::") && b.contains("::") {
+        return false;
+    }
+    a.rsplit("::").next() == b.rsplit("::").next()
+}
+
+#[inline]
+pub(super) fn impl_head_target_ty(imp: &NormalizedImpl<'_>) -> TypeId {
+    if imp.target_ty == TypeId::UNKNOWN
+        && imp.target_name != SymbolId::NONE
+        && imp
+            .generic_params
+            .iter()
+            .any(|g| g.kind == GenericParamKind::Type && g.name == imp.target_name)
+    {
+        return TypeId::GENERIC_T;
+    }
+    imp.target_ty
+}
+
+fn has_injected_std_nominal(table: &AstTable, name_str: &str) -> bool {
+    if !super::std_traits::is_std_rt_enabled(table)
+        || super::std_traits::classify_std_type_name(name_str).is_none()
+    {
+        return false;
+    }
+    let short = name_str.rsplit("::").next().unwrap_or(name_str);
+    let mono_pfx = format!("__{}_", short);
+    let has_std_fn = table
+        .functions
+        .iter()
+        .any(|f| table.symbols.resolve(f.name).starts_with("std::"));
+    has_std_fn
+        || table.structs.iter().any(|st| {
+            let sn = table.symbols.resolve(st.name);
+            sn == name_str || sn.rsplit("::").next() == Some(short) || sn.starts_with(&mono_pfx)
+        })
+}
+
 fn is_local_nominal_type(table: &AstTable, ty: TypeId, fallback_name: SymbolId) -> bool {
     if ty == TypeId::UNKNOWN {
         if fallback_name == SymbolId::NONE || is_imported_symbol(table, fallback_name) {
             return false;
         }
         let s = table.symbols.resolve(fallback_name);
+        if has_injected_std_nominal(table, s) {
+            return true;
+        }
         if is_builtin_or_foreign_type_name(s) {
             return false;
         }
-        return table.structs.iter().any(|st| st.name == fallback_name)
-            || table.enums.iter().any(|en| en.name == fallback_name)
-            || table.cold.pools().unions.iter().position(|u| u.name == fallback_name).is_some();
+        let short = s.rsplit("::").next().unwrap_or(s);
+        return table.structs.iter().any(|st| {
+            let sn = table.symbols.resolve(st.name);
+            st.name == fallback_name || sn.rsplit("::").next() == Some(short)
+        }) || table.enums.iter().any(|en| {
+            let en_s = table.symbols.resolve(en.name);
+            en.name == fallback_name || en_s.rsplit("::").next() == Some(short)
+        }) || table
+            .cold
+            .pools()
+            .unions
+            .iter()
+            .position(|u| u.name == fallback_name)
+            .is_some();
     }
 
     match ty.classify() {
@@ -733,10 +804,10 @@ fn impls_overlap(table: &AstTable, a: &NormalizedImpl<'_>, b: &NormalizedImpl<'_
     let mut unifier = TypeUnifier::new();
     if !unifier.unify_types(
         table,
-        a.target_ty,
+        impl_head_target_ty(a),
         a.target_name,
         a_has_gen,
-        b.target_ty,
+        impl_head_target_ty(b),
         b.target_name,
         b_has_gen,
     ) {
