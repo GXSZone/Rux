@@ -6,6 +6,7 @@
 mod callbacks;
 mod dyn_sym;
 mod platform;
+mod std_rt;
 
 pub use crate::link::HostRuntimeCallbacks;
 pub use callbacks::{
@@ -15,6 +16,11 @@ pub use callbacks::{
     host_jit_print_i64, host_jit_print_str, host_jit_print_str_ptr, host_jit_print_u64,
     host_jit_test_fail, host_jit_vec_free, host_jit_vec_grow, host_print_i32_ptr,
     host_print_str_ptr,
+};
+pub use std_rt::{
+    host_jit_alloc, host_jit_alloc_zeroed, host_jit_catch_unwind, host_jit_dealloc,
+    host_jit_panic_abort, host_jit_realloc, host_jit_std_live_alloc_count, host_jit_tls_get,
+    host_jit_unwind_pop, host_jit_unwind_push, host_jit_unwind_raise,
 };
 
 use crate::core::TargetTriple;

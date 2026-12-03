@@ -1,7 +1,7 @@
 //! Host `extern "C"` runtime callbacks, thread-local stdout/arena/CLI state, and callback table builder.
 
-use super::platform;
-use crate::link::{HostRuntimeCallbacks, StdHostCallbacks};
+use super::{platform, std_rt};
+use crate::link::HostRuntimeCallbacks;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::fmt::{Display, Write as _};
@@ -37,16 +37,34 @@ pub(super) fn prepare_tls_for_run(cli_args: &[String]) {
         v.clear();
         v.extend(cli_args.iter().cloned());
     });
+    std_rt::prepare_std_tls_for_run();
 }
 
 /// Samples live heap allocations and assertion failures, clears arenas, and drains captured stdout.
 pub(super) fn drain_tls_after_run() -> (usize, Option<u32>, String) {
-    let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len());
+    let std_live = std_rt::drain_std_tls_after_run();
+    let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len()) + std_live;
     let assertion_failed = JIT_ASSERT_FAILED.with(|flag| flag.replace(None));
     JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
     JIT_CLI_ARGS.with(|args| args.borrow_mut().clear());
     let captured = JIT_STDOUT_BUFFER.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
     (live_allocs, assertion_failed, captured)
+}
+
+#[inline]
+pub(super) fn append_jit_stdout(text: &str) {
+    JIT_STDOUT_BUFFER.with(|buf| {
+        buf.borrow_mut().push_str(text);
+    });
+}
+
+#[inline]
+pub(super) fn mark_jit_panic_abort() {
+    JIT_ASSERT_FAILED.with(|flag| {
+        if flag.get().is_none() {
+            flag.set(Some(101));
+        }
+    });
 }
 
 /// Host callback for printing a 32-bit signed integer (`newline != 0` appends `\n`).
@@ -407,7 +425,7 @@ pub(super) fn build_host_callbacks() -> HostRuntimeCallbacks {
         print_f64_fn: p_f64 as usize,
         print_i64_fn: p_i64 as usize,
         print_u64_fn: p_u64 as usize,
-        std_cb: StdHostCallbacks::default(),
+        std_cb: std_rt::build_std_host_callbacks(),
     }
 }
 

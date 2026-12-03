@@ -11,15 +11,16 @@
 //! (`bytes_written`, `bytes_read`, single-byte read slots, integer formatting buffers)
 //! reside exclusively in stack frames (`rsp` / `sp`), never mutating `.text`.
 
-mod aarch64;
+pub(in crate::link) mod aarch64;
 mod float_a64;
 mod float_x64;
 mod sys_a64;
 mod sys_x64;
-mod x86_64;
+pub(in crate::link) mod x86_64;
 
 use crate::core::{AbiKind, IsaKind, TargetTriple};
-use crate::link::{HostRuntimeCallbacks, IatPatch};
+use crate::link::rt_std::{synthesize_std_rt, StdRtNeeds};
+use crate::link::{DynImportGroup, HostRuntimeCallbacks, IatPatch};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,6 +43,7 @@ pub(super) struct RuntimeNeeds {
     fs_read_all: bool,
     cli_args: bool,
     assert_fail: bool,
+    std_rt: StdRtNeeds,
 }
 
 impl RuntimeNeeds {
@@ -78,7 +80,19 @@ impl RuntimeNeeds {
             fs_read_all,
             cli_args,
             assert_fail,
+            std_rt: StdRtNeeds::default(),
         }
+    }
+
+    #[inline]
+    pub(super) const fn with_std_rt(mut self, std_rt: StdRtNeeds) -> Self {
+        self.std_rt = std_rt;
+        self
+    }
+
+    #[inline]
+    pub(super) const fn std_rt_mask(self) -> u8 {
+        self.std_rt.std_rt_mask()
     }
 
     #[inline]
@@ -141,7 +155,7 @@ impl RuntimeNeeds {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RuntimeKind {
+pub(in crate::link) enum RuntimeKind {
     Standalone,
     HostJit(HostRuntimeCallbacks),
 }
@@ -168,6 +182,7 @@ pub(super) struct SynthesizedRuntime {
     fs_read_all: Option<usize>,
     cli_args: Option<usize>,
     assert_fail: Option<usize>,
+    pub(in crate::link) std_dyn_imports: Vec<DynImportGroup>,
 }
 
 impl SynthesizedRuntime {
@@ -610,6 +625,11 @@ impl SynthesizedRuntime {
             rt.assert_fail = Some(off);
         }
 
+        if !needs.std_rt.is_empty() {
+            rt.std_dyn_imports =
+                synthesize_std_rt(code, target, kind, needs.std_rt, symbol_offsets)?;
+        }
+
         Ok(rt)
     }
 
@@ -695,7 +715,7 @@ impl SynthesizedRuntime {
 }
 
 #[inline]
-fn require_jit_fn(addr: usize, name: &str) -> Result<(), String> {
+pub(in crate::link) fn require_jit_fn(addr: usize, name: &str) -> Result<(), String> {
     if addr == 0 {
         Err(format!(
             "HostRuntimeCallbacks::{} is null (use StaticLinker::link_host_jit with JitExecutor::host_callbacks())",
@@ -707,7 +727,7 @@ fn require_jit_fn(addr: usize, name: &str) -> Result<(), String> {
 }
 
 #[inline]
-pub(super) fn align_buf(code: &mut Vec<u8>, align: usize) {
+pub(in crate::link) fn align_buf(code: &mut Vec<u8>, align: usize) {
     let step = align.max(1);
     if !code.is_empty() {
         let rem = code.len() % step;
@@ -761,7 +781,7 @@ fn synthesize_jit_console(
     (p_str, p_i32, p_ln)
 }
 
-fn emit_jit_direct_bridge(code: &mut Vec<u8>, target: TargetTriple, fn_addr: u64) -> usize {
+pub(in crate::link) fn emit_jit_direct_bridge(code: &mut Vec<u8>, target: TargetTriple, fn_addr: u64) -> usize {
     match target.isa() {
         IsaKind::X86_64 => x86_64::emit_x86_64_jit_direct_bridge(code, fn_addr),
         IsaKind::AArch64 => aarch64::emit_aarch64_jit_bridge(code, None, fn_addr),

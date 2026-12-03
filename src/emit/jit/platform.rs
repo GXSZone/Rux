@@ -68,6 +68,25 @@ mod imp {
         }
     }
 
+    pub fn alloc_static_rx(code: &[u8]) -> Result<*const u8, String> {
+        let len = code.len().max(1);
+        // SAFETY: Allocates one RW page, copies `code`, flips to RX, and keeps alive for process lifetime.
+        unsafe {
+            let mem = VirtualAlloc(ptr::null_mut(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if mem.is_null() {
+                return Err("Win32 VirtualAlloc failed for static JIT thunk".to_string());
+            }
+            ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let mut old = 0u32;
+            if VirtualProtect(mem, len, PAGE_EXECUTE_READ, &mut old) == 0 {
+                let _ = VirtualFree(mem, 0, MEM_RELEASE);
+                return Err("Win32 VirtualProtect failed for static JIT thunk".to_string());
+            }
+            let _ = FlushInstructionCache(GetCurrentProcess(), mem, code.len());
+            Ok(mem as *const u8)
+        }
+    }
+
     pub fn run_machine_code(
         code: &[u8],
         alloc_size: usize,
@@ -102,7 +121,7 @@ mod imp {
             let entry_fn: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(entry_addr);
 
             let start = Instant::now();
-            let ret = entry_fn(arg0, arg1);
+            let ret = super::std_rt::call_with_panic_trap(entry_fn, arg0, arg1);
             let elapsed = start.elapsed();
 
             Ok((ret, elapsed))
@@ -179,6 +198,34 @@ mod imp {
         }
     }
 
+    pub fn alloc_static_rx(code: &[u8]) -> Result<*const u8, String> {
+        let len = code.len().max(1);
+        // SAFETY: Maps RW page, copies `code`, flips to RX, invalidates icache, and retains mapping.
+        unsafe {
+            let mem = mmap(
+                ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if mem.is_null() || (mem as isize) == -1 {
+                return Err("Unix mmap failed for static JIT thunk".to_string());
+            }
+            ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            if mprotect(mem, len, PROT_READ | PROT_EXEC) != 0 {
+                let _ = munmap(mem, len);
+                return Err("Unix mprotect failed for static JIT thunk".to_string());
+            }
+            #[cfg(target_os = "macos")]
+            sys_icache_invalidate(mem, code.len());
+            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+            __clear_cache(mem, mem.add(code.len()));
+            Ok(mem as *const u8)
+        }
+    }
+
     pub fn run_machine_code(
         code: &[u8],
         alloc_size: usize,
@@ -220,12 +267,17 @@ mod imp {
             let entry_fn: unsafe extern "C" fn(i32, i32) -> i32 = std::mem::transmute(entry_addr);
 
             let start = Instant::now();
-            let ret = entry_fn(arg0, arg1);
+            let ret = super::std_rt::call_with_panic_trap(entry_fn, arg0, arg1);
             let elapsed = start.elapsed();
 
             Ok((ret, elapsed))
         }
     }
+}
+
+#[inline]
+pub(super) fn alloc_static_rx(code: &[u8]) -> Result<*const u8, String> {
+    imp::alloc_static_rx(code)
 }
 
 /// Allocates, touches, and releases anonymous RW OS pages to verify OS page allocation.

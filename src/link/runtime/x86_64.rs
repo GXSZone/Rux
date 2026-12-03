@@ -3,7 +3,7 @@
 use crate::core::AbiKind;
 use crate::link::{IatPatch, Win64Import};
 
-pub(super) struct X64Stub {
+pub(in crate::link) struct X64Stub {
     buf: Vec<u8>,
     labels: [Option<usize>; 12],
     fixups: Vec<(usize, u8)>,
@@ -11,7 +11,7 @@ pub(super) struct X64Stub {
 }
 
 impl X64Stub {
-    pub(super) fn new() -> Self {
+    pub(in crate::link) fn new() -> Self {
         Self {
             buf: Vec::with_capacity(128),
             labels: [None; 12],
@@ -21,17 +21,17 @@ impl X64Stub {
     }
 
     #[inline]
-    pub(super) fn emit(&mut self, bytes: &[u8]) {
+    pub(in crate::link) fn emit(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
     #[inline]
-    pub(super) fn bind(&mut self, label: u8) {
+    pub(in crate::link) fn bind(&mut self, label: u8) {
         self.labels[label as usize] = Some(self.buf.len());
     }
 
     #[inline]
-    pub(super) fn jcc8(&mut self, opcode: u8, label: u8) {
+    pub(in crate::link) fn jcc8(&mut self, opcode: u8, label: u8) {
         if opcode == 0xEB {
             self.buf.push(0xE9);
         } else {
@@ -44,8 +44,7 @@ impl X64Stub {
     }
 
     #[inline]
-    #[allow(dead_code)]
-    fn call_rel32_to_image(&mut self, current_code_base: usize, target_offset_in_code: usize) {
+    pub(in crate::link) fn call_rel32_to_image(&mut self, current_code_base: usize, target_offset_in_code: usize) {
         let next_ip_in_code = (current_code_base + self.buf.len() + 5) as i64;
         let rel32 = (target_offset_in_code as i64 - next_ip_in_code) as i32;
         self.buf.push(0xE8);
@@ -53,12 +52,12 @@ impl X64Stub {
     }
 
     #[inline]
-    pub(super) fn buf_len(&self) -> usize {
+    pub(in crate::link) fn buf_len(&self) -> usize {
         self.buf.len()
     }
 
     #[inline]
-    pub(super) fn patch_rel32(&mut self, disp_pos: usize, target: usize) {
+    pub(in crate::link) fn patch_rel32(&mut self, disp_pos: usize, target: usize) {
         let delta = (target as isize) - ((disp_pos + 4) as isize);
         self.buf[disp_pos..disp_pos + 4].copy_from_slice(&(delta as i32).to_le_bytes());
     }
@@ -70,7 +69,7 @@ impl X64Stub {
         self.buf.extend_from_slice(&[0, 0, 0, 0]);
     }
 
-    pub(super) fn append_to(mut self, code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> usize {
+    pub(in crate::link) fn append_to(mut self, code: &mut Vec<u8>, iat_patches: &mut Vec<IatPatch>) -> usize {
         for (disp_pos, label) in self.fixups {
             let target = self.labels[label as usize].expect("unbound x86_64 label");
             let delta = (target as isize) - ((disp_pos + 4) as isize);

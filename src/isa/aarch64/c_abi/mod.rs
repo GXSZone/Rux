@@ -1,6 +1,9 @@
 //! AAPCS64 C ABI call/callee lowering (`CallExtern`, C-ABI `CallIndirect`, HFA, `PairGp`, `sret`, Darwin/Linux stack packing).
 
 mod aapcs64;
+mod std_rt;
+
+pub(super) use std_rt::emit_std_rt_op;
 
 use super::enc::{
     emit_agg_addr_x, emit_load_imm_w, enc_add_x_from_sp_imm12, enc_add_x_imm12, enc_add_x_lsl,

@@ -2,10 +2,12 @@
 //! C-ABI `CallIndirect`, and `extern "C" fn` callee prologue/epilogue unpacking.
 
 mod callee;
+mod std_rt;
 mod sysv64;
 mod win64;
 
 pub(super) use callee::CAbiCalleeState;
+pub(super) use std_rt::emit_std_rt_op;
 
 use super::enc::{
     emit_call_rel32, emit_load_rbp64, emit_mov_reg_imm32, emit_mov_rr32, emit_mov_rr64,

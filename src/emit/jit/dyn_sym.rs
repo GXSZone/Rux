@@ -251,12 +251,27 @@ pub(super) fn prepare_jit_image<'a>(image: &'a LinkedImage) -> Result<PreparedJi
     let mut all_patches: Vec<DynImportPatch> = Vec::new();
 
     for group in &image.ext_dyn_imports {
-        let lib = os_dyn::open_library(&group.lib_name)?;
+        let needs_os_lib = group
+            .symbols
+            .iter()
+            .any(|s| super::std_rt::resolve_std_rt_symbol(s).is_none());
+        let lib = if needs_os_lib {
+            Some(os_dyn::open_library(&group.lib_name)?)
+        } else {
+            None
+        };
         let mut syms = Vec::with_capacity(group.symbols.len());
         for sym_name in &group.symbols {
-            syms.push(os_dyn::resolve_symbol(&lib, &group.lib_name, sym_name)?);
+            if let Some(host_addr) = super::std_rt::resolve_std_rt_symbol(sym_name) {
+                syms.push(host_addr);
+            } else {
+                let handle = lib.as_ref().expect("opened when OS symbol needed");
+                syms.push(os_dyn::resolve_symbol(handle, &group.lib_name, sym_name)?);
+            }
         }
-        libs.push(lib);
+        if let Some(handle) = lib {
+            libs.push(handle);
+        }
         resolved_addrs.push(syms);
         all_patches.extend_from_slice(&group.patches);
     }

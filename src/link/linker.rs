@@ -13,6 +13,7 @@ use crate::link::ext::{
     has_ext_features, link_objects_with_ext, ExtExportSpec, ExtLinkOptions, PoolStrEntry,
 };
 use crate::link::icf::{fold_and_layout_objects, fold_and_layout_objects_with_vtables};
+use crate::link::rt_std::StdRtNeeds;
 use crate::link::runtime::{RuntimeKind, RuntimeNeeds, SynthesizedRuntime};
 use crate::link::vtable::{append_vtable_pool, link_vtables_from_mir, resolve_user_fn};
 use crate::link::{HostRuntimeCallbacks, IcfReport, ImageLayoutStats, LinkVTable, LinkedImage};
@@ -671,11 +672,11 @@ impl StaticLinker {
                 rodata_bytes,
                 function_spans,
             },
-            ext_dyn_imports: Vec::new(),
+            ext_dyn_imports: rt.std_dyn_imports,
             rw_data: Vec::new(),
             bss_size: 0,
             exports: Vec::new(),
-            std_rt_mask: 0,
+            std_rt_mask: needs.std_rt_mask(),
         })
     }
 
@@ -698,13 +699,17 @@ impl StaticLinker {
         let mut fs_read_all = false;
         let mut cli_args = false;
         let mut assert_fail = false;
+        let mut std_rt = StdRtNeeds::default();
 
         for (idx, obj) in objects.iter().enumerate() {
             if emitted_offsets[idx].is_none() {
                 continue;
             }
             for reloc in &obj.relocs {
-                match reloc.target {
+                match &reloc.target {
+                    RelocTarget::UserFn(name) => {
+                        std_rt.record_symbol(name);
+                    }
                     RelocTarget::RuntimePrintInt
                     | RelocTarget::RuntimePrintIntLn
                     | RelocTarget::RuntimePrintStr { .. }
@@ -732,8 +737,7 @@ impl StaticLinker {
                             (false, true) => print_u64_ln = true,
                         }
                     }
-                    RelocTarget::UserFn(_)
-                    | RelocTarget::UserFnAddr { .. }
+                    RelocTarget::UserFnAddr { .. }
                     | RelocTarget::ByteSliceHandle { .. }
                     | RelocTarget::RodataAddr { .. }
                     | RelocTarget::VTableAddr { .. }
@@ -758,6 +762,7 @@ impl StaticLinker {
         )
         .with_float_prints(print_f32, print_f32_ln, print_f64, print_f64_ln)
         .with_int64_prints(print_i64, print_i64_ln, print_u64, print_u64_ln)
+        .with_std_rt(std_rt)
     }
 
     #[inline]

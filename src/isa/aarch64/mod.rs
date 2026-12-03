@@ -1038,7 +1038,9 @@ fn emit_object_with_plan_for_target(
                     iop,
                 );
             }
-            MirInst::StdRt { .. } => {}
+            MirInst::StdRt { op, dst, a, b, c } => {
+                c_abi::emit_std_rt_op(&mut code, &mut relocs, &plan, pool, spill_word_base, op, dst, a, b, c);
+            }
             MirInst::Select {
                 dst,
                 cond_reg,

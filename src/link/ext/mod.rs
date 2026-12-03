@@ -431,7 +431,12 @@ pub(in crate::link) fn link_objects_with_ext(
         }
         for reloc in &objects[idx].relocs {
             match &reloc.target {
-                RelocTarget::UserFn(name) | RelocTarget::UserFnAddr { fn_name: name } => {
+                RelocTarget::UserFn(name) => {
+                    if !crate::link::rt_std::is_std_rt_symbol(name) && !defined.contains(name) {
+                        undefined.insert(name.clone());
+                    }
+                }
+                RelocTarget::UserFnAddr { fn_name: name } => {
                     if !defined.contains(name) {
                         undefined.insert(name.clone());
                     }
@@ -811,7 +816,7 @@ pub(in crate::link) fn link_objects_with_ext(
         }
     }
 
-    let dyn_groups = patch_all_ext_relocs(
+    let mut dyn_groups = patch_all_ext_relocs(
         target,
         objects,
         &emitted_offsets,
@@ -830,6 +835,8 @@ pub(in crate::link) fn link_objects_with_ext(
         &ext_objects,
         &ext_sec_placed,
     )?;
+    let std_rt_mask = needs.std_rt_mask();
+    crate::link::rt_std::merge_dyn_import_groups(&mut dyn_groups, rt.std_dyn_imports);
 
     // Build ExportSymbol list for cdylib / dylib / proc-macro emission.
     let mut exports = Vec::with_capacity(opts.exports.len());
@@ -876,6 +883,6 @@ pub(in crate::link) fn link_objects_with_ext(
         rw_data,
         bss_size,
         exports,
-        std_rt_mask: 0,
+        std_rt_mask,
     })
 }

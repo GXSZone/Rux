@@ -7,6 +7,7 @@
 pub mod ext;
 mod icf;
 pub mod linker;
+mod rt_std;
 mod runtime;
 mod vtable;
 
@@ -83,6 +84,9 @@ pub struct StdHostCallbacks {
     pub tls_get_fn: usize,
     pub panic_abort_fn: usize,
     pub catch_unwind_fn: usize,
+    pub unwind_push_fn: usize,
+    pub unwind_pop_fn: usize,
+    pub unwind_raise_fn: usize,
 }
 
 /// Host function pointers injected into in-memory JIT runtime trampolines.
