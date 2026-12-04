@@ -1,28 +1,28 @@
-//! # Rux Phase D 8-Benchmark Parity & Baseline Timing Harness (`bench_suite_d_test`)
+//! # Rux Phase D 8-Benchmark 6-Way Parity, Timing & Size Guard (`bench_suite_d_test`)
 //!
-//! Compares Rux O2 (`MirVm(O2)`, `Arm64VerifierVm(O2)`, `HostJit(O2)`, and Native Binary)
-//! against host `rustc -O` for exact stdout/exit parity and records median timing ratios
-//! across all 8 Phase D benchmark kernels:
-//! 1. `arith_fib`
-//! 2. `arith_mat4`
-//! 3. `bench_call`
-//! 4. `arith_sieve`
-//! 5. `bench_vec`
-//! 6. `bench_iter`
-//! 7. `arith_div`
-//! 8. `bench_hashmap`
+//! Verifies byte-for-byte stdout, exit-code, and zero-leak equivalence across all 6 ways:
+//! 1. `MirVm(O0)` (ground-truth semantics)
+//! 2. `MirVm(O2)`
+//! 3. `Arm64VerifierVm(O2)`
+//! 4. `HostJit(O2)`
+//! 5. Native executable built via `rux build --opt --no-cache`
+//! 6. Host `rustc -O` reference executable
 //!
-//! Note: Wave D0 asserts exact semantic parity + valid timing sample collection;
-//! Wave D1 enforces the `rux_time <= rustc_O_time * 1.00` speed parity gate.
+//! Covers 8 hot workloads (`arith_fib`, `arith_mat4`, `bench_call`, `arith_sieve`,
+//! `bench_vec`, `bench_iter`, `arith_div`, `bench_hashmap`), records 5-run median
+//! wall-clock timing ratios (`rux_med / rustc_med`) with opt-in strict gating
+//! (`RUX_D1_STRICT_SPEED=1` -> `<= 1.05x`, baseline -> `<= 4.00x`), and guards
+//! release binary sizes for `samples/{showcase.rs,telemetry_engine,rpn_calc}`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rux::core::{OptLevel, TargetTriple};
-use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
+use rux::emit::JitExecutor;
 use rux::isa::aarch64::Arm64VerifierVm;
 use rux::link::StaticLinker;
 use rux::mir::{MirLowerer, MirModule, MirVm};
@@ -30,7 +30,10 @@ use rux::sema::{populate_ast_view_masks, SemaAnalyzer};
 use rux::syntax::PodParser;
 
 const SAMPLE_RUNS: usize = 5;
+const STRICT_RATIO_LIMIT: f64 = 1.05;
+const BASELINE_RATIO_LIMIT: f64 = 4.00;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static TIMING_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDirGuard {
     path: PathBuf,
@@ -70,118 +73,211 @@ fn median_ns(samples: &mut [u128]) -> u128 {
     samples[samples.len() / 2]
 }
 
-fn compile_o2_mir(name: &str, src: &str) -> MirModule {
+fn exe_filename(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+fn strict_speed_enabled() -> bool {
+    std::env::var("RUX_D1_STRICT_SPEED")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+fn compile_mir_pair(name: &str, src: &str) -> (MirModule, MirModule) {
     let mut table =
         PodParser::parse_module(src).unwrap_or_else(|e| panic!("{name}: parse error: {e:?}"));
     populate_ast_view_masks(&mut table);
     let sema = SemaAnalyzer::analyze(&table);
     assert!(sema.is_ok(), "{name}: sema errors: {:?}", sema.diagnostics);
     let mir_o0 = MirLowerer::lower_module(&table, OptLevel::O0);
-    let (_, _, audit_o0) = MirVm::execute_audited(&mir_o0, &[])
-        .unwrap_or_else(|e| panic!("{name}: MirVm(O0) err: {e}"));
-    assert_eq!(audit_o0.live_allocs, 0, "{name}: MirVm(O0) leaked heap");
-    MirLowerer::lower_module(&table, OptLevel::O2)
+    let mir_o2 = MirLowerer::lower_module(&table, OptLevel::O2);
+    (mir_o0, mir_o2)
 }
 
-fn time_executable(exe: &PathBuf, expected_exit: i32, expected_stdout: &[u8], name: &str) -> Vec<u128> {
-    let mut times = Vec::with_capacity(SAMPLE_RUNS);
+fn build_rux_native(name: &str, src_path: &Path, out_exe: &Path) -> u64 {
+    let build = Command::new(env!("CARGO_BIN_EXE_rux"))
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--opt",
+            "--no-cache",
+            "--out",
+            out_exe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("{name}: failed to invoke `rux build`: {e}"));
+    assert!(
+        build.status.success(),
+        "{name}: `rux build --opt --no-cache` failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::metadata(out_exe)
+        .unwrap_or_else(|e| panic!("{name}: missing built executable {}: {e}", out_exe.display()))
+        .len()
+}
+
+fn build_rustc_ref(name: &str, rux_src: &str, rs_path: &Path, out_exe: &Path) {
+    let ver = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("{name}: failed to invoke `rustc --version`: {e}"));
+    assert!(ver.status.success(), "{name}: `rustc --version` failed");
+
+    let wrapped = format!(
+        "#![allow(unused_variables, unused_mut, unused_parens, dead_code, unused_imports)]\n{}\nfn main() {{ std::process::exit(__rux_bench_entry()); }}\n",
+        rux_src.replacen("fn main() -> i32", "fn __rux_bench_entry() -> i32", 1)
+    );
+    fs::write(rs_path, wrapped).expect("write rustc reference source");
+
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-O",
+            rs_path.to_str().unwrap(),
+            "-o",
+            out_exe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("{name}: rustc compile err: {e}"));
+    assert!(
+        compile.status.success(),
+        "{name}: rustc -O compile failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+fn run_checked_once(
+    exe: &Path,
+    expected_exit: i32,
+    expected_stdout: &[u8],
+    label: &str,
+    run_idx: Option<usize>,
+) -> u128 {
+    let t0 = Instant::now();
+    let out = Command::new(exe)
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: exec failed ({run_idx:?}): {e}"));
+    let elapsed = t0.elapsed().as_nanos();
+    assert_eq!(
+        out.status.code(),
+        Some(expected_exit),
+        "{label}: exit mismatch on run {run_idx:?} (stderr={})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout.as_slice(),
+        expected_stdout,
+        "{label}: stdout mismatch on run {run_idx:?}\nexpected:\n{}\ngot:\n{}",
+        String::from_utf8_lossy(expected_stdout),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    elapsed
+}
+
+fn measure_pair_medians(
+    name: &str,
+    rux_exe: &Path,
+    rc_exe: &Path,
+    expected_exit: i32,
+    expected_stdout: &[u8],
+) -> (Vec<u128>, Vec<u128>) {
+    // Serialize subprocess timing across parallel cargo test threads to avoid
+    // cold-start AV scans and CPU oversubscription skewing wall-clock ratios.
+    let _guard = TIMING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let rux_label = format!("{name}[rux-native]");
+    let rc_label = format!("{name}[rustc-O]");
+
+    let _ = run_checked_once(rux_exe, expected_exit, expected_stdout, &rux_label, None);
+    let _ = run_checked_once(rc_exe, expected_exit, expected_stdout, &rc_label, None);
+
+    let mut rux_samples = Vec::with_capacity(SAMPLE_RUNS);
+    let mut rustc_samples = Vec::with_capacity(SAMPLE_RUNS);
     for run in 0..SAMPLE_RUNS {
-        let t0 = Instant::now();
-        let out = Command::new(exe)
-            .output()
-            .unwrap_or_else(|e| panic!("{name}: run #{run} failed: {e}"));
-        let elapsed = t0.elapsed().as_nanos();
-        assert_eq!(out.status.code(), Some(expected_exit), "{name}: exit mismatch on run #{run}");
-        assert_eq!(
-            out.stdout.as_slice(),
+        rux_samples.push(run_checked_once(
+            rux_exe,
+            expected_exit,
             expected_stdout,
-            "{name}: stdout mismatch on run #{run}"
-        );
-        times.push(elapsed);
+            &rux_label,
+            Some(run),
+        ));
+        rustc_samples.push(run_checked_once(
+            rc_exe,
+            expected_exit,
+            expected_stdout,
+            &rc_label,
+            Some(run),
+        ));
     }
-    times
+    (rux_samples, rustc_samples)
 }
 
 fn verify_bench_parity_and_baseline(name: &str, rux_src: &str) -> BenchReport {
-    let mir_o2 = compile_o2_mir(name, rux_src);
+    let (mir_o0, mir_o2) = compile_mir_pair(name, rux_src);
 
-    let (ret_mir, out_mir, audit_mir) = MirVm::execute_audited(&mir_o2, &[])
+    // Way 1: MirVm(O0) ground-truth semantics.
+    let (ret_o0, out_o0, audit_o0) = MirVm::execute_audited(&mir_o0, &[])
+        .unwrap_or_else(|e| panic!("{name}: MirVm(O0) err: {e}"));
+    assert_eq!(audit_o0.live_allocs, 0, "{name}: MirVm(O0) leaked heap");
+
+    // Way 2: MirVm(O2) semantic parity.
+    let (ret_o2, out_o2, audit_o2) = MirVm::execute_audited(&mir_o2, &[])
         .unwrap_or_else(|e| panic!("{name}: MirVm(O2) err: {e}"));
-    assert_eq!(audit_mir.live_allocs, 0, "{name}: MirVm(O2) leaked heap");
+    assert_eq!(audit_o2.live_allocs, 0, "{name}: MirVm(O2) leaked heap");
+    assert_eq!(ret_o2, ret_o0, "{name}: MirVm(O2) exit mismatch vs O0");
+    assert_eq!(
+        out_o2.as_bytes(),
+        out_o0.as_bytes(),
+        "{name}: MirVm(O2) stdout mismatch vs O0\nO0:\n{out_o0}\nO2:\n{out_o2}"
+    );
 
+    // Way 3: HostJit(O2) parity.
     let jit_img =
         StaticLinker::link_host_jit(&mir_o2, OptLevel::O2, JitExecutor::host_callbacks())
             .unwrap_or_else(|e| panic!("{name}: HostJit link err: {e}"));
     let jit_rep = JitExecutor::execute_audited(&jit_img, 0, 0)
         .unwrap_or_else(|e| panic!("{name}: HostJit exec err: {e}"));
     assert_eq!(jit_rep.live_allocs, 0, "{name}: HostJit leaked heap");
-    assert_eq!(jit_rep.exit_code, ret_mir, "{name}: HostJit exit mismatch");
+    assert_eq!(jit_rep.exit_code, ret_o0, "{name}: HostJit exit mismatch");
     assert_eq!(
         jit_rep.stdout.as_bytes(),
-        out_mir.as_bytes(),
+        out_o0.as_bytes(),
         "{name}: HostJit stdout mismatch"
     );
 
+    // Way 4: Arm64VerifierVm(O2) parity.
     let arm_img = StaticLinker::link_standalone(&mir_o2, TargetTriple::AArch64Linux, OptLevel::O2)
         .unwrap_or_else(|e| panic!("{name}: AArch64 link err: {e}"));
     let arm_rep =
         Arm64VerifierVm::execute_with_report(&arm_img.code, arm_img.entry_offset, 0, 0, &[])
             .unwrap_or_else(|e| panic!("{name}: Arm64VerifierVm err: {e}"));
     assert_eq!(arm_rep.live_mmap_allocs, 0, "{name}: Arm64VerifierVm leaked heap");
-    assert_eq!(arm_rep.exit_code, ret_mir, "{name}: Arm64VerifierVm exit mismatch");
+    assert_eq!(arm_rep.exit_code, ret_o0, "{name}: Arm64VerifierVm exit mismatch");
     assert_eq!(
         arm_rep.stdout.as_bytes(),
-        out_mir.as_bytes(),
+        out_o0.as_bytes(),
         "{name}: Arm64VerifierVm stdout mismatch"
     );
 
+    // Ways 5 & 6: Native executable via `rux build --opt --no-cache` vs `rustc -O`.
     let guard = TempDirGuard::new(name);
-    let mut rux_samples = Vec::new();
-    let mut rustc_samples = Vec::new();
+    let rux_rs = guard.path.join(format!("{name}_rux.rs"));
+    let rux_exe = guard.path.join(exe_filename(&format!("{name}_rux")));
+    fs::write(&rux_rs, rux_src).expect("write rux benchmark source");
+    let rux_bytes = build_rux_native(name, &rux_rs, &rux_exe);
 
-    if cfg!(windows) {
-        let pe_img =
-            StaticLinker::link_standalone(&mir_o2, TargetTriple::X86_64Windows, OptLevel::O2)
-                .unwrap_or_else(|e| panic!("{name}: Win64 PE link err: {e}"));
-        let pe_bin = emit_binary(&pe_img, 0, 0)
-            .unwrap_or_else(|e| panic!("{name}: Win64 PE emit err: {e}"));
-        let pe_path = guard.path.join(format!("{name}_rux.exe"));
-        write_binary_to_file(&pe_bin, &pe_path)
-            .unwrap_or_else(|e| panic!("{name}: write Win64 PE err: {e}"));
-        rux_samples = time_executable(&pe_path, ret_mir, out_mir.as_bytes(), name);
-    }
+    let rc_rs = guard.path.join(format!("{name}_ref.rs"));
+    let rc_exe = guard.path.join(exe_filename(&format!("{name}_ref")));
+    build_rustc_ref(name, rux_src, &rc_rs, &rc_exe);
 
-    if let Ok(ver) = Command::new("rustc").arg("--version").output() {
-        if ver.status.success() {
-            let wrapped = format!(
-                "#![allow(unused_variables, unused_mut, unused_parens, dead_code, unused_imports)]\n{}\nfn main() {{ std::process::exit(__rux_bench_entry()); }}\n",
-                rux_src.replacen("fn main() -> i32", "fn __rux_bench_entry() -> i32", 1)
-            );
-            let rs_path = guard.path.join(format!("{name}_ref.rs"));
-            let rc_exe = guard
-                .path
-                .join(if cfg!(windows) { format!("{name}_ref.exe") } else { format!("{name}_ref") });
-            fs::write(&rs_path, wrapped).unwrap();
-
-            let compile = Command::new("rustc")
-                .args([
-                    "--edition=2021",
-                    "-O",
-                    rs_path.to_str().unwrap(),
-                    "-o",
-                    rc_exe.to_str().unwrap(),
-                ])
-                .output()
-                .unwrap_or_else(|e| panic!("{name}: rustc compile err: {e}"));
-            assert!(
-                compile.status.success(),
-                "{name}: rustc -O compile failed:\n{}",
-                String::from_utf8_lossy(&compile.stderr)
-            );
-            rustc_samples = time_executable(&rc_exe, ret_mir, out_mir.as_bytes(), name);
-        }
-    }
-
+    let (mut rux_samples, mut rustc_samples) =
+        measure_pair_medians(name, &rux_exe, &rc_exe, ret_o0, out_o0.as_bytes());
     assert_eq!(rux_samples.len(), SAMPLE_RUNS, "{name}: expected {SAMPLE_RUNS} rux samples");
     assert_eq!(rustc_samples.len(), SAMPLE_RUNS, "{name}: expected {SAMPLE_RUNS} rustc samples");
 
@@ -190,8 +286,16 @@ fn verify_bench_parity_and_baseline(name: &str, rux_src: &str) -> BenchReport {
     let ratio = (rux_med as f64) / (rustc_med.max(1) as f64);
     assert!(ratio.is_finite() && ratio > 0.0, "{name}: invalid timing ratio {ratio}");
 
+    let strict = strict_speed_enabled();
+    let max_ratio = if strict { STRICT_RATIO_LIMIT } else { BASELINE_RATIO_LIMIT };
     println!(
-        "[bench_suite_d] {name}: rux_med={}us rustc_med={}us ratio={ratio:.2}x samples={SAMPLE_RUNS}",
+        "[bench_suite_d] {name}: rux_med={}us rustc_med={}us ratio={ratio:.3}x limit={max_ratio:.2}x strict={strict} rux_bytes={rux_bytes} samples={SAMPLE_RUNS}",
+        rux_med / 1_000,
+        rustc_med / 1_000
+    );
+    assert!(
+        ratio <= max_ratio,
+        "{name}: timing ratio {ratio:.3}x exceeded limit {max_ratio:.2}x (rux_med={}us, rustc_med={}us, strict={strict})",
         rux_med / 1_000,
         rustc_med / 1_000
     );
@@ -528,4 +632,29 @@ fn main() -> i32 {
     let rep = verify_bench_parity_and_baseline("bench_hashmap", src);
     assert_eq!(rep.rux_samples, SAMPLE_RUNS);
     assert_eq!(rep.rustc_samples, SAMPLE_RUNS);
+    assert!(rep.rux_median_ns > 0 && rep.rustc_median_ns > 0 && rep.ratio > 0.0);
+}
+
+#[test]
+fn test_d_bench_9_release_sample_size_guard() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guard = TempDirGuard::new("release_sample_sizes");
+    let cases = [
+        ("samples/showcase.rs", "showcase", 2048u64),
+        ("samples/telemetry_engine", "telemetry_engine", 4608u64),
+        ("samples/rpn_calc", "rpn_calc", 8704u64),
+    ];
+
+    for (rel_input, stem, max_bytes) in cases {
+        let input_path = manifest_dir.join(rel_input);
+        let out_path = guard.path.join(exe_filename(stem));
+        let size = build_rux_native(stem, &input_path, &out_path);
+        println!(
+            "[bench_suite_d] sample_size {rel_input}: {size} B (limit <= {max_bytes} B)"
+        );
+        assert!(
+            size <= max_bytes,
+            "`{rel_input}` release binary size {size} B exceeded budget {max_bytes} B"
+        );
+    }
 }
