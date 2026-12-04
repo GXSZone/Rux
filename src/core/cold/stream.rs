@@ -7,8 +7,9 @@ use crate::core::cold_meta::{
     AssocProjMeta, AssocTypeSpec, AstColdMeta, AsyncMachineMeta, ClosureMeta, ColdEntryUpdate,
     ColdStreamKind, Const64Kind, CrateAttrQuery, DynCallMeta, DynTraitSpec, FnPtrSig,
     FnTraitBoundsMeta, GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineAsmSpec,
-    ProcMacroKind, ProcMacroMeta, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig,
-    TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
+    MatchPatKind, ProcMacroKind, ProcMacroMeta,
+    TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta,
+    WherePredicateSpec,
 };
 use crate::core::ext_meta::ExternAbi;
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec};
@@ -605,6 +606,13 @@ impl AstColdMeta {
         !self.proc_macro_defs.is_empty()
     }
 
+    #[inline]
+    fn has_d4_cold_meta(&self) -> bool {
+        !self.match_arm_exts.is_empty()
+            || !self.let_elses.is_empty()
+            || !self.mod_paths.is_empty()
+    }
+
     fn push_bools(out: &mut Vec<u8>, flags: &[bool]) {
         Self::push_u32(out, flags.len() as u32);
         for &f in flags {
@@ -632,6 +640,7 @@ impl AstColdMeta {
             && !self.has_b3_cold_meta()
             && !self.has_b4_cold_meta()
             && !self.has_b5_cold_meta()
+            && !self.has_d4_cold_meta()
             && self.ext.is_empty())
     }
 
@@ -783,7 +792,77 @@ impl AstColdMeta {
         self.append_b3_stream(out);
         self.append_b4_stream(out);
         self.append_b5_stream(out);
+        self.append_d4_stream(out);
         self.ext.append_semantic_bytes(out);
+    }
+
+    fn append_match_pat_bytes(out: &mut Vec<u8>, pat: &MatchPatKind) {
+        match pat {
+            MatchPatKind::Wildcard => out.push(0),
+            MatchPatKind::Binding(sym) => {
+                out.push(1);
+                Self::push_u32(out, sym.0);
+            }
+            MatchPatKind::IntLit(v) => {
+                out.push(2);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            MatchPatKind::CharLit(ch) => {
+                out.push(3);
+                Self::push_u32(out, *ch);
+            }
+            MatchPatKind::BoolLit(b) => {
+                out.push(4);
+                out.push(u8::from(*b));
+            }
+            MatchPatKind::Range { start, end, inclusive } => {
+                out.push(5);
+                out.extend_from_slice(&start.to_le_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+                out.push(u8::from(*inclusive));
+            }
+            MatchPatKind::Or(items) => {
+                out.push(6);
+                Self::push_u32(out, items.len() as u32);
+                items.iter().for_each(|p| Self::append_match_pat_bytes(out, p));
+            }
+            MatchPatKind::Tuple(items) => {
+                out.push(7);
+                Self::push_u32(out, items.len() as u32);
+                items.iter().for_each(|p| Self::append_match_pat_bytes(out, p));
+            }
+            MatchPatKind::Variant { enum_name, variant_name, subpats } => {
+                out.push(8);
+                Self::push_u32(out, enum_name.0);
+                Self::push_u32(out, variant_name.0);
+                Self::push_u32(out, subpats.len() as u32);
+                subpats.iter().for_each(|p| Self::append_match_pat_bytes(out, p));
+            }
+        }
+    }
+
+    fn append_d4_stream(&self, out: &mut Vec<u8>) {
+        if !self.has_d4_cold_meta() {
+            return;
+        }
+        out.push(b'D');
+        Self::push_u32(out, self.match_arm_exts.len() as u32);
+        for arm in &self.match_arm_exts {
+            Self::push_opt_u32(out, arm.guard.map(|g| g.0));
+            Self::append_match_pat_bytes(out, &arm.pat);
+        }
+        Self::push_u32(out, self.let_elses.len() as u32);
+        for le in &self.let_elses {
+            Self::append_match_pat_bytes(out, &le.pat);
+            Self::push_u32(out, le.init.0);
+            Self::push_u32(out, le.else_start);
+            Self::push_u32(out, le.else_len);
+        }
+        Self::push_u32(out, self.mod_paths.len() as u32);
+        for mp in &self.mod_paths {
+            Self::push_u32(out, mp.mod_name.0);
+            Self::push_bytes(out, mp.file_path.as_bytes());
+        }
     }
 
     fn append_b5_stream(&self, out: &mut Vec<u8>) {
@@ -946,7 +1025,9 @@ impl AstColdMeta {
     #[inline]
     #[cfg(test)]
     pub(in crate::core) fn heap_bytes(&self) -> usize {
-        use crate::core::cold_meta::{InlineHint, LangItem};
+        use crate::core::cold_meta::{
+            InlineHint, LangItem, LetElseMeta, MatchArmExtMeta, ModPathMeta,
+        };
         self.float_consts.capacity() * std::mem::size_of::<u64>()
             + self.attr_blobs.capacity() * std::mem::size_of::<u64>()
             + self.cold_spans.capacity() * std::mem::size_of::<u32>()
@@ -973,6 +1054,9 @@ impl AstColdMeta {
             + self.dyn_calls.capacity() * std::mem::size_of::<DynCallMeta>()
             + self.async_machines.capacity() * std::mem::size_of::<AsyncMachineMeta>()
             + self.proc_macro_defs.capacity() * std::mem::size_of::<ProcMacroMeta>()
+            + self.match_arm_exts.capacity() * std::mem::size_of::<MatchArmExtMeta>()
+            + self.let_elses.capacity() * std::mem::size_of::<LetElseMeta>()
+            + self.mod_paths.capacity() * std::mem::size_of::<ModPathMeta>()
             + self.ext.heap_bytes()
     }
 

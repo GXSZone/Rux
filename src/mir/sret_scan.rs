@@ -410,7 +410,7 @@ fn scan_stmts_has_dyn_str_source(
                     depth + 1,
                 )
             }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => false,
+            StmtView::Move { .. } | StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => false,
         };
         if found {
             return true;
@@ -819,7 +819,7 @@ fn scan_stmts_for_reassigned(
                     depth + 1,
                 );
             }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => {}
+            StmtView::Move { .. } | StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 }

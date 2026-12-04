@@ -66,7 +66,7 @@ pub(super) fn collect_stmt_calls_and_vars(table: &AstTable, start: usize, len: u
                 );
             }
             StmtView::Continue => *has_continue = true,
-            StmtView::Break | StmtView::Move { .. } => {}
+            StmtView::Break | StmtView::Move { .. } | StmtView::LetElse(_) => {}
         }
     }
 }

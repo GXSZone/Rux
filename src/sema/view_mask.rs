@@ -703,7 +703,7 @@ fn scan_stmts_for_self_fields(
             StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
                 scan_expr_for_self(table, sidx, self_sym, value, footprint, edges);
             }
-            StmtView::Break | StmtView::Continue => {}
+            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 }

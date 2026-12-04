@@ -803,6 +803,7 @@ impl<'a> CrateAstRemapper<'a> {
                 },
                 StmtView::Break => StmtView::Break,
                 StmtView::Continue => StmtView::Continue,
+                StmtView::LetElse(idx) => StmtView::LetElse(idx),
             };
             out.push((mapped, sp));
         }

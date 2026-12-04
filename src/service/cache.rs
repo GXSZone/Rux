@@ -869,10 +869,9 @@ fn push_pod_stmt_bytes(buf: &mut Vec<u8>, view: StmtView) {
         StmtView::Expr(e) => (11, 0, 0, e.0, 0, 0),
         StmtView::Break => (12, 0, 0, 0, 0, 0),
         StmtView::Continue => (13, 0, 0, 0, 0, 0),
-        StmtView::PathFieldAssign { target_expr, value } => {
-            (14, 0, 0, target_expr.0, value.0, 0)
-        }
+        StmtView::PathFieldAssign { target_expr, value } => (14, 0, 0, target_expr.0, value.0, 0),
         StmtView::RawDerefAssign { ptr_expr, value } => (15, 0, 0, ptr_expr.0, value.0, 0),
+        StmtView::LetElse(idx) => (16, 0, 0, idx, 0, 0),
     };
     buf.push(tag);
     buf.push(flags);

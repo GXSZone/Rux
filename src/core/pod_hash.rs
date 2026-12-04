@@ -726,6 +726,17 @@ impl AstTable {
                             self.hash_fn_expr(ptr_expr, visited_stmts, visited_exprs, out);
                             self.hash_fn_expr(value, visited_stmts, visited_exprs, out);
                         }
+                        StmtView::LetElse(idx) => {
+                            out.push(16);
+                            out.extend_from_slice(&idx.to_le_bytes());
+                            if let Some(meta) = self.cold.let_else(idx) {
+                                self.hash_fn_expr(meta.init, visited_stmts, visited_exprs, out);
+                                stack.push(StmtHashWork::Slice {
+                                    start: meta.else_start,
+                                    len: meta.else_len,
+                                });
+                            }
+                        }
                     }
                 }
             }

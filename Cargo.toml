@@ -101,6 +101,10 @@ path = "tests/ui/ui_parity_runner.rs"
 name = "cargo_test_protocol_test"
 path = "tests/phase_d/cargo_test_protocol_test.rs"
 
+[[test]]
+name = "real_world_crates_test"
+path = "tests/phase_d/real_world_crates_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

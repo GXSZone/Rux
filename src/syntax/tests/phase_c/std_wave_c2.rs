@@ -9,8 +9,8 @@ use crate::syntax::macro_exp::format_args::{
     parse_format_template, FormatKind, FormatPieceSpec, FormatSelector,
 };
 use crate::syntax::std_inject::{
-    resolve_transitive_std_mask, scan_std_requirements, SHARD_CORE_ALLOC, SHARD_ENV_PROC,
-    SHARD_IO_FS, SHARD_NET_TIME, SHARD_PANIC_TLS, SHARD_SYNC_THREAD,
+    resolve_transitive_std_mask, scan_std_requirements, SHARD_COLLECTIONS_EXT, SHARD_CORE_ALLOC,
+    SHARD_ENV_PROC, SHARD_IO_FS, SHARD_NET_TIME, SHARD_PANIC_TLS, SHARD_SYNC_THREAD,
 };
 use crate::syntax::tests::collect_stmt_calls_and_vars;
 use crate::syntax::PodParser;
@@ -43,6 +43,7 @@ fn test_all_embedded_std_shards_parse_cleanly() {
         ("env_proc", SHARD_ENV_PROC),
         ("sync_thread", SHARD_SYNC_THREAD),
         ("net_time", SHARD_NET_TIME),
+        ("collections_ext", SHARD_COLLECTIONS_EXT),
     ] {
         if let Err(errs) = PodParser::parse_module(src) {
             for e in errs {

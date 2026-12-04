@@ -208,7 +208,7 @@ pub(in crate::sema) fn scan_last_uses(
             StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
-            StmtView::Break | StmtView::Continue => {}
+            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
     for (sym, prev) in saved_depths.into_iter().rev() {

@@ -773,7 +773,7 @@ fn collect_stmt_syms_excluding(
         StmtView::While { cond, .. } | StmtView::IfStmt { cond, .. } => {
             collect_expr_syms(table, cond, exclude, out, 0);
         }
-        StmtView::Break | StmtView::Continue => {}
+        StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
     }
 }
 

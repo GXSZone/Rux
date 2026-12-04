@@ -21,6 +21,8 @@ pub(in crate::syntax) const SHARD_NET_TIME: &str =
     include_str!("../../assets/rux_std/net_time.rs");
 pub(in crate::syntax) const SHARD_PROC_MACRO: &str =
     include_str!("../../assets/rux_std/proc_macro.rs");
+pub(in crate::syntax) const SHARD_COLLECTIONS_EXT: &str =
+    include_str!("../../assets/rux_std/collections_ext.rs");
 
 /// Result of scanning crate tokens for `#![no_std]` and reachable `std` module requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +48,10 @@ pub(in crate::syntax) const fn resolve_transitive_std_mask(mut mask: StdModuleMa
     if mask.contains(StdModuleMask::SYNC_THREAD) {
         mask = mask.union(StdModuleMask::PANIC_TLS);
     }
-    if mask.contains(StdModuleMask::PANIC_TLS) || mask.contains(StdModuleMask::IO_FS) {
+    if mask.contains(StdModuleMask::PANIC_TLS)
+        || mask.contains(StdModuleMask::IO_FS)
+        || mask.contains(StdModuleMask::COLLECTIONS_EXT)
+    {
         mask = mask.union(StdModuleMask::CORE_ALLOC);
     }
     mask
@@ -252,8 +257,9 @@ fn classify_std_path_deps(
         }
         "collections" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
-            if sub2 == "BTreeMap" {
-                inject_mask.insert(StdModuleMask::CORE_ALLOC);
+            if matches!(sub2, "BTreeMap" | "BTreeSet" | "VecDeque") {
+                mask.insert(StdModuleMask::COLLECTIONS_EXT);
+                inject_mask.insert(StdModuleMask::COLLECTIONS_EXT);
             }
         }
         "option" | "result" | "vec" | "string" | "ops" | "cmp" | "mem" | "ptr" | "hint"
@@ -336,9 +342,13 @@ fn classify_unqualified_std_ident(
 ) {
     let is_path_or_generic = matches!(next_kind, Some(TokenKind::ColonColon | TokenKind::Lt));
     match ident {
-        "Box" | "Rc" | "BTreeMap" if is_path_or_generic => {
+        "Box" | "Rc" if is_path_or_generic => {
             mask.insert(StdModuleMask::CORE_ALLOC);
             inject_mask.insert(StdModuleMask::CORE_ALLOC);
+        }
+        "BTreeMap" | "BTreeSet" | "VecDeque" if is_path_or_generic => {
+            mask.insert(StdModuleMask::COLLECTIONS_EXT);
+            inject_mask.insert(StdModuleMask::COLLECTIONS_EXT);
         }
         "Formatter" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
@@ -502,7 +512,7 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
         "std::boxed" => &["Box"],
         "std::rc" => &["Rc", "RcBox"],
         "std::alloc" => &["alloc", "alloc_zeroed", "realloc", "dealloc"],
-        "std::collections" => &["HashMap", "BTreeMap"],
+        "std::collections" => &["HashMap", "BTreeMap", "BTreeSet", "VecDeque"],
         "std::sync::mpsc" => &["Sender", "Receiver", "ChannelState", "ChannelPair", "channel"],
         "std::net" => &[
             "TcpListener",
@@ -579,6 +589,7 @@ impl<'a> PodParser<'a> {
 
         let ordered_shards = [
             (StdModuleMask::CORE_ALLOC, SHARD_CORE_ALLOC),
+            (StdModuleMask::COLLECTIONS_EXT, SHARD_COLLECTIONS_EXT),
             (StdModuleMask::PANIC_TLS, SHARD_PANIC_TLS),
             (StdModuleMask::IO_FS, SHARD_IO_FS),
             (StdModuleMask::ENV_PROC, SHARD_ENV_PROC),

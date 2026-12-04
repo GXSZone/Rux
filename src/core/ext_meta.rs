@@ -242,7 +242,9 @@ impl StdModuleMask {
     pub const ENV_PROC: Self = Self(1 << 3);
     pub const SYNC_THREAD: Self = Self(1 << 4);
     pub const NET_TIME: Self = Self(1 << 5);
+    pub const COLLECTIONS_EXT: Self = Self(1 << 6);
     pub const ALL: Self = Self(0x3F);
+    pub const WITH_COLLECTIONS_EXT: Self = Self(0x7F);
 
     /// Returns `true` when no `std` modules are enabled.
     #[inline]

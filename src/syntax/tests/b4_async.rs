@@ -52,7 +52,7 @@ fn collect_fn_exprs(table: &crate::core::pod_ast::AstTable, fn_name: &str) -> Ve
                     walk_stmt(table, StmtId(then_start + i), out);
                 }
             }
-            StmtView::Break | StmtView::Continue | StmtView::Move { .. } => {}
+            StmtView::Break | StmtView::Continue | StmtView::Move { .. } | StmtView::LetElse(_) => {}
         }
     }
 

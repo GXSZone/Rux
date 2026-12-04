@@ -23,6 +23,8 @@ fn is_builtin_std_generic_template(name: &str) -> bool {
                 | "Vec"
                 | "HashMap"
                 | "BTreeMap"
+                | "BTreeSet"
+                | "VecDeque"
                 | "Rc"
                 | "Arc"
                 | "Mutex"

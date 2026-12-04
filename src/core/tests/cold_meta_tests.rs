@@ -839,3 +839,68 @@ fn test_b5_proc_macro_cold_pool_roundtrip_and_flag() {
     assert_ne!(macro_sig.semantic_hash, plain_sig.semantic_hash);
     assert_ne!(table.interface_hash(), plain_ih);
 }
+
+#[test]
+fn test_cold_meta_d4_match_pat_let_else_mod_path_zero_alloc() {
+    let mut cold = AstColdMeta::new();
+    assert_eq!(cold.heap_bytes(), 0);
+    assert!(cold.match_arm_exts().is_empty());
+    assert!(cold.let_elses().is_empty());
+    assert!(cold.mod_paths().is_empty());
+
+    let sp = Span::new(1, 25);
+    let pat = MatchPatKind::Variant {
+        enum_name: SymbolId(1),
+        variant_name: SymbolId(2),
+        subpats: vec![
+            MatchPatKind::Range {
+                start: 0,
+                end: 10,
+                inclusive: false,
+            },
+            MatchPatKind::CharLit('a' as u32),
+            MatchPatKind::IntLit(42),
+        ],
+    };
+    let arm_idx = cold.push_match_arm_ext(MatchArmExtMeta {
+        arm_span: sp,
+        guard: Some(ExprId(9)),
+        pat: pat.clone(),
+    });
+    assert_eq!(arm_idx, 0);
+    assert_eq!(cold.match_arm_ext(arm_idx).map(|m| &m.pat), Some(&pat));
+    assert_eq!(
+        cold.match_arm_ext_by_span(sp).and_then(|m| m.guard),
+        Some(ExprId(9))
+    );
+
+    let le_idx = cold.push_let_else(LetElseMeta {
+        pat: MatchPatKind::Tuple(vec![MatchPatKind::Wildcard, MatchPatKind::Binding(SymbolId(3))]),
+        init: ExprId(5),
+        else_start: 10,
+        else_len: 3,
+        span: sp,
+    });
+    assert_eq!(le_idx, 0);
+    if let Some(m) = cold.let_else_mut(le_idx) {
+        m.else_len = 4;
+    }
+    assert_eq!(cold.let_else(le_idx).map(|m| m.else_len), Some(4));
+
+    let mp_idx = cold.register_mod_path(ModPathMeta {
+        mod_name: SymbolId(7),
+        file_path: "dir/foo.rs".to_string(),
+        span: sp,
+    });
+    assert_eq!(mp_idx, 0);
+    assert_eq!(
+        cold.mod_path_by_name(SymbolId(7)).map(|m| m.file_path.as_str()),
+        Some("dir/foo.rs")
+    );
+
+    let mut s = Vec::new();
+    cold.append_stream(ColdStreamKind::Semantic, &mut s);
+    assert!(!s.is_empty());
+    assert!(cold.reclaim() > 0);
+    assert_eq!(cold.heap_bytes(), 0);
+}

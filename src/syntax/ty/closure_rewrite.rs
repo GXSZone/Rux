@@ -310,7 +310,7 @@ fn rewrite_stmt(
             }
             StmtView::Move { source, dest }
         }
-        StmtView::Break | StmtView::Continue => stmt,
+        StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => stmt,
     }
 }
 

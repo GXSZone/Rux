@@ -88,6 +88,7 @@ impl<'a> CallWalkCtx<'a> {
                     ptr_expr: self.walk_expr(table, ptr_expr, vars, depth + 1),
                     value: self.walk_expr(table, value, vars, depth + 1),
                 },
+                StmtView::LetElse(idx) => StmtView::LetElse(idx),
                 StmtView::While {
                     cond,
                     body_start,

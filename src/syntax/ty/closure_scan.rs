@@ -265,7 +265,7 @@ impl<'a> PodParser<'a> {
                 );
                 bound.insert(dest);
             }
-            StmtView::Break | StmtView::Continue => {}
+            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 

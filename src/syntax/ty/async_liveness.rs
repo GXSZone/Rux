@@ -211,7 +211,7 @@ impl<'a> LivenessWalker<'a> {
                 let after_else = self.cur_stage;
                 self.cur_stage = after_then.max(after_else);
             }
-            StmtView::Break | StmtView::Continue => {}
+            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 

@@ -197,7 +197,7 @@ fn scan_stmts_for_dyn_str(
                     depth + 1,
                 );
             }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => {}
+            StmtView::Move { .. } | StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 }
@@ -862,7 +862,7 @@ fn scan_stmts_non_scalar_slice_uses(
                     depth + 1,
                 );
             }
-            StmtView::Break | StmtView::Continue => {}
+            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 }

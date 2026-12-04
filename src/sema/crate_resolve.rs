@@ -267,7 +267,7 @@ fn scan_stmt_visibility(
                 scan_expr_visibility(table, idx, alias_map, cond, report, depth + 1);
                 scan_stmt_visibility(table, idx, alias_map, then_start, (then_len + else_len) as u32, report, depth + 1);
             }
-            StmtView::Move { .. } | StmtView::Break | StmtView::Continue => {}
+            StmtView::Move { .. } | StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
         }
     }
 }

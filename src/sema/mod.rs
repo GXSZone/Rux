@@ -921,6 +921,7 @@ impl SemaAnalyzer {
                         report,
                     );
                 }
+                StmtView::LetElse(_) => {}
             }
             checker.flow(FlowOp::ReleaseExpiredNll(idx));
         }

@@ -656,3 +656,51 @@ pub struct ExportedGenericTemplate {
     pub body_tokens: Vec<(bool, String)>,
     pub impl_blocks: Vec<ExportedGenericImpl>,
 }
+
+/// Pattern node stored out-of-line in `AstColdMeta` for extended `match` arms and `let-else`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPatKind {
+    Wildcard,
+    Binding(SymbolId),
+    IntLit(i64),
+    CharLit(u32),
+    BoolLit(bool),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    Or(Vec<MatchPatKind>),
+    Tuple(Vec<MatchPatKind>),
+    Variant {
+        enum_name: SymbolId,
+        variant_name: SymbolId,
+        subpats: Vec<MatchPatKind>,
+    },
+}
+
+/// Out-of-line extended `match` arm descriptor carrying complex patterns and optional guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArmExtMeta {
+    pub arm_span: Span,
+    pub guard: Option<ExprId>,
+    pub pat: MatchPatKind,
+}
+
+/// Out-of-line `let <pat> = <init> else { ... };` statement descriptor indexed by `StmtView::LetElse(u32)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LetElseMeta {
+    pub pat: MatchPatKind,
+    pub init: ExprId,
+    pub else_start: u32,
+    pub else_len: u32,
+    pub span: Span,
+}
+
+/// Out-of-line `#[path = "..."] mod <name>;` file mapping descriptor stored in `AstColdMeta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModPathMeta {
+    pub mod_name: SymbolId,
+    pub file_path: String,
+    pub span: Span,
+}

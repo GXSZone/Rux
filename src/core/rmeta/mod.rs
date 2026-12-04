@@ -243,6 +243,9 @@ impl CrateMetadataBlob {
 pub fn is_implicit_std_item_name(name: &str) -> bool {
     const STD_MONO_PREFIXES: &[&str] = &[
         "Box__",
+        "BTreeMap__",
+        "BTreeSet__",
+        "VecDeque__",
         "Rc__",
         "RcBox__",
         "Arc__",

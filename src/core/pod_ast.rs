@@ -527,6 +527,7 @@ pub enum StmtView {
         ptr_expr: ExprId,
         value: ExprId,
     },
+    LetElse(u32),
 }
 
 impl PodStmt {
@@ -657,6 +658,7 @@ impl PodStmt {
             StmtView::RawDerefAssign { ptr_expr, value } => Self {
                 tag: 15, flags: 0, aux: 0, a: ptr_expr.0, b: value.0, c: 0,
             },
+            StmtView::LetElse(idx) => Self { tag: 16, flags: 0, aux: 0, a: idx, b: 0, c: 0 },
         }
     }
 
@@ -714,6 +716,7 @@ impl PodStmt {
                 value: ExprId(self.b),
             },
             15 => StmtView::RawDerefAssign { ptr_expr: ExprId(self.a), value: ExprId(self.b) },
+            16 => StmtView::LetElse(self.a),
             _ => StmtView::Expr(ExprId(self.a)),
         }
     }

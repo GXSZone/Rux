@@ -15,7 +15,7 @@ pub(in crate::core) use cold_codec::{
 
 use crate::core::ext_meta::AstExtMeta;
 use crate::core::layout::{ReprKind, ReprSpec};
-use crate::core::{SymbolId, SymbolInterner, TypeId};
+use crate::core::{Span, SymbolId, SymbolInterner, TypeId};
 use std::collections::HashMap;
 
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
@@ -101,6 +101,12 @@ pub struct AstColdMeta {
     fn_lint_attrs: Vec<Vec<LintAttrEntry>>,
     /// Inline-module `use` declarations tracked for `unused_imports` without triggering file loading.
     inline_imports: Vec<crate::core::pod_ast::ImportDecl>,
+    /// Out-of-line extended `match` arm patterns and guards (`arm_span` keyed).
+    match_arm_exts: Vec<MatchArmExtMeta>,
+    /// Out-of-line `let ... else { ... }` statement descriptors indexed by `StmtView::LetElse(idx)`.
+    let_elses: Vec<LetElseMeta>,
+    /// Out-of-line `#[path = "..."]` module file overrides.
+    mod_paths: Vec<ModPathMeta>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -394,6 +400,88 @@ impl AstColdMeta {
     #[inline]
     pub fn inline_asm(&self, asm_idx: u32) -> Option<&InlineAsmSpec> {
         self.inline_asms.get(asm_idx as usize)
+    }
+
+    /// Appends an extended `match` arm descriptor and returns its pool index.
+    pub fn push_match_arm_ext(&mut self, meta: MatchArmExtMeta) -> u32 {
+        let idx = u32::try_from(self.match_arm_exts.len())
+            .expect("MatchArmExtMeta cold pool exceeded u32 index space");
+        self.match_arm_exts.push(meta);
+        idx
+    }
+
+    /// Resolves an extended `match` arm descriptor by pool index.
+    #[inline]
+    pub fn match_arm_ext(&self, idx: u32) -> Option<&MatchArmExtMeta> {
+        self.match_arm_exts.get(idx as usize)
+    }
+
+    /// Resolves an extended `match` arm descriptor matching `arm_span`.
+    #[inline]
+    pub fn match_arm_ext_by_span(&self, arm_span: Span) -> Option<&MatchArmExtMeta> {
+        self.match_arm_exts.iter().find(|m| m.arm_span == arm_span)
+    }
+
+    /// Returns all extended `match` arm descriptors.
+    #[inline]
+    pub fn match_arm_exts(&self) -> &[MatchArmExtMeta] {
+        &self.match_arm_exts
+    }
+
+    /// Appends a `let-else` descriptor and returns its pool index (`StmtView::LetElse(idx)`).
+    pub fn push_let_else(&mut self, meta: LetElseMeta) -> u32 {
+        let idx = u32::try_from(self.let_elses.len())
+            .expect("LetElseMeta cold pool exceeded u32 index space");
+        self.let_elses.push(meta);
+        idx
+    }
+
+    /// Resolves a `let-else` descriptor by `StmtView::LetElse(idx)`.
+    #[inline]
+    pub fn let_else(&self, idx: u32) -> Option<&LetElseMeta> {
+        self.let_elses.get(idx as usize)
+    }
+
+    /// Returns a mutable `let-else` descriptor by `StmtView::LetElse(idx)`.
+    #[inline]
+    pub fn let_else_mut(&mut self, idx: u32) -> Option<&mut LetElseMeta> {
+        self.let_elses.get_mut(idx as usize)
+    }
+
+    /// Returns all `let-else` descriptors.
+    #[inline]
+    pub fn let_elses(&self) -> &[LetElseMeta] {
+        &self.let_elses
+    }
+
+    /// Registers or updates a `#[path = "..."] mod <name>;` file override and returns its index.
+    pub fn register_mod_path(&mut self, meta: ModPathMeta) -> u32 {
+        if let Some(pos) = self.mod_paths.iter().position(|m| m.mod_name == meta.mod_name) {
+            self.mod_paths[pos] = meta;
+            return pos as u32;
+        }
+        let idx = u32::try_from(self.mod_paths.len())
+            .expect("ModPathMeta cold pool exceeded u32 index space");
+        self.mod_paths.push(meta);
+        idx
+    }
+
+    /// Resolves a module path override by pool index.
+    #[inline]
+    pub fn mod_path(&self, idx: u32) -> Option<&ModPathMeta> {
+        self.mod_paths.get(idx as usize)
+    }
+
+    /// Resolves a `#[path = "..."]` override for `mod_name`, if registered.
+    #[inline]
+    pub fn mod_path_by_name(&self, mod_name: SymbolId) -> Option<&ModPathMeta> {
+        self.mod_paths.iter().find(|m| m.mod_name == mod_name)
+    }
+
+    /// Returns all `#[path = "..."]` module descriptors.
+    #[inline]
+    pub fn mod_paths(&self) -> &[ModPathMeta] {
+        &self.mod_paths
     }
 }
 
