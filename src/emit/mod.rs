@@ -77,6 +77,19 @@ pub fn emit_binary(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedB
     }
 }
 
+/// Diagonal dispatcher packaging a relocated `LinkedImage` into a native shared library
+/// (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS).
+pub fn emit_shared_library(
+    image: &LinkedImage,
+    install_name: Option<&str>,
+) -> Result<EmittedBinary, String> {
+    match image.target {
+        TargetTriple::X86_64Windows => PeEmitter::emit_dll(image),
+        TargetTriple::X86_64Linux | TargetTriple::AArch64Linux => ElfEmitter::emit_shared(image),
+        TargetTriple::AArch64MacOS => MachOEmitter::emit_dylib(image, install_name),
+    }
+}
+
 /// Writes an emitted native binary image to disk and applies `rwxr-xr-x (0o755)` permissions on Unix.
 pub fn write_binary_to_file(
     binary: &EmittedBinary,
@@ -118,4 +131,51 @@ pub fn write_binary_to_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod shared_dispatch_tests {
+    use super::*;
+    use crate::core::OptLevel;
+    use crate::link::{ExportSymbol, IcfReport, ImageLayoutStats};
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_emit_shared_library_dispatches_all_targets() {
+        for (target, expected_magic) in [
+            (TargetTriple::X86_64Windows, b"MZ".as_slice()),
+            (TargetTriple::X86_64Linux, b"\x7FELF".as_slice()),
+            (TargetTriple::AArch64Linux, b"\x7FELF".as_slice()),
+            (
+                TargetTriple::AArch64MacOS,
+                &0xFEED_FACFu32.to_le_bytes()[..],
+            ),
+        ] {
+            let img = LinkedImage {
+                target,
+                opt_level: OptLevel::O2,
+                code: vec![0xC3, 0x00, 0x00, 0x00],
+                entry_offset: 0,
+                has_console_io: false,
+                has_sys_io: false,
+                uses_cli_args: false,
+                win64_iat_patches: Vec::new(),
+                symbol_offsets: HashMap::new(),
+                icf: IcfReport::default(),
+                sections: ImageLayoutStats::default(),
+                ext_dyn_imports: Vec::new(),
+                rw_data: Vec::new(),
+                bss_size: 0,
+                exports: vec![ExportSymbol {
+                    name: "exported_sym".to_string(),
+                    offset_in_code: 0,
+                    is_data: false,
+                }],
+                std_rt_mask: 0,
+            };
+            let bin = emit_shared_library(&img, Some("@rpath/libtest.dylib")).unwrap();
+            assert_eq!(bin.target, target);
+            assert!(bin.bytes.starts_with(expected_magic));
+        }
+    }
 }

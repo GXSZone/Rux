@@ -9,6 +9,7 @@
 //! and `crate::link::LinkedImage`, maintaining zero cross-coupling with sibling `emit` backends.
 
 mod dyld_bind;
+mod dylib;
 mod stubs;
 
 #[cfg(test)]
@@ -247,6 +248,14 @@ impl MachOEmitter {
             bytes: out,
             entry_vaddr,
         })
+    }
+
+    /// Packages a relocated `LinkedImage` into an ad-hoc signed ARM64 Mach-O dynamic library (`.dylib`).
+    pub fn emit_dylib(
+        image: &LinkedImage,
+        install_name: Option<&str>,
+    ) -> Result<EmittedBinary, String> {
+        dylib::emit_dylib(image, install_name)
     }
 
     /// Synthesizes the Darwin ARM64 `LC_MAIN` startup stub (`x0 = argc, x1 = argv`).
