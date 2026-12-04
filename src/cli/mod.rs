@@ -3,6 +3,7 @@
 mod bloat_bench;
 mod commands;
 mod project;
+mod rustc_args;
 
 use bloat_bench::{cmd_bench, cmd_bloat, cmd_fuzz, cmd_inspect};
 use commands::{cmd_build, cmd_cache, cmd_check, cmd_clean, cmd_run, cmd_test};
@@ -95,6 +96,30 @@ fn print_help() {
 
 /// Dispatches CLI arguments across all Rux compilation, inspection, and benchmark subcommands.
 pub fn run(args: &[String]) {
+    if rustc_args::should_dispatch_rustc(args) {
+        let inv = rustc_args::RustcInvocation::parse(args).unwrap_or_else(|e| die(&e));
+        if inv.version_only {
+            println!("rustc 1.84.0-rux");
+            if inv.verbose {
+                println!("binary: rux");
+                println!("host: {}", TargetTriple::host().rustc_triple());
+                println!("release: 1.84.0-rux");
+            }
+            return;
+        }
+        if !inv.prints.is_empty() {
+            for p in &inv.prints {
+                match p {
+                    rustc_args::PrintKind::CrateName => {
+                        println!("{}", inv.crate_name.as_deref().unwrap_or("main"));
+                    }
+                    _ => println!("{:?}", p),
+                }
+            }
+            return;
+        }
+        die("rustc driver compilation pipeline pending Wave C4 W1");
+    }
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("inspect");
     let no_cache = args.iter().any(|a| a == "--no-cache");
     let max_cache = flag_val(args, "--max-cache")
