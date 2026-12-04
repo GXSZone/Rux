@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod db;
+pub mod dep_info;
 pub mod json;
 pub mod lsp;
 pub mod rlib;
@@ -16,6 +17,7 @@ pub use cache::{
     DEFAULT_MAX_CACHE_BYTES, FLAG_HAS_AST, FLAG_HAS_AUX, FLAG_HAS_OBJ,
 };
 pub use db::{parse_memory_budget, DbMetrics, GovernanceReport, IncrementalDatabase};
+pub use dep_info::{emit_dep_info, escape_dep_path, write_dep_info_file, ArtifactNameSpec};
 pub use json::JsonVal;
 pub use lsp::LspServer;
 pub use rlib::{

@@ -11,6 +11,7 @@ pub mod crate_resolve;
 pub mod diagnostic;
 mod expr_check;
 mod extern_check;
+pub mod json_diag;
 mod ownership;
 pub mod pattern;
 pub mod trait_sys;
@@ -23,6 +24,10 @@ mod tests;
 pub use diagnostic::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
     SemaReport,
+};
+pub use json_diag::{
+    format_json_artifact_notice, format_json_diagnostic, format_json_message,
+    format_json_syntax_diagnostic,
 };
 pub use view_mask::{
     populate_ast_view_masks, populate_signature_view_mask, signature_has_view_mask_overflow,
