@@ -5,15 +5,51 @@
 //! `super::{borrow, call_check, diagnostic, ownership, trait_sys, types, view_mask}`
 //! and `crate::core`.
 
-use super::borrow::{
+use super::super::borrow::{
     ActiveLoanEntry, BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp,
 };
-use super::call_check::ExprCheckCallbacks;
-use super::diagnostic::{DiagnosticLabel, SemaReport};
-use super::ownership::{check_rvalue_index_move, extract_field_path};
-use super::trait_sys::verify_future_trait_and_output;
-use super::types::{describe_type, is_type_copy};
-use super::view_mask::ViewMaskIndex;
+use super::super::diag::{DiagnosticLabel, SemaReport};
+use super::super::trait_sys::verify_future_trait_and_output;
+use super::super::types::{describe_type, is_type_copy};
+use super::super::view_mask::ViewMaskIndex;
+use super::{check_rvalue_index_move, extract_field_path};
+
+pub(in crate::sema) type StmtCheckerFn = fn(
+    &AstTable,
+    &ViewMaskIndex,
+    usize,
+    usize,
+    bool,
+    &mut BorrowChecker,
+    &mut SemaReport,
+);
+
+pub(in crate::sema) type ExprCheckerFn = fn(
+    &AstTable,
+    &ViewMaskIndex,
+    ExprId,
+    Option<SymbolId>,
+    StmtCheckerFn,
+    &mut BorrowChecker,
+    &mut SemaReport,
+);
+
+pub(in crate::sema) type ExprInLoopCheckerFn = fn(
+    &AstTable,
+    &ViewMaskIndex,
+    ExprId,
+    bool,
+    StmtCheckerFn,
+    &mut BorrowChecker,
+    &mut SemaReport,
+);
+
+#[derive(Clone, Copy)]
+pub(in crate::sema) struct ExprCheckCallbacks {
+    pub(in crate::sema) check_expr: ExprCheckerFn,
+    pub(in crate::sema) check_expr_in: ExprInLoopCheckerFn,
+    pub(in crate::sema) check_stmts: StmtCheckerFn,
+}
 use crate::core::cold_meta::AsyncMachineMeta;
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId};
@@ -35,37 +71,37 @@ thread_local! {
 
 /// Async context metadata for the function currently analyzed by `SemaAnalyzer`.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct AsyncFnContext {
-    pub(super) is_async: bool,
-    pub(super) machine_idx: Option<u32>,
-    pub(super) is_poll_fn: bool,
-    pub(super) logical_output_ty: Option<TypeId>,
+pub(in crate::sema) struct AsyncFnContext {
+    pub(in crate::sema) is_async: bool,
+    pub(in crate::sema) machine_idx: Option<u32>,
+    pub(in crate::sema) is_poll_fn: bool,
+    pub(in crate::sema) logical_output_ty: Option<TypeId>,
 }
 
 /// Replaces the active function async context and returns the previous value.
-pub(super) fn replace_async_fn_ctx(ctx: AsyncFnContext) -> AsyncFnContext {
+pub(in crate::sema) fn replace_async_fn_ctx(ctx: AsyncFnContext) -> AsyncFnContext {
     CURRENT_ASYNC_CTX.with(|c| c.replace(ctx))
 }
 
 /// Returns the active function async context.
-pub(super) fn current_async_fn_ctx() -> AsyncFnContext {
+pub(in crate::sema) fn current_async_fn_ctx() -> AsyncFnContext {
     CURRENT_ASYNC_CTX.with(|c| c.get())
 }
 
 /// Replaces the active statement index for nested `.await` checks and returns the previous index.
-pub(super) fn replace_cur_stmt_idx(idx: usize) -> usize {
+pub(in crate::sema) fn replace_cur_stmt_idx(idx: usize) -> usize {
     CURRENT_STMT_IDX.with(|c| c.replace(idx))
 }
 
 /// Pushes an enclosing block tail expression so inner `.await` checks observe tail uses.
-pub(super) fn push_pending_tail(tail: ExprId) {
+pub(in crate::sema) fn push_pending_tail(tail: ExprId) {
     if tail != ExprId::NONE {
         PENDING_BLOCK_TAILS.with(|s| s.borrow_mut().push(tail));
     }
 }
 
 /// Pops the most recently pushed enclosing block tail expression.
-pub(super) fn pop_pending_tail(tail: ExprId) {
+pub(in crate::sema) fn pop_pending_tail(tail: ExprId) {
     if tail != ExprId::NONE {
         PENDING_BLOCK_TAILS.with(|s| {
             let _ = s.borrow_mut().pop();
@@ -74,7 +110,7 @@ pub(super) fn pop_pending_tail(tail: ExprId) {
 }
 
 /// Resolves whether `fn_idx` / `fn_name` is an `async fn` or synthesized `poll` body.
-pub(super) fn resolve_async_fn_context(
+pub(in crate::sema) fn resolve_async_fn_context(
     table: &AstTable,
     fn_idx: usize,
     fn_name: SymbolId,
@@ -107,7 +143,7 @@ pub(super) fn resolve_async_fn_context(
 }
 
 /// Seeds external reference parameters and captured state-struct bindings for an async or `poll` body.
-pub(super) fn seed_async_fn_bindings(
+pub(in crate::sema) fn seed_async_fn_bindings(
     table: &AstTable,
     ctx: &AsyncFnContext,
     fn_idx: usize,
@@ -236,7 +272,7 @@ pub(super) fn seed_async_fn_bindings(
 /// Validates `ExprView::AsyncBlock { machine_idx, env_init, is_move }` outer capture loans
 /// (`ByRef`, `ByMutRef`, `ByMove` -> `E0382`, `E0499`, `E0502`, `E0596`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_async_block(
+pub(in crate::sema) fn check_async_block(
     table: &AstTable,
     view_masks: &ViewMaskIndex,
     machine_idx: u32,
@@ -524,7 +560,7 @@ fn check_async_state_struct_fallback(
 /// - `E0277` when operand does not implement `Future`
 /// - `E0597` when a borrow of an async-local variable is held across `.await`
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_await_expr(
+pub(in crate::sema) fn check_await_expr(
     table: &AstTable,
     view_masks: &ViewMaskIndex,
     await_expr_id: ExprId,

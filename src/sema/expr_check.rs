@@ -4,9 +4,6 @@
 //! `super::{borrow, call_check, diagnostic, ownership, types, view_mask}` and `crate::core`
 //! (never imports `super::SemaAnalyzer`).
 
-use super::async_check::{
-    check_async_block, check_await_expr, pop_pending_tail, push_pending_tail,
-};
 use super::borrow::{
     BorrowCheckOp, BorrowCheckResult, BorrowChecker, BorrowQuery, BorrowQueryResult, FlowOp,
     FlowResult,
@@ -16,15 +13,21 @@ pub(super) use super::call_check::{
 };
 use super::call_check::{check_call_expr, check_dyn_call_expr};
 use super::diagnostic::SemaReport;
+use super::ownership::async_check::{
+    check_async_block, check_await_expr, pop_pending_tail, push_pending_tail,
+};
 use super::ownership::{
     check_closure_captures, check_fn_ptr_call, check_mut_origins, check_rvalue_index_move,
     extract_field_path, MutOriginOp,
 };
-use super::types::{check_type_op, describe_type, is_type_copy, TypeCheckOp};
+use super::types::{
+    array_elem_types_compatible, check_type_op, describe_type, is_placeholder_enum_name,
+    is_type_copy, TypeCheckOp,
+};
 use super::view_mask::ViewMaskIndex;
 use crate::core::cold_meta::AsmDir;
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
 
 #[derive(Clone, Copy)]
 pub(super) struct ExprCheckCtx {
@@ -76,172 +79,6 @@ pub(super) fn check_mut_receiver_path(
     call_check_mut_receiver_path(
         table, view_masks, expr_id, cname, sp, in_loop, cb, checker, report, depth,
     );
-}
-
-fn is_placeholder_enum_name(name: &str) -> bool {
-    matches!(name, "Option" | "Result")
-}
-
-fn enum_family_name(name: &str) -> Option<&'static str> {
-    if name == "Option" || name.starts_with("__Option_") {
-        Some("Option")
-    } else if name == "Result" || name.starts_with("__Result_") {
-        Some("Result")
-    } else {
-        None
-    }
-}
-
-fn placeholder_enum_payload_compatible(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    ph_eid: ExprId,
-    concrete_eidx: usize,
-) -> bool {
-    if ph_eid == ExprId::NONE {
-        return true;
-    }
-    let Some((
-        ExprView::EnumInit {
-            variant,
-            list_start,
-            payload_len,
-            ..
-        },
-        _,
-    )) = table.pod.expr_node(ph_eid)
-    else {
-        return true;
-    };
-    if payload_len != 1 {
-        return true;
-    }
-    let arg0 = table.pod.expr_list(list_start, 1)[0];
-    let Some(arg_ty) = (match checker.query(table, BorrowQuery::InferExprType(arg0)) {
-        BorrowQueryResult::Type(t) => t,
-        _ => None,
-    }) else {
-        return true;
-    };
-    if matches!(arg_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
-        return true;
-    }
-    let Some(edef) = table.enums.get(concrete_eidx) else {
-        return true;
-    };
-    let vname = table.symbols.resolve(variant);
-    if let Some(vdef) = edef
-        .variants
-        .iter()
-        .find(|v| v.name == variant || table.symbols.resolve(v.name) == vname)
-    {
-        if let Some(&exp_pty) = vdef.payload_types.first() {
-            if !matches!(exp_pty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
-                return exp_pty == arg_ty;
-            }
-        }
-    }
-    true
-}
-
-pub(super) fn array_elem_types_compatible(
-    table: &AstTable,
-    checker: &BorrowChecker,
-    expected: TypeId,
-    actual: TypeId,
-    exp_eid: ExprId,
-    act_eid: ExprId,
-) -> bool {
-    if expected == actual
-        || matches!(expected, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
-        || matches!(actual, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER)
-    {
-        return true;
-    }
-    if let (TypeKind::Array(ee, en), TypeKind::Array(ae, an)) =
-        (expected.classify(), actual.classify())
-    {
-        if en != an {
-            return false;
-        }
-        if let Some((ExprView::ArrayLit { list_start, list_len }, _)) = table.pod.expr_node(act_eid)
-        {
-            return table.pod.expr_list(list_start, list_len).iter().all(|&sub_eid| {
-                let sub_ty = match checker.query(table, BorrowQuery::InferExprType(sub_eid)) {
-                    BorrowQueryResult::Type(t) => t,
-                    _ => None,
-                }
-                .unwrap_or(ae);
-                array_elem_types_compatible(table, checker, ee, sub_ty, ExprId::NONE, sub_eid)
-            });
-        }
-        return array_elem_types_compatible(table, checker, ee, ae, ExprId::NONE, ExprId::NONE);
-    }
-    if expected.is_explicit_ref() {
-        let exp_stripped = match expected {
-            TypeId::REF_I32 | TypeId::MUT_REF_I32 => TypeId::I32,
-            _ => expected.strip_ref(),
-        };
-        let act_stripped = match actual {
-            TypeId::REF_I32 | TypeId::MUT_REF_I32 => TypeId::I32,
-            _ => actual.strip_ref(),
-        };
-        if act_stripped == exp_stripped
-            || ((exp_stripped != expected || act_stripped != actual)
-                && array_elem_types_compatible(
-                    table,
-                    checker,
-                    exp_stripped,
-                    act_stripped,
-                    exp_eid,
-                    act_eid,
-                ))
-        {
-            if expected.borrow_kind() == Some(BorrowKind::Mutable)
-                && match checker.query(table, BorrowQuery::ExprBorrowedKind(act_eid, 0)) {
-                    BorrowQueryResult::Borrow(b) => b,
-                    _ => None,
-                } == Some(BorrowKind::Shared)
-            {
-                return false;
-            }
-            return expected.borrow_kind().is_some()
-                && (actual.is_explicit_ref()
-                    || match checker.query(table, BorrowQuery::ExprBorrowedKind(act_eid, 0)) {
-                        BorrowQueryResult::Borrow(b) => b,
-                        _ => None,
-                    }
-                    .is_some());
-        }
-    }
-    let view = table.pod.expr_node(act_eid).map(|(v, _)| v);
-    if expected.is_integer()
-        && actual.is_integer()
-        && (matches!(view, Some(ExprView::IntLit(_)))
-            || (expected.is_64bit_int() && matches!(view, Some(ExprView::Int64Lit { .. }))))
-    {
-        return true;
-    }
-    if let (TypeKind::Enum(e1), TypeKind::Enum(e2)) = (expected.classify(), actual.classify()) {
-        if let (Some(ed1), Some(ed2)) = (table.enums.get(e1), table.enums.get(e2)) {
-            let n1 = table.symbols.resolve(ed1.name);
-            let n2 = table.symbols.resolve(ed2.name);
-            if let (Some(f1), Some(f2)) = (enum_family_name(n1), enum_family_name(n2)) {
-                let p1 = is_placeholder_enum_name(n1);
-                let p2 = is_placeholder_enum_name(n2);
-                if f1 == f2 && (p1 || p2) {
-                    if p1 && !p2 {
-                        return placeholder_enum_payload_compatible(table, checker, exp_eid, e2);
-                    }
-                    if p2 && !p1 {
-                        return placeholder_enum_payload_compatible(table, checker, act_eid, e1);
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 #[inline]

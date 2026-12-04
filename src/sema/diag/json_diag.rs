@@ -3,7 +3,7 @@
 //! Formats [`SemaDiagnostic`], syntax parse errors, and emitted artifact notices into
 //! single-line NDJSON records matching Cargo's `rustc` JSON diagnostic parser.
 
-use super::diagnostic::{DiagnosticRenderer, SemaDiagnostic};
+use super::{DiagnosticRenderer, SemaDiagnostic};
 use crate::core::Span;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -33,20 +33,43 @@ fn push_json_opt_str(out: &mut String, s: Option<&str>) {
     }
 }
 
+fn push_json_code(out: &mut String, code: Option<&str>) {
+    match code {
+        Some(c) if !c.is_empty() => {
+            out.push_str("{\"code\":");
+            push_json_str(out, c);
+            out.push_str(",\"explanation\":null}");
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+fn push_json_diag_prefix(out: &mut String, message: &str, code: Option<&str>, level: &str) {
+    out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
+    push_json_str(out, message);
+    out.push_str(",\"code\":");
+    push_json_code(out, code);
+    out.push_str(",\"level\":");
+    push_json_str(out, level);
+}
+
 fn char_col_1based(line: &str, byte_in_line: usize) -> usize {
     let clamped = byte_in_line.min(line.len());
     line[..clamped].chars().count() + 1
 }
 
-fn push_json_span(
-    out: &mut String,
-    file_name: &str,
-    source: &str,
-    span: Span,
-    is_primary: bool,
-    label: Option<&str>,
-    suggested_replacement: Option<&str>,
-) {
+struct SpanMetrics<'a> {
+    start_b: usize,
+    end_b: usize,
+    line_start: usize,
+    line_end: usize,
+    col_start: usize,
+    col_end: usize,
+    hl_end: usize,
+    line_text: &'a str,
+}
+
+fn compute_span_metrics<'a>(source: &'a str, span: Span) -> SpanMetrics<'a> {
     let start_b = (span.start as usize).min(source.len());
     let end_b = (span.end as usize).clamp(start_b, source.len());
     let (line_start, _, l_start_b, l_end_b) = DiagnosticRenderer::locate_line(source, start_b as u32);
@@ -65,30 +88,79 @@ fn push_json_span(
     } else {
         line_text.chars().count() + 1
     };
+    SpanMetrics {
+        start_b,
+        end_b,
+        line_start,
+        line_end,
+        col_start,
+        col_end,
+        hl_end,
+        line_text,
+    }
+}
 
+fn push_json_span_text(out: &mut String, line_text: &str, col_start: usize, hl_end: usize) {
+    out.push_str(",\"text\":[{\"text\":");
+    push_json_str(out, line_text);
+    let _ = write!(
+        out,
+        ",\"highlight_start\":{},\"highlight_end\":{}}}]",
+        col_start, hl_end
+    );
+}
+
+fn push_json_span_suggestion(
+    out: &mut String,
+    label: Option<&str>,
+    suggested_replacement: Option<&str>,
+) {
+    out.push_str(",\"label\":");
+    push_json_opt_str(out, label);
+    out.push_str(",\"suggested_replacement\":");
+    push_json_opt_str(out, suggested_replacement);
+    out.push_str(",\"suggestion_applicability\":");
+    push_json_opt_str(out, suggested_replacement.map(|_| "MachineApplicable"));
+}
+
+fn push_json_span(
+    out: &mut String,
+    file_name: &str,
+    source: &str,
+    span: Span,
+    is_primary: bool,
+    label: Option<&str>,
+    suggested_replacement: Option<&str>,
+) {
+    let m = compute_span_metrics(source, span);
     out.push('{');
     out.push_str("\"file_name\":");
     push_json_str(out, file_name);
     let _ = write!(
         out,
-        ",\"byte_start\":{},\"byte_end\":{},\"line_start\":{},\"line_end\":{},\"column_start\":{},\"column_end\":{},\"is_primary\":{},\"text\":[{{\"text\":",
-        start_b, end_b, line_start, line_end, col_start, col_end, is_primary
+        ",\"byte_start\":{},\"byte_end\":{},\"line_start\":{},\"line_end\":{},\"column_start\":{},\"column_end\":{},\"is_primary\":{}",
+        m.start_b, m.end_b, m.line_start, m.line_end, m.col_start, m.col_end, is_primary
     );
-    push_json_str(out, line_text);
-    let _ = write!(
-        out,
-        ",\"highlight_start\":{},\"highlight_end\":{}}}],\"label\":",
-        col_start, hl_end
-    );
-    push_json_opt_str(out, label);
-    out.push_str(",\"suggested_replacement\":");
-    push_json_opt_str(out, suggested_replacement);
-    out.push_str(",\"suggestion_applicability\":");
-    push_json_opt_str(
-        out,
-        suggested_replacement.map(|_| "MachineApplicable"),
-    );
+    push_json_span_text(out, m.line_text, m.col_start, m.hl_end);
+    push_json_span_suggestion(out, label, suggested_replacement);
     out.push_str(",\"expansion\":null}");
+}
+
+fn push_json_help_children(out: &mut String, help: Option<&str>) {
+    out.push_str("],\"children\":[");
+    if let Some(help_text) = help {
+        out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
+        push_json_str(out, help_text);
+        out.push_str(",\"code\":null,\"level\":\"help\",\"spans\":[],\"children\":[],\"rendered\":null}");
+    }
+    out.push_str("],\"rendered\":");
+}
+
+fn format_plain_rendered(level: &str, code: Option<&str>, message: &str) -> String {
+    match code {
+        Some(c) if !c.is_empty() => format!("{}[{}]: {}\n", level, c, message),
+        _ => format!("{}: {}\n", level, message),
+    }
 }
 
 /// Formats a [`SemaDiagnostic`] as a single-line Cargo/rustc `--error-format=json` record.
@@ -100,18 +172,7 @@ pub fn format_json_diagnostic(
 ) -> String {
     let rendered = DiagnosticRenderer::render_sema(file_name, source, diag);
     let mut out = String::with_capacity(rendered.len() + 256);
-    out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
-    push_json_str(&mut out, &diag.message);
-    out.push_str(",\"code\":");
-    if diag.code.is_empty() {
-        out.push_str("null");
-    } else {
-        out.push_str("{\"code\":");
-        push_json_str(&mut out, diag.code);
-        out.push_str(",\"explanation\":null}");
-    }
-    out.push_str(",\"level\":");
-    push_json_str(&mut out, level);
+    push_json_diag_prefix(&mut out, &diag.message, Some(diag.code), level);
     out.push_str(",\"spans\":[");
 
     let replacement = diag.fix.as_ref().map(|f| f.replacement.as_str());
@@ -136,13 +197,7 @@ pub fn format_json_diagnostic(
             None,
         );
     }
-    out.push_str("],\"children\":[");
-    if let Some(help) = &diag.help {
-        out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
-        push_json_str(&mut out, help);
-        out.push_str(",\"code\":null,\"level\":\"help\",\"spans\":[],\"children\":[],\"rendered\":null}");
-    }
-    out.push_str("],\"rendered\":");
+    push_json_help_children(&mut out, diag.help.as_deref());
     push_json_str(&mut out, &rendered);
     out.push('}');
     out
@@ -169,24 +224,9 @@ pub fn format_json_syntax_diagnostic(
 /// Formats an un-spanned summary/driver error or warning as a single-line JSON diagnostic.
 pub fn format_json_message(level: &str, code: Option<&str>, message: &str) -> String {
     let mut out = String::with_capacity(message.len() + 128);
-    out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
-    push_json_str(&mut out, message);
-    out.push_str(",\"code\":");
-    match code {
-        Some(c) if !c.is_empty() => {
-            out.push_str("{\"code\":");
-            push_json_str(&mut out, c);
-            out.push_str(",\"explanation\":null}");
-        }
-        _ => out.push_str("null"),
-    }
-    out.push_str(",\"level\":");
-    push_json_str(&mut out, level);
+    push_json_diag_prefix(&mut out, message, code, level);
     out.push_str(",\"spans\":[],\"children\":[],\"rendered\":");
-    let rendered = match code {
-        Some(c) if !c.is_empty() => format!("{}[{}]: {}\n", level, c, message),
-        _ => format!("{}: {}\n", level, message),
-    };
+    let rendered = format_plain_rendered(level, code, message);
     push_json_str(&mut out, &rendered);
     out.push('}');
     out

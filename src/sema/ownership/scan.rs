@@ -4,10 +4,107 @@
 //! Boundary invariant: strictly downward-only on `super::super::{borrow, types}` and `crate::core`.
 
 use super::super::borrow::{BorrowChecker, FlowOp};
-use super::super::types::{is_struct_non_copy, is_type_copy};
+use super::super::types::{
+    is_async_builtin_callee, is_atomic_builtin_callee, is_struct_non_copy, is_type_copy,
+};
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
+
+#[inline]
+pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
+    cname.starts_with("__rux_")
+        || cname.starts_with("intrinsic::")
+        || matches!(
+            cname,
+            "fs_write"
+                | "fs_size"
+                | "fs_read_byte"
+                | "os_alloc_page"
+                | "process_exit"
+                | "__elem_borrow"
+                | "to_string"
+                | "String::new"
+                | "String::from"
+                | "String::push_str"
+                | "String::push_byte"
+                | "String::push"
+                | "String::len" | "String::is_empty" | "String::capacity" | "String::clear"
+                | "String::as_bytes" | "String::as_str" | "String::as_ptr" | "String::byte_at"
+                | "Vec::new" | "Vec::with_capacity" | "Vec::push" | "Vec::pop"
+                | "Vec::len" | "Vec::is_empty" | "Vec::capacity" | "Vec::clear"
+                | "Vec::as_ptr" | "Vec::as_mut_ptr"
+                | "Array::as_ptr" | "Array::as_mut_ptr"
+                | "str::as_ptr" | "str::as_mut_ptr"
+                | "HashMap::new"
+                | "HashMap::with_capacity"
+                | "HashMap::insert"
+                | "HashMap::get"
+                | "HashMap::remove"
+                | "HashMap::contains_key"
+                | "HashMap::len"
+                | "HashMap::is_empty"
+                | "HashMap::clear"
+                | "HashMap::index"
+                | "Option::copied"
+                | "Option::cloned"
+                | "fs::write"
+                | "fs::read"
+                | "fs::read_to_string"
+                | "fs::metadata_len"
+                | "env::args"
+                | "process::exit"
+                | "f32::abs"
+                | "f32::sqrt"
+                | "f32::to_bits"
+                | "f32::from_bits"
+                | "f64::abs"
+                | "f64::sqrt"
+                | "f64::to_bits"
+                | "f64::from_bits"
+                | "ptr::null"
+                | "ptr::null_mut"
+                | "ptr::read"
+                | "ptr::write"
+                | "ptr::add"
+                | "ptr::sub"
+                | "ptr::offset"
+                | "ptr::byte_add"
+                | "ptr::byte_sub"
+                | "ptr::is_null"
+                | "ptr::cast"
+                | "core::ptr::null"
+                | "core::ptr::null_mut"
+                | "core::ptr::read"
+                | "core::ptr::write"
+                | "core::ptr::add"
+                | "core::ptr::sub"
+                | "core::ptr::offset"
+                | "core::ptr::byte_add"
+                | "core::ptr::byte_sub"
+                | "core::ptr::is_null"
+                | "std::ptr::null"
+                | "std::ptr::null_mut"
+                | "std::ptr::read"
+                | "std::ptr::write"
+                | "std::ptr::add"
+                | "std::ptr::sub"
+                | "std::ptr::offset"
+                | "std::ptr::byte_add"
+                | "std::ptr::byte_sub"
+                | "std::ptr::is_null"
+                | "size_of"
+                | "align_of"
+                | "mem::size_of"
+                | "mem::align_of"
+                | "core::mem::size_of"
+                | "core::mem::align_of"
+                | "std::mem::size_of"
+                | "std::mem::align_of"
+        )
+        || is_atomic_builtin_callee(cname)
+        || is_async_builtin_callee(cname)
+}
 
 pub(in crate::sema) fn scan_last_uses(
     table: &AstTable,

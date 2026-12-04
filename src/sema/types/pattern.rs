@@ -3,8 +3,8 @@
 //! Boundary invariant: strictly downward-only on `super::diagnostic` and `crate::core`.
 //! Verifies enum variant validity (`E0599`) and match exhaustiveness (`E0004`) with Fix-It stubs.
 
-use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::types::describe_type;
+use super::super::diag::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
+use super::describe_type;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm};
 use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,7 @@ fn enums_compatible_for_match(table: &AstTable, scrut_eidx: usize, arm_enum: Sym
         || arm_name.ends_with(&format!("::{}", scrut_name))
 }
 
-pub(super) fn resolve_enum_for_match(
+pub(in crate::sema) fn resolve_enum_for_match(
     table: &AstTable,
     var_enums: &HashMap<SymbolId, usize>,
     scrutinee: ExprId,
@@ -71,7 +71,7 @@ pub(super) fn resolve_enum_for_match(
     }
 }
 
-pub(super) fn check_match_exhaustiveness(
+pub(in crate::sema) fn check_match_exhaustiveness(
     table: &AstTable,
     var_enums: &HashMap<SymbolId, usize>,
     scrutinee: ExprId,

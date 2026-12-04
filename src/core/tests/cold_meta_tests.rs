@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::layout::ReprInt;
+use crate::core::{BorrowKind, ExprId, Span};
 
 #[test]
 fn test_cold_meta_zero_alloc_default_and_exact_bit_interning() {
