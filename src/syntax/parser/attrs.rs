@@ -1,7 +1,9 @@
 //! Attribute (`#[repr]`, `#[cfg]`, `#[inline]`, `#[lang]`) and visibility parsing
 //! for `rux::syntax`.
 
-use crate::core::cold_meta::{CrateAttrOp, InlineHint, LangItem, ProcMacroKind, ProcMacroMeta};
+use crate::core::cold_meta::{
+    ColdLintLevel, CrateAttrOp, InlineHint, LangItem, LintAttrEntry, ProcMacroKind, ProcMacroMeta,
+};
 use crate::core::ext_meta::{ExternLinkLib, LinkLibKind};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
 use crate::core::{Span, SymbolId};
@@ -179,6 +181,15 @@ impl<'a> PodParser<'a> {
                     }
                 }
             }
+            "allow" | "warn" | "deny" | "forbid" if self.peek().kind == TokenKind::LParen => {
+                if let Some(lvl) = Self::parse_lint_level_kw(lx) {
+                    let mut entries = Vec::new();
+                    self.parse_lint_arg_list(lvl, &mut entries);
+                    for entry in entries {
+                        self.table.cold.apply_crate_attr(CrateAttrOp::Lint(entry));
+                    }
+                }
+            }
             _ => {
                 if self.peek().kind == TokenKind::LParen {
                     self.skip_balanced_parens();
@@ -188,6 +199,99 @@ impl<'a> PodParser<'a> {
                         self.advance();
                     }
                 }
+            }
+        }
+    }
+
+    fn parse_lint_level_kw(kw: &str) -> Option<ColdLintLevel> {
+        match kw {
+            "allow" => Some(ColdLintLevel::Allow),
+            "warn" => Some(ColdLintLevel::Warn),
+            "deny" => Some(ColdLintLevel::Deny),
+            "forbid" => Some(ColdLintLevel::Forbid),
+            _ => None,
+        }
+    }
+
+    fn parse_lint_arg_list(&mut self, level: ColdLintLevel, out: &mut Vec<LintAttrEntry>) {
+        self.advance(); // `(`
+        let mut cur = String::new();
+        let mut pdepth = 1usize;
+        while !self.is_eof() && pdepth > 0 {
+            let (t, tidx) = self.advance_idx();
+            match t.kind {
+                TokenKind::LParen => pdepth += 1,
+                TokenKind::RParen => {
+                    pdepth -= 1;
+                    if pdepth == 0 && !cur.is_empty() {
+                        out.push(LintAttrEntry { level, lint: std::mem::take(&mut cur) });
+                    }
+                }
+                TokenKind::Comma if pdepth == 1 => {
+                    if !cur.is_empty() {
+                        out.push(LintAttrEntry { level, lint: std::mem::take(&mut cur) });
+                    }
+                }
+                TokenKind::Ident | TokenKind::ColonColon | TokenKind::Minus if pdepth == 1 => {
+                    cur.push_str(self.lex_at(tidx));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(in crate::syntax) fn collect_lint_attrs_from_range(
+        &self,
+        start_cursor: usize,
+        end_cursor: usize,
+        out: &mut Vec<LintAttrEntry>,
+    ) {
+        if start_cursor + 2 >= end_cursor || self.tokens[start_cursor + 1].kind == TokenKind::Bang {
+            return;
+        }
+        let mut i = start_cursor + 1;
+        if self.tokens[i].kind != TokenKind::LBracket {
+            return;
+        }
+        i += 1;
+        let limit = end_cursor.min(self.tokens.len());
+        while i < limit && self.tokens[i].kind != TokenKind::RBracket {
+            if self.tokens[i].kind != TokenKind::Ident {
+                i += 1;
+                continue;
+            }
+            let kw = self.lex_at(i);
+            let Some(level) = Self::parse_lint_level_kw(kw) else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            if i >= limit || self.tokens[i].kind != TokenKind::LParen {
+                continue;
+            }
+            i += 1;
+            let mut cur = String::new();
+            let mut depth = 1usize;
+            while i < limit && depth > 0 {
+                match self.tokens[i].kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        depth -= 1;
+                        if depth == 0 && !cur.is_empty() {
+                            out.push(LintAttrEntry { level, lint: std::mem::take(&mut cur) });
+                        }
+                    }
+                    TokenKind::Comma if depth == 1 => {
+                        if !cur.is_empty() {
+                            out.push(LintAttrEntry { level, lint: std::mem::take(&mut cur) });
+                        }
+                    }
+                    TokenKind::Ident | TokenKind::ColonColon | TokenKind::Minus if depth == 1 => {
+                        cur.push_str(self.lex_at(i));
+                    }
+                    _ => {}
+                }
+                i += 1;
             }
         }
     }

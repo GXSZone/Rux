@@ -491,6 +491,26 @@ pub enum CrateAttrOp {
     RlibCrate(bool),
     Feature(String),
     LangItem(LangItem, SymbolId),
+    Lint(LintAttrEntry),
+    FnLint(usize, Vec<LintAttrEntry>),
+    InlineImport(crate::core::pod_ast::ImportDecl),
+}
+
+/// Lint enforcement level encoded for cold attribute storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColdLintLevel {
+    Allow = 0,
+    Warn = 1,
+    Deny = 2,
+    Forbid = 3,
+}
+
+/// Single lint directive parsed from `#[allow(...)]` / `#![deny(...)]` attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintAttrEntry {
+    pub level: ColdLintLevel,
+    pub lint: String,
 }
 
 /// Crate-level cold attribute predicate.
@@ -594,6 +614,9 @@ pub struct ColdPools<'a> {
     pub proc_macro_defs: &'a [ProcMacroMeta],
     pub generic_templates: &'a [ExportedGenericTemplate],
     pub ext: &'a AstExtMeta,
+    pub crate_lint_attrs: &'a [LintAttrEntry],
+    pub fn_lint_attrs: &'a [Vec<LintAttrEntry>],
+    pub inline_imports: &'a [crate::core::pod_ast::ImportDecl],
 }
 
 /// Unified mutable slice view over resolvable cold metadata pools.

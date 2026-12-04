@@ -5,4 +5,4 @@ error[E0004]: Non-exhaustive scalar `match`: wildcard `_` arm required
     |     ^^^^^^^^^ Non-exhaustive scalar `match`: wildcard `_` arm required
     |
     = help: scalar integer `match` requires a catch-all `_ => ...` arm
-    = fix [Add wildcard `_ => 0` arm]: ` _ => 0, `
+    = suggestion [Add wildcard `_ => 0` arm]: ` _ => 0, `

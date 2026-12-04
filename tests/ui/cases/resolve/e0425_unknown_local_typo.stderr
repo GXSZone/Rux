@@ -5,4 +5,4 @@ error[E0425]: Cannot find value `countr` in this scope
     |                 ^^^^^^ Cannot find value `countr` in this scope
     |
     = help: did you mean local variable `counter`?
-    = fix [Replace with `counter`]: `counter`
+    = suggestion [Replace with `counter`]: `counter`

@@ -7,4 +7,4 @@ error[E0004]: Non-exhaustive patterns on `Color`: missing `Blue`
     |     ^^^^^^^^^ error occurs here
     |
     = help: ensure all variants are handled: Color::Blue => 0,
-    = fix [Add missing `Color` match arms]: ` Color::Blue => 0, `
+    = suggestion [Add missing `Color` match arms]: ` Color::Blue => 0, `

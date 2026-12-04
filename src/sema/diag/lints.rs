@@ -34,15 +34,7 @@ fn is_test_fn(table: &AstTable, fn_idx: usize) -> bool {
 
 fn is_mutating_method_name(cname: &str) -> bool {
     let short = cname.rsplit("::").next().unwrap_or(cname);
-    [
-        "push", "push_str", "push_byte", "pop", "clear", "insert", "remove", "write",
-        "write_all", "flush", "read", "read_to_end", "read_to_string", "lock", "write_lock",
-        "send", "sort", "retain", "extend", "append", "truncate", "drain", "split_off",
-        "swap_remove", "set", "store", "fetch_add", "fetch_sub", "fetch_and", "fetch_or",
-        "fetch_xor", "compare_exchange", "compare_exchange_weak", "get_mut",
-        "get_unchecked_mut", "as_mut_ptr", "as_mut_slice", "make_mut",
-    ]
-    .contains(&short)
+    ["push", "push_str", "push_byte", "pop", "clear", "insert", "remove", "write", "write_all", "flush", "read", "read_to_end", "read_to_string", "lock", "write_lock", "send", "sort", "retain", "extend", "append", "truncate", "drain", "split_off", "swap_remove", "set", "store", "fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor", "compare_exchange", "compare_exchange_weak", "get_mut", "get_unchecked_mut", "as_mut_ptr", "as_mut_slice", "make_mut"].contains(&short)
 }
 
 fn root_var_of_expr(table: &AstTable, mut eid: ExprId) -> Option<SymbolId> {
@@ -439,15 +431,18 @@ fn for_each_simple_stmt_expr(stmt: StmtView, mut f: impl FnMut(ExprId)) {
 fn check_var_and_mut_lints(
     table: &AstTable,
     fn_by_name: &HashMap<String, usize>,
-    unused_var_sev: Option<DiagSeverity>,
-    unused_mut_sev: Option<DiagSeverity>,
+    base_cfg: &LintConfig,
     report: &mut SemaReport,
 ) {
-    if unused_var_sev.is_none() && unused_mut_sev.is_none() {
-        return;
-    }
     for (fn_idx, func) in table.functions.iter().enumerate() {
         if func.is_generic || is_internal_or_std_fn(table.symbols.resolve(func.name)) {
+            continue;
+        }
+        let fn_attrs = table.cold.pools().fn_lint_attrs.get(fn_idx).map(Vec::as_slice).unwrap_or(&[]);
+        let fn_cfg = base_cfg.scoped_with_cold_attrs(fn_attrs);
+        let uv = fn_cfg.effective_severity("unused_variables");
+        let um = fn_cfg.effective_severity("unused_mut");
+        if uv.is_none() && um.is_none() {
             continue;
         }
         let mut tracker = FnVarTracker::new(table, fn_by_name);
@@ -457,7 +452,7 @@ fn check_var_and_mut_lints(
             tracker.declare(psym, func.name_span, explicit_mut && p_borrow.is_none());
         }
         tracker.visit_stmts(func.stmt_start as usize, func.stmt_len as usize);
-        tracker.emit_diagnostics(unused_var_sev, unused_mut_sev, report);
+        tracker.emit_diagnostics(uv, um, report);
     }
 }
 
@@ -649,29 +644,19 @@ impl<'a> ModuleRefCollector<'a> {
 
     fn mark_type(&mut self, ty: TypeId) {
         let stripped = ty.strip_ref();
-        if stripped != ty {
-            self.mark_type(stripped);
-            return;
-        }
+        if stripped != ty { self.mark_type(stripped); return; }
         match ty.classify() {
             TypeKind::Struct(i) => self.mark_struct(i),
             TypeKind::Enum(i) => self.mark_enum(i),
             TypeKind::Array(e, _) | TypeKind::Vec(e) | TypeKind::RawPtr { inner: e, .. } => self.mark_type(e),
-            TypeKind::Map(k, v) => {
-                self.mark_type(k);
-                self.mark_type(v);
-            }
+            TypeKind::Map(k, v) => { self.mark_type(k); self.mark_type(v); }
             _ => {}
         }
         if let Some(tm) = ty.tuple_idx().and_then(|i| self.table.cold.tuple_meta(i)) {
-            for &elem in &tm.elem_types {
-                self.mark_type(elem);
-            }
+            for &elem in &tm.elem_types { self.mark_type(elem); }
         }
         if let Some(fm) = ty.fn_ptr_idx().and_then(|i| self.table.cold.fn_ptr_sig(i)) {
-            for &p in &fm.param_types {
-                self.mark_type(p);
-            }
+            for &p in &fm.param_types { self.mark_type(p); }
             self.mark_type(fm.return_ty);
         }
     }
@@ -835,7 +820,7 @@ impl<'a> ModuleRefCollector<'a> {
         }
     }
 
-    fn emit_dead_code(&self, sev: DiagSeverity, report: &mut SemaReport) {
+    fn emit_dead_code(&self, base_cfg: &LintConfig, report: &mut SemaReport) {
         let crate_type = self.table.cold.pools().ext.view().crate_type;
         let is_lib = matches!(
             crate_type,
@@ -847,17 +832,21 @@ impl<'a> ModuleRefCollector<'a> {
         }
         for (fn_idx, func) in self.table.functions.iter().enumerate() {
             let fname = self.table.symbols.resolve(func.name);
-            if func.is_generic || self.live_fns.contains(&fn_idx) || is_internal_or_std_fn(fname) || fname.starts_with('_') {
+            if func.is_generic || self.live_fns.contains(&fn_idx) || is_internal_or_std_fn(fname) || fname.starts_with('_') || fname.contains("::") {
                 continue;
             }
-            report.push_lint(
-                "dead_code", "dead_code", sev, format!("function `{}` is never used", fname),
-                func.name_span, Some("if this is intentional, mark it `pub`, `#[test]`, or prefix with `_`".to_string()), None,
-            );
+            let fn_attrs = self.table.cold.pools().fn_lint_attrs.get(fn_idx).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(sev) = base_cfg.scoped_with_cold_attrs(fn_attrs).effective_severity("dead_code") {
+                report.push_lint(
+                    "dead_code", "dead_code", sev, format!("function `{}` is never used", fname),
+                    func.name_span, Some("if this is intentional, mark it `pub`, `#[test]`, or prefix with `_`".to_string()), None,
+                );
+            }
         }
+        let Some(sev) = base_cfg.effective_severity("dead_code") else { return; };
         for (sidx, sdef) in self.table.structs.iter().enumerate() {
             let sname = self.table.symbols.resolve(sdef.name);
-            if self.live_structs.contains(&sidx) || is_internal_or_std_fn(sname) || sname.starts_with('_') {
+            if self.live_structs.contains(&sidx) || is_internal_or_std_fn(sname) || sname.starts_with('_') || sname.contains("::") {
                 continue;
             }
             report.push_lint(
@@ -867,7 +856,7 @@ impl<'a> ModuleRefCollector<'a> {
         }
         for cdef in &self.table.constants {
             let cname = self.table.symbols.resolve(cdef.name);
-            if is_internal_or_std_fn(cname) || cname.starts_with('_') || self.used_symbols.contains(cname) {
+            if is_internal_or_std_fn(cname) || cname.starts_with('_') || cname.contains("::") || self.used_symbols.contains(cname) {
                 continue;
             }
             report.push_lint(
@@ -880,7 +869,7 @@ impl<'a> ModuleRefCollector<'a> {
     fn emit_unused_imports(&self, sev: DiagSeverity, report: &mut SemaReport) {
         let mut used_spans: HashSet<(u32, u32)> = HashSet::new();
         let mut candidates = Vec::new();
-        for imp in &self.table.imports {
+        for imp in self.table.imports.iter().chain(self.table.cold.pools().inline_imports.iter()) {
             if imp.span == Span::default() {
                 continue;
             }
@@ -928,17 +917,18 @@ impl<'a> ModuleRefCollector<'a> {
     }
 }
 
-/// Runs all AST/Sema lints against `table`, honoring `lint_config` levels and `--cap-lints`.
+/// Runs all AST/Sema lints against `table`, honoring `lint_config`, crate/fn lint attributes, and `--cap-lints`.
 pub fn run_lints(table: &AstTable, lint_config: &LintConfig, report: &mut SemaReport) {
-    let unused_var_sev = lint_config.effective_severity("unused_variables");
-    let unused_mut_sev = lint_config.effective_severity("unused_mut");
-    let dead_code_sev = lint_config.effective_severity("dead_code");
-    let unreachable_sev = lint_config.effective_severity("unreachable_code");
-    let unused_imports_sev = lint_config.effective_severity("unused_imports");
-    if unused_var_sev.is_none()
-        && unused_mut_sev.is_none()
+    let pools = table.cold.pools();
+    let base_cfg = lint_config.scoped_with_cold_attrs(pools.crate_lint_attrs);
+    let has_fn_attrs = pools.fn_lint_attrs.iter().any(|a| !a.is_empty());
+    let dead_code_sev = base_cfg.effective_severity("dead_code");
+    let unused_imports_sev = base_cfg.effective_severity("unused_imports");
+    if !has_fn_attrs
+        && base_cfg.effective_severity("unused_variables").is_none()
+        && base_cfg.effective_severity("unused_mut").is_none()
         && dead_code_sev.is_none()
-        && unreachable_sev.is_none()
+        && base_cfg.effective_severity("unreachable_code").is_none()
         && unused_imports_sev.is_none()
     {
         return;
@@ -951,19 +941,22 @@ pub fn run_lints(table: &AstTable, lint_config: &LintConfig, report: &mut SemaRe
         .map(|(i, f)| (table.symbols.resolve(f.name).to_string(), i))
         .collect();
 
-    check_var_and_mut_lints(table, &fn_by_name, unused_var_sev, unused_mut_sev, report);
-    if let Some(sev) = unreachable_sev {
-        for func in &table.functions {
-            if !func.is_generic && !is_internal_or_std_fn(table.symbols.resolve(func.name)) {
-                let _ = scan_unreachable_in_stmts(table, func.stmt_start as usize, func.stmt_len as usize, sev, report);
-            }
+    check_var_and_mut_lints(table, &fn_by_name, &base_cfg, report);
+    for (fn_idx, func) in table.functions.iter().enumerate() {
+        if func.is_generic || is_internal_or_std_fn(table.symbols.resolve(func.name)) {
+            continue;
+        }
+        let fn_attrs = table.cold.pools().fn_lint_attrs.get(fn_idx).map(Vec::as_slice).unwrap_or(&[]);
+        let fn_cfg = base_cfg.scoped_with_cold_attrs(fn_attrs);
+        if let Some(sev) = fn_cfg.effective_severity("unreachable_code") {
+            let _ = scan_unreachable_in_stmts(table, func.stmt_start as usize, func.stmt_len as usize, sev, report);
         }
     }
-    if dead_code_sev.is_some() || unused_imports_sev.is_some() {
+    if dead_code_sev.is_some() || unused_imports_sev.is_some() || has_fn_attrs {
         let mut collector = ModuleRefCollector::new(table, &fn_by_name);
         collector.seed_roots_and_propagate();
-        if let Some(sev) = dead_code_sev {
-            collector.emit_dead_code(sev, report);
+        if dead_code_sev.is_some() || has_fn_attrs {
+            collector.emit_dead_code(&base_cfg, report);
         }
         if let Some(sev) = unused_imports_sev {
             collector.emit_unused_imports(sev, report);

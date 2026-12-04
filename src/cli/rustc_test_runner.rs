@@ -682,13 +682,21 @@ fn parse_and_sema_unit(
     } else {
         SemaAnalyzer::analyze_with_extern_crates(&table, &externs.blobs())
     };
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    for d in &report.diagnostics {
+        let rendered = DiagnosticRenderer::render_sema(&disp, &parse_src, d);
+        if d.severity.is_error() {
+            errors.push(rendered);
+        } else {
+            warnings.push(rendered);
+        }
+    }
+    for w in &warnings {
+        eprint!("{}", w);
+    }
     if !report.is_ok() {
-        let msgs: Vec<String> = report
-            .diagnostics
-            .iter()
-            .map(|d| DiagnosticRenderer::render_sema(&disp, &parse_src, d))
-            .collect();
-        return Err(msgs.join(""));
+        return Err(if errors.is_empty() { warnings.join("") } else { errors.join("") });
     }
     Ok((raw_src, table))
 }
@@ -831,7 +839,11 @@ fn compile_optional_lib_rlib(
 pub fn run_rux_test_cli(opts: &TestCliOptions) {
     let (root, lib_opt, test_files) = discover_test_targets(&opts.path).unwrap_or_else(|e| die(&e));
     let target = TargetTriple::host();
-    let tmp_dir = root.join("target").join("rux_test_tmp");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("rux_test_run_{}_{}", std::process::id(), nanos));
     let _ = opts.no_cache;
 
     let pkg_name_opt = read_package_name(&root);
@@ -868,7 +880,10 @@ pub fn run_rux_test_cli(opts: &TestCliOptions) {
         let suffix = if cfg!(windows) { ".exe" } else { "" };
         let out_exe = tmp_dir.join(format!("rux_test_{idx}_{stem}{suffix}"));
         let (cnt, bin_path) = compile_single_test_binary(file, opts.opt, target, &out_exe, ext_arg)
-            .unwrap_or_else(|e| die(&e));
+            .unwrap_or_else(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                die(&e)
+            });
         compiled.push((cnt, bin_path));
     }
 
@@ -887,13 +902,17 @@ pub fn run_rux_test_cli(opts: &TestCliOptions) {
         let status = Command::new(&exe)
             .args(&opts.libtest_args)
             .status()
-            .unwrap_or_else(|e| die(&format!("Failed to execute `{}`: {}", exe.display(), e)));
+            .unwrap_or_else(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                die(&format!("Failed to execute `{}`: {}", exe.display(), e))
+            });
         let code = status.code().unwrap_or(101);
         if code != 0 {
             final_code = code;
         }
     }
 
+    let _ = fs::remove_dir_all(&tmp_dir);
     if final_code != 0 {
         std::process::exit(final_code);
     }

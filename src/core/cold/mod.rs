@@ -95,6 +95,12 @@ pub struct AstColdMeta {
     pub(in crate::core) generic_templates: Vec<ExportedGenericTemplate>,
     /// Per-function `#[test]` / `#[ignore]` / `#[should_panic]` cold metadata indexed by `fn_idx`.
     fn_test_attrs: Vec<TestAttrMeta>,
+    /// Crate-level `#![allow/warn/deny/forbid(...)]` lint directives.
+    crate_lint_attrs: Vec<LintAttrEntry>,
+    /// Per-function `#[allow/warn/deny/forbid(...)]` lint directives indexed by `fn_idx`.
+    fn_lint_attrs: Vec<Vec<LintAttrEntry>>,
+    /// Inline-module `use` declarations tracked for `unused_imports` without triggering file loading.
+    inline_imports: Vec<crate::core::pod_ast::ImportDecl>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -133,6 +139,9 @@ impl AstColdMeta {
             proc_macro_defs: &self.proc_macro_defs,
             generic_templates: &self.generic_templates,
             ext: &self.ext,
+            crate_lint_attrs: &self.crate_lint_attrs,
+            fn_lint_attrs: &self.fn_lint_attrs,
+            inline_imports: &self.inline_imports,
         }
     }
 
@@ -240,20 +249,31 @@ impl AstColdMeta {
         }
     }
 
+    fn push_unique_feature(&mut self, feat: String) {
+        if !self.features.iter().any(|f| f == &feat) {
+            self.features.push(feat);
+        }
+    }
+
+    fn apply_fn_lint(&mut self, fn_idx: usize, attrs: Vec<LintAttrEntry>) {
+        if !attrs.is_empty() {
+            set_vec_slot(&mut self.fn_lint_attrs, fn_idx, Vec::new(), attrs);
+        }
+    }
+
     /// Applies a crate-level cold attribute mutation (`no_std`, `no_main`, `feature`, `lang_item`).
     pub fn apply_crate_attr(&mut self, op: CrateAttrOp) {
         match op {
             CrateAttrOp::NoStd(enabled) => self.set_crate_flag(CRATE_FLAG_NO_STD, enabled),
             CrateAttrOp::NoMain(enabled) => self.set_crate_flag(CRATE_FLAG_NO_MAIN, enabled),
             CrateAttrOp::RlibCrate(enabled) => self.set_crate_flag(CRATE_FLAG_RLIB, enabled),
-            CrateAttrOp::Feature(feat) => {
-                if !self.features.iter().any(|f| f == &feat) {
-                    self.features.push(feat);
-                }
-            }
+            CrateAttrOp::Feature(feat) => self.push_unique_feature(feat),
             CrateAttrOp::LangItem(item, sym) => {
                 self.lang_items.insert(item, sym);
             }
+            CrateAttrOp::Lint(entry) => self.crate_lint_attrs.push(entry),
+            CrateAttrOp::FnLint(fn_idx, attrs) => self.apply_fn_lint(fn_idx, attrs),
+            CrateAttrOp::InlineImport(imp) => self.inline_imports.push(imp),
         }
     }
 

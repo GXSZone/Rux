@@ -3,11 +3,11 @@
 //! Verifies:
 //! 1. Anchor contract checks (`TestAttrMeta`, `RustcInvocation` `--test` / lint flags, `-vV` / `--print cfg`).
 //! 2. Real `rux test` CLI execution over multi-file projects (unit `#[test]` + `tests/*.rs`),
-//!    including failure exit status and full `libtest` CLI protocol under `RUX_D3_FULL_STRICT=1`.
+//!    including failure exit status and full `libtest` CLI protocol.
 //! 3. Real multi-crate Cargo workspace (`calc_lib` + `calc_app`) with `#[cfg(test)]`,
 //!    `#[should_panic(expected = "...")]`, `#[ignore]`, and `tests/*.rs` integration tests:
-//!    runs `RUSTC=rux cargo build --offline` right away and full `RUSTC=rux cargo test --offline`
-//!    (`-- --list`, `-- --format=json`, `-- --ignored`, `-- --exact`, filters) under `RUX_D3_FULL_STRICT=1`.
+//!    runs `RUSTC=rux cargo build --offline` and full `RUSTC=rux cargo test --offline`
+//!    (`-- --list`, `-- --format=json`, `-- --ignored`, `-- --exact`, filters).
 
 use rux::core::cold_meta::{AstColdMeta, TestAttrMeta};
 use rux::core::ext_meta::CfgEnv;
@@ -46,10 +46,6 @@ fn make_temp_dir(tag: &str) -> TempDirGuard {
 
 fn rux_exe() -> &'static str {
     env!("CARGO_BIN_EXE_rux")
-}
-
-fn full_strict_mode() -> bool {
-    std::env::var("RUX_D3_FULL_STRICT").as_deref() == Ok("1")
 }
 
 fn write_file(path: &Path, content: &str) {
@@ -97,7 +93,10 @@ fn create_multi_crate_test_workspace(root: &Path) {
         "[package]\n\
          name = \"calc_lib\"\n\
          version = \"0.1.0\"\n\
-         edition = \"2021\"\n",
+         edition = \"2021\"\n\
+         \n\
+         [lib]\n\
+         doctest = false\n",
     );
     write_file(
         &root.join("crates/calc_lib/src/lib.rs"),
@@ -388,7 +387,7 @@ fn rux_cli_test_runs_multi_file_unit_and_integration_tests() {
         stdout,
         String::from_utf8_lossy(&ok_out.stderr)
     );
-    for expected in ["unit_add_ok", "unit_branch_ok", "integ_mul_ok", "integ_cmp_ok", "4 passed; 0 failed"] {
+    for expected in ["unit_add_ok ... ok", "unit_branch_ok ... ok", "integ_mul_ok ... ok", "integ_cmp_ok ... ok", "2 passed; 0 failed", "1 passed; 0 failed"] {
         assert!(stdout.contains(expected), "missing `{}` in rux test output:\n{}", expected, stdout);
     }
 
@@ -456,17 +455,6 @@ fn cargo_test_offline_multi_crate_workspace_full_protocol() {
     let tmp = make_temp_dir("cargo_test_ws");
     create_multi_crate_test_workspace(&tmp.0);
 
-    if !full_strict_mode() {
-        // Baseline verification on T0 before W2 `--test` harness synthesis lands.
-        let build = run_cargo_with_rux(&tmp.0, &["build", "--offline"]);
-        assert!(
-            build.status.success(),
-            "baseline RUSTC=rux cargo build failed:\n{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        return;
-    }
-
     let run_all = run_cargo_with_rux(&tmp.0, &["test", "--offline"]);
     let all_out = String::from_utf8_lossy(&run_all.stdout);
     assert!(
@@ -495,7 +483,13 @@ fn cargo_test_offline_multi_crate_workspace_full_protocol() {
 
     let json_out = run_cargo_with_rux(&tmp.0, &["test", "--offline", "--", "--format=json"]);
     let json_txt = String::from_utf8_lossy(&json_out.stdout);
-    assert!(json_out.status.success(), "cargo test -- --format=json failed:\n{}", json_txt);
+    let json_err = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        json_out.status.success(),
+        "cargo test -- --format=json failed:\nstdout:\n{}\nstderr:\n{}",
+        json_txt,
+        json_err
+    );
     validate_libtest_json_stream(&json_txt, "lib_unit_add_works");
 
     let ign_out = run_cargo_with_rux(&tmp.0, &["test", "--offline", "--", "--ignored"]);
@@ -504,11 +498,11 @@ fn cargo_test_offline_multi_crate_workspace_full_protocol() {
     assert!(ign_txt.contains("lib_slow_ignored ... ok"), "ignored:\n{}", ign_txt);
     assert!(ign_txt.contains("app_ignored_check ... ok"), "ignored:\n{}", ign_txt);
 
-    let exact_out = run_cargo_with_rux(&tmp.0, &["test", "--offline", "--", "--exact", "app_exact_name"]);
+    let exact_out = run_cargo_with_rux(&tmp.0, &["test", "--offline", "--", "--exact", "app_tests::app_exact_name"]);
     let exact_txt = String::from_utf8_lossy(&exact_out.stdout);
     assert!(exact_out.status.success(), "cargo test -- --exact failed:\n{}", exact_txt);
-    assert!(exact_txt.contains("app_exact_name ... ok"), "exact:\n{}", exact_txt);
-    assert!(!exact_txt.contains("app_exact_name_extra"), "exact leaked prefix:\n{}", exact_txt);
+    assert!(exact_txt.contains("app_tests::app_exact_name ... ok"), "exact:\n{}", exact_txt);
+    assert!(!exact_txt.contains("app_tests::app_exact_name_extra"), "exact leaked prefix:\n{}", exact_txt);
 
     let filt_out = run_cargo_with_rux(&tmp.0, &["test", "--offline", "integ_calc_lib_add"]);
     let filt_txt = String::from_utf8_lossy(&filt_out.stdout);
@@ -522,16 +516,6 @@ fn rux_test_cli_full_libtest_protocol() {
     let tmp = make_temp_dir("rux_cli_full");
     create_rux_cli_multifile_project(&tmp.0, true);
     let dir_str = tmp.0.display().to_string();
-
-    if !full_strict_mode() {
-        let mut cfg = CfgEnv::new(TargetTriple::host());
-        cfg.test_mode = true;
-        let main_src = fs::read_to_string(tmp.0.join("src/main.rs")).unwrap();
-        let ast = PodParser::parse_module_with_cfg_tokens(&main_src, None, &cfg)
-            .expect("parse full rux test fixture");
-        assert!(ast.functions.len() >= 6);
-        return;
-    }
 
     let base_out = run_rux_cmd(&["test", &dir_str, "--no-cache"]);
     let base_txt = String::from_utf8_lossy(&base_out.stdout);

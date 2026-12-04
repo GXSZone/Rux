@@ -5,4 +5,4 @@ error[E0599]: Unknown variant `Redy` for enum `Status`
     |         ^^^^^^^^^^^^^^^^^ Unknown variant `Redy` for enum `Status`
     |
     = help: did you mean `Status::Ready`?
-    = fix [Replace variant with `Status::Ready`]: `Status::Ready => 0`
+    = suggestion [Replace variant with `Status::Ready`]: `Status::Ready => 0`

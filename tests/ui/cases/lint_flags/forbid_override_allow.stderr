@@ -1,3 +1,3 @@
-error: variable does not need to be mutable `still_forbidden`
-  --> <FILE>:8:9
-  note: -F unused_mut overrides #[allow(unused_mut)]
+error: variable does not need to be mutable: `still_forbidden`
+  --> <FILE>:8:5
+    = note: #[deny(unused_mut)]

@@ -5,4 +5,4 @@ error[E0609]: No field `x_pss` on struct `Point`
     |     ^^^^^^^ No field `x_pss` on struct `Point`
     |
     = help: did you mean `p.x_pos`?
-    = fix [Replace field with `x_pos`]: `x_pos`
+    = suggestion [Replace field with `x_pos`]: `x_pos`

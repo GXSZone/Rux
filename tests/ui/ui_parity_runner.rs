@@ -43,10 +43,6 @@ fn rux_exe() -> &'static str {
     env!("CARGO_BIN_EXE_rux")
 }
 
-fn full_strict_mode() -> bool {
-    std::env::var("RUX_D3_FULL_STRICT").as_deref() == Ok("1")
-}
-
 fn ui_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("ui")
 }
@@ -178,9 +174,10 @@ fn verify_human_stderr_expectations(fixture: &Path, expected_raw: &str, actual_s
             && trimmed.contains(" | ");
         let must_match = trimmed.starts_with("error[")
             || trimmed.starts_with("error:")
+            || trimmed.starts_with("warning:")
             || trimmed.starts_with("--> ")
             || trimmed.starts_with("= help:")
-            || trimmed.starts_with("= fix ")
+            || trimmed.starts_with("= suggestion ")
             || is_numbered_source_line;
         if must_match {
             assert!(
@@ -265,18 +262,16 @@ fn verify_json_diagnostics(
         dirs.error_code,
         actual_stderr
     );
-    if !dirs.expect_warnings.is_empty() && full_strict_mode() {
+    if !dirs.expect_warnings.is_empty() {
         assert!(
             saw_warning,
-            "Fixture `{}` expected JSON warning in full strict mode, got:\n{}",
+            "Fixture `{}` expected JSON warning, got:\n{}",
             fixture.display(),
             actual_stderr
         );
     }
     if let Some(exp) = expected_raw {
-        if !dirs.w1_lint || full_strict_mode() {
-            verify_human_stderr_expectations(fixture, exp, &combined_rendered);
-        }
+        verify_human_stderr_expectations(fixture, exp, &combined_rendered);
     }
 }
 
@@ -342,17 +337,6 @@ fn verify_single_fixture(fixture: &Path, out_dir: &Path) {
 
     if dirs.w1_lint {
         verify_w1_lint_fixture_baseline(fixture, &src, &dirs);
-        if !full_strict_mode() {
-            if !dirs.expect_fail_strict {
-                assert_eq!(
-                    exit_code, 0,
-                    "Lint fixture `{}` failed unexpectedly:\n{}",
-                    fixture.display(),
-                    stderr
-                );
-            }
-            return;
-        }
     }
 
     if let Some(ref exp_code) = dirs.error_code {
@@ -580,9 +564,25 @@ fn ui_parity_matrix_executes_all_44_fixtures_with_rux() {
     fixtures.sort();
 
     let tmp = make_temp_dir("matrix");
+    let mut failures = Vec::new();
     for fixture in &fixtures {
-        verify_single_fixture(fixture, &tmp.0);
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_single_fixture(fixture, &tmp.0);
+        })) {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_else(|| "unknown panic".to_string());
+            failures.push(msg);
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "{} UI fixture(s) failed:\n\n{}",
+        failures.len(),
+        failures.join("\n----------------------------------------\n")
+    );
 }
 
 fn adapt_for_rustc(src: &str, allow_lints: bool) -> String {

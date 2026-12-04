@@ -479,9 +479,6 @@ fn run_sema_and_check(
     } else {
         SemaAnalyzer::analyze_with_extern_crates_options(table, &externs.blobs(), &options)
     };
-    if report.is_ok() {
-        return Ok(());
-    }
     let lines: Vec<String> = report
         .diagnostics
         .iter()
@@ -493,7 +490,13 @@ fn run_sema_and_check(
             }
         })
         .collect();
-    Err(CompileFailure::with_count_summary(inv, lines, report.diagnostics.len()))
+    if report.is_ok() {
+        for line in &lines {
+            eprintln!("{}", line.trim_end_matches('\n'));
+        }
+        return Ok(());
+    }
+    Err(CompileFailure::with_count_summary(inv, lines, report.error_count().max(1)))
 }
 
 fn build_ext_link_options(

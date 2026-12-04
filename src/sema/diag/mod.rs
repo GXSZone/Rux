@@ -175,6 +175,24 @@ impl LintConfig {
         scoped
     }
 
+    /// Derives a scoped [`LintConfig`] from cold-stored `#[allow/warn/deny/forbid(...)]` entries.
+    pub fn scoped_with_cold_attrs(&self, entries: &[crate::core::cold_meta::LintAttrEntry]) -> Self {
+        if entries.is_empty() {
+            return self.clone();
+        }
+        let mut scoped = self.clone();
+        for e in entries {
+            let lvl = match e.level {
+                crate::core::cold_meta::ColdLintLevel::Allow => LintLevel::Allow,
+                crate::core::cold_meta::ColdLintLevel::Warn => LintLevel::Warn,
+                crate::core::cold_meta::ColdLintLevel::Deny => LintLevel::Deny,
+                crate::core::cold_meta::ColdLintLevel::Forbid => LintLevel::Forbid,
+            };
+            scoped.apply_attr(lvl, &e.lint);
+        }
+        scoped
+    }
+
     /// Sets the `--cap-lints` upper bound on effective lint levels.
     #[inline]
     pub fn set_cap_lints(&mut self, cap: Option<LintLevel>) {

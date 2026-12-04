@@ -4,7 +4,7 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `ty`,
 //! `state`, `items_trait`, and `lexer` (zero cyclic imports).
 
-use crate::core::cold_meta::{ColdReprTarget, CrateAttrOp, LangItem, TestAttrMeta};
+use crate::core::cold_meta::{ColdReprTarget, CrateAttrOp, LangItem, LintAttrEntry, TestAttrMeta};
 use crate::core::layout::{FieldLayoutInput, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, FnAttrFlags, ImportDecl, StructFieldDef,
@@ -286,7 +286,12 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn record_pending_test_attr(&mut self, fn_before: usize, mut test_meta: TestAttrMeta) {
+    fn record_pending_fn_attrs(
+        &mut self,
+        fn_before: usize,
+        mut test_meta: TestAttrMeta,
+        lint_attrs: Vec<LintAttrEntry>,
+    ) {
         if self.table.functions.len() <= fn_before {
             return;
         }
@@ -307,12 +312,16 @@ impl<'a> PodParser<'a> {
         if test_meta.is_active() {
             self.table.cold.set_fn_test_attr(fn_idx, test_meta);
         }
+        if !lint_attrs.is_empty() {
+            self.table.cold.apply_crate_attr(CrateAttrOp::FnLint(fn_idx, lint_attrs));
+        }
     }
 
     fn parse_item_sequence(&mut self, stop_on_rbrace: bool) {
         self.precollect_generic_fn_templates(stop_on_rbrace);
         let mut pending_attrs = ParsedAttrFlags::default();
         let mut pending_test_meta = TestAttrMeta::default();
+        let mut pending_lint_attrs: Vec<LintAttrEntry> = Vec::new();
         while !self.is_eof() {
             if stop_on_rbrace && self.peek().kind == TokenKind::RBrace {
                 break;
@@ -332,6 +341,11 @@ impl<'a> PodParser<'a> {
                     flags.is_test,
                     &mut pending_test_meta,
                 );
+                self.collect_lint_attrs_from_range(
+                    start_cursor,
+                    end_cursor,
+                    &mut pending_lint_attrs,
+                );
                 pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
@@ -342,6 +356,7 @@ impl<'a> PodParser<'a> {
 
             let attrs = std::mem::take(&mut pending_attrs);
             let test_meta = std::mem::take(&mut pending_test_meta);
+            let lint_attrs = std::mem::take(&mut pending_lint_attrs);
             if attrs.cfg_disabled {
                 self.skip_prescan_item();
                 continue;
@@ -380,7 +395,7 @@ impl<'a> PodParser<'a> {
                 {
                     let fn_before = self.table.functions.len();
                     self.parse_async_function(attrs);
-                    self.record_pending_test_attr(fn_before, test_meta);
+                    self.record_pending_fn_attrs(fn_before, test_meta, lint_attrs);
                 }
                 TokenKind::KwFn | TokenKind::KwUnsafe => {
                     if self.is_extern_block_start_hook.is_some_and(|f| f(self)) {
@@ -390,7 +405,7 @@ impl<'a> PodParser<'a> {
                     } else {
                         let fn_before = self.table.functions.len();
                         self.parse_function(attrs);
-                        self.record_pending_test_attr(fn_before, test_meta);
+                        self.record_pending_fn_attrs(fn_before, test_meta, lint_attrs);
                     }
                 }
                 TokenKind::Ident if self.peek_lex() == "extern" => {
@@ -403,7 +418,7 @@ impl<'a> PodParser<'a> {
                     } else {
                         let fn_before = self.table.functions.len();
                         self.parse_function(attrs);
-                        self.record_pending_test_attr(fn_before, test_meta);
+                        self.record_pending_fn_attrs(fn_before, test_meta, lint_attrs);
                     }
                 }
                 _ => {
@@ -521,9 +536,6 @@ impl<'a> PodParser<'a> {
 
         let is_inline = self.inline_mods.contains(&resolved[0])
             || (resolved.len() > 1 && self.inline_mods.contains(&resolved[..resolved.len() - 1].join("::")));
-        if is_inline {
-            return;
-        }
 
         let mod_str = if is_glob || resolved.len() < 2 {
             full_path.clone()
@@ -536,19 +548,21 @@ impl<'a> PodParser<'a> {
         } else {
             Some(self.table.symbols.intern(resolved.last().unwrap()))
         };
-        self.table.imports.push(ImportDecl {
-            module_name,
-            item_name,
-            span,
-        });
+        let decl = ImportDecl { module_name, item_name, span };
+        if is_inline {
+            self.table.cold.apply_crate_attr(CrateAttrOp::InlineImport(decl));
+        } else {
+            self.table.imports.push(decl);
+        }
         if let Some(al) = alias {
             if !is_glob && resolved.len() >= 2 && al != *resolved.last().unwrap() {
                 let alias_sym = self.table.symbols.intern(&al);
-                self.table.imports.push(ImportDecl {
-                    module_name,
-                    item_name: Some(alias_sym),
-                    span,
-                });
+                let alias_decl = ImportDecl { module_name, item_name: Some(alias_sym), span };
+                if is_inline {
+                    self.table.cold.apply_crate_attr(CrateAttrOp::InlineImport(alias_decl));
+                } else {
+                    self.table.imports.push(alias_decl);
+                }
             }
         }
     }

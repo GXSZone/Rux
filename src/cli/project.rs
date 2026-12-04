@@ -208,10 +208,10 @@ fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, Sema
     });
     populate_ast_view_masks(&mut table);
     let report = SemaAnalyzer::analyze(&table);
+    for d in &report.diagnostics {
+        eprint!("{}", DiagnosticRenderer::render_sema(&disp, &src, d));
+    }
     if !report.is_ok() {
-        for d in &report.diagnostics {
-            eprint!("{}", DiagnosticRenderer::render_sema(&disp, &src, d));
-        }
         std::process::exit(1);
     }
     (table, report, src_hash)
