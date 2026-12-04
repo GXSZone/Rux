@@ -61,12 +61,13 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
                 let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
                 let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
                 let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
-                let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
+                let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools_and_slots(
                     &new_insts,
                     &mut fconsts,
                     &mut asms,
                     &mut call_pool,
                     &ptr_offs,
+                    &mut module.functions[caller_idx].agg_slots,
                 );
                 new_stats.raw_inst_count = prev_raw;
                 new_stats.inlined_calls = prev_inlined + inlined_count;
@@ -102,12 +103,13 @@ pub(in crate::mir) fn optimize_mir_module(module: &mut MirModule) {
             let mut asms = std::mem::take(&mut module.functions[caller_idx].inline_asms);
             let mut call_pool = std::mem::take(&mut module.functions[caller_idx].call_args_pool);
             let ptr_offs = std::mem::take(&mut module.functions[caller_idx].ptr_offsets);
-            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools(
+            let (opt_insts, mut new_stats) = MirOptimizer::optimize_with_pools_and_slots(
                 &folded_insts,
                 &mut fconsts,
                 &mut asms,
                 &mut call_pool,
                 &ptr_offs,
+                &mut module.functions[caller_idx].agg_slots,
             );
             new_stats.raw_inst_count = prev_stats.raw_inst_count;
             new_stats.inlined_calls = prev_stats.inlined_calls;

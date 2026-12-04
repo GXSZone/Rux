@@ -145,6 +145,10 @@ pub(in super::super) fn step_fp_inst<H: FpVmHost>(host: &mut H, inst: u32) -> Re
     if (inst & 0x3E00_0000) == 0x3C00_0000 {
         let size_code = (inst >> 30) & 0x3;
         let opc = (inst >> 22) & 0x3;
+        // Delegate 128-bit Q-register loads/stores (`size=0, opc=2|3`) to NEON decoder.
+        if size_code == 0 && (opc & 2) != 0 {
+            return Ok(false);
+        }
         let byte_size = match size_code {
             2 => 4usize,
             3 => 8usize,
@@ -155,12 +159,6 @@ pub(in super::super) fn step_fp_inst<H: FpVmHost>(host: &mut H, inst: u32) -> Re
                 ));
             }
         };
-        if (opc & 2) != 0 {
-            return Err(format!(
-                "Arm64VerifierVm: unsupported 128-bit FP load/store at 0x{:X}: 0x{:08X}",
-                pc, inst
-            ));
-        }
         let rn = ((inst >> 5) & 0x1F) as u8;
         let rt = (inst & 0x1F) as u8;
         let base = host.read_x_sp(rn);

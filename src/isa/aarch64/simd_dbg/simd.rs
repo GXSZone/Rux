@@ -516,5 +516,11 @@ mod tests {
         };
         let (vm_sum, _, _) = MirVm::execute_audited(&module, &[]).unwrap();
         assert_eq!(vm_sum, neon_sum);
+
+        // Also execute the compiled AArch64 machine code end-to-end inside `Arm64VerifierVm`.
+        let unit = crate::isa::aarch64::emit_object(&module.functions[0], true);
+        let vm_a64 = crate::isa::aarch64::Arm64VerifierVm::execute_at(&unit.code, 0, 0, 0)
+            .expect("Arm64VerifierVm must execute emitted NEON code");
+        assert_eq!(vm_a64, neon_sum);
     }
 }

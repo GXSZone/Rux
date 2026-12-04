@@ -31,16 +31,16 @@ pub struct MirOptimizer;
 impl MirOptimizer {
     /// Runs intraprocedural fixed-point optimization over a single function's MIR stream.
     pub fn optimize(mir: &[MirInst]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, None, None, &mut [], &[])
+        Self::optimize_impl(mir, None, None, &mut [], &[], None)
     }
 
     /// Runs fixed-point optimization including IEEE-754 constant folding against `float_consts`.
     pub fn optimize_with_floats(mir: &[MirInst], float_consts: &mut Vec<u64>) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), None, &mut [], &[])
+        Self::optimize_impl(mir, Some(float_consts), None, &mut [], &[], None)
     }
 
     pub fn optimize_with_asms(mir: &[MirInst], float_consts: &mut Vec<u64>, inline_asms: &mut [MirAsmSpec]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), &mut [], &[])
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), &mut [], &[], None)
     }
 
     pub fn optimize_with_pools(
@@ -50,7 +50,25 @@ impl MirOptimizer {
         call_args_pool: &mut [CallArgEntry],
         ptr_offsets: &[MirPtrOffsetSpec],
     ) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets)
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets, None)
+    }
+
+    pub fn optimize_with_pools_and_slots(
+        mir: &[MirInst],
+        float_consts: &mut Vec<u64>,
+        inline_asms: &mut [MirAsmSpec],
+        call_args_pool: &mut [CallArgEntry],
+        ptr_offsets: &[MirPtrOffsetSpec],
+        agg_slots: &mut usize,
+    ) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(
+            mir,
+            Some(float_consts),
+            Some(inline_asms),
+            call_args_pool,
+            ptr_offsets,
+            Some(agg_slots),
+        )
     }
 
     fn optimize_impl(
@@ -59,6 +77,7 @@ impl MirOptimizer {
         mut inline_asms: Option<&mut [MirAsmSpec]>,
         call_args_pool: &mut [CallArgEntry],
         ptr_offsets: &[MirPtrOffsetSpec],
+        agg_slots: Option<&mut usize>,
     ) -> (Vec<MirInst>, MirOptStats) {
         let mut stats = MirOptStats { raw_inst_count: mir.len(), ..Default::default() };
         let mut cur = super::slot_promo::pass_promote_loop_scalar_slots(mir, call_args_pool, ptr_offsets);
@@ -76,14 +95,7 @@ impl MirOptimizer {
                 stats.passes_run += 1;
                 prev.clear();
                 prev.extend_from_slice(cur);
-                Self::pass_const_copy_algebraic_into(
-                    cur,
-                    scratch,
-                    inline_asms.as_deref(),
-                    call_args_pool,
-                    ptr_offsets,
-                    stats,
-                );
+                Self::pass_const_copy_algebraic_into(cur, scratch, inline_asms.as_deref(), call_args_pool, ptr_offsets, stats);
                 std::mem::swap(cur, scratch);
                 if let Some(fc) = float_consts.as_deref_mut() {
                     *cur = pass_float_const_fold(cur, fc, stats);
@@ -94,13 +106,7 @@ impl MirOptimizer {
                 std::mem::swap(cur, scratch);
                 Self::pass_unreachable_and_labels_into(cur, scratch, stats);
                 std::mem::swap(cur, scratch);
-                Self::pass_liveness_dce_into(
-                    cur,
-                    scratch,
-                    inline_asms.as_deref(),
-                    call_args_pool,
-                    stats,
-                );
+                Self::pass_liveness_dce_into(cur, scratch, inline_asms.as_deref(), call_args_pool, stats);
                 std::mem::swap(cur, scratch);
                 if cur == prev {
                     break;
@@ -108,64 +114,31 @@ impl MirOptimizer {
             }
         };
 
-        run_fixpoint(
-            &mut cur,
-            &mut prev,
-            &mut scratch,
-            &mut float_consts,
-            &inline_asms,
-            call_args_pool,
-            &mut stats,
-            8,
-        );
+        run_fixpoint(&mut cur, &mut prev, &mut scratch, &mut float_consts, &inline_asms, call_args_pool, &mut stats, 8);
 
         let unrolled = super::loop_opt::pass_short_loop_unroll(&cur, &mut stats);
         if unrolled != cur {
             cur = unrolled;
-            run_fixpoint(
-                &mut cur,
-                &mut prev,
-                &mut scratch,
-                &mut float_consts,
-                &inline_asms,
-                call_args_pool,
-                &mut stats,
-                4,
-            );
+            run_fixpoint(&mut cur, &mut prev, &mut scratch, &mut float_consts, &inline_asms, call_args_pool, &mut stats, 4);
         }
 
-        let after_licm = super::loop_opt::pass_licm(
-            &cur,
-            inline_asms.as_deref(),
-            call_args_pool,
-            ptr_offsets,
-            &mut stats,
-        );
+        let after_licm = super::loop_opt::pass_licm(&cur, inline_asms.as_deref(), call_args_pool, ptr_offsets, &mut stats);
         let after_bce = super::loop_opt::pass_bce(&after_licm, ptr_offsets, &mut stats);
-        let after_sel = super::loop_opt::pass_branchless_select(
-            &after_bce,
-            inline_asms.as_deref(),
-            call_args_pool,
-            &mut stats,
-        );
-        let after_div = super::magic_div::pass_magic_div_rem(
-            &after_sel,
-            inline_asms.as_deref(),
-            call_args_pool,
-            &mut stats,
-        );
+        let after_sel = super::loop_opt::pass_branchless_select(&after_bce, inline_asms.as_deref(), call_args_pool, &mut stats);
+        let after_div = super::magic_div::pass_magic_div_rem(&after_sel, inline_asms.as_deref(), call_args_pool, &mut stats);
         if after_div != cur {
             cur = after_div;
-            run_fixpoint(
-                &mut cur,
-                &mut prev,
-                &mut scratch,
-                &mut float_consts,
-                &inline_asms,
-                call_args_pool,
-                &mut stats,
-                3,
-            );
+            run_fixpoint(&mut cur, &mut prev, &mut scratch, &mut float_consts, &inline_asms, call_args_pool, &mut stats, 3);
+        }
+
+        if let Some(after_ssa) = super::run_ssa_stage(&cur, agg_slots) {
+            cur = after_ssa;
+            run_fixpoint(&mut cur, &mut prev, &mut scratch, &mut float_consts, &inline_asms, call_args_pool, &mut stats, 4);
+            let after_ssa_div = super::magic_div::pass_magic_div_rem(&cur, inline_asms.as_deref(), call_args_pool, &mut stats);
+            if after_ssa_div != cur {
+                cur = after_ssa_div;
+                run_fixpoint(&mut cur, &mut prev, &mut scratch, &mut float_consts, &inline_asms, call_args_pool, &mut stats, 2);
+            }
         }
 
         cur = pass_canonical_renumber_with_pools(&cur, inline_asms.as_deref_mut(), call_args_pool);

@@ -106,23 +106,33 @@ impl<'a> VmMemory<'a> {
     }
 }
 
+impl<'a> super::simd_dbg::verifier_neon::NeonMem for VmMemory<'a> {
+    fn read_bytes(&mut self, addr: u64, dst: &mut [u8]) -> Result<(), String> {
+        for (i, chunk) in dst.chunks_mut(8).enumerate() {
+            let v = self.read(addr.wrapping_add((i * 8) as u64), chunk.len())?;
+            chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+        }
+        Ok(())
+    }
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), String> {
+        for (i, chunk) in src.chunks(8).enumerate() {
+            let mut raw = [0u8; 8];
+            raw[..chunk.len()].copy_from_slice(chunk);
+            self.write(addr.wrapping_add((i * 8) as u64), chunk.len(), u64::from_le_bytes(raw))?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> SysVmMem for VmMemory<'a> {
-    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> {
-        self.read(addr, size)
-    }
-
-    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
-        self.write(addr, size, val)
-    }
-
-    fn mmap_arena_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.mmap_arena
-    }
+    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> { self.read(addr, size) }
+    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> { self.write(addr, size, val) }
+    fn mmap_arena_mut(&mut self) -> &mut Vec<u8> { &mut self.mmap_arena }
 }
 
 struct Arm64Cpu<'a> {
     x: [u64; 31],
-    d: [u64; 32],
+    vregs: [[u8; 16]; 32],
     sp: u64,
     pc: usize,
     n: bool,
@@ -148,7 +158,7 @@ impl<'a> Arm64Cpu<'a> {
         x[30] = VM_EXIT_LR_SENTINEL;
         Self {
             x,
-            d: [0u64; 32],
+            vregs: [[0u8; 16]; 32],
             sp: VM_STACK_BASE + (VM_STACK_SIZE - 16) as u64,
             pc: entry_byte_offset,
             n: false,
@@ -990,6 +1000,12 @@ impl<'a> Arm64Cpu<'a> {
         if super::fp::verifier::step_fp_inst(self, inst)? {
             return Ok(None);
         }
+        if super::simd_dbg::verifier_neon::try_step_neon_host(
+            inst, &mut self.x, &mut self.sp, &mut self.vregs, &mut self.mem,
+        )? {
+            self.pc += 4;
+            return Ok(None);
+        }
 
         Err(format!(
             "Arm64VerifierVm: unsupported instruction 0x{:08X} at byte offset 0x{:X}",
@@ -999,47 +1015,27 @@ impl<'a> Arm64Cpu<'a> {
 }
 
 impl<'a> super::fp::verifier::FpVmHost for Arm64Cpu<'a> {
-    fn pc(&self) -> usize {
-        self.pc
-    }
-    fn advance_pc(&mut self) {
-        self.pc += 4;
-    }
-    fn read_x_zr(&self, reg: u8) -> u64 {
-        Arm64Cpu::read_x_zr(self, reg)
-    }
-    fn write_x_zr(&mut self, reg: u8, val: u64) {
-        Arm64Cpu::write_x_zr(self, reg, val);
-    }
-    fn read_w_zr(&self, reg: u8) -> u32 {
-        Arm64Cpu::read_w_zr(self, reg)
-    }
-    fn write_w_zr(&mut self, reg: u8, val: u32) {
-        Arm64Cpu::write_w_zr(self, reg, val);
-    }
-    fn read_x_sp(&self, reg: u8) -> u64 {
-        Arm64Cpu::read_x_sp(self, reg)
-    }
-    fn write_x_sp(&mut self, reg: u8, val: u64) {
-        Arm64Cpu::write_x_sp(self, reg, val);
-    }
+    fn pc(&self) -> usize { self.pc }
+    fn advance_pc(&mut self) { self.pc += 4; }
+    fn read_x_zr(&self, reg: u8) -> u64 { Arm64Cpu::read_x_zr(self, reg) }
+    fn write_x_zr(&mut self, reg: u8, val: u64) { Arm64Cpu::write_x_zr(self, reg, val); }
+    fn read_w_zr(&self, reg: u8) -> u32 { Arm64Cpu::read_w_zr(self, reg) }
+    fn write_w_zr(&mut self, reg: u8, val: u32) { Arm64Cpu::write_w_zr(self, reg, val); }
+    fn read_x_sp(&self, reg: u8) -> u64 { Arm64Cpu::read_x_sp(self, reg) }
+    fn write_x_sp(&mut self, reg: u8, val: u64) { Arm64Cpu::write_x_sp(self, reg, val); }
     fn set_nzcv(&mut self, n: bool, z: bool, c: bool, v: bool) {
-        self.n = n;
-        self.z = z;
-        self.c = c;
-        self.v = v;
+        self.n = n; self.z = z; self.c = c; self.v = v;
     }
-    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> {
-        Arm64Cpu::mem_read(self, addr, size)
-    }
-    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> {
-        Arm64Cpu::mem_write(self, addr, size, val)
-    }
+    fn mem_read(&self, addr: u64, size: usize) -> Result<u64, String> { Arm64Cpu::mem_read(self, addr, size) }
+    fn mem_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), String> { Arm64Cpu::mem_write(self, addr, size, val) }
     fn read_d_reg(&self, reg: u8) -> u64 {
-        self.d[(reg & 0x1F) as usize]
+        let b = &self.vregs[(reg & 0x1F) as usize];
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
     fn write_d_reg(&mut self, reg: u8, val: u64) {
-        self.d[(reg & 0x1F) as usize] = val;
+        let slot = &mut self.vregs[(reg & 0x1F) as usize];
+        *slot = [0u8; 16];
+        slot[..8].copy_from_slice(&val.to_le_bytes());
     }
 }
 

@@ -300,6 +300,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         let raw_len = low.insts.len();
+        let mut agg_slots = low.peak_agg.max(low.next_agg as usize);
         let (insts, opt_stats) = match opt {
             OptLevel::O0 => (
                 low.insts,
@@ -309,12 +310,13 @@ impl<'a> FnLowerer<'a> {
                     ..Default::default()
                 },
             ),
-            OptLevel::O2 => MirOptimizer::optimize_with_pools(
+            OptLevel::O2 => MirOptimizer::optimize_with_pools_and_slots(
                 &low.insts,
                 &mut low.float_consts,
                 &mut low.inline_asms,
                 &mut low.call_args_pool,
                 &low.ptr_offsets,
+                &mut agg_slots,
             ),
         };
 
@@ -333,12 +335,13 @@ impl<'a> FnLowerer<'a> {
         if let Some(out) = extra_fns_out {
             for mut ef in low.extra_fns {
                 if opt == OptLevel::O2 {
-                    let (opt_insts, opt_stats) = MirOptimizer::optimize_with_pools(
+                    let (opt_insts, opt_stats) = MirOptimizer::optimize_with_pools_and_slots(
                         &ef.insts,
                         &mut ef.float_consts,
                         &mut ef.inline_asms,
                         &mut ef.call_args_pool,
                         &ef.ptr_offsets,
+                        &mut ef.agg_slots,
                     );
                     ef.insts = opt_insts;
                     ef.opt_stats = opt_stats;
@@ -350,7 +353,7 @@ impl<'a> FnLowerer<'a> {
         MirFunction {
             name_sym: func.name,
             symbol_name,
-            agg_slots: low.peak_agg.max(low.next_agg as usize),
+            agg_slots,
             strings: low.strings,
             callees: low.callees,
             float_consts: low.float_consts,

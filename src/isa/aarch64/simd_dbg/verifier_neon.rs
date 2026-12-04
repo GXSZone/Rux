@@ -30,41 +30,51 @@ fn sign_extend_9(val: u32) -> i64 {
     (raw << 55) >> 55
 }
 
-fn read_mem<const N: usize>(mem: &[u8], addr: u64) -> Result<[u8; N], String> {
-    let off = usize::try_from(addr)
-        .map_err(|_| format!("NEON memory read address overflow: 0x{:X}", addr))?;
-    let end = off
-        .checked_add(N)
-        .filter(|&e| e <= mem.len())
-        .ok_or_else(|| {
-            format!(
-                "NEON memory read out of bounds: 0x{:X}+{} (len={})",
-                addr,
-                N,
-                mem.len()
-            )
-        })?;
-    let mut out = [0u8; N];
-    out.copy_from_slice(&mem[off..end]);
-    Ok(out)
+pub(in crate::isa::aarch64) trait NeonMem {
+    fn read_bytes(&mut self, addr: u64, dst: &mut [u8]) -> Result<(), String>;
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), String>;
 }
 
-fn write_mem(mem: &mut [u8], addr: u64, bytes: &[u8]) -> Result<(), String> {
-    let off = usize::try_from(addr)
-        .map_err(|_| format!("NEON memory write address overflow: 0x{:X}", addr))?;
-    let end = off
-        .checked_add(bytes.len())
-        .filter(|&e| e <= mem.len())
-        .ok_or_else(|| {
-            format!(
-                "NEON memory write out of bounds: 0x{:X}+{} (len={})",
-                addr,
-                bytes.len(),
-                mem.len()
-            )
-        })?;
-    mem[off..end].copy_from_slice(bytes);
-    Ok(())
+#[cfg(test)]
+struct SliceMem<'a>(&'a mut [u8]);
+
+#[cfg(test)]
+impl NeonMem for SliceMem<'_> {
+    fn read_bytes(&mut self, addr: u64, dst: &mut [u8]) -> Result<(), String> {
+        let off = usize::try_from(addr)
+            .map_err(|_| format!("NEON memory read address overflow: 0x{:X}", addr))?;
+        let end = off
+            .checked_add(dst.len())
+            .filter(|&e| e <= self.0.len())
+            .ok_or_else(|| {
+                format!(
+                    "NEON memory read out of bounds: 0x{:X}+{} (len={})",
+                    addr,
+                    dst.len(),
+                    self.0.len()
+                )
+            })?;
+        dst.copy_from_slice(&self.0[off..end]);
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, addr: u64, src: &[u8]) -> Result<(), String> {
+        let off = usize::try_from(addr)
+            .map_err(|_| format!("NEON memory write address overflow: 0x{:X}", addr))?;
+        let end = off
+            .checked_add(src.len())
+            .filter(|&e| e <= self.0.len())
+            .ok_or_else(|| {
+                format!(
+                    "NEON memory write out of bounds: 0x{:X}+{} (len={})",
+                    addr,
+                    src.len(),
+                    self.0.len()
+                )
+            })?;
+        self.0[off..end].copy_from_slice(src);
+        Ok(())
+    }
 }
 
 #[inline]
@@ -114,11 +124,11 @@ fn read_lane_u32(v: &[u8; 16], idx: usize) -> u32 {
     u32::from_le_bytes([v[off], v[off + 1], v[off + 2], v[off + 3]])
 }
 
-fn step_simd_mem_uoff(
+fn step_simd_mem_uoff<M: NeonMem>(
     word: u32,
     xregs: &mut [u64; 32],
     vregs: &mut [[u8; 16]; 32],
-    mem: &mut [u8],
+    mem: &mut M,
 ) -> Result<bool, String> {
     let size_code = (word >> 30) & 0x3;
     let opc = (word >> 22) & 0x3;
@@ -157,22 +167,10 @@ fn step_simd_mem_uoff(
     };
 
     if is_load {
-        match byte_size {
-            16 => vregs[rt] = read_mem::<16>(mem, addr)?,
-            8 => {
-                let b = read_mem::<8>(mem, addr)?;
-                vregs[rt] = [0u8; 16];
-                vregs[rt][..8].copy_from_slice(&b);
-            }
-            4 => {
-                let b = read_mem::<4>(mem, addr)?;
-                vregs[rt] = [0u8; 16];
-                vregs[rt][..4].copy_from_slice(&b);
-            }
-            _ => unreachable!(),
-        }
+        vregs[rt] = [0u8; 16];
+        mem.read_bytes(addr, &mut vregs[rt][..byte_size])?;
     } else {
-        write_mem(mem, addr, &vregs[rt][..byte_size])?;
+        mem.write_bytes(addr, &vregs[rt][..byte_size])?;
     }
 
     if let Some(wb) = writeback {
@@ -182,12 +180,40 @@ fn step_simd_mem_uoff(
 }
 
 /// Returns `true` if 32-bit `word` was handled as an A64 Advanced SIMD / NEON instruction.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(in crate::isa::aarch64) fn try_step_neon(
     word: u32,
     xregs: &mut [u64; 32],
     vregs: &mut [[u8; 16]; 32],
     mem: &mut [u8],
+) -> Result<bool, String> {
+    try_step_neon_inner(word, xregs, vregs, &mut SliceMem(mem))
+}
+
+/// Dispatches an A64 NEON instruction against `Arm64VerifierVm`'s segmented memory.
+pub(in crate::isa::aarch64) fn try_step_neon_host<M: NeonMem>(
+    word: u32,
+    xregs31: &mut [u64; 31],
+    sp: &mut u64,
+    vregs: &mut [[u8; 16]; 32],
+    mem: &mut M,
+) -> Result<bool, String> {
+    let mut xregs = [0u64; 32];
+    xregs[..31].copy_from_slice(xregs31);
+    xregs[31] = *sp;
+    let handled = try_step_neon_inner(word, &mut xregs, vregs, mem)?;
+    if handled {
+        xregs31.copy_from_slice(&xregs[..31]);
+        *sp = xregs[31];
+    }
+    Ok(handled)
+}
+
+fn try_step_neon_inner<M: NeonMem>(
+    word: u32,
+    xregs: &mut [u64; 32],
+    vregs: &mut [[u8; 16]; 32],
+    mem: &mut M,
 ) -> Result<bool, String> {
     // 1. SIMD&FP Load/Store (Q/D/S unsigned immediate or unscaled/pre/post imm9).
     if (word & 0x3E00_0000) == 0x3C00_0000 {

@@ -96,3 +96,34 @@ pub struct SsaOptReport {
     pub ivsr_reduced: usize,
     pub vectorized_loops: usize,
 }
+
+/// Runs the Wave D1 SSA middle-end under [`OptCostBudget::release_default`].
+/// Returns `Some(optimized)` only when at least one SSA transform improved `mir`.
+pub(super) fn run_ssa_stage(
+    mir: &[crate::mir::MirInst],
+    agg_slots: Option<&mut usize>,
+) -> Option<Vec<crate::mir::MirInst>> {
+    let budget = OptCostBudget::release_default();
+    let mut cfg = SsaPassConfig::o2_default();
+    let mut dummy_slots = 0usize;
+    let slots = match agg_slots {
+        Some(s) => s,
+        None => {
+            cfg.enable_vectorize = false;
+            &mut dummy_slots
+        }
+    };
+    let prev_slots = *slots;
+    let (opt, report) = ssa::optimize_ssa(mir, slots, &cfg, &budget);
+    let improved = report.sccp_folded > 0
+        || report.gvn_eliminated > 0
+        || report.licm_hoisted > 0
+        || report.ivsr_reduced > 0
+        || report.vectorized_loops > 0;
+    if improved && opt != mir {
+        Some(opt)
+    } else {
+        *slots = prev_slots;
+        None
+    }
+}
