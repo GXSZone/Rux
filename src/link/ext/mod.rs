@@ -5,14 +5,18 @@
 
 pub mod ar;
 pub mod coff;
+pub mod dedup;
 pub mod elf_obj;
 pub(in crate::link) mod patch;
 pub(in crate::link) mod reloc;
+pub mod reloc_emit;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_ar;
+
+pub use reloc_emit::emit_relocatable_object;
 
 use self::ar::{register_object_symbols, ArArchive};
 use self::coff::parse_coff_obj;
@@ -207,7 +211,7 @@ pub(super) struct ResolvedExtSym {
 }
 
 #[inline]
-const fn align_up(value: usize, align: usize) -> usize {
+pub(super) const fn align_up(value: usize, align: usize) -> usize {
     let a = if align == 0 { 1 } else { align };
     let rem = value % a;
     if rem == 0 {
@@ -312,39 +316,45 @@ fn check_arch_compat(obj: &ExtObject, target: TargetTriple) -> Result<(), String
     Ok(())
 }
 
-fn compute_kept_sections(objects: &[ExtObject]) -> Result<Vec<Vec<bool>>, String> {
-    let mut seen_comdats: HashSet<String> = HashSet::new();
-    let mut kept = Vec::with_capacity(objects.len());
-
-    for obj in objects {
-        let mut obj_kept = vec![true; obj.sections.len()];
-        for (s_idx, sec) in obj.sections.iter().enumerate() {
-            if sec.comdat_assoc_section.is_some() {
+fn collect_ext_runtime_relocs(
+    ext_objects: &[ExtObject],
+    sec_kept: &[Vec<bool>],
+    defined: &HashSet<String>,
+) -> Vec<crate::isa::CodeReloc> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut relocs = Vec::new();
+    for (o_idx, obj) in ext_objects.iter().enumerate() {
+        for rel in &obj.relocs {
+            if !sec_kept[o_idx].get(rel.section_idx).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(ref key) = sec.comdat_key {
-                if seen_comdats.contains(key) {
-                    if sec.comdat_selection == 1 {
-                        return Err(format!(
-                            "Duplicate NODUPLICATES COMDAT section `{}` in `{}`",
-                            key, obj.name
-                        ));
-                    }
-                    obj_kept[s_idx] = false;
-                } else {
-                    seen_comdats.insert(key.clone());
-                }
+            let Some(sym) = obj.symbols.get(rel.sym_idx) else {
+                continue;
+            };
+            if sym.name.is_empty() || defined.contains(&sym.name) {
+                continue;
+            }
+            if !seen.insert(sym.name.as_str()) {
+                continue;
+            }
+            if crate::link::rt_std::is_std_rt_symbol(&sym.name) {
+                relocs.push(crate::isa::CodeReloc {
+                    call_offset: 0,
+                    target: RelocTarget::UserFn(sym.name.clone()),
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                });
+            } else if let Some(rt_target) = reloc_emit::symbol_to_runtime_target(&sym.name) {
+                relocs.push(crate::isa::CodeReloc {
+                    call_offset: 0,
+                    target: rt_target,
+                    addr_load_offset: None,
+                    aux_addr_load_offset: None,
+                });
             }
         }
-        for (s_idx, sec) in obj.sections.iter().enumerate() {
-            if let Some(parent) = sec.comdat_assoc_section {
-                obj_kept[s_idx] = obj_kept.get(parent).copied().unwrap_or(false);
-            }
-        }
-        kept.push(obj_kept);
     }
-
-    Ok(kept)
+    relocs
 }
 
 #[derive(Clone, Copy)]
@@ -486,7 +496,12 @@ pub(in crate::link) fn link_objects_with_ext(
         }
     }
 
-    let sec_kept = compute_kept_sections(&ext_objects)?;
+    let pre_defined_weak_odr: HashSet<String> = symbol_offsets
+        .keys()
+        .filter(|name| dedup::is_weak_odr_symbol(name))
+        .cloned()
+        .collect();
+    let sec_kept = dedup::plan_comdat_and_weak_dedup(&ext_objects, &pre_defined_weak_odr)?;
 
     // Place external executable `.text` sections into `code`.
     let mut ext_sec_placed: Vec<Vec<Option<PlacedSection>>> = ext_objects
@@ -512,9 +527,31 @@ pub(in crate::link) fn link_objects_with_ext(
     }
     let user_code_bytes = code.len();
 
-    // Synthesize native runtime stubs if needed.
-    let needs = scan_needs(objects, &emitted_offsets);
-    let std_needs = crate::link::rt_std::scan_std_rt_needs(objects, &emitted_offsets);
+    // Synthesize native runtime stubs if needed (scanning both Rux objects and external objects).
+    let ext_rt_relocs = collect_ext_runtime_relocs(&ext_objects, &sec_kept, &defined);
+    let (needs, std_needs) = if ext_rt_relocs.is_empty() {
+        (
+            scan_needs(objects, &emitted_offsets),
+            crate::link::rt_std::scan_std_rt_needs(objects, &emitted_offsets),
+        )
+    } else {
+        let mut proxy_objs = objects.to_vec();
+        proxy_objs.push(ObjectCode {
+            symbol_name: "__ext_rt_proxy".to_string(),
+            code: Vec::new(),
+            relocs: ext_rt_relocs,
+            strings: Vec::new(),
+            regalloc: crate::mir::regalloc::RegAllocPlan::default(),
+            data_sections: Vec::new(),
+            ext_relocs: Vec::new(),
+        });
+        let mut proxy_offs = emitted_offsets.to_vec();
+        proxy_offs.push(Some(0));
+        (
+            scan_needs(&proxy_objs, &proxy_offs),
+            crate::link::rt_std::scan_std_rt_needs(&proxy_objs, &proxy_offs),
+        )
+    };
     let mut win64_iat_patches = Vec::new();
     let rt_start = code.len();
     let rt = SynthesizedRuntime::synthesize(
@@ -716,113 +753,13 @@ pub(in crate::link) fn link_objects_with_ext(
         }
     }
 
-    // Build global external symbol resolution table (Rux symbols + Global/Weak/Absolute/Common).
-    let mut ext_sym_table: HashMap<String, ResolvedExtSym> = HashMap::new();
-    for (name, &off) in &symbol_offsets {
-        ext_sym_table.insert(
-            name.clone(),
-            ResolvedExtSym {
-                vaddr: off,
-                sec_vbase: 0,
-                coff_sec_num: 1,
-                is_weak: false,
-            },
-        );
-    }
-
-    for (o_idx, obj) in ext_objects.iter().enumerate() {
-        for sym in &obj.symbols {
-            if sym.name.is_empty() {
-                continue;
-            }
-            match sym.binding {
-                ExtSymBinding::Global | ExtSymBinding::Weak => {
-                    let Some(s_idx) = sym.section_idx else {
-                        continue;
-                    };
-                    let Some(placed) = ext_sec_placed[o_idx][s_idx] else {
-                        continue;
-                    };
-                    let sec = &obj.sections[s_idx];
-                    let vaddr = placed.vaddr + (sym.offset as usize);
-                    let is_weak = sym.binding == ExtSymBinding::Weak;
-                    let entry = ResolvedExtSym {
-                        vaddr,
-                        sec_vbase: placed.vaddr,
-                        coff_sec_num: sec.coff_section_number,
-                        is_weak,
-                    };
-                    let should_insert = match ext_sym_table.get(&sym.name) {
-                        None => true,
-                        Some(existing) => existing.is_weak && !is_weak,
-                    };
-                    if should_insert {
-                        ext_sym_table.insert(sym.name.clone(), entry);
-                        symbol_offsets.insert(sym.name.clone(), vaddr);
-                    }
-                }
-                ExtSymBinding::Absolute => {
-                    ext_sym_table.entry(sym.name.clone()).or_insert(ResolvedExtSym {
-                        vaddr: sym.offset as usize,
-                        sec_vbase: 0,
-                        coff_sec_num: 0,
-                        is_weak: false,
-                    });
-                }
-                ExtSymBinding::Common => {
-                    if !ext_sym_table.contains_key(&sym.name) {
-                        let c_align = sym.size.clamp(1, 16).next_power_of_two();
-                        bss_size = align_up(bss_size, c_align);
-                        let vaddr = bss_vbase + bss_size;
-                        bss_size += sym.size.max(1);
-                        ext_sym_table.insert(
-                            sym.name.clone(),
-                            ResolvedExtSym {
-                                vaddr,
-                                sec_vbase: bss_vbase,
-                                coff_sec_num: 0,
-                                is_weak: true,
-                            },
-                        );
-                        symbol_offsets.insert(sym.name.clone(), vaddr);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Resolve WeakExternal symbols whose own name lacks a strong definition via TagIndex fallback.
-    for (o_idx, obj) in ext_objects.iter().enumerate() {
-        for sym in &obj.symbols {
-            if sym.binding != ExtSymBinding::WeakExternal || ext_sym_table.contains_key(&sym.name) {
-                continue;
-            }
-            if let Some(def_idx) = sym.weak_default_sym_idx {
-                if let Some(def_sym) = obj.symbols.get(def_idx) {
-                    if let Some(&resolved) = ext_sym_table.get(&def_sym.name) {
-                        ext_sym_table.insert(sym.name.clone(), resolved);
-                        symbol_offsets.insert(sym.name.clone(), resolved.vaddr);
-                    } else if let Some(s_idx) = def_sym.section_idx {
-                        if let Some(placed) = ext_sec_placed[o_idx][s_idx] {
-                            let vaddr = placed.vaddr + (def_sym.offset as usize);
-                            let sec = &obj.sections[s_idx];
-                            ext_sym_table.insert(
-                                sym.name.clone(),
-                                ResolvedExtSym {
-                                    vaddr,
-                                    sec_vbase: placed.vaddr,
-                                    coff_sec_num: sec.coff_section_number,
-                                    is_weak: true,
-                                },
-                            );
-                            symbol_offsets.insert(sym.name.clone(), vaddr);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let ext_sym_table = dedup::resolve_ext_symbols(
+        &mut symbol_offsets,
+        &ext_objects,
+        &ext_sec_placed,
+        bss_vbase,
+        &mut bss_size,
+    )?;
 
     let mut dyn_groups = patch_all_ext_relocs(
         target,

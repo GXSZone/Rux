@@ -248,4 +248,6 @@ pub struct LinkVTable {
     pub methods: Vec<String>,
 }
 
+pub use ext::dedup::is_weak_odr_symbol;
+pub use ext::emit_relocatable_object;
 pub use linker::StaticLinker;
