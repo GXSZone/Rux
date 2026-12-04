@@ -8,6 +8,7 @@ mod asm_parse;
 mod composite;
 mod iter_chain;
 pub(super) mod iter_fuse;
+pub(in crate::syntax) mod pattern_ext;
 mod postfix;
 mod primary;
 mod unsafe_ops;

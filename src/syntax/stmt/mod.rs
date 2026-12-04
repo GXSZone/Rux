@@ -4,11 +4,12 @@
 //! `sugar`, `state`, `parser`, `ty`, `expr`, `control`, and `lvalue` (never referencing `items` upward).
 
 mod control;
+mod let_else;
 mod lvalue;
 
 use crate::core::pod_ast::{ConstDef, ExprView, StmtView};
-use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-use crate::syntax::lexer::{Token, TokenKind};
+use crate::core::{BorrowKind, ExprId, Span, TypeId, TypeKind};
+use crate::syntax::lexer::TokenKind;
 use crate::syntax::macro_exp::legacy_builtin::{eval_const_expr, eval_const_expr64};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{emit_for_range_loop, emit_vec_push_stmt};
@@ -173,134 +174,10 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_tuple_binding_ident(&mut self) -> (bool, SymbolId) {
-        let m = if self.peek().kind == TokenKind::KwMut {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        let (_, t_idx) = self.expect_idx(TokenKind::Ident, "tuple binding variable");
-        let s = if self.lex_at(t_idx) == "_" {
-            SymbolId::NONE
-        } else {
-            self.intern_at(t_idx)
-        };
-        (m, s)
-    }
-
-    fn parse_tuple_let_stmt(&mut self, kw: Token, out: &mut Vec<(StmtView, Span)>) {
-        self.advance(); // `(`
-        let mut bindings: Vec<(bool, SymbolId)> = Vec::new();
-        while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-            bindings.push(self.parse_tuple_binding_ident());
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            } else {
-                break;
-            }
-        }
-        self.expect(TokenKind::RParen, "`)`");
-
-        let mut ty = TypeId::UNKNOWN;
-        if self.peek().kind == TokenKind::Colon {
-            self.advance();
-            ty = self.parse_type();
-        }
-        self.expect(TokenKind::Eq, "`=`");
-        let init = self.parse_expr(0);
-        out.extend(self.pending_stmts.drain(..));
-        let semi = self.expect(TokenKind::Semi, "`;`");
-
-        let inferred_ty = if ty != TypeId::UNKNOWN {
-            ty
-        } else {
-            self.resolve_expr_type(init).unwrap_or(TypeId::UNKNOWN)
-        };
-        let (tup_ty, elem_types) = if let Some(tidx) = inferred_ty.tuple_idx() {
-            let elems = self
-                .table
-                .cold
-                .tuple_meta(tidx)
-                .map(|m| m.elem_types.clone())
-                .unwrap_or_else(|| vec![TypeId::I32; bindings.len()]);
-            (inferred_ty, elems)
-        } else if let TypeKind::Struct(sidx) = inferred_ty.classify() {
-            let elems = self
-                .table
-                .structs
-                .get(sidx)
-                .map(|d| d.fields.iter().map(|f| f.ty).collect())
-                .unwrap_or_else(|| vec![TypeId::I32; bindings.len()]);
-            (inferred_ty, elems)
-        } else {
-            (inferred_ty, vec![TypeId::I32; bindings.len()])
-        };
-
-        let tup_sym = self.fresh_synth_sym("tup");
-        if let TypeKind::Struct(sidx) = tup_ty.classify() {
-            self.local_structs.insert(tup_sym, sidx);
-        } else if tup_ty != TypeId::UNKNOWN {
-            self.scalar_var_types.insert(tup_sym, tup_ty);
-            self.scoped_scalars.insert(tup_sym);
-        }
-        let full_sp = Span::new(kw.span.start, semi.span.end);
-        out.push((
-            StmtView::Let {
-                name: tup_sym,
-                mutable: false,
-                ty: tup_ty,
-                init,
-            },
-            full_sp,
-        ));
-
-        for (idx, (mut_flag, sym)) in bindings.into_iter().enumerate() {
-            if sym == SymbolId::NONE {
-                continue;
-            }
-            let f_sym = match tup_ty.classify() {
-                TypeKind::Struct(sidx) => self
-                    .table
-                    .structs
-                    .get(sidx)
-                    .and_then(|sd| sd.fields.get(idx))
-                    .map(|f| f.name)
-                    .unwrap_or_else(|| self.table.symbols.intern(&format!("_{}", idx))),
-                _ => self.table.symbols.intern(&format!("_{}", idx)),
-            };
-            let base_e = self.table.pod.push_expr(ExprView::Var(tup_sym), full_sp);
-            let fa = self.table.pod.push_expr(
-                ExprView::FieldAccess {
-                    base: base_e,
-                    field: f_sym,
-                },
-                full_sp,
-            );
-            let elem_ty = elem_types.get(idx).copied().unwrap_or(TypeId::I32);
-            if elem_ty.is_explicit_ref() {
-                self.ref_params.insert(sym);
-                if let Some(bk) = elem_ty.borrow_kind() {
-                    self.ref_param_kinds.insert(sym, bk);
-                }
-            }
-            let eff_ty = self.register_let_binding_types(sym, elem_ty, fa);
-            out.push((
-                StmtView::Let {
-                    name: sym,
-                    mutable: mut_flag,
-                    ty: eff_ty,
-                    init: fa,
-                },
-                full_sp,
-            ));
-        }
-    }
-
     fn parse_let_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
         let kw = self.advance();
-        if self.peek().kind == TokenKind::LParen {
-            self.parse_tuple_let_stmt(kw, out);
+        if self.is_structured_or_refutable_let_start() {
+            self.parse_structured_let_stmt(kw, out);
             return;
         }
         let mut mutable = false;
@@ -723,6 +600,10 @@ impl<'a> PodParser<'a> {
         ty = self.register_let_binding_types(name, ty, init);
         if let Some(bk) = ty.borrow_kind() {
             self.ref_param_kinds.insert(name, bk);
+        }
+        if self.peek().kind == TokenKind::KwElse {
+            self.finish_plain_let_else(kw, name, mutable, ty, init, out);
+            return;
         }
         let semi = self.expect(TokenKind::Semi, "`;`");
         out.push((

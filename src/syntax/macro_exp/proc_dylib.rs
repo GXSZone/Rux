@@ -8,8 +8,9 @@
 //! (`RUX_PROC_MACRO_BIN` or companion `.exe`) when the target is an executable
 //! or the native shared library does not expose an in-process symbol.
 
-use super::tt::{MacroError, TokenStream};
+use super::tt::{MacroError, TokenStream, TokenTree};
 use crate::core::Span;
+use crate::syntax::lexer::{Token, TokenKind};
 use std::ffi::{c_void, CString};
 use std::path::{Path, PathBuf};
 
@@ -326,6 +327,78 @@ pub fn invoke_proc_macro_plugin(
             Err(MacroError::new(reason, input.span()))
         }
     }
+}
+
+pub(super) fn eval_inline_proc_macro_body(
+    body: &TokenStream,
+    input: &TokenStream,
+    span: Span,
+) -> Result<TokenStream, MacroError> {
+    if let Some(TokenTree::Delimited { stream: inner, .. }) = find_delim_after(body, "quote") {
+        return Ok(inner.clone());
+    }
+    let flat = body.flatten_tokens();
+    for (tok, _, lex) in flat.iter().rev() {
+        if tok.kind == TokenKind::StrLit && lex.len() >= 2 {
+            let unquoted = unescape_str_literal(&lex[1..lex.len() - 1]);
+            return TokenStream::from_source(&unquoted);
+        }
+    }
+    if flat.iter().any(|(_, _, lx)| lx == "input" || lx == "item") {
+        return Ok(input.clone());
+    }
+    Err(MacroError::new(
+        "Inline proc-macro body must return a string literal, `quote! { ... }`, or `input`",
+        span,
+    ))
+}
+
+fn find_delim_after<'a>(stream: &'a TokenStream, ident: &str) -> Option<&'a TokenTree> {
+    let mut i = 0usize;
+    while i < stream.len() {
+        if i + 2 < stream.len()
+            && stream.lexeme_at(i) == Some(ident)
+            && matches!(
+                stream.get(i + 1),
+                Some(TokenTree::Leaf(Token { kind: TokenKind::Bang, .. }, _))
+            )
+            && matches!(stream.get(i + 2), Some(TokenTree::Delimited { .. }))
+        {
+            return stream.get(i + 2);
+        }
+        if let Some(TokenTree::Delimited { stream: inner, .. }) = stream.get(i) {
+            if let Some(found) = find_delim_after(inner, ident) {
+                return Some(found);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_str_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

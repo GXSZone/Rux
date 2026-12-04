@@ -150,7 +150,11 @@ impl MacroEnvContext {
 /// Fast-path probe checking whether `source` may invoke `env!`, `option_env!`, `concat!`,
 /// `include!`, `include_str!`, or `include_bytes!`.
 pub(in crate::syntax) fn has_builtin_env_macro_hint(source: &str) -> bool {
-    source.contains('!') && (source.contains("env") || source.contains("concat") || source.contains("include"))
+    source.contains('!')
+        && (source.contains("env")
+            || source.contains("concat")
+            || source.contains("include")
+            || source.contains("stringify"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +162,7 @@ enum BuiltinEnvKind {
     Env,
     OptionEnv,
     Concat,
+    Stringify,
     Include,
     IncludeStr,
     IncludeBytes,
@@ -169,6 +174,7 @@ impl BuiltinEnvKind {
             "env" => Some(Self::Env),
             "option_env" => Some(Self::OptionEnv),
             "concat" => Some(Self::Concat),
+            "stringify" => Some(Self::Stringify),
             "include" => Some(Self::Include),
             "include_str" => Some(Self::IncludeStr),
             "include_bytes" => Some(Self::IncludeBytes),
@@ -232,8 +238,12 @@ fn expand_stream_rec(
             if depth >= max_depth {
                 return Err(MacroError::new(format!("Macro recursion depth limit ({}) exceeded", max_depth), call.call_span));
             }
-            let (expanded_args, _) = expand_stream_rec(call.args, ctx, log, depth + 1, max_depth)?;
-            out.extend_from_stream(&eval_builtin_call(call.kind, &expanded_args, call.call_span, ctx, log, depth, max_depth)?);
+            if call.kind == BuiltinEnvKind::Stringify {
+                out.extend_from_stream(&make_str_lit_stream(&call.args.to_source_string(), call.call_span));
+            } else {
+                let (expanded_args, _) = expand_stream_rec(call.args, ctx, log, depth + 1, max_depth)?;
+                out.extend_from_stream(&eval_builtin_call(call.kind, &expanded_args, call.call_span, ctx, log, depth, max_depth)?);
+            }
             did_expand = true;
             i = call.next_idx;
             continue;
@@ -278,6 +288,7 @@ fn eval_builtin_call(
             Ok(make_option_env_stream(ctx.lookup_env(&key, log).as_deref(), call_span))
         }
         BuiltinEnvKind::Concat => Ok(make_str_lit_stream(&eval_concat_args(args, call_span)?, call_span)),
+        BuiltinEnvKind::Stringify => Ok(make_str_lit_stream(&args.to_source_string(), call_span)),
         BuiltinEnvKind::Include => {
             let raw_path = extract_single_str_arg(args, "include!", call_span)?;
             expand_include_file(&raw_path, call_span, ctx, log, depth, max_depth)

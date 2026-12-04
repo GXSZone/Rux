@@ -1,8 +1,9 @@
 //! Composite literal (`[...]`, `vec![...]`, struct init), `match`, and closure
 //! expression parsers for `rux::syntax`.
 
+use crate::core::cold_meta::MatchArmExtMeta;
 use crate::core::pod_ast::{ExprView, MatchArm, StmtView};
-use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{ExprId, Span, SymbolId, TypeId};
 use crate::syntax::lexer::{Token, TokenKind};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{build_ordered_struct_init, emit_for_range_loop, emit_vec_push_stmt};
@@ -68,87 +69,23 @@ impl<'a> PodParser<'a> {
 
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             let pat_start = self.peek().span.start;
-            let mut enum_name = SymbolId::NONE;
-            let mut variant_name = SymbolId::NONE;
-            let mut is_wildcard = false;
-            let mut bindings = [SymbolId::NONE; 8];
-            let mut binding_count = 0u8;
-            let mut arm_mut_mask = 0u8;
-            let mut arm_ref_mask = 0u8;
-
-            match self.peek().kind {
-                TokenKind::Ident if self.peek_lex() == "_" => {
-                    self.advance();
-                    is_wildcard = true;
-                }
-                TokenKind::IntLit(v) => {
-                    self.advance();
-                    variant_name = self.table.symbols.intern(&v.to_string());
-                }
-                TokenKind::Minus => {
-                    self.advance();
-                    if let TokenKind::IntLit(v) = self.peek().kind {
-                        self.advance();
-                        variant_name = self.table.symbols.intern(&(-v).to_string());
-                    }
-                }
-                TokenKind::Ident => {
-                    let (mut en, vn, bds, cnt, mm, rm) = self.parse_enum_pattern();
-                    if en != SymbolId::NONE && self.lookup_enum(en).is_none() {
-                        let en_str = self.table.symbols.resolve(en).to_string();
-                        if let Some((_, ed)) = self.lookup_enum_by_name(&en_str) {
-                            en = ed.name;
-                        } else if let Some((ExprView::Var(ssym), _)) =
-                            self.table.pod.expr_node(scrutinee)
-                        {
-                            if let Some(&eidx) = self.local_enums.get(&ssym) {
-                                if let Some(ed) = self.table.enums.get(eidx) {
-                                    en = ed.name;
-                                }
-                            }
-                        }
-                    }
-                    enum_name = self.resolve_scrutinee_concrete_enum(scrutinee, en);
-                    variant_name = vn;
-                    bindings = bds;
-                    binding_count = cnt;
-                    arm_mut_mask = mm;
-                    arm_ref_mask = rm;
-                }
-                _ => {
-                    self.advance();
-                    is_wildcard = true;
-                }
-            }
+            let parsed = self.parse_match_pat_kind(scrutinee, None);
+            let saved_arm_bind = self.bind_pattern_vars_scoped(&parsed.bindings);
+            let guard = if self.peek().kind == TokenKind::KwIf {
+                self.advance();
+                let gf = self.expected_float_ty;
+                let gi = self.expected_int_ty;
+                self.expected_float_ty = None;
+                self.expected_int_ty = None;
+                let g_expr = self.parse_sub_expr(0);
+                self.expected_float_ty = gf;
+                self.expected_int_ty = gi;
+                Some(g_expr)
+            } else {
+                None
+            };
 
             self.expect(TokenKind::FatArrow, "`=>`");
-            let mut saved_arm_bind = Vec::new();
-            let arm_bind_infos = if !is_wildcard && binding_count > 0 {
-                self.infer_arm_binding_types(
-                    scrutinee,
-                    enum_name,
-                    variant_name,
-                    binding_count as usize,
-                )
-            } else {
-                Vec::new()
-            };
-            for bi in 0..(binding_count as usize).min(bindings.len()) {
-                if bindings[bi] != SymbolId::NONE {
-                    let (pty, is_bor_payload) = arm_bind_infos
-                        .get(bi)
-                        .copied()
-                        .unwrap_or((TypeId::I32, false));
-                    let is_ref_bind = (arm_ref_mask & (1u8 << bi)) != 0;
-                    let is_borrowed =
-                        (is_bor_payload || is_ref_bind) && !self.is_copy_type_syntax(pty);
-                    saved_arm_bind.push(self.save_and_bind_iter_var_borrowed(
-                        bindings[bi],
-                        pty,
-                        is_borrowed,
-                    ));
-                }
-            }
             let (body, arm_end) = if self.peek().kind == TokenKind::LBrace {
                 self.parse_brace_block_expr()
             } else if self.peek().kind == TokenKind::KwReturn {
@@ -189,12 +126,8 @@ impl<'a> PodParser<'a> {
                     _ => body,
                 };
                 if let Some((ExprView::Var(bsym), _)) = self.table.pod.expr_node(body_leaf) {
-                    let cnt = (binding_count as usize).min(bindings.len());
-                    if let Some(bi) = (0..cnt).find(|&i| bindings[i] == bsym) {
-                        return arm_bind_infos
-                            .get(bi)
-                            .map(|&(t, _)| t)
-                            .filter(|&t| t != TypeId::UNKNOWN);
+                    if let Some(info) = parsed.bindings.iter().find(|b| b.sym == bsym) {
+                        return (info.ty != TypeId::UNKNOWN).then_some(info.ty);
                     }
                 }
                 None
@@ -205,17 +138,23 @@ impl<'a> PodParser<'a> {
                 self.advance();
             }
 
-            arms.push(MatchArm {
-                enum_name,
-                variant_name,
-                is_wildcard,
-                bindings,
-                binding_count,
-                body,
-                span: Span::new(pat_start, arm_end),
+            let arm_span = Span::new(pat_start, arm_end);
+            self.table.cold.push_match_arm_ext(MatchArmExtMeta {
+                arm_span,
+                guard,
+                pat: parsed.kind,
             });
-            arm_mut_masks.push(arm_mut_mask);
-            arm_ref_masks.push(arm_ref_mask);
+            arms.push(MatchArm {
+                enum_name: parsed.legacy_enum_name,
+                variant_name: parsed.legacy_variant_name,
+                is_wildcard: parsed.legacy_is_wildcard,
+                bindings: parsed.legacy_bindings,
+                binding_count: parsed.legacy_binding_count,
+                body,
+                span: arm_span,
+            });
+            arm_mut_masks.push(parsed.legacy_mut_mask);
+            arm_ref_masks.push(parsed.legacy_ref_mask);
         }
 
         let rb = self.expect(TokenKind::RBrace, "`}`");
@@ -667,37 +606,5 @@ impl<'a> PodParser<'a> {
             }
         }
         self.table.pod.push_expr(ExprView::Var(vec_sym), full_sp)
-    }
-
-    pub(in crate::syntax) fn resolve_scrutinee_concrete_enum(
-        &self,
-        scrutinee: ExprId,
-        parsed_enum: SymbolId,
-    ) -> SymbolId {
-        let Some(ty) = self.resolve_expr_type(scrutinee) else {
-            return parsed_enum;
-        };
-        let TypeKind::Enum(eidx) = ty.classify() else {
-            return parsed_enum;
-        };
-        let Some(edef) = self.table.enums.get(eidx) else {
-            return parsed_enum;
-        };
-        let scrut_sym = edef.name;
-        if parsed_enum == SymbolId::NONE {
-            return scrut_sym;
-        }
-        let parsed_name = self.table.symbols.resolve(parsed_enum);
-        let scrut_name = self.table.symbols.resolve(scrut_sym);
-        if (parsed_name == "Option"
-            && (scrut_name == "Option" || scrut_name.starts_with("__Option_")))
-            || (parsed_name == "Result"
-                && (scrut_name == "Result" || scrut_name.starts_with("__Result_")))
-            || (parsed_name == "Poll"
-                && (scrut_name == "Poll" || scrut_name.starts_with("__Poll_")))
-        {
-            return scrut_sym;
-        }
-        parsed_enum
     }
 }

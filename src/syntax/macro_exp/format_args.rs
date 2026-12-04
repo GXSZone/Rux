@@ -2,6 +2,11 @@
 //! macro expansion (`format!`, `println!`, `eprintln!`, `write!`, `writeln!`,
 //! `panic!`, `vec!`, and `thread_local!`) for `rux::syntax`.
 
+#[cfg(test)]
+pub(in crate::syntax) use super::format_specs::FormatKind;
+pub(in crate::syntax) use super::format_specs::{
+    parse_format_template, FormatPieceSpec, FormatSelector, FormatSpec,
+};
 use super::legacy_builtin::{
     emit_format_string_builder, emit_formatted_prints, unescape_rust_str, PrintHoistAction,
 };
@@ -9,225 +14,6 @@ use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId};
 use crate::syntax::lexer::{Token, TokenKind};
 use crate::syntax::state::{ParseError, PodParser};
-
-/// Selector inside a Rust format placeholder (`{}`, `{0}`, `{name}`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::syntax) enum FormatSelector {
-    Next,
-    Positional(usize),
-    Named(String),
-}
-
-/// Formatting trait / radix mode parsed from `{...}` specifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::syntax) enum FormatKind {
-    Display,
-    Debug,
-    DebugPretty,
-    LowerHex,
-    UpperHex,
-    LowerHexAlt,
-    UpperHexAlt,
-    Binary,
-    Octal,
-    Pointer,
-}
-
-/// Parsed format specifier options (`width`, `precision`, `zero_pad`, `align`, `kind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::syntax) struct FormatSpec {
-    pub kind: FormatKind,
-    pub zero_pad: bool,
-    pub width: Option<usize>,
-    pub precision: Option<usize>,
-    pub align: Option<char>,
-    pub fill: Option<char>,
-}
-
-impl Default for FormatSpec {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            kind: FormatKind::Display,
-            zero_pad: false,
-            width: None,
-            precision: None,
-            align: None,
-            fill: None,
-        }
-    }
-}
-
-impl FormatSpec {
-    #[inline]
-    pub(in crate::syntax) const fn is_plain_display(&self) -> bool {
-        matches!(self.kind, FormatKind::Display)
-            && !self.zero_pad
-            && self.width.is_none()
-            && self.precision.is_none()
-            && self.align.is_none()
-    }
-}
-
-/// Piece of a parsed Rust format template string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::syntax) enum FormatPieceSpec {
-    Literal(String),
-    Placeholder {
-        selector: FormatSelector,
-        spec: FormatSpec,
-    },
-}
-
-/// Parses a Rust format template string into literal runs and typed `{...}` placeholders,
-/// supporting `{}`, `{:?}`, `{:#?}`, `{:x}`, `{:X}`, `{:#x}`, `{:#X}`, `{:b}`, `{:o}`,
-/// `{:p}`, `{:.N}`, `{:0W}`, `{:>W}`, positional `{0}`, named `{name}`, and `{{`/`}}`.
-pub(in crate::syntax) fn parse_format_template(fmt: &str) -> Vec<FormatPieceSpec> {
-    let mut pieces = Vec::new();
-    let mut cur_lit = String::new();
-    let mut chars = fmt.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                cur_lit.push('{');
-                continue;
-            }
-            if !cur_lit.is_empty() {
-                pieces.push(FormatPieceSpec::Literal(std::mem::take(&mut cur_lit)));
-            }
-            let mut inside = String::new();
-            for inner in chars.by_ref() {
-                if inner == '}' {
-                    break;
-                }
-                inside.push(inner);
-            }
-            pieces.push(parse_placeholder_inner(&inside));
-        } else if c == '}' {
-            if chars.peek() == Some(&'}') {
-                chars.next();
-            }
-            cur_lit.push('}');
-        } else {
-            cur_lit.push(c);
-        }
-    }
-
-    if !cur_lit.is_empty() {
-        pieces.push(FormatPieceSpec::Literal(cur_lit));
-    }
-    pieces
-}
-
-fn parse_placeholder_inner(inside: &str) -> FormatPieceSpec {
-    let (arg_part, spec_part) = match inside.split_once(':') {
-        Some((a, s)) => (a.trim(), Some(s.trim())),
-        None => (inside.trim(), None),
-    };
-    let selector = if arg_part.is_empty() {
-        FormatSelector::Next
-    } else if arg_part.bytes().all(|b| b.is_ascii_digit()) {
-        FormatSelector::Positional(arg_part.parse::<usize>().unwrap_or(0))
-    } else {
-        FormatSelector::Named(arg_part.to_string())
-    };
-    let spec = spec_part.map(parse_format_spec).unwrap_or_default();
-    FormatPieceSpec::Placeholder { selector, spec }
-}
-
-fn parse_format_spec(raw: &str) -> FormatSpec {
-    let mut spec = FormatSpec::default();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-
-    // Optional `[fill]align`
-    if bytes.len() >= 2 && matches!(bytes[1], b'<' | b'>' | b'^') {
-        spec.fill = Some(bytes[0] as char);
-        spec.align = Some(bytes[1] as char);
-        i = 2;
-    } else if !bytes.is_empty() && matches!(bytes[0], b'<' | b'>' | b'^') {
-        spec.align = Some(bytes[0] as char);
-        i = 1;
-    }
-
-    // Optional `+` / `-` sign
-    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-        i += 1;
-    }
-
-    // Optional `#` alternate flag
-    let mut alt = false;
-    if i < bytes.len() && bytes[i] == b'#' {
-        alt = true;
-        i += 1;
-    }
-
-    // Optional `0` zero-padding
-    if i < bytes.len() && bytes[i] == b'0' {
-        spec.zero_pad = true;
-        i += 1;
-    }
-
-    // Optional width
-    let w_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > w_start {
-        if let Ok(w) = raw[w_start..i].parse::<usize>() {
-            spec.width = Some(w);
-        }
-    }
-
-    // Optional `.N` precision
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        let p_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i > p_start {
-            if let Ok(p) = raw[p_start..i].parse::<usize>() {
-                spec.precision = Some(p);
-            }
-        }
-    }
-
-    // Optional format type suffix
-    if i < bytes.len() {
-        spec.kind = match bytes[i] {
-            b'?' => {
-                if alt {
-                    FormatKind::DebugPretty
-                } else {
-                    FormatKind::Debug
-                }
-            }
-            b'x' => {
-                if alt {
-                    FormatKind::LowerHexAlt
-                } else {
-                    FormatKind::LowerHex
-                }
-            }
-            b'X' => {
-                if alt {
-                    FormatKind::UpperHexAlt
-                } else {
-                    FormatKind::UpperHex
-                }
-            }
-            b'b' => FormatKind::Binary,
-            b'o' => FormatKind::Octal,
-            b'p' => FormatKind::Pointer,
-            _ => FormatKind::Display,
-        };
-    }
-
-    spec
-}
 
 #[derive(Debug, Clone)]
 struct ResolvedPlaceholder {
@@ -476,164 +262,26 @@ impl<'a> PodParser<'a> {
             match seg {
                 ResolvedSegment::Lit(lit) => {
                     if !lit.is_empty() {
-                        self.emit_push_str_literal(tmp_sym, push_str_sym, &lit, fmt_span, full_sp, out);
+                        self.emit_push_str_lit_to_buf(tmp_sym, push_str_sym, &lit, fmt_span, full_sp, out);
                     }
                 }
                 ResolvedSegment::Arg(ph) => {
-                    self.emit_formatted_placeholder(tmp_sym, push_str_sym, push_int_sym, ph, fmt_span, full_sp, out);
+                    self.emit_spec_placeholder(
+                        tmp_sym,
+                        push_str_sym,
+                        push_int_sym,
+                        ph.expr,
+                        ph.is_str,
+                        ph.spec,
+                        fmt_span,
+                        full_sp,
+                        out,
+                    );
                 }
             }
         }
         self.string_vars.insert(tmp_sym);
         tmp_sym
-    }
-
-    fn emit_push_str_literal(
-        &mut self,
-        buf_sym: SymbolId,
-        push_str_sym: SymbolId,
-        lit: &str,
-        fmt_span: Span,
-        full_sp: Span,
-        out: &mut Vec<(StmtView, Span)>,
-    ) {
-        let s_var = self.table.pod.push_expr(ExprView::Var(buf_sym), fmt_span);
-        let lit_sym = self.table.symbols.intern(lit);
-        let lit_e = self.table.pod.push_expr(ExprView::StrLit(lit_sym), fmt_span);
-        let (ls, lc) = self.table.pod.push_expr_list(&[s_var, lit_e]);
-        let c = self.table.pod.push_expr(
-            ExprView::Call {
-                callee: push_str_sym,
-                list_start: ls,
-                arg_count: lc,
-            },
-            full_sp,
-        );
-        out.push((StmtView::Expr(c), full_sp));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_formatted_placeholder(
-        &mut self,
-        buf_sym: SymbolId,
-        push_str_sym: SymbolId,
-        push_int_sym: SymbolId,
-        ph: ResolvedPlaceholder,
-        fmt_span: Span,
-        full_sp: Span,
-        out: &mut Vec<(StmtView, Span)>,
-    ) {
-        let spec = ph.spec;
-        if spec.is_plain_display() {
-            if ph.is_str {
-                let pass_e = match self.table.pod.expr_node(ph.expr).map(|(v, _)| v) {
-                    Some(ExprView::Var(sym)) => self.table.pod.push_expr(
-                        ExprView::Borrow {
-                            kind: BorrowKind::Shared,
-                            target: sym,
-                        },
-                        fmt_span,
-                    ),
-                    _ => ph.expr,
-                };
-                let s_var = self.table.pod.push_expr(ExprView::Var(buf_sym), fmt_span);
-                let (ls, lc) = self.table.pod.push_expr_list(&[s_var, pass_e]);
-                let c = self.table.pod.push_expr(
-                    ExprView::Call {
-                        callee: push_str_sym,
-                        list_start: ls,
-                        arg_count: lc,
-                    },
-                    full_sp,
-                );
-                out.push((StmtView::Expr(c), full_sp));
-            } else {
-                let mut_ref = self.table.pod.push_expr(
-                    ExprView::Borrow {
-                        kind: BorrowKind::Mutable,
-                        target: buf_sym,
-                    },
-                    fmt_span,
-                );
-                let (ls, lc) = self.table.pod.push_expr_list(&[mut_ref, ph.expr]);
-                let c = self.table.pod.push_expr(
-                    ExprView::Call {
-                        callee: push_int_sym,
-                        list_start: ls,
-                        arg_count: lc,
-                    },
-                    full_sp,
-                );
-                out.push((StmtView::Expr(c), full_sp));
-            }
-            return;
-        }
-
-        if matches!(spec.kind, FormatKind::Debug | FormatKind::DebugPretty) && ph.is_str {
-            self.emit_push_str_literal(buf_sym, push_str_sym, "\"", fmt_span, full_sp, out);
-            let s_var = self.table.pod.push_expr(ExprView::Var(buf_sym), fmt_span);
-            let (ls, lc) = self.table.pod.push_expr_list(&[s_var, ph.expr]);
-            let c = self.table.pod.push_expr(
-                ExprView::Call {
-                    callee: push_str_sym,
-                    list_start: ls,
-                    arg_count: lc,
-                },
-                full_sp,
-            );
-            out.push((StmtView::Expr(c), full_sp));
-            self.emit_push_str_literal(buf_sym, push_str_sym, "\"", fmt_span, full_sp, out);
-            return;
-        }
-
-        if matches!(
-            spec.kind,
-            FormatKind::LowerHexAlt | FormatKind::UpperHexAlt
-        ) {
-            let pfx = if spec.kind == FormatKind::LowerHexAlt {
-                "0x"
-            } else {
-                "0X"
-            };
-            self.emit_push_str_literal(buf_sym, push_str_sym, pfx, fmt_span, full_sp, out);
-        }
-
-        let helper_name = match spec.kind {
-            FormatKind::Display if spec.precision.is_some() => "__rux_push_fmt_prec",
-            FormatKind::Display => "__rux_push_int",
-            FormatKind::Debug | FormatKind::DebugPretty => "__rux_push_debug",
-            FormatKind::LowerHex | FormatKind::LowerHexAlt => "__rux_push_hex_lower",
-            FormatKind::UpperHex | FormatKind::UpperHexAlt => "__rux_push_hex_upper",
-            FormatKind::Binary => "__rux_push_bin",
-            FormatKind::Octal => "__rux_push_oct",
-            FormatKind::Pointer => "__rux_push_ptr",
-        };
-        let helper_sym = self.table.symbols.intern(helper_name);
-        let mut_ref = self.table.pod.push_expr(
-            ExprView::Borrow {
-                kind: BorrowKind::Mutable,
-                target: buf_sym,
-            },
-            fmt_span,
-        );
-        let extra = spec
-            .precision
-            .or(spec.width)
-            .map(|n| self.table.pod.push_expr(ExprView::IntLit(n as i32), fmt_span));
-        let (ls, lc) = if let Some(ex) = extra {
-            self.table.pod.push_expr_list(&[mut_ref, ph.expr, ex])
-        } else {
-            self.table.pod.push_expr_list(&[mut_ref, ph.expr])
-        };
-        let c = self.table.pod.push_expr(
-            ExprView::Call {
-                callee: helper_sym,
-                list_start: ls,
-                arg_count: lc,
-            },
-            full_sp,
-        );
-        out.push((StmtView::Expr(c), full_sp));
     }
 
     /// Upgraded `format!(...)` macro expression lowering supporting `{}` / `{:?}` /

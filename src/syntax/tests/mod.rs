@@ -4,6 +4,7 @@ mod b1_traits;
 mod b2_gat_hrtb_closure;
 mod b3_dyn_trait;
 mod b4_async;
+mod d4_syntax_ext;
 mod phase_a;
 mod phase_c;
 mod r10_generics;

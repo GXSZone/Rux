@@ -5,10 +5,11 @@
 
 use super::hygiene::{HygieneTable, SyntaxContextId};
 use super::proc_derive::{
-    eval_inline_proc_macro_body, find_item_end, parse_attr_tree, parse_proc_macro_def_attr,
-    scan_serde_traits, strip_consumed_attrs_with, synthesize_builtin_derive, ParsedAttrItem,
-    SerdeTraitContext,
+    find_item_end, parse_attr_tree, parse_proc_macro_def_attr, scan_serde_traits,
+    strip_consumed_attrs_with, ParsedAttrItem, SerdeTraitContext,
 };
+use super::proc_dylib::eval_inline_proc_macro_body;
+use super::std_derive::synthesize_builtin_derive;
 use super::tt::{
     is_ident_leaf, is_keyword_kind, is_lifetime_lexeme, DelimKind, MacroError, TokenStream,
     TokenTree,
@@ -856,8 +857,15 @@ pub fn expand_proc_macros_in_stream(
     expand_proc_stream_rec(stream, &active_reg, &trait_ctx, hygiene, 0, max_depth)
 }
 
+fn is_builtin_derive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Serialize" | "Deserialize" | "Debug" | "Clone" | "PartialEq" | "Eq" | "Default" | "Hash"
+    )
+}
+
 fn is_derive_active(name: &str, registry: &ProcMacroRegistry) -> bool {
-    matches!(name, "Serialize" | "Deserialize")
+    is_builtin_derive_name(name)
         || registry.get(ProcMacroKind::Derive, name).is_some()
         || resolve_proc_macro_plugin_exe(name).is_some()
 }
@@ -964,7 +972,7 @@ fn expand_proc_stream_rec(
                 out.extend_from_stream(&clean_rec);
 
                 for dname in &active_derives {
-                    let derived = if matches!(dname.as_str(), "Serialize" | "Deserialize")
+                    let derived = if is_builtin_derive_name(dname)
                         && registry.get(ProcMacroKind::Derive, dname).is_none()
                         && resolve_proc_macro_plugin_exe(dname).is_none()
                     {

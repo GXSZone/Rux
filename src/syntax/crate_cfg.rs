@@ -167,13 +167,15 @@ impl<'a> CfgTokenView<'a> {
                 } else {
                     (Some(false), false)
                 };
-                while self.peek(*cursor).kind != TokenKind::Eof
-                    && self.peek(*cursor).kind != TokenKind::RParen
-                {
+                let mut depth = 1usize;
+                while self.peek(*cursor).kind != TokenKind::Eof && depth > 0 {
+                    let kind = self.tokens[*cursor].kind;
                     *cursor += 1;
-                }
-                if self.peek(*cursor).kind == TokenKind::RParen {
-                    *cursor += 1;
+                    match kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => depth -= 1,
+                        _ => {}
+                    }
                 }
                 match inner {
                     Some(b) => (Some(!b), false),
@@ -217,7 +219,28 @@ pub(in crate::syntax) fn eval_cfg_attr_tokens(
     cursor: &mut usize,
     mode: CfgEvalMode,
 ) -> (Option<bool>, bool) {
-    let (res, is_test_cfg) = view.eval_predicate(cursor, mode);
+    let mut disabled = false;
+    let mut has_unknown_test = false;
+    let mut saw_test = false;
+    loop {
+        if view.peek(*cursor).kind == TokenKind::Eof || view.peek(*cursor).kind == TokenKind::RParen {
+            break;
+        }
+        if view.peek(*cursor).kind == TokenKind::Comma {
+            *cursor += 1;
+            continue;
+        }
+        let (res, is_t) = view.eval_predicate(cursor, mode);
+        saw_test |= is_t;
+        match res {
+            Some(false) => disabled = true,
+            None => has_unknown_test = true,
+            Some(true) => {}
+        }
+        if view.peek(*cursor).kind != TokenKind::Comma {
+            break;
+        }
+    }
     let mut pdepth = 1usize;
     while view.peek(*cursor).kind != TokenKind::Eof && pdepth > 0 {
         let kind = view.tokens[*cursor].kind;
@@ -228,7 +251,13 @@ pub(in crate::syntax) fn eval_cfg_attr_tokens(
             _ => {}
         }
     }
-    (res, is_test_cfg)
+    if disabled {
+        (Some(false), false)
+    } else if has_unknown_test {
+        (None, saw_test)
+    } else {
+        (Some(true), saw_test)
+    }
 }
 
 /// Evaluates a `#[cfg_attr(pred, ...)]` predicate starting right after the opening `(`.

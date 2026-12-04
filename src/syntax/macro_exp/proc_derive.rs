@@ -132,6 +132,9 @@ pub(super) struct SerdeTraitContext {
     pub(super) serialize_takes_arg: bool,
     pub(super) has_custom_deserialize: bool,
     pub(super) deserialize_takes_arg: bool,
+    pub(super) has_custom_debug: bool,
+    pub(super) has_custom_hash: bool,
+    pub(super) hash_takes_state: bool,
 }
 
 pub(super) fn scan_serde_traits(stream: &TokenStream, ctx: &mut SerdeTraitContext) {
@@ -150,7 +153,7 @@ pub(super) fn scan_serde_traits(stream: &TokenStream, ctx: &mut SerdeTraitContex
             Some(TokenTree::Leaf(Token { kind: TokenKind::KwTrait, .. }, _))
         ) {
             let tname = stream.lexeme_at(i + 1).unwrap_or("");
-            if tname == "Serialize" || tname == "Deserialize" {
+            if matches!(tname, "Serialize" | "Deserialize" | "Debug" | "Hash") {
                 let end = find_item_end(stream, i);
                 if let Some(TokenTree::Delimited {
                     delim: DelimKind::Brace,
@@ -159,12 +162,21 @@ pub(super) fn scan_serde_traits(stream: &TokenStream, ctx: &mut SerdeTraitContex
                 }) = stream.get(end.saturating_sub(1))
                 {
                     let takes_extra_arg = trait_first_fn_has_non_self_param(body);
-                    if tname == "Serialize" {
-                        ctx.has_custom_serialize = true;
-                        ctx.serialize_takes_arg = takes_extra_arg;
-                    } else {
-                        ctx.has_custom_deserialize = true;
-                        ctx.deserialize_takes_arg = takes_extra_arg;
+                    match tname {
+                        "Serialize" => {
+                            ctx.has_custom_serialize = true;
+                            ctx.serialize_takes_arg = takes_extra_arg;
+                        }
+                        "Deserialize" => {
+                            ctx.has_custom_deserialize = true;
+                            ctx.deserialize_takes_arg = takes_extra_arg;
+                        }
+                        "Debug" => ctx.has_custom_debug = true,
+                        "Hash" => {
+                            ctx.has_custom_hash = true;
+                            ctx.hash_takes_state = takes_extra_arg;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -266,38 +278,40 @@ fn apply_rename_all(name: &str, rule: Option<&str>) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct DerivedField {
-    ident: String,
-    wire_name: String,
-    ty_src: String,
-    skip: bool,
+pub(super) struct DerivedField {
+    pub(super) ident: String,
+    pub(super) wire_name: String,
+    pub(super) ty_src: String,
+    pub(super) skip: bool,
 }
 
 #[derive(Debug, Clone)]
-enum DerivedVariantKind {
+pub(super) enum DerivedVariantKind {
     Unit,
     Tuple(Vec<DerivedField>),
     Struct(Vec<DerivedField>),
 }
 
 #[derive(Debug, Clone)]
-struct DerivedVariant {
-    ident: String,
-    wire_name: String,
-    skip: bool,
-    kind: DerivedVariantKind,
+pub(super) struct DerivedVariant {
+    pub(super) ident: String,
+    pub(super) wire_name: String,
+    pub(super) skip: bool,
+    pub(super) is_default: bool,
+    pub(super) kind: DerivedVariantKind,
 }
 
 #[derive(Debug, Clone)]
-struct DerivedItemInfo {
-    is_enum: bool,
-    name: String,
-    impl_generics: String,
-    type_args: String,
-    where_clause: String,
-    struct_fields: Vec<DerivedField>,
-    is_tuple_struct: bool,
-    variants: Vec<DerivedVariant>,
+pub(super) struct DerivedItemInfo {
+    pub(super) is_enum: bool,
+    pub(super) name: String,
+    pub(super) impl_generics: String,
+    pub(super) type_args: String,
+    pub(super) where_clause: String,
+    pub(super) struct_fields: Vec<DerivedField>,
+    pub(super) is_tuple_struct: bool,
+    pub(super) is_unit_struct: bool,
+    pub(super) variants: Vec<DerivedVariant>,
 }
 
 fn split_top_level_commas(stream: &TokenStream) -> Vec<TokenStream> {
@@ -497,7 +511,7 @@ fn parse_tuple_fields(body: &TokenStream) -> Vec<DerivedField> {
     fields
 }
 
-fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroError> {
+pub(super) fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroError> {
     let mut cur = 0usize;
     let mut top_attrs = Vec::new();
     while let Some((a, next)) = parse_attr_tree(item, cur) {
@@ -537,6 +551,7 @@ fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroE
 
     let mut struct_fields = Vec::new();
     let mut is_tuple_struct = false;
+    let mut is_unit_struct = false;
     let mut variants = Vec::new();
 
     match item.get(body_idx) {
@@ -555,6 +570,9 @@ fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroE
             is_tuple_struct = true;
             struct_fields = parse_tuple_fields(body);
         }
+        Some(TokenTree::Leaf(Token { kind: TokenKind::Semi, .. }, _)) | None if !is_enum => {
+            is_unit_struct = true;
+        }
         Some(TokenTree::Delimited {
             delim: DelimKind::Brace,
             stream: body,
@@ -567,6 +585,7 @@ fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroE
                     vattrs.push(a);
                     vcur = next;
                 }
+                let is_default = vattrs.iter().any(|a| a.name == "default");
                 let vopts = extract_serde_opts(&vattrs);
                 let vname = part.lexeme_at(vcur).unwrap_or("Variant").to_string();
                 let wire_name = vopts
@@ -593,6 +612,7 @@ fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroE
                     ident: vname,
                     wire_name,
                     skip: vopts.skip,
+                    is_default,
                     kind,
                 });
             }
@@ -608,17 +628,27 @@ fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemInfo, MacroE
         where_clause,
         struct_fields,
         is_tuple_struct,
+        is_unit_struct,
         variants,
     })
 }
 
-fn default_expr_for_type(ty_src: &str) -> &'static str {
-    match ty_src.trim() {
+pub(super) fn default_expr_for_type(ty_src: &str) -> &'static str {
+    let t = ty_src.trim();
+    match t {
         "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => "0",
         "f32" | "f64" => "0.0",
         "bool" => "false",
+        "char" => "'\\0'",
         "& str" | "&str" => "\"\"",
+        "String" => "String::new()",
         "()" => "()",
+        _ if t.starts_with("Vec <") || t.starts_with("Vec<") => "Vec::new()",
+        _ if t.starts_with("HashMap <") || t.starts_with("HashMap<") => "HashMap::new()",
+        _ if t.starts_with("BTreeMap <") || t.starts_with("BTreeMap<") => "BTreeMap::new()",
+        _ if t.starts_with("BTreeSet <") || t.starts_with("BTreeSet<") => "BTreeSet::new()",
+        _ if t.starts_with("VecDeque <") || t.starts_with("VecDeque<") => "VecDeque::new()",
+        _ if t.starts_with("Option <") || t.starts_with("Option<") => "Option::None",
         _ => "Default::default()",
     }
 }
@@ -637,7 +667,7 @@ fn impl_generics_with_de(impl_generics: &str) -> String {
     }
 }
 
-fn synthesize_serialize_impl(
+pub(super) fn synthesize_serialize_impl(
     info: &DerivedItemInfo,
     trait_ctx: &SerdeTraitContext,
 ) -> Result<TokenStream, MacroError> {
@@ -743,7 +773,7 @@ fn synthesize_serialize_impl(
     TokenStream::from_source(&src)
 }
 
-fn synthesize_deserialize_impl(
+pub(super) fn synthesize_deserialize_impl(
     info: &DerivedItemInfo,
     trait_ctx: &SerdeTraitContext,
 ) -> Result<TokenStream, MacroError> {
@@ -815,23 +845,6 @@ fn synthesize_deserialize_impl(
     TokenStream::from_source(&src)
 }
 
-pub(super) fn synthesize_builtin_derive(
-    derive_name: &str,
-    decoded_item: &TokenStream,
-    trait_ctx: &SerdeTraitContext,
-    call_site_span: crate::core::Span,
-) -> Result<TokenStream, MacroError> {
-    let info = parse_derived_item_info(decoded_item)?;
-    match derive_name {
-        "Serialize" => synthesize_serialize_impl(&info, trait_ctx),
-        "Deserialize" => synthesize_deserialize_impl(&info, trait_ctx),
-        other => Err(MacroError::new(
-            format!("Unsupported built-in derive macro `{}`", other),
-            call_site_span,
-        )),
-    }
-}
-
 pub(super) fn strip_consumed_attrs_with<F1, F2>(
     stream: &TokenStream,
     is_active_derive: &F1,
@@ -886,78 +899,6 @@ where
             None => {}
         }
         i += 1;
-    }
-    out
-}
-
-pub(super) fn eval_inline_proc_macro_body(
-    body: &TokenStream,
-    input: &TokenStream,
-    span: crate::core::Span,
-) -> Result<TokenStream, MacroError> {
-    if let Some(TokenTree::Delimited { stream: inner, .. }) = find_delim_after(body, "quote") {
-        return Ok(inner.clone());
-    }
-    let flat = body.flatten_tokens();
-    for (tok, _, lex) in flat.iter().rev() {
-        if tok.kind == TokenKind::StrLit && lex.len() >= 2 {
-            let unquoted = unescape_str_literal(&lex[1..lex.len() - 1]);
-            return TokenStream::from_source(&unquoted);
-        }
-    }
-    if flat.iter().any(|(_, _, lx)| lx == "input" || lx == "item") {
-        return Ok(input.clone());
-    }
-    Err(MacroError::new(
-        "Inline proc-macro body must return a string literal, `quote! { ... }`, or `input`",
-        span,
-    ))
-}
-
-fn find_delim_after<'a>(stream: &'a TokenStream, ident: &str) -> Option<&'a TokenTree> {
-    let mut i = 0usize;
-    while i < stream.len() {
-        if i + 2 < stream.len()
-            && stream.lexeme_at(i) == Some(ident)
-            && matches!(
-                stream.get(i + 1),
-                Some(TokenTree::Leaf(Token { kind: TokenKind::Bang, .. }, _))
-            )
-            && matches!(stream.get(i + 2), Some(TokenTree::Delimited { .. }))
-        {
-            return stream.get(i + 2);
-        }
-        if let Some(TokenTree::Delimited { stream: inner, .. }) = stream.get(i) {
-            if let Some(found) = find_delim_after(inner, ident) {
-                return Some(found);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn unescape_str_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('\'') => out.push('\''),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
     }
     out
 }

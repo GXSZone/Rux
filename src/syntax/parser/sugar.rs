@@ -4,8 +4,9 @@
 //! Boundary invariant: depends strictly on `crate::core` (never referencing `parser` upward).
 
 use crate::core::pod_ast::{AstTable, EnumDef, EnumVariantDef, ExprView, MatchArm, StmtView};
-use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
+use crate::syntax::state::PodParser;
 use std::collections::HashMap;
 
 /// Lazily registers built-in `Option` (`None = 0`, `Some(i32) = 1`) or `Result`
@@ -754,6 +755,290 @@ pub(in crate::syntax) fn emit_cli_args_collect(
         sp,
     ));
     table.pod.push_expr(ExprView::Var(vec_sym), sp)
+}
+
+impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn collect_expr_untyped_arg_roots(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        if expr == ExprId::NONE || depth >= 16 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr) else {
+            return;
+        };
+        match view {
+            ExprView::Var(sym)
+            | ExprView::Borrow { target: sym, .. }
+            | ExprView::BorrowField { base: sym, .. } => {
+                if (self.untyped_vec_vars.contains(&sym)
+                    || self.untyped_vec_links.contains_key(&sym)
+                    || self.untyped_push_links.contains_key(&sym))
+                    && !out.contains(&sym)
+                {
+                    out.push(sym);
+                }
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            ExprView::ArrayIndex { base: sym, .. } => {
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+                if let Some(entries) = self.untyped_push_links.get(&sym) {
+                    for (_, linked) in entries {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::FieldAccess { base, .. }
+            | ExprView::SliceIndex { base, .. }
+            | ExprView::Deref(base) => {
+                self.collect_expr_untyped_arg_roots(base, out, depth + 1);
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            }
+            | ExprView::StructInit {
+                list_start,
+                list_len,
+                ..
+            } => {
+                for &elem in self.table.pod.expr_list(list_start, list_len) {
+                    self.collect_expr_untyped_arg_roots(elem, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::syntax) fn record_untyped_push_link(&mut self, recv: ExprId, arg: ExprId) {
+        let mut arg_roots = Vec::new();
+        self.collect_expr_untyped_arg_roots(arg, &mut arg_roots, 0);
+        if arg_roots.is_empty() {
+            return;
+        }
+        let mut cur = recv;
+        let mut recv_sym = None;
+        for _ in 0..8 {
+            match self.table.pod.expr_node(cur).map(|(v, _)| v) {
+                Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }) => {
+                    recv_sym = Some(sym);
+                    break;
+                }
+                Some(ExprView::Deref(inner)) => cur = inner,
+                _ => break,
+            }
+        }
+        if let Some(rsym) = recv_sym {
+            if self.untyped_vec_vars.contains(&rsym) || self.inferred_let_vars.contains(&rsym) {
+                self.untyped_push_links
+                    .entry(rsym)
+                    .or_default()
+                    .push((arg, arg_roots));
+            }
+        }
+    }
+
+    fn collect_expr_target_vec_syms(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        if expr == ExprId::NONE || depth >= 16 {
+            return;
+        }
+        let Some((view, _)) = self.table.pod.expr_node(expr) else {
+            return;
+        };
+        match view {
+            ExprView::Var(sym)
+            | ExprView::Borrow { target: sym, .. }
+            | ExprView::BorrowField { base: sym, .. } => {
+                if !out.contains(&sym) {
+                    out.push(sym);
+                }
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            ExprView::ArrayIndex { base: sym, .. } => {
+                if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                    for &r in linked {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+                if let Some(entries) = self.untyped_push_links.get(&sym) {
+                    for (_, linked) in entries {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::SliceIndex { base, .. } => {
+                let mut inner = Vec::new();
+                self.collect_expr_target_vec_syms(base, &mut inner, depth + 1);
+                for sym in inner {
+                    if let Some((_, linked)) = self.untyped_vec_links.get(&sym) {
+                        for &r in linked {
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    if let Some(entries) = self.untyped_push_links.get(&sym) {
+                        for (_, linked) in entries {
+                            for &r in linked {
+                                if !out.contains(&r) {
+                                    out.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::FieldAccess { base, .. } | ExprView::Deref(base) => {
+                self.collect_expr_target_vec_syms(base, out, depth + 1);
+            }
+            ExprView::ArrayLit {
+                list_start,
+                list_len,
+            }
+            | ExprView::StructInit {
+                list_start,
+                list_len,
+                ..
+            } => {
+                for &elem in self.table.pod.expr_list(list_start, list_len) {
+                    self.collect_expr_target_vec_syms(elem, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::syntax) fn collect_expr_untyped_vec_roots(
+        &self,
+        expr: ExprId,
+        out: &mut Vec<SymbolId>,
+        depth: usize,
+    ) {
+        let mut syms = Vec::new();
+        self.collect_expr_target_vec_syms(expr, &mut syms, depth);
+        for s in syms {
+            if self.untyped_vec_vars.contains(&s) && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+
+    pub(in crate::syntax) fn backpatch_untyped_vec_vars(
+        &mut self,
+        targets: &[SymbolId],
+        elem_ty: TypeId,
+        resolve_ty: fn(&PodParser<'a>, ExprId) -> Option<TypeId>,
+        resolve_elem_ty: fn(&PodParser<'a>, ExprId) -> Option<TypeId>,
+    ) {
+        let mut updated = Vec::new();
+        for &vsym in targets {
+            if self.untyped_vec_vars.remove(&vsym) {
+                self.vec_vars.insert(vsym, elem_ty);
+                updated.push(vsym);
+            }
+        }
+        if updated.is_empty() {
+            return;
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            let link_entries: Vec<(SymbolId, ExprId, Vec<SymbolId>)> = self
+                .untyped_vec_links
+                .iter()
+                .map(|(&sym, &(init, ref roots))| (sym, init, roots.clone()))
+                .collect();
+            for (sym, init, roots) in link_entries {
+                if !self.inferred_let_vars.contains(&sym)
+                    || !roots.iter().any(|r| updated.contains(r))
+                {
+                    continue;
+                }
+                if let Some(new_ty) = resolve_ty(self, init).filter(|&t| t != TypeId::UNKNOWN) {
+                    if self.vec_vars.contains_key(&sym) {
+                        if let TypeKind::Vec(e) = new_ty.classify() {
+                            if self.vec_vars.get(&sym) != Some(&e) {
+                                self.vec_vars.insert(sym, e);
+                                if !updated.contains(&sym) {
+                                    updated.push(sym);
+                                }
+                                changed = true;
+                            }
+                        }
+                    } else if self.scalar_var_types.get(&sym) != Some(&new_ty) {
+                        self.scalar_var_types.insert(sym, new_ty);
+                        if !updated.contains(&sym) {
+                            updated.push(sym);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            let push_entries: Vec<(SymbolId, ExprId, Vec<SymbolId>)> = self
+                .untyped_push_links
+                .iter()
+                .flat_map(|(&sym, entries)| {
+                    entries
+                        .iter()
+                        .map(move |(arg, roots)| (sym, *arg, roots.clone()))
+                })
+                .collect();
+            for (sym, arg, roots) in push_entries {
+                if !roots.iter().any(|r| updated.contains(r)) {
+                    continue;
+                }
+                if let Some(elem_t) = resolve_elem_ty(self, arg).filter(|&t| t != TypeId::UNKNOWN)
+                {
+                    self.untyped_vec_vars.remove(&sym);
+                    if self.vec_vars.get(&sym) != Some(&elem_t) {
+                        self.vec_vars.insert(sym, elem_t);
+                        if !updated.contains(&sym) {
+                            updated.push(sym);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
 }
 
 

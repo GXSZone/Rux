@@ -3,6 +3,7 @@
 
 use crate::core::cold_meta::{
     ColdLintLevel, CrateAttrOp, InlineHint, LangItem, LintAttrEntry, ProcMacroKind, ProcMacroMeta,
+    TestAttrMeta,
 };
 use crate::core::ext_meta::{ExternLinkLib, LinkLibKind};
 use crate::core::layout::{ReprInt, ReprKind, ReprSpec, ReprTarget};
@@ -296,6 +297,146 @@ impl<'a> PodParser<'a> {
         }
     }
 
+    fn decode_attr_str_lit(raw: &str) -> String {
+        let inner = raw
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('0') => out.push('\0'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    pub(in crate::syntax) fn collect_test_attr_meta_from_range(
+        &self,
+        start_cursor: usize,
+        end_cursor: usize,
+        flag_is_test: bool,
+        out: &mut TestAttrMeta,
+    ) {
+        if flag_is_test {
+            out.is_test = true;
+        }
+        if start_cursor + 2 >= end_cursor || self.tokens[start_cursor + 1].kind == TokenKind::Bang {
+            return;
+        }
+        let mut i = start_cursor + 1;
+        if self.tokens[i].kind != TokenKind::LBracket {
+            return;
+        }
+        i += 1;
+        let limit = end_cursor.min(self.tokens.len());
+        while i < limit && self.tokens[i].kind != TokenKind::RBracket {
+            if self.tokens[i].kind == TokenKind::Comma {
+                i += 1;
+                continue;
+            }
+            let mut last_ident: Option<String> = None;
+            while i < limit && self.tokens[i].kind == TokenKind::Ident {
+                last_ident = Some(self.lex_at(i).to_string());
+                i += 1;
+                if i < limit && self.tokens[i].kind == TokenKind::ColonColon {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(attr_name) = last_ident else {
+                i += 1;
+                continue;
+            };
+            match attr_name.as_str() {
+                "test" => out.is_test = true,
+                "ignore" => {
+                    out.is_ignore = true;
+                    if i + 1 < limit
+                        && self.tokens[i].kind == TokenKind::Eq
+                        && self.tokens[i + 1].kind == TokenKind::StrLit
+                    {
+                        out.ignore_reason = Some(Self::decode_attr_str_lit(self.lex_at(i + 1)));
+                        i += 2;
+                    }
+                }
+                "should_panic" => {
+                    out.should_panic = true;
+                    if i < limit && self.tokens[i].kind == TokenKind::LParen {
+                        i += 1;
+                        let mut depth = 1usize;
+                        while i < limit && depth > 0 {
+                            match self.tokens[i].kind {
+                                TokenKind::LParen => {
+                                    depth += 1;
+                                    i += 1;
+                                }
+                                TokenKind::RParen => {
+                                    depth -= 1;
+                                    i += 1;
+                                }
+                                TokenKind::Ident
+                                    if depth == 1
+                                        && self.lex_at(i) == "expected"
+                                        && i + 2 < limit
+                                        && self.tokens[i + 1].kind == TokenKind::Eq
+                                        && self.tokens[i + 2].kind == TokenKind::StrLit =>
+                                {
+                                    out.expected_panic =
+                                        Some(Self::decode_attr_str_lit(self.lex_at(i + 2)));
+                                    i += 3;
+                                }
+                                TokenKind::StrLit if depth == 1 && out.expected_panic.is_none() => {
+                                    out.expected_panic =
+                                        Some(Self::decode_attr_str_lit(self.lex_at(i)));
+                                    i += 1;
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if i < limit && self.tokens[i].kind == TokenKind::LParen {
+                        i += 1;
+                        let mut depth = 1usize;
+                        while i < limit && depth > 0 {
+                            match self.tokens[i].kind {
+                                TokenKind::LParen => depth += 1,
+                                TokenKind::RParen => depth -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    } else if i < limit && self.tokens[i].kind == TokenKind::Eq {
+                        i += 1;
+                        if i < limit && self.tokens[i].kind != TokenKind::RBracket {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn parse_outer_attr_item(
         &mut self,
         lx: &str,
@@ -376,6 +517,11 @@ impl<'a> PodParser<'a> {
                 }
             }
             "no_mangle" => flags.no_mangle = true,
+            "path" if self.peek().kind == TokenKind::Eq => {
+                if let Some(val) = self.parse_str_attr_value() {
+                    flags.mod_path = Some(val);
+                }
+            }
             "export_name" if self.peek().kind == TokenKind::Eq => {
                 if let Some(val) = self.parse_str_attr_value() {
                     flags.export_name = Some(val);

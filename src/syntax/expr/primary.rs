@@ -475,14 +475,18 @@ impl<'a> PodParser<'a> {
         if let Some(macro_expr) = self.try_parse_expr_builtin_macro(&raw_ident, tok) {
             return macro_expr;
         }
-        if raw_ident == "vec"
-            && self.peek().kind == TokenKind::Bang
+        if self.peek().kind == TokenKind::Bang
             && matches!(
                 self.peek_n(1).kind,
-                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
             )
         {
-            return self.parse_vec_macro_expr(tok);
+            if raw_ident == "matches" {
+                return self.parse_matches_macro_expr(tok);
+            }
+            if raw_ident == "vec" {
+                return self.parse_vec_macro_expr(tok);
+            }
         }
         if let Some(lowered) = self.try_lower_atomic_unqualified(&raw_ident, tok.span) {
             return lowered;
@@ -1025,34 +1029,21 @@ impl<'a> PodParser<'a> {
             let else_ty = self.resolve_expr_type(else_expr);
             let arms = [
                 MatchArm {
-                    enum_name,
-                    variant_name,
-                    is_wildcard: false,
-                    bindings,
-                    binding_count,
-                    body: then_expr,
+                    enum_name, variant_name, is_wildcard: false,
+                    bindings, binding_count, body: then_expr,
                     span: Span::new(pat_start, rb_then_end),
                 },
                 MatchArm {
-                    enum_name: SymbolId::NONE,
-                    variant_name: SymbolId::NONE,
-                    is_wildcard: true,
-                    bindings: [SymbolId::NONE; 8],
-                    binding_count: 0,
-                    body: else_expr,
+                    enum_name: SymbolId::NONE, variant_name: SymbolId::NONE, is_wildcard: true,
+                    bindings: [SymbolId::NONE; 8], binding_count: 0, body: else_expr,
                     span: Span::new(rb_then_end, end_pos),
                 },
             ];
             let (arm_start, arm_count) = self
-                .table
-                .pod
+                .table.pod
                 .push_match_arms_with_muts_and_refs(&arms, &[mut_mask, 0], &[ref_mask, 0]);
             let match_eid = self.table.pod.push_expr(
-                ExprView::Match {
-                    scrutinee,
-                    arm_start,
-                    arm_count,
-                },
+                ExprView::Match { scrutinee, arm_start, arm_count },
                 Span::new(kw_tok.span.start, end_pos),
             );
             self.record_match_hint_from_arm_types(match_eid, &[(then_expr, then_ty), (else_expr, else_ty)]);
@@ -1087,8 +1078,8 @@ impl<'a> PodParser<'a> {
     fn rewrite_std_net_str_call(&self, name: &str, args: &[ExprId]) -> Option<String> {
         if args.len() == 1 && (self.is_slice_expr(args[0]) || self.is_string_expr(args[0])) {
             return match name {
-                "std::net::TcpListener::bind" => Some("std::net::TcpListener::bind_str".to_string()),
-                "std::net::TcpStream::connect" => Some("std::net::TcpStream::connect_str".to_string()),
+                "std::net::TcpListener::bind" => Some("std::net::TcpListener::bind_str".into()),
+                "std::net::TcpStream::connect" => Some("std::net::TcpStream::connect_str".into()),
                 _ => None,
             };
         }

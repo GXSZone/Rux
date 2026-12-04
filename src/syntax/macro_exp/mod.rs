@@ -8,12 +8,14 @@
 
 pub mod builtin;
 pub(in crate::syntax) mod format_args;
+pub(in crate::syntax) mod format_specs;
 pub mod fragments;
 pub mod hygiene;
 pub mod matcher;
 pub mod proc_bridge;
 mod proc_derive;
 pub mod proc_dylib;
+mod std_derive;
 pub mod transcriber;
 pub mod tt;
 
