@@ -252,6 +252,56 @@ pub enum MirPtrOp {
     },
 }
 
+/// Four-lane (128-bit) SIMD vector operation kind executed over 4-slot aligned stack storage (`agg_slots[slot..slot+4]`) or scalar reductions.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirSimdKind {
+    Load4I32 = 0, Store4I32 = 1, Load4Local = 2, Splat4I32 = 3, Splat4F32 = 4,
+    Add4I32 = 5, Sub4I32 = 6, Mul4I32 = 7, Dot4I32 = 8, Sum4I32 = 9,
+    Add4F32 = 10, Mul4F32 = 11, Fma4F32 = 12, Sum4F32 = 13,
+}
+
+/// Compact 10-byte descriptor for `MirInst::SimdOp`, keeping `size_of::<MirInst>() <= 16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirSimdOp {
+    pub kind: MirSimdKind, pub lane_mask: u8,
+    pub dst: u16, pub a: u16, pub b: u16, pub c: u16,
+}
+
+impl MirSimdOp {
+    /// Visits all scalar virtual registers read or defined by this SIMD operation (`(vreg, is_def)`).
+    #[inline]
+    pub fn visit_vregs(self, mut f: impl FnMut(u16, bool)) {
+        match self.kind {
+            MirSimdKind::Load4I32 => f(self.b, false),
+            MirSimdKind::Store4I32 => f(self.a, false),
+            MirSimdKind::Splat4I32 | MirSimdKind::Splat4F32 => f(self.a, false),
+            MirSimdKind::Sum4I32 | MirSimdKind::Sum4F32 => f(self.dst, true),
+            _ => {}
+        }
+    }
+
+    /// Rewrites scalar virtual registers referenced by this SIMD operation.
+    #[inline]
+    pub fn rewrite_vregs(&mut self, include_defs: bool, mut f: impl FnMut(u16) -> u16) {
+        match self.kind {
+            MirSimdKind::Load4I32 => self.b = f(self.b),
+            MirSimdKind::Store4I32 | MirSimdKind::Splat4I32 | MirSimdKind::Splat4F32 => {
+                self.a = f(self.a);
+            }
+            MirSimdKind::Sum4I32 | MirSimdKind::Sum4F32 if include_defs => self.dst = f(self.dst),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub fn max_vreg(self) -> u16 {
+        let mut m = 0;
+        self.visit_vregs(|r, _| m = m.max(r));
+        m
+    }
+}
+
 /// Binary arithmetic operations for IEEE-754 `f32`/`f64` scalar values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatBinOp {
@@ -879,6 +929,7 @@ pub enum MirInst {
     },
     VecOp(MirVecOp),
     FloatOp(MirFloatOp),
+    SimdOp(MirSimdOp),
     LoadImm64 {
         dst: u16,
         lo: u32,

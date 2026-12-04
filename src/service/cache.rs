@@ -729,6 +729,7 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 fp_vregs,
                 wide_vregs,
                 has_64bit_vreg,
+                uses_call_span_pool: false,
             },
             data_sections: Vec::new(),
             ext_relocs: Vec::new(),

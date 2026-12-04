@@ -16,6 +16,7 @@ mod frame;
 mod indirect;
 mod intrinsics;
 mod ptr;
+mod simd_dbg;
 mod sys;
 mod vec;
 mod wide64;
@@ -76,7 +77,15 @@ fn emit_object_with_plan_and_c_abi(
     ctx: CAbiEmitContext<'_>,
 ) -> ObjectCode {
     let has_calls = plan.has_calls;
-    let pool: &[PhysReg] = if has_calls { &CALL_POOL } else { &LEAF_POOL };
+    let pool: &[PhysReg] = if has_calls {
+        if plan.uses_call_span_pool {
+            &CALL_UNIFIED_POOL
+        } else {
+            &CALL_POOL
+        }
+    } else {
+        &LEAF_POOL
+    };
 
     let saved_regs: Vec<PhysReg> = plan
         .used_pool_indices
@@ -891,6 +900,7 @@ fn emit_object_with_plan_and_c_abi(
                 &mf.float_consts,
                 fop,
             ),
+            MirInst::SimdOp(sop) => simd_dbg::simd::emit_simd_op(&mut code, &plan, pool, &layout, sop),
             MirInst::LoadImm64 { dst, lo, hi } => {
                 wide64::emit_load_imm64(&mut code, &plan, pool, cs_bytes, dst, lo, hi);
             }

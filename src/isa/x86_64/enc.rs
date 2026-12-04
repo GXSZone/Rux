@@ -45,6 +45,10 @@ pub(super) const LEAF_POOL: [PhysReg; 11] = [
 /// Non-leaf register pool (5 ABI-universal callee-saved registers preserved across Win64 & SysV64 calls).
 pub(super) const CALL_POOL: [PhysReg; 5] = [EBX, R12D, R13D, R14D, R15D];
 
+/// Extended non-leaf pool: `0..5` match `CALL_POOL` (callee-saved), `5..9` are universal caller-saved (`R10D, R11D, R8D, R9D`) usable by non-call-crossing intervals.
+pub(super) const CALL_UNIFIED_POOL: [PhysReg; 9] =
+    [EBX, R12D, R13D, R14D, R15D, R10D, R11D, R8D, R9D];
+
 const WIN64_ARG_REGS: [PhysReg; 4] = [ECX, EDX, R8D, R9D];
 const SYSV64_ARG_REGS: [PhysReg; 6] = [EDI, ESI, EDX, ECX, R8D, R9D];
 

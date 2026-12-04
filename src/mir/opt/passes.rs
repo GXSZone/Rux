@@ -594,6 +594,11 @@ pub(super) fn pass_local_cse_into(
                 }
                 out.push(MirInst::StdRt { op, dst, a, b, c });
             }
+            MirInst::SimdOp(mut sop) => {
+                sop.rewrite_vregs(false, |r| canon(r, &alias));
+                sop.visit_vregs(|r, is_def| if is_def { kill_reg(r, &mut expr_map, &mut alias); });
+                out.push(MirInst::SimdOp(sop));
+            }
         }
     }
 }
@@ -1047,6 +1052,10 @@ pub(super) fn pass_canonical_renumber_with_pools(
             } => {
                 op.rewrite_vregs(&mut dst, &mut a, &mut b, &mut c, true, &mut map_v);
                 MirInst::StdRt { op, dst, a, b, c }
+            }
+            MirInst::SimdOp(mut sop) => {
+                sop.rewrite_vregs(true, &mut map_v);
+                MirInst::SimdOp(sop)
             }
         };
         out.push(mapped);

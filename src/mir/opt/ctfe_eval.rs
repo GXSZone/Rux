@@ -190,6 +190,7 @@ pub(super) fn max_vreg_and_label(insts: &[MirInst], call_args_pool: &[CallArgEnt
             MirInst::InlineAsm { .. } => {}
             MirInst::Intrinsic(iop) => max_r = max_r.max(iop.max_vreg()),
             MirInst::StdRt { op, dst, a, b, c } => max_r = max_r.max(op.max_vreg(dst, a, b, c)),
+            MirInst::SimdOp(sop) => max_r = max_r.max(sop.max_vreg()),
         }
     }
     (max_r, max_l)

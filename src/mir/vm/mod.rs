@@ -6,6 +6,7 @@
 mod a3_vm;
 mod float_vm;
 mod ptr_vm;
+mod simd;
 mod std_rt_vm;
 mod sys_heap;
 
@@ -320,6 +321,11 @@ impl MirVm {
                 | MirInst::JumpIfZero { cond_reg: src, .. } => m.max(src as usize),
                 MirInst::PrintStr { .. } | MirInst::Label(_) | MirInst::Jump(_) => m,
                 MirInst::FloatOp(fop) => m.max(float_max_vreg(fop)),
+                MirInst::SimdOp(sop) => m
+                    .max(sop.dst as usize)
+                    .max(sop.a as usize)
+                    .max(sop.b as usize)
+                    .max(sop.c as usize),
                 MirInst::LoadImm64 { dst, .. } | MirInst::LoadParam64 { dst, .. } => {
                     m.max(dst as usize)
                 }
@@ -851,6 +857,10 @@ impl MirVm {
                 MirInst::FloatOp(fop) => {
                     let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];
                     rf.exec_float_op(fop, &mf.float_consts, args, frame_slice, stdout);
+                }
+                MirInst::SimdOp(sop) => {
+                    let frame_slice = &mut vm_stack[frame_base..frame_base + stack_cap];
+                    let _ = simd::exec_simd_op(sop, &mut rf, &mut Vec::new(), frame_slice, rodata);
                 }
                 MirInst::StdRt { op, dst, a, b, c } => {
                     std_rt_vm::exec_std_rt_op(

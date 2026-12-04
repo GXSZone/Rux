@@ -9,6 +9,7 @@ mod fp;
 mod frame;
 mod indirect;
 mod ptr;
+mod simd_dbg;
 mod sys;
 mod verifier;
 mod verifier_sys;
@@ -60,6 +61,23 @@ const NON_LEAF_POOL: [(u8, bool); 6] = [
     (22, true),
     (23, true),
     (24, true),
+];
+
+/// Extended non-leaf pool: `0..6` match `NON_LEAF_POOL`, `6..13` are caller-saved (`w12..w15, w9..w11`) usable by non-call-crossing intervals.
+const NON_LEAF_UNIFIED_POOL: [(u8, bool); 13] = [
+    (19, true),
+    (20, true),
+    (21, true),
+    (22, true),
+    (23, true),
+    (24, true),
+    (12, false),
+    (13, false),
+    (14, false),
+    (15, false),
+    (9, false),
+    (10, false),
+    (11, false),
 ];
 
 // ============================================================================
@@ -134,7 +152,11 @@ fn emit_object_with_plan_for_target(
     ctx: CAbiEmitContext<'_>,
 ) -> ObjectCode {
     let pool: &[(u8, bool)] = if plan.has_calls {
-        &NON_LEAF_POOL
+        if plan.uses_call_span_pool {
+            &NON_LEAF_UNIFIED_POOL
+        } else {
+            &NON_LEAF_POOL
+        }
     } else {
         &LEAF_POOL
     };
@@ -853,6 +875,14 @@ fn emit_object_with_plan_for_target(
                 &param_table,
                 &mf.float_consts,
                 fop,
+            ),
+            MirInst::SimdOp(sop) => simd_dbg::simd::emit_simd_op(
+                &mut code,
+                &plan,
+                pool,
+                spill_word_base,
+                agg_word_base,
+                sop,
             ),
             MirInst::LoadImm64 { dst, lo, hi } => {
                 wide64::emit_load_imm64(&mut code, &plan, pool, spill_word_base, dst, lo, hi);

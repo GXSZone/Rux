@@ -434,6 +434,7 @@ impl LinearScanRegAlloc {
                 MirInst::StdRt { op, dst, a, b, c } => {
                     op.visit_vregs(dst, a, b, c, |r, _| touch(r, i))
                 }
+                MirInst::SimdOp(sop) => sop.visit_vregs(|r, _| touch(r, i)),
             }
         }
 

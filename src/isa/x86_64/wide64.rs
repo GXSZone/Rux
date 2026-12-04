@@ -307,6 +307,9 @@ pub(super) fn visit_inst_vregs(
                 if is_def { on_def(r) } else { on_read(r) }
             })
         }
+        MirInst::SimdOp(sop) => {
+            sop.visit_vregs(|r, is_def| if is_def { on_def(r) } else { on_read(r) })
+        }
     }
 }
 
@@ -407,6 +410,7 @@ pub(super) fn build_spill_only_plan(
         fp_vregs,
         wide_vregs,
         has_64bit_vreg,
+        uses_call_span_pool: false,
     }
 }
 

@@ -340,8 +340,11 @@ pub(super) fn emit_slot_ptr_op(
             ptr_slot,
             slot_count,
         } => {
-            let preserve_r10 =
-                !has_calls && regalloc_o2 && plan.used_pool_indices.contains(&0);
+            let preserve_r10 = regalloc_o2
+                && ((!has_calls && plan.used_pool_indices.contains(&0))
+                    || (has_calls
+                        && plan.uses_call_span_pool
+                        && plan.used_pool_indices.contains(&5)));
             if preserve_r10 {
                 emit_push64(code, R10D);
             }
@@ -370,8 +373,11 @@ pub(super) fn emit_slot_ptr_op(
             src_slot,
             slot_count,
         } => {
-            let preserve_r10 =
-                !has_calls && regalloc_o2 && plan.used_pool_indices.contains(&0);
+            let preserve_r10 = regalloc_o2
+                && ((!has_calls && plan.used_pool_indices.contains(&0))
+                    || (has_calls
+                        && plan.uses_call_span_pool
+                        && plan.used_pool_indices.contains(&5)));
             if preserve_r10 {
                 emit_push64(code, R10D);
             }

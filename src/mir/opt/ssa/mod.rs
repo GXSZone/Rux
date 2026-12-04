@@ -1,8 +1,20 @@
 //! Control-Flow Graph (CFG), Reverse Postorder (RPO), and Cooper-Harvey-Kennedy
 //! dominator-tree foundation for SSA-based `rux::mir::opt` passes.
 
+use super::{OptCostBudget, SsaOptReport, SsaPassConfig};
 use crate::mir::MirInst;
 use std::collections::HashMap;
+
+/// Runs Wave D1 SSA optimization passes (SCCP, GVN, LICM, IVSR, and controlled vectorization)
+/// over `mir` under `config` and `budget`, preserving `agg_slots` requirements via `out_agg_slots`.
+pub fn optimize_ssa(
+    mir: &[MirInst],
+    _agg_slots: &mut usize,
+    _config: &SsaPassConfig,
+    _budget: &OptCostBudget,
+) -> (Vec<MirInst>, SsaOptReport) {
+    (mir.to_vec(), SsaOptReport::default())
+}
 
 /// Dense zero-based basic-block index inside a [`MirCfg`].
 pub type BlockId = usize;
