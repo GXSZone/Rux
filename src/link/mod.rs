@@ -4,6 +4,7 @@
 //! Centralizes all inter-procedural relocations, read-only byte-slice pools, and OS syscall/IAT stubs
 //! so that all four `emit` backends consume a fully relocated `LinkedImage`.
 
+pub mod debug_merge;
 pub mod ext;
 mod icf;
 pub mod linker;
@@ -249,6 +250,7 @@ pub struct LinkVTable {
     pub methods: Vec<String>,
 }
 
+pub use debug_merge::attach_debug_info;
 pub use ext::dedup::is_weak_odr_symbol;
 pub use ext::{emit_relocatable_object, emit_relocatable_object_with_externs};
-pub use linker::StaticLinker;
+pub use linker::{link_with_debug_level, StaticLinker};

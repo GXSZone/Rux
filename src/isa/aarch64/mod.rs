@@ -29,6 +29,7 @@ use enc::{
 #[cfg(test)]
 use enc::enc_mov_w;
 
+use crate::core::debug_info::SourceFileTable;
 use crate::core::{BinaryOp, IsaKind, TargetTriple};
 use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
@@ -91,12 +92,7 @@ fn build_o0_plan(mir: &[MirInst]) -> RegAllocPlan {
 
 /// Encodes a single `MirFunction` into self-contained AArch64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, regalloc_o2: bool) -> ObjectCode {
-    emit_object_with_c_abi(
-        mf,
-        TargetTriple::AArch64Linux,
-        regalloc_o2,
-        CAbiEmitContext::empty(),
-    )
+    emit_object_with_debug(mf, TargetTriple::AArch64Linux, regalloc_o2, CAbiEmitContext::empty(), None)
 }
 
 /// Encodes a single `MirFunction` with target-specific AAPCS64 C ABI metadata (`Linux` vs `MacOS`).
@@ -105,6 +101,27 @@ pub fn emit_object_with_c_abi(
     target: TargetTriple,
     regalloc_o2: bool,
     ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
+    emit_object_with_debug(mf, target, regalloc_o2, ctx, None)
+}
+
+/// Compiles a `MirFunction` to AArch64 `ObjectCode` with optional debug line/unwind maps.
+pub fn compile_mir_to_a64(
+    mf: &MirFunction,
+    target: TargetTriple,
+    regalloc_o2: bool,
+    source_files: Option<&SourceFileTable>,
+) -> ObjectCode {
+    emit_object_with_debug(mf, target, regalloc_o2, CAbiEmitContext::empty(), source_files)
+}
+
+/// Encodes a single `MirFunction` with C ABI metadata and optional debug line/unwind maps.
+pub fn emit_object_with_debug(
+    mf: &MirFunction,
+    target: TargetTriple,
+    regalloc_o2: bool,
+    ctx: CAbiEmitContext<'_>,
+    source_files: Option<&SourceFileTable>,
 ) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::AArch64);
@@ -130,7 +147,7 @@ pub fn emit_object_with_c_abi(
     if regalloc_o2 {
         wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
-    emit_object_with_plan_for_target(mf, target, regalloc_o2, plan, ctx)
+    emit_object_with_plan_for_target(mf, target, regalloc_o2, plan, ctx, source_files)
 }
 
 #[cfg(test)]
@@ -141,6 +158,7 @@ fn emit_object_with_plan(mf: &MirFunction, regalloc_o2: bool, plan: RegAllocPlan
         regalloc_o2,
         plan,
         CAbiEmitContext::empty(),
+        None,
     )
 }
 
@@ -150,6 +168,7 @@ fn emit_object_with_plan_for_target(
     regalloc_o2: bool,
     plan: RegAllocPlan,
     ctx: CAbiEmitContext<'_>,
+    source_files: Option<&SourceFileTable>,
 ) -> ObjectCode {
     let pool: &[(u8, bool)] = if plan.has_calls {
         if plan.uses_call_span_pool {
@@ -225,21 +244,26 @@ fn emit_object_with_plan_for_target(
     let mut relocs = Vec::new();
     let mut label_offsets: HashMap<u16, usize> = HashMap::new();
     let mut patches: Vec<BranchPatch> = Vec::new();
+    let mut dbg = simd_dbg::dbg_map::A64DebugTracker::new(mf.debug_meta.as_deref(), source_files);
 
     if frame_bytes > 0 {
         emit_sp_sub(&mut code, frame_bytes);
+        if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::A64UnwindEvent::SubSp { code_len: code.len(), bytes: frame_bytes }); }
         let mut slot8 = extra_out_slots as u16;
         if save_lr {
             push_inst(&mut code, enc_str_x_sp(30, slot8));
+            if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::A64UnwindEvent::SaveReg { code_len: code.len(), reg: 30 }); }
             slot8 += 1;
         }
         for &creg in &saved_callee_regs {
             push_inst(&mut code, enc_str_x_sp(creg, slot8));
+            if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::A64UnwindEvent::SaveReg { code_len: code.len(), reg: creg }); }
             slot8 += 1;
         }
         for (i, &dreg) in saved_fp_regs.iter().enumerate() {
             fp::emit_str_d_sp(&mut code, dreg, fp_save_slot8_base + i);
         }
+        if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::A64UnwindEvent::FinishPrologue { code_len: code.len() }); }
     }
     if let Some(ref callee) = c_callee {
         c_abi::emit_c_abi_prologue(&mut code, callee, c_staging_byte_base);
@@ -305,6 +329,7 @@ fn emit_object_with_plan_for_target(
     let mut pc = 0usize;
     while pc < mf.insts.len() {
         let inst = mf.insts[pc];
+        let inst_code_start = code.len();
 
         // Peephole Branch Fusion: fuse single-use `BinOp/BinOp64(cmp) + JumpIfZero` into direct `cmp + b.cond`.
         if regalloc_o2 {
@@ -361,6 +386,7 @@ fn emit_object_with_plan_for_target(
                             target_label,
                             kind: BranchKind::BCond { cond: inv_cond },
                         });
+                        if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
                         pc += 2;
                         continue;
                     }
@@ -1023,6 +1049,7 @@ fn emit_object_with_plan_for_target(
                 );
             }
         }
+        if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
         pc += 1;
     }
 
@@ -1033,6 +1060,7 @@ fn emit_object_with_plan_for_target(
 
     patch_branches(&mut code, &label_offsets, &patches);
 
+    let (debug_lines, frame_unwind) = simd_dbg::dbg_map::A64DebugTracker::finish(dbg);
     ObjectCode {
         symbol_name: mf.symbol_name.clone(),
         code,
@@ -1040,7 +1068,9 @@ fn emit_object_with_plan_for_target(
         strings: mf.strings.clone(),
         regalloc: plan,
         data_sections: Vec::new(),
-        ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
+        ext_relocs: Vec::new(),
+        debug_lines,
+        frame_unwind,
     }
 }
 

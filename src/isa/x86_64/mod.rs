@@ -3,6 +3,7 @@
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `aarch64`, `link`, `emit`, and `service`.
 
+use crate::core::debug_info::SourceFileTable;
 use crate::core::{AbiKind, BinaryOp, IsaKind};
 use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
@@ -30,7 +31,7 @@ fn build_spill_only_plan(mir: &[MirInst]) -> RegAllocPlan {
 
 /// Encodes a single `MirFunction` into self-contained x86-64 `ObjectCode`.
 pub fn emit_object(mf: &MirFunction, abi: AbiKind, regalloc_o2: bool) -> ObjectCode {
-    emit_object_with_c_abi(mf, abi, regalloc_o2, CAbiEmitContext::empty())
+    emit_object_with_debug(mf, abi, regalloc_o2, CAbiEmitContext::empty(), None)
 }
 
 /// Encodes a single `MirFunction` into x86-64 `ObjectCode` using module-level C ABI metadata.
@@ -39,6 +40,27 @@ pub fn emit_object_with_c_abi(
     abi: AbiKind,
     regalloc_o2: bool,
     ctx: CAbiEmitContext<'_>,
+) -> ObjectCode {
+    emit_object_with_debug(mf, abi, regalloc_o2, ctx, None)
+}
+
+/// Compiles a `MirFunction` to x86-64 `ObjectCode` with optional debug line/unwind maps.
+pub fn compile_mir_to_x64(
+    mf: &MirFunction,
+    abi: AbiKind,
+    regalloc_o2: bool,
+    source_files: Option<&SourceFileTable>,
+) -> ObjectCode {
+    emit_object_with_debug(mf, abi, regalloc_o2, CAbiEmitContext::empty(), source_files)
+}
+
+/// Encodes a single `MirFunction` into x86-64 `ObjectCode` with C ABI metadata and debug maps.
+pub fn emit_object_with_debug(
+    mf: &MirFunction,
+    abi: AbiKind,
+    regalloc_o2: bool,
+    ctx: CAbiEmitContext<'_>,
+    source_files: Option<&SourceFileTable>,
 ) -> ObjectCode {
     let mut plan = if regalloc_o2 {
         let p = LinearScanRegAlloc::allocate_fn(mf, IsaKind::X86_64);
@@ -56,7 +78,7 @@ pub fn emit_object_with_c_abi(
     if regalloc_o2 {
         wide64::ensure_o2_ptr_vregs(&mf.insts, &mf.inline_asms, &mf.call_args_pool, &mut plan);
     }
-    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, ctx)
+    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, ctx, source_files)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -66,7 +88,7 @@ fn emit_object_with_plan(
     regalloc_o2: bool,
     plan: RegAllocPlan,
 ) -> ObjectCode {
-    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, CAbiEmitContext::empty())
+    emit_object_with_plan_and_c_abi(mf, abi, regalloc_o2, plan, CAbiEmitContext::empty(), None)
 }
 
 fn emit_object_with_plan_and_c_abi(
@@ -75,6 +97,7 @@ fn emit_object_with_plan_and_c_abi(
     regalloc_o2: bool,
     plan: RegAllocPlan,
     ctx: CAbiEmitContext<'_>,
+    source_files: Option<&SourceFileTable>,
 ) -> ObjectCode {
     let has_calls = plan.has_calls;
     let pool: &[PhysReg] = if has_calls {
@@ -156,10 +179,12 @@ fn emit_object_with_plan_and_c_abi(
     let mut short_pcs: HashSet<usize> = HashSet::new();
     let mut code = Vec::with_capacity(mf.insts.len() * 8 + 32);
     let mut relocs = Vec::new();
+    let mut dbg = simd_dbg::dbg_map::X64DebugTracker::new(mf.debug_meta.as_deref(), source_files);
 
     for pass in 0..2 {
         code.clear();
         relocs.clear();
+        if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::ResetPass); }
         let mut label_offsets: HashMap<u16, usize> = HashMap::new();
         let mut fixups: Vec<BranchFixup> = Vec::new();
         let mut epilogue_fixups: Vec<(usize, usize)> = Vec::new();
@@ -167,11 +192,18 @@ fn emit_object_with_plan_and_c_abi(
         // 1. Emit 16-byte-aligned stack frame prologue (with Win64 32B shadow space when non-leaf).
         if !omit_frame {
             code.push(0x55); // push rbp
+            if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::PushReg { code_len: code.len(), hw: 5, ext: false }); }
             code.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::SetFp { code_len: code.len(), fp_reg: 5, fp_offset: 0 }); }
             for &reg in &saved_regs {
                 emit_push64(&mut code, reg);
+                if let Some(d) = dbg.as_mut() { d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::PushReg { code_len: code.len(), hw: reg.hw, ext: reg.ext }); }
             }
             emit_sub_rsp(&mut code, sub_rsp);
+            if let Some(d) = dbg.as_mut() {
+                d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::SubSp { code_len: code.len(), bytes: sub_rsp });
+                d.on_unwind(simd_dbg::dbg_map::X64UnwindEvent::FinishPrologue { code_len: code.len() });
+            }
             if !saved_xmms.is_empty() {
                 fp::emit_save_xmms_win64(&mut code, &layout, &saved_xmms);
             }
@@ -198,6 +230,7 @@ fn emit_object_with_plan_and_c_abi(
     let mut pc = 0usize;
     while pc < mf.insts.len() {
         let inst = mf.insts[pc];
+        let inst_code_start = code.len();
 
         // Parallel entry parameter scheduling to protect incoming ABI registers (`rsi`/`rdi`/`r8`/`r9`).
         if matches!(
@@ -225,6 +258,7 @@ fn emit_object_with_plan_and_c_abi(
                 )
             };
             if consumed > 0 {
+                if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
                 pc += consumed;
                 continue;
             }
@@ -260,6 +294,7 @@ fn emit_object_with_plan_and_c_abi(
                                 store_vreg(&mut code, &plan, pool, cs_bytes, dst, EAX);
                             }
                         }
+                        if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
                         pc += 2;
                         continue;
                     }
@@ -316,6 +351,7 @@ fn emit_object_with_plan_and_c_abi(
                             target_label,
                             Some(inv_jcc),
                         );
+                        if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
                         pc += 2;
                         continue;
                     }
@@ -1006,6 +1042,7 @@ fn emit_object_with_plan_and_c_abi(
                 emit_select(&mut code, &plan, pool, cs_bytes, dst, cond_reg, true_val, false_val);
             }
         }
+        if let Some(d) = dbg.as_mut() { d.record_inst_line(pc, inst_code_start, code.len()); }
         pc += 1;
     }
 
@@ -1026,6 +1063,7 @@ fn emit_object_with_plan_and_c_abi(
     }
     }
 
+    let (debug_lines, frame_unwind) = simd_dbg::dbg_map::X64DebugTracker::finish(dbg);
     ObjectCode {
         symbol_name: mf.symbol_name.clone(),
         code,
@@ -1033,7 +1071,9 @@ fn emit_object_with_plan_and_c_abi(
         strings: mf.strings.clone(),
         regalloc: plan,
         data_sections: Vec::new(),
-        ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
+        ext_relocs: Vec::new(),
+        debug_lines,
+        frame_unwind,
     }
 }
 

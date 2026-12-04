@@ -31,16 +31,16 @@ pub struct MirOptimizer;
 impl MirOptimizer {
     /// Runs intraprocedural fixed-point optimization over a single function's MIR stream.
     pub fn optimize(mir: &[MirInst]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, None, None, &mut [], &[], None)
+        Self::optimize_impl(mir, None, None, &mut [], &[], None, None)
     }
 
     /// Runs fixed-point optimization including IEEE-754 constant folding against `float_consts`.
     pub fn optimize_with_floats(mir: &[MirInst], float_consts: &mut Vec<u64>) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), None, &mut [], &[], None)
+        Self::optimize_impl(mir, Some(float_consts), None, &mut [], &[], None, None)
     }
 
     pub fn optimize_with_asms(mir: &[MirInst], float_consts: &mut Vec<u64>, inline_asms: &mut [MirAsmSpec]) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), &mut [], &[], None)
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), &mut [], &[], None, None)
     }
 
     pub fn optimize_with_pools(
@@ -50,7 +50,7 @@ impl MirOptimizer {
         call_args_pool: &mut [CallArgEntry],
         ptr_offsets: &[MirPtrOffsetSpec],
     ) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets, None)
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets, None, None)
     }
 
     pub fn optimize_with_pools_and_slots(
@@ -61,14 +61,15 @@ impl MirOptimizer {
         ptr_offsets: &[MirPtrOffsetSpec],
         agg_slots: &mut usize,
     ) -> (Vec<MirInst>, MirOptStats) {
-        Self::optimize_impl(
-            mir,
-            Some(float_consts),
-            Some(inline_asms),
-            call_args_pool,
-            ptr_offsets,
-            Some(agg_slots),
-        )
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets, Some(agg_slots), None)
+    }
+
+    pub(crate) fn optimize_with_debug(
+        mir: &[MirInst], float_consts: &mut Vec<u64>, inline_asms: &mut [MirAsmSpec],
+        call_args_pool: &mut [CallArgEntry], ptr_offsets: &[MirPtrOffsetSpec], agg_slots: &mut usize,
+        debug_meta: Option<&mut crate::core::debug_info::MirFnDebugMeta>,
+    ) -> (Vec<MirInst>, MirOptStats) {
+        Self::optimize_impl(mir, Some(float_consts), Some(inline_asms), call_args_pool, ptr_offsets, Some(agg_slots), debug_meta)
     }
 
     fn optimize_impl(
@@ -78,6 +79,7 @@ impl MirOptimizer {
         call_args_pool: &mut [CallArgEntry],
         ptr_offsets: &[MirPtrOffsetSpec],
         agg_slots: Option<&mut usize>,
+        debug_meta: Option<&mut crate::core::debug_info::MirFnDebugMeta>,
     ) -> (Vec<MirInst>, MirOptStats) {
         let mut stats = MirOptStats { raw_inst_count: mir.len(), ..Default::default() };
         let mut cur = super::slot_promo::pass_promote_loop_scalar_slots(mir, call_args_pool, ptr_offsets);
@@ -143,6 +145,14 @@ impl MirOptimizer {
 
         cur = pass_canonical_renumber_with_pools(&cur, inline_asms.as_deref_mut(), call_args_pool);
         stats.opt_inst_count = cur.len();
+        if let Some(meta) = debug_meta {
+            let (rlen, olen) = (mir.len().max(1), cur.len());
+            if olen == 0 {
+                meta.locs.clear();
+            } else if mir != cur.as_slice() {
+                meta.remap_inst_indices(|old| Some(((old as usize * olen) / rlen).min(olen - 1) as u32));
+            }
+        }
         (cur, stats)
     }
 

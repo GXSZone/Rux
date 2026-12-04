@@ -4,8 +4,13 @@
 //! `crate::link` (including sibling `super::runtime`), never referencing `syntax`, `sema`,
 //! `emit`, or `service`.
 
+use crate::core::debug_info::DebugInfoLevel;
 use crate::core::{IsaKind, OptLevel, SymbolInterner, TargetTriple};
 use crate::isa::{emit_function_object_with_c_abi, CAbiEmitContext, ObjectCode, RelocTarget};
+use crate::link::debug_merge::{
+    attach_debug_info as merge_attach_debug_info, compile_module_objects_with_debug,
+    infer_module_debug_level,
+};
 use crate::link::ext::reloc::{
     patch_byte_slice_handle, patch_call_reloc, patch_float_const_reloc, patch_pc_rel_addr,
 };
@@ -192,11 +197,40 @@ impl StaticLinker {
             .insts
             .iter()
             .any(|inst| matches!(inst, MirInst::LoadParam { .. }));
-        let objects = Self::compile_module_objects(mir_mod, target, opt);
+        let objects = if mir_mod.source_files.is_some()
+            && mir_mod.functions.iter().any(|f| f.debug_meta.is_some())
+        {
+            compile_module_objects_with_debug(mir_mod, target, opt)
+        } else {
+            Self::compile_module_objects(mir_mod, target, opt)
+        };
+        let mut image = Self::link_mir_objects_with_ext(
+            mir_mod,
+            &objects,
+            target,
+            opt,
+            entry_uses_params,
+            ext_opts,
+        )?;
+        let level = infer_module_debug_level(mir_mod);
+        if level.is_enabled() {
+            merge_attach_debug_info(&mut image, mir_mod, &objects, level);
+        }
+        Ok(image)
+    }
+
+    pub(crate) fn link_mir_objects_with_ext(
+        mir_mod: &MirModule,
+        objects: &[ObjectCode],
+        target: TargetTriple,
+        opt: OptLevel,
+        entry_uses_params: bool,
+        ext_opts: &ExtLinkOptions,
+    ) -> Result<LinkedImage, String> {
         let vtables = link_vtables_from_mir(&mir_mod.vtables);
         let merged_opts = Self::build_mir_ext_opts(mir_mod, Some(ext_opts));
         Self::link_objects_dispatch(
-            &objects,
+            objects,
             &vtables,
             mir_mod.entry_index,
             target,
@@ -205,6 +239,26 @@ impl StaticLinker {
             entry_uses_params,
             &merged_opts,
         )
+    }
+
+    /// Compiles and links a `MirModule` with an explicit [`DebugInfoLevel`].
+    pub fn link_with_debug_level(
+        mir_mod: &MirModule,
+        target: TargetTriple,
+        opt: OptLevel,
+        level: DebugInfoLevel,
+    ) -> Result<LinkedImage, String> {
+        link_with_debug_level(mir_mod, target, opt, level)
+    }
+
+    /// Merges MIR and ISA debug metadata onto a linked image in place.
+    pub fn attach_debug_info(
+        image: &mut LinkedImage,
+        mir_mod: &MirModule,
+        objects: &[ObjectCode],
+        level: DebugInfoLevel,
+    ) {
+        merge_attach_debug_info(image, mir_mod, objects, level);
     }
 
     /// Backward-compatible standalone compile-and-link entry point.
@@ -244,10 +298,16 @@ impl StaticLinker {
             ));
         }
         let target = TargetTriple::host();
-        let objects = Self::compile_module_objects(mir_mod, target, opt);
+        let objects = if mir_mod.source_files.is_some()
+            && mir_mod.functions.iter().any(|f| f.debug_meta.is_some())
+        {
+            compile_module_objects_with_debug(mir_mod, target, opt)
+        } else {
+            Self::compile_module_objects(mir_mod, target, opt)
+        };
         let vtables = link_vtables_from_mir(&mir_mod.vtables);
         let merged_opts = Self::build_mir_ext_opts(mir_mod, Some(ext_opts));
-        Self::link_objects_dispatch(
+        let mut image = Self::link_objects_dispatch(
             &objects,
             &vtables,
             mir_mod.entry_index,
@@ -256,7 +316,12 @@ impl StaticLinker {
             RuntimeKind::HostJit(callbacks),
             true,
             &merged_opts,
-        )
+        )?;
+        let level = infer_module_debug_level(mir_mod);
+        if level.is_enabled() {
+            merge_attach_debug_info(&mut image, mir_mod, &objects, level);
+        }
+        Ok(image)
     }
 
     /// Legacy host-JIT entry point populating console callbacks (OS callbacks default to zero and error if invoked).
@@ -957,5 +1022,129 @@ impl StaticLinker {
                     str_idx, sym_name
                 )
             })
+    }
+}
+
+/// Compiles and links `mir_mod` with an explicit [`DebugInfoLevel`].
+///
+/// When `level == DebugInfoLevel::None`, skips debug compilation and leaves `debug_info == None`.
+pub fn link_with_debug_level(
+    mir_mod: &MirModule,
+    target: TargetTriple,
+    opt: OptLevel,
+    level: DebugInfoLevel,
+) -> Result<LinkedImage, String> {
+    if mir_mod.functions.is_empty() {
+        return Err("Cannot link empty MirModule: no functions defined".to_string());
+    }
+    if mir_mod.entry_index >= mir_mod.functions.len() {
+        return Err(format!(
+            "Invalid MirModule entry_index {} (total functions: {})",
+            mir_mod.entry_index,
+            mir_mod.functions.len()
+        ));
+    }
+
+    let entry_uses_params = mir_mod.functions[mir_mod.entry_index]
+        .insts
+        .iter()
+        .any(|inst| matches!(inst, MirInst::LoadParam { .. }));
+    let objects = if level.is_enabled() {
+        compile_module_objects_with_debug(mir_mod, target, opt)
+    } else {
+        StaticLinker::compile_module_objects(mir_mod, target, opt)
+    };
+    let mut image = StaticLinker::link_mir_objects_with_ext(
+        mir_mod,
+        &objects,
+        target,
+        opt,
+        entry_uses_params,
+        &ExtLinkOptions::default(),
+    )?;
+    if level.is_enabled() {
+        merge_attach_debug_info(&mut image, mir_mod, &objects, level);
+    }
+    Ok(image)
+}
+
+#[cfg(test)]
+mod debug_link_tests {
+    use super::*;
+    use crate::core::cold_meta::InlineHint;
+    use crate::core::debug_info::{DebugImageInfo, DebugSpanRef, LineCol, MirFnDebugMeta, SourceFileTable};
+    use crate::core::SymbolId;
+    use crate::mir::{MirFunction, MirOptStats};
+
+    #[test]
+    fn link_with_debug_level_none_vs_full_across_targets() {
+        let src = "fn main() -> i32 {\n    let x: i32 = 42;\n    x\n}\n";
+        let mut sf = SourceFileTable::new();
+        let f0 = sf.register_file("src/main.rs", src);
+        let let_x = src.find("let x").unwrap() as u32;
+        let mut meta = MirFnDebugMeta {
+            file_id: f0,
+            decl_span: DebugSpanRef::new(f0, 0, src.len() as u32),
+            locs: Vec::new(),
+            locals: Vec::new(),
+        };
+        meta.record_loc(0, DebugSpanRef::new(f0, let_x, let_x + 16));
+
+        let main_fn = MirFunction {
+            name_sym: SymbolId(0),
+            symbol_name: "main".into(),
+            agg_slots: 0,
+            strings: Vec::new(),
+            callees: Vec::new(),
+            float_consts: Vec::new(),
+            inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: Vec::new(),
+            insts: vec![MirInst::LoadImm { dst: 0, imm: 42 }, MirInst::Ret { src: 0 }],
+            opt_stats: MirOptStats::default(),
+            inline_hint: InlineHint::None,
+            is_cold: false,
+            c_abi_sig_idx: None,
+            export_symbol: None,
+            c_call_metas: Vec::new(),
+            debug_meta: Some(Box::new(meta)),
+        };
+        let mut sym_to_fn = HashMap::new();
+        sym_to_fn.insert(SymbolId(0), 0);
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".into(), 0);
+        let mir_dbg = MirModule {
+            functions: vec![main_fn],
+            entry_index: 0,
+            sym_to_fn,
+            name_to_fn,
+            vtables: Vec::new(),
+            extern_imports: Vec::new(),
+            c_abi_sigs: Vec::new(),
+            source_files: Some(sf),
+        };
+
+        let img_none = link_with_debug_level(&mir_dbg, TargetTriple::X86_64Windows, OptLevel::O2, DebugInfoLevel::None)
+            .expect("none link");
+        assert!(img_none.debug_info.is_none());
+
+        for target in [
+            TargetTriple::X86_64Windows,
+            TargetTriple::X86_64Linux,
+            TargetTriple::AArch64Linux,
+            TargetTriple::AArch64MacOS,
+        ] {
+            let img = link_with_debug_level(&mir_dbg, target, OptLevel::O0, DebugInfoLevel::Full)
+                .expect("full link");
+            let dbg = img.debug_info.as_ref().expect("debug_info");
+            assert_eq!(dbg.image_guid, DebugImageInfo::derive_guid(&img.code, &dbg.source_files));
+            let main_dbg = &dbg.functions[0];
+            assert_eq!(main_dbg.code_offset as usize, img.entry_offset);
+            let first = main_dbg.lines[0];
+            assert_eq!(
+                dbg.resolve_code_location(main_dbg.code_offset + first.code_offset),
+                Some((0, LineCol::new(2, 5)))
+            );
+        }
     }
 }
