@@ -8,6 +8,7 @@
 //! Boundary invariant: depends strictly on `crate::core` (reusing SSOT `crate::core::hash::sha256`)
 //! and `crate::link::LinkedImage`, maintaining zero cross-coupling with sibling `emit` backends.
 
+pub mod dwarf_dsym;
 mod dyld_bind;
 mod dylib;
 mod stubs;
@@ -32,17 +33,21 @@ use stubs::{
 pub struct MachOEmitter;
 
 impl MachOEmitter {
-    /// Returns true when `image` needs zero dynamic imports, RW `.data`/`.bss`, or exports.
+    /// Returns true when `image` needs zero dynamic imports, RW `.data`/`.bss`, exports, or debug metadata.
     #[inline]
     fn is_static_fast_path(image: &LinkedImage) -> bool {
         image.ext_dyn_imports.is_empty()
             && image.rw_data.is_empty()
             && image.bss_size == 0
             && image.exports.is_empty()
+            && image.debug_info.is_none()
     }
 
-    /// Returns the exact Mach-O 64 container byte breakdown for `image`.
-    pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+    fn validate_and_build_stub(
+        image: &LinkedImage,
+        arg0: i32,
+        arg1: i32,
+    ) -> Result<Vec<u8>, String> {
         if image.target != TargetTriple::AArch64MacOS {
             return Err(format!(
                 "MachOEmitter requires target `aarch64-macos`, got `{}`",
@@ -62,7 +67,15 @@ impl MachOEmitter {
                 image.entry_offset
             ));
         }
-        let stub = Self::build_darwin_arm64_stub(image.entry_offset, 0, 0)?;
+        Self::build_darwin_arm64_stub(image.entry_offset, arg0, arg1)
+    }
+
+    /// Returns the exact Mach-O 64 container byte breakdown for `image`.
+    pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
+        let stub = Self::validate_and_build_stub(image, 0, 0)?;
+        if image.debug_info.is_some() {
+            return dwarf_dsym::debug_breakdown(image, &stub);
+        }
         if !Self::is_static_fast_path(image) {
             return dyld_bind::dynamic_breakdown(image, &stub);
         }
@@ -90,30 +103,23 @@ impl MachOEmitter {
 
     /// Packages a relocated `LinkedImage` into an ad-hoc signed 64-bit ARM64 Mach-O executable.
     pub fn emit(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedBinary, String> {
-        if image.target != TargetTriple::AArch64MacOS {
-            return Err(format!(
-                "MachOEmitter requires target `aarch64-macos`, got `{}`",
-                image.target.as_str()
-            ));
-        }
-        if !image.code.is_empty() && image.entry_offset >= image.code.len() {
-            return Err(format!(
-                "Entry offset {} out of bounds for code length {}",
-                image.entry_offset,
-                image.code.len()
-            ));
-        }
-        if image.entry_offset % 4 != 0 {
-            return Err(format!(
-                "Mach-O ARM64 entry_offset ({}) must be 4-byte aligned",
-                image.entry_offset
-            ));
-        }
+        let (bin, _) = Self::emit_with_dsym(image, arg0, arg1)?;
+        Ok(bin)
+    }
 
+    /// Packages a relocated `LinkedImage` into a Mach-O executable and optional companion `MH_DSYM`.
+    pub fn emit_with_dsym(
+        image: &LinkedImage,
+        arg0: i32,
+        arg1: i32,
+    ) -> Result<(EmittedBinary, Option<Vec<u8>>), String> {
         // 1. Synthesize Darwin ARM64 `LC_MAIN` startup stub.
-        let stub = Self::build_darwin_arm64_stub(image.entry_offset, arg0, arg1)?;
+        let stub = Self::validate_and_build_stub(image, arg0, arg1)?;
+        if image.debug_info.is_some() {
+            return dwarf_dsym::emit_debug_with_dsym(image, &stub);
+        }
         if !Self::is_static_fast_path(image) {
-            return dyld_bind::emit_dynamic(image, &stub);
+            return dyld_bind::emit_dynamic(image, &stub).map(|bin| (bin, None));
         }
         let text_sect_size = stub.len() + image.code.len();
         let text_seg_size = align_up(TEXT_SECT_OFFSET + text_sect_size, MACHO_SEG_ALIGN);
@@ -243,11 +249,14 @@ impl MachOEmitter {
         out.extend_from_slice(&codesig);
         debug_assert_eq!(out.len(), text_seg_size + superblob_total_len);
 
-        Ok(EmittedBinary {
-            target: TargetTriple::AArch64MacOS,
-            bytes: out,
-            entry_vaddr,
-        })
+        Ok((
+            EmittedBinary {
+                target: TargetTriple::AArch64MacOS,
+                bytes: out,
+                entry_vaddr,
+            },
+            None,
+        ))
     }
 
     /// Packages a relocated `LinkedImage` into an ad-hoc signed ARM64 Mach-O dynamic library (`.dylib`).
