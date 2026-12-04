@@ -733,8 +733,20 @@ fn invoke_registered_entry(
     if let Some(exe) = entry
         .and_then(|e| e.plugin_exe.clone())
         .or_else(|| resolve_proc_macro_plugin_exe(macro_name))
+        .or_else(|| {
+            entry
+                .filter(|e| e.handler.is_none() && e.fn_body.is_none())
+                .and_then(|_| super::proc_dylib::resolve_proc_macro_bin_env())
+        })
     {
-        let out = invoke_proc_macro_process(&exe, input)?;
+        let out = super::proc_dylib::invoke_proc_macro_plugin(
+            &exe,
+            macro_name,
+            input,
+            encode_ruxts01,
+            decode_ruxts01,
+            invoke_proc_macro_process,
+        )?;
         return Ok(apply_proc_macro_hygiene(&out, hygiene, input, call_site_span));
     }
     if let Some(handler) = entry.and_then(|e| e.handler) {
