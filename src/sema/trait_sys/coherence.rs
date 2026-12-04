@@ -651,7 +651,7 @@ fn check_orphan_rules(
     diags: &mut Vec<SemaDiagnostic>,
 ) {
     for imp in impls {
-        if is_local_trait(table, imp.trait_name) {
+        if imp.is_imported_from_extern || is_local_trait(table, imp.trait_name) {
             continue;
         }
         let trait_str = table.symbols.resolve(imp.trait_name);

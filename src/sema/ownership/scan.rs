@@ -1,11 +1,12 @@
 //! Last-use scanning, divergence detection, and iterator loop borrow detection
 //! for `rux::sema::ownership`.
 //!
-//! Boundary invariant: strictly downward-only on `super::super::borrow` and `crate::core`.
+//! Boundary invariant: strictly downward-only on `super::super::{borrow, types}` and `crate::core`.
 
 use super::super::borrow::{BorrowChecker, FlowOp};
-use crate::core::pod_ast::{AstTable, ExprView, StmtView};
-use crate::core::{BorrowKind, ExprId, StmtId, SymbolId};
+use super::super::types::{is_struct_non_copy, is_type_copy};
+use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
+use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use std::collections::HashMap;
 
 pub(in crate::sema) fn scan_last_uses(
@@ -495,6 +496,77 @@ pub(in crate::sema) fn detect_iter_borrowed_collection(
             }
             _ => {}
         }
+    }
+    None
+}
+
+#[inline]
+pub(super) fn is_borrowed_or_copy_special(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
+    )
+}
+
+fn find_extern_fn_decl_for_ownership<'a>(
+    table: &'a AstTable,
+    callee: SymbolId,
+) -> Option<&'a crate::core::ext_meta::ExternFnDecl> {
+    let externs = table.cold.pools().ext.view().extern_fns;
+    if let Some(found) = externs.iter().find(|ef| ef.local_name == callee) {
+        return Some(found);
+    }
+    let cname = table.symbols.resolve(callee);
+    if !cname.contains("::") {
+        for imp in &table.imports {
+            if let Some(item_sym) = imp.item_name {
+                if table.symbols.resolve(item_sym) == cname {
+                    let qual = format!("{}::{}", table.symbols.resolve(imp.module_name), cname);
+                    if let Some(found) = externs
+                        .iter()
+                        .find(|ef| table.symbols.resolve(ef.local_name) == qual)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates whether a callee parameter explicitly takes ownership of a non-Copy value:
+/// `Some(true)` = owned non-Copy, `Some(false)` = borrowed/Copy/no move, `None` = unknown fallback.
+pub(super) fn check_param_owned_non_copy(
+    table: &AstTable,
+    found_fn: Option<(usize, &FunctionDef)>,
+    callee: SymbolId,
+    arg_idx: usize,
+) -> Option<bool> {
+    let param_ty = if let Some((callee_idx, func)) = found_fn {
+        if (arg_idx == 0 && func.receiver_struct.is_some() && func.receiver_borrow.is_some())
+            || table.param_borrow(callee_idx, arg_idx).is_some()
+        {
+            return Some(false);
+        }
+        func.params.get(arg_idx)?.1
+    } else {
+        let ext_fn = find_extern_fn_decl_for_ownership(table, callee)?;
+        let &pty = ext_fn.params.get(arg_idx)?;
+        if pty.is_explicit_ref() {
+            return Some(false);
+        }
+        pty
+    };
+    if is_borrowed_or_copy_special(param_ty) {
+        return Some(false);
+    }
+    if param_ty != TypeId::UNKNOWN {
+        let param_non_copy = match param_ty.classify() {
+            TypeKind::Struct(sidx) => is_struct_non_copy(table, sidx),
+            _ => !is_type_copy(table, param_ty),
+        };
+        return Some(param_non_copy);
     }
     None
 }

@@ -296,11 +296,24 @@ pub(super) fn check_extern_fn_call(
         );
     }
 
-    for (&exp_ty, &arg_eid) in decl.params.iter().zip(args.iter()) {
+    for (arg_idx, (&exp_ty, &arg_eid)) in decl.params.iter().zip(args.iter()).enumerate() {
+        let is_rust_method_autoref = arg_idx == 0
+            && decl.abi == crate::core::ext_meta::ExternAbi::Rust
+            && cname.contains("::")
+            && exp_ty.is_explicit_ref()
+            && !matches!(
+                table.pod.expr_node(arg_eid).map(|(v, _)| v),
+                Some(ExprView::Borrow { .. })
+            );
+        let check_ty = if is_rust_method_autoref {
+            exp_ty.strip_one_ref()
+        } else {
+            exp_ty
+        };
         check_value_against_expected(
             table,
             checker,
-            exp_ty,
+            check_ty,
             arg_eid,
             sp,
             "extern function call",

@@ -67,6 +67,7 @@ pub(super) struct NormalizedImpl<'a> {
     pub assoc_types: &'a [AssocTypeSpec],
     pub implemented_methods: &'a [SymbolId],
     pub is_negative: bool,
+    pub is_imported_from_extern: bool,
     pub span: Span,
 }
 
@@ -374,6 +375,7 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
                 assoc_types: &ext.assoc_types,
                 implemented_methods: &imp.implemented_methods,
                 is_negative: ext.is_negative,
+                is_imported_from_extern: false,
                 span: ext.span,
             });
         } else {
@@ -387,6 +389,7 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
                 assoc_types: &[],
                 implemented_methods: &imp.implemented_methods,
                 is_negative: false,
+                is_imported_from_extern: false,
                 span: imp.span,
             });
         }
@@ -404,6 +407,9 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
                 } else {
                     resolve_named_type(table, ext.target_name)
                 };
+                let is_imported_from_extern = table.imports.iter().any(|imp| {
+                    imp.item_name == Some(ext.trait_name) || imp.item_name == Some(ext.target_name)
+                });
                 out.push(NormalizedImpl {
                     trait_name: ext.trait_name,
                     trait_args: ext.trait_args.clone(),
@@ -414,6 +420,7 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
                     assoc_types: &ext.assoc_types,
                     implemented_methods: &[],
                     is_negative: ext.is_negative,
+                    is_imported_from_extern,
                     span: ext.span,
                 });
             }
@@ -670,7 +677,7 @@ fn verify_impl_completeness(
     diags: &mut Vec<SemaDiagnostic>,
 ) {
     for imp in impls {
-        if imp.is_negative {
+        if imp.is_negative || imp.is_imported_from_extern {
             continue;
         }
         let tname = table.symbols.resolve(imp.trait_name);
@@ -787,7 +794,7 @@ fn verify_module_bounds_and_projections(
 
     // 2. Validate supertrait requirements and associated type bounds on TraitImplExt.
     for imp in impls {
-        if imp.is_negative {
+        if imp.is_negative || imp.is_imported_from_extern {
             continue;
         }
         let env = ParamEnv::from_generic_and_where(table, imp.generic_params, imp.where_clauses);

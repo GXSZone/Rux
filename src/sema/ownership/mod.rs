@@ -16,14 +16,14 @@ pub(in crate::sema) use mut_origins::{check_mut_origins, extract_store_root_sym,
 pub(in crate::sema) use scan::{
     detect_iter_borrowed_collection, scan_last_uses, stmts_diverge,
 };
+use scan::{check_param_owned_non_copy, is_borrowed_or_copy_special};
 
 use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult};
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
 use super::types::{
-    extract_field_path_shared, is_async_builtin_callee, is_atomic_builtin_callee,
-    is_struct_non_copy, is_type_copy,
+    extract_field_path_shared, is_async_builtin_callee, is_atomic_builtin_callee, is_type_copy,
 };
-use crate::core::pod_ast::{AstTable, ExprView, FunctionDef};
+use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
 #[inline]
@@ -459,14 +459,6 @@ pub(in crate::sema) fn extract_field_path(
     extract_field_path_shared(table, expr_id)
 }
 
-#[inline]
-fn is_borrowed_or_copy_special(ty: TypeId) -> bool {
-    matches!(
-        ty,
-        TypeId::REF_I32 | TypeId::MUT_REF_I32 | TypeId::STR | TypeId::BYTES
-    )
-}
-
 pub(in crate::sema) fn check_rvalue_index_move(
     table: &AstTable,
     expr_id: ExprId,
@@ -676,34 +668,6 @@ fn should_move_var_for_let(
     }
 }
 
-/// Evaluates whether a callee parameter explicitly takes ownership of a non-Copy value:
-/// `Some(true)` = owned non-Copy, `Some(false)` = borrowed/Copy/no move, `None` = unknown fallback.
-fn check_param_owned_non_copy(
-    table: &AstTable,
-    found_fn: Option<(usize, &FunctionDef)>,
-    arg_idx: usize,
-) -> Option<bool> {
-    let (callee_idx, func) = found_fn?;
-    if arg_idx == 0 && func.receiver_struct.is_some() && func.receiver_borrow.is_some() {
-        return Some(false);
-    }
-    if table.param_borrow(callee_idx, arg_idx).is_some() {
-        return Some(false);
-    }
-    let &(_, param_ty) = func.params.get(arg_idx)?;
-    if is_borrowed_or_copy_special(param_ty) {
-        return Some(false);
-    }
-    if param_ty != TypeId::UNKNOWN {
-        let param_non_copy = match param_ty.classify() {
-            TypeKind::Struct(sidx) => is_struct_non_copy(table, sidx),
-            _ => !is_type_copy(table, param_ty),
-        };
-        return Some(param_non_copy);
-    }
-    None
-}
-
 fn classify_call_arg_ownership(
     table: &AstTable,
     callee: SymbolId,
@@ -721,7 +685,7 @@ fn classify_call_arg_ownership(
         .find(|(_, f)| f.name == callee);
 
     if let Some(idx_root) = extract_index_root(table, arg_expr) {
-        return match check_param_owned_non_copy(table, found_fn, arg_idx) {
+        return match check_param_owned_non_copy(table, found_fn, callee, arg_idx) {
             Some(true) => CallArgOwnership::MoveIndex(idx_root),
             Some(false) => CallArgOwnership::None,
             None => {
@@ -740,7 +704,7 @@ fn classify_call_arg_ownership(
     }
 
     match view {
-        ExprView::Var(arg_sym) => match check_param_owned_non_copy(table, found_fn, arg_idx) {
+        ExprView::Var(arg_sym) => match check_param_owned_non_copy(table, found_fn, callee, arg_idx) {
             Some(true) => {
                 if matches!(
                     checker.query(table, BorrowQuery::IsRefVar(arg_sym)),
@@ -767,7 +731,7 @@ fn classify_call_arg_ownership(
             let Some((base_sym, fields)) = extract_field_path(table, arg_expr) else {
                 return CallArgOwnership::None;
             };
-            let is_owned_non_copy = match check_param_owned_non_copy(table, found_fn, arg_idx) {
+            let is_owned_non_copy = match check_param_owned_non_copy(table, found_fn, callee, arg_idx) {
                 Some(b) => b,
                 None => match checker.query(table, BorrowQuery::InferExprType(arg_expr)) {
                     BorrowQueryResult::Type(t) => t,

@@ -49,6 +49,10 @@ path = "tests/parity/phase_b_parity_test.rs"
 name = "phase_c_std_test"
 path = "tests/phase_c/phase_c_std_test.rs"
 
+[[test]]
+name = "cross_crate_rlib_test"
+path = "tests/phase_c/cross_crate_rlib_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

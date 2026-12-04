@@ -546,41 +546,44 @@ impl<'a> PodParser<'a> {
                 resolved_segs
             };
 
-            if final_segs.len() == 2 {
-                if matches!(final_segs[0].as_str(), "Option" | "Result") {
-                    let base_str = final_segs[0].clone();
-                    let var_str = final_segs[1].clone();
-                    let sub_sym = self.table.symbols.intern(&var_str);
+            if final_segs.len() >= 2 {
+                let var_str = &final_segs[final_segs.len() - 1];
+                let is_opt_res = final_segs.len() == 2
+                    && matches!(final_segs[0].as_str(), "Option" | "Result");
+                let mut enum_sym = if is_opt_res {
+                    None
+                } else {
+                    let enum_path = final_segs[..final_segs.len() - 1].join("::");
+                    let find_var = |ep: &str, ev: &str| {
+                        self.lookup_enum_by_name(ep)
+                            .filter(|(_, ed)| {
+                                ed.variants.iter().any(|v| self.table.symbols.resolve(v.name) == ev)
+                            })
+                            .map(|(_, ed)| ed.name)
+                    };
+                    find_var(&enum_path, var_str).or_else(|| {
+                        (final_segs.len() > 2)
+                            .then(|| {
+                                let exp = self.expand_path_prefix_for_call(&final_segs);
+                                exp.rsplit_once("::").and_then(|(ep, ev)| find_var(ep, ev))
+                            })
+                            .flatten()
+                    })
+                };
+                if is_opt_res || enum_sym.is_some() {
+                    let sub_sym = self.table.symbols.intern(var_str);
                     let (payloads, end_p) = if self.peek().kind == TokenKind::LParen {
                         self.parse_paren_args()
                     } else {
                         (Vec::new(), last_end)
                     };
-                    let enum_sym =
-                        self.resolve_contextual_prelude_enum(&base_str, &var_str, &payloads);
+                    let enum_name = enum_sym.take().unwrap_or_else(|| {
+                        self.resolve_contextual_prelude_enum(&final_segs[0], var_str, &payloads)
+                    });
                     let (list_start, len) = self.table.pod.push_expr_list(&payloads);
                     return self.table.pod.push_expr(
                         ExprView::EnumInit {
-                            enum_name: enum_sym,
-                            variant: sub_sym,
-                            list_start,
-                            payload_len: len.min(255) as u8,
-                        },
-                        Span::new(tok.span.start, end_p),
-                    );
-                }
-                if let Some((_, ed)) = self.lookup_enum_by_name(&final_segs[0]) {
-                    let enum_sym = ed.name;
-                    let sub_sym = self.table.symbols.intern(&final_segs[1]);
-                    let (payloads, end_p) = if self.peek().kind == TokenKind::LParen {
-                        self.parse_paren_args()
-                    } else {
-                        (Vec::new(), last_end)
-                    };
-                    let (list_start, len) = self.table.pod.push_expr_list(&payloads);
-                    return self.table.pod.push_expr(
-                        ExprView::EnumInit {
-                            enum_name: enum_sym,
+                            enum_name,
                             variant: sub_sym,
                             list_start,
                             payload_len: len.min(255) as u8,

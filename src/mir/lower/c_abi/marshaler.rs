@@ -1,13 +1,15 @@
 //! C-ABI argument/return marshaling and `CallExtern` / `CallIndirect` emission.
 
 use crate::core::c_abi::{CAbiArgClass, CAbiSignature};
-use crate::core::ext_meta::ExternFnDecl;
+use crate::core::ext_meta::{ExternAbi, ExternFnDecl};
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{ExprId, SymbolId, TargetTriple, TypeId};
+use crate::core::{BorrowKind, ExprId, SymbolId, TargetTriple, TypeId};
 use crate::mir::agg_help::resolve_mir_type;
 use crate::mir::b2_meta::find_extern_fn_decl;
-use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use crate::mir::ir::{CallArgEntry, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp};
+use crate::mir::lower::sret::{compute_scalar_ret_flags, CallArgSpec};
+use crate::mir::sret_scan::ret_ty_uses_agg_sret;
 
 use super::{
     classify_fn_ptr_call_in, classify_fn_signature, ensure_extern_import_in, find_fn_export_meta,
@@ -457,6 +459,97 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
+    fn rust_extern_needs_internal_abi(&self, decl_table: &AstTable, decl: &ExternFnDecl) -> bool {
+        if decl.abi != ExternAbi::Rust {
+            return false;
+        }
+        let ret_ty = resolve_mir_type(decl_table, decl.return_ty);
+        if self.is_agg_ty(ret_ty) || matches!(ret_ty.strip_ref(), TypeId::STR | TypeId::BYTES) {
+            return true;
+        }
+        decl.params.iter().any(|&raw_pty| {
+            let pty = resolve_mir_type(decl_table, raw_pty);
+            self.is_agg_ty(pty)
+                || pty.is_explicit_ref()
+                || matches!(pty, TypeId::STR | TypeId::BYTES)
+        })
+    }
+
+    fn lower_rust_extern_call(
+        &mut self,
+        decl_table: &AstTable,
+        decl: &ExternFnDecl,
+        exprs: &[ExprId],
+        sret_dest: Option<u16>,
+    ) -> u16 {
+        let cnt = exprs.len().min(255);
+        let mut entries = vec![CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32); cnt];
+        let mut call_writebacks: Vec<ElemBorrowOrigin> = Vec::new();
+        let mut scalar_mut_writebacks: Vec<(SymbolId, u16, Option<PtrOrigin>, TypeId)> = Vec::new();
+
+        for i in 0..cnt {
+            let spec = decl.params.get(i).map(|&raw_pty| {
+                let raw_pty = resolve_mir_type(decl_table, raw_pty);
+                let pty = self
+                    .map_callee_agg_type(decl_table, raw_pty)
+                    .map(|(t, _)| t)
+                    .unwrap_or(raw_pty);
+                let param_is_mut_borrow =
+                    !pty.is_dyn_fat_ptr() && pty.borrow_kind() == Some(BorrowKind::Mutable);
+                let param_is_borrowed = !pty.is_dyn_fat_ptr()
+                    && (pty.is_explicit_ref() || matches!(pty, TypeId::STR | TypeId::BYTES));
+                let param_is_agg = self.is_agg_ty(pty);
+                CallArgSpec {
+                    raw_pty,
+                    pty,
+                    param_is_mut_borrow,
+                    param_is_borrowed,
+                    param_is_agg,
+                }
+            });
+            entries[i] = self.marshal_call_arg_with_spec(
+                exprs[i],
+                spec,
+                Some(decl_table),
+                &mut call_writebacks,
+                &mut scalar_mut_writebacks,
+            );
+        }
+
+        let eff_ret = resolve_mir_type(decl_table, decl.return_ty);
+        let sret_call = ret_ty_uses_agg_sret(decl_table, decl.params.len(), eff_ret).map(
+            |(callee_ret_ty, ret_slots)| {
+                let sret_idx = decl.params.len();
+                let sret_tmp = self.alloc_agg(ret_slots);
+                if entries.len() <= sret_idx {
+                    entries.resize(sret_idx + 1, CallArgEntry::new(0, 0, CallArgEntry::KIND_GP32));
+                }
+                entries[sret_idx] = CallArgEntry::new(
+                    sret_tmp,
+                    CallArgEntry::IS_PTR,
+                    CallArgEntry::KIND_PTR,
+                );
+                let local_ty = self
+                    .map_callee_agg_type(decl_table, callee_ret_ty)
+                    .map(|(t, _)| t)
+                    .unwrap_or(callee_ret_ty);
+                (sret_tmp, local_ty, ret_slots)
+            },
+        );
+        let ret_flags = compute_scalar_ret_flags(eff_ret);
+        let callee_idx = self.intern_callee(&decl.link_name);
+        let d = self.alloc_reg();
+        self.emit_call_with_entries(d, callee_idx, &entries, ret_flags);
+        self.finish_call_writebacks_and_ret(
+            d,
+            Some(eff_ret),
+            sret_call,
+            sret_dest,
+            scalar_mut_writebacks,
+            &call_writebacks,
+        )
+    }
+
     fn lower_extern_decl_call(
         &mut self,
         decl_table: &AstTable,
@@ -464,6 +557,9 @@ impl<'a> FnLowerer<'a> {
         exprs: &[ExprId],
         sret_dest: Option<u16>,
     ) -> u16 {
+        if self.rust_extern_needs_internal_abi(decl_table, decl) {
+            return self.lower_rust_extern_call(decl_table, decl, exprs, sret_dest);
+        }
         let param_tys = decl.params.clone();
         let ret_ty = decl.return_ty;
         let target = self.c_abi_target();

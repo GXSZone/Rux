@@ -7,7 +7,7 @@
 use crate::core::cold_meta::{CrateAttrQuery, InlineHint};
 use crate::core::ext_meta::{CrateType, ExternAbi, FnExportMeta};
 use crate::core::hash::fnv1a_64;
-use crate::core::pod_ast::{validate_ruxast_bytes, AstTable};
+use crate::core::pod_ast::{validate_ruxast_bytes, AstTable, FunctionDef};
 use crate::core::rmeta::{
     compute_crate_svh, decode_rmeta_blob, encode_cold_meta_snapshot, encode_exports_section,
     mangle_crate_pub_symbol, mangle_mono_symbol, CrateExportEntry, CrateMetadataBlob,
@@ -200,6 +200,27 @@ fn fn_has_generic_params(ast: &AstTable, fn_idx: usize) -> bool {
         .is_some_and(|b| !b.generic_params.is_empty())
 }
 
+fn resolve_fn_mod_path_and_key<'a>(
+    ast: &'a AstTable,
+    func: &FunctionDef,
+    fn_name: &'a str,
+) -> (&'a str, String) {
+    if fn_name.contains("::") {
+        return ("", fn_name.to_string());
+    }
+    let mod_path = func
+        .receiver_struct
+        .and_then(|s_idx| ast.structs.get(s_idx))
+        .map(|s| ast.symbols.resolve(s.name))
+        .unwrap_or("");
+    let qualified = if mod_path.is_empty() {
+        fn_name.to_string()
+    } else {
+        format!("{}::{}", mod_path, fn_name)
+    };
+    (mod_path, qualified)
+}
+
 /// Collects deterministic `(local_name, mangled_link_name)` pairs for all non-generic
 /// exported functions in `ast` (matching `_R<svh8>_...` or explicit `#[no_mangle]`/`#[export_name]`).
 pub fn collect_exported_fn_symbols(
@@ -214,35 +235,17 @@ pub fn collect_exported_fn_symbols(
         }
         let fn_name = ast.symbols.resolve(func.name);
         let (_, export_meta) = resolve_fn_export_spec(ast, idx);
+        let (mod_path, local_key) = resolve_fn_mod_path_and_key(ast, func, fn_name);
         let link_name = if let Some(meta) = export_meta {
             if let Some(ref custom) = meta.export_name {
                 custom.clone()
             } else if meta.no_mangle {
                 fn_name.to_string()
             } else {
-                let mod_path = func
-                    .receiver_struct
-                    .and_then(|s_idx| ast.structs.get(s_idx))
-                    .map(|s| ast.symbols.resolve(s.name))
-                    .unwrap_or("");
                 mangle_crate_pub_symbol(svh, crate_name, mod_path, fn_name)
             }
         } else {
-            let mod_path = func
-                .receiver_struct
-                .and_then(|s_idx| ast.structs.get(s_idx))
-                .map(|s| ast.symbols.resolve(s.name))
-                .unwrap_or("");
             mangle_crate_pub_symbol(svh, crate_name, mod_path, fn_name)
-        };
-        let local_key = if let Some(st_idx) = func.receiver_struct {
-            if let Some(st) = ast.structs.get(st_idx) {
-                format!("{}::{}", ast.symbols.resolve(st.name), fn_name)
-            } else {
-                fn_name.to_string()
-            }
-        } else {
-            fn_name.to_string()
         };
         out.push((local_key, link_name));
     }
@@ -275,16 +278,7 @@ fn build_export_entries(
         let inline_hint = ast.cold.fn_attrs(idx).inline_hint;
         let sig_hash = compute_fn_sig_hash(ast, input.crate_name, idx, abi);
 
-        let mod_path = func
-            .receiver_struct
-            .and_then(|s_idx| ast.structs.get(s_idx))
-            .map(|s| ast.symbols.resolve(s.name))
-            .unwrap_or("");
-        let qualified_key = if mod_path.is_empty() {
-            fn_name.to_string()
-        } else {
-            format!("{}::{}", mod_path, fn_name)
-        };
+        let (mod_path, qualified_key) = resolve_fn_mod_path_and_key(ast, func, fn_name);
 
         let link_name = if let Some(&ov) = override_map
             .get(qualified_key.as_str())
