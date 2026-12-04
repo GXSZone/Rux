@@ -5,6 +5,7 @@
 
 mod crate_cfg;
 mod expr;
+pub mod extern_crate;
 mod extern_item;
 mod items;
 mod items_trait;

@@ -4,6 +4,7 @@ mod agg;
 mod async_sm;
 mod builtin;
 pub(super) mod c_abi;
+pub mod crate_mono;
 mod drop_emit;
 mod expr;
 mod expr_ops;
