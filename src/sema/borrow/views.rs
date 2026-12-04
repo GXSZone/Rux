@@ -6,8 +6,7 @@
 
 use super::scope::BorrowChecker;
 use super::super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::super::pattern::check_match_exhaustiveness;
-use super::super::types::is_type_copy;
+use super::super::types::{check_extended_match, is_type_copy};
 use super::super::view_mask::MethodViewSummary;
 use crate::core::pod_ast::{AstTable, ExprView, MatchArm, MAX_MATCH_BINDINGS};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -200,7 +199,7 @@ impl BorrowChecker {
         span: Span,
         report: &mut SemaReport,
     ) {
-        check_match_exhaustiveness(
+        check_extended_match(
             table,
             &self.var_enums,
             scrutinee,
@@ -209,6 +208,25 @@ impl BorrowChecker {
             span,
             report,
         );
+    }
+
+    pub(super) fn bind_extended_bindings(
+        &mut self,
+        bindings: &[(SymbolId, TypeId)],
+        mutable: bool,
+        span: Span,
+    ) {
+        for &(bsym, bty) in bindings {
+            if bsym == SymbolId::NONE {
+                continue;
+            }
+            let eff_bk = bty.borrow_kind();
+            let eff_mut = mutable || eff_bk == Some(BorrowKind::Mutable);
+            self.declare_let(bsym, eff_mut, bty, None, None, span);
+            if let Some(rk) = eff_bk {
+                self.ref_kinds.insert(bsym, rk);
+            }
+        }
     }
 
     pub(super) fn bind_pattern_arm(

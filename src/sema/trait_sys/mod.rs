@@ -6,6 +6,7 @@
 pub mod auto_traits;
 pub mod call_bounds;
 pub mod coherence;
+pub mod dyn_coerce;
 pub mod gat;
 pub mod hrtb;
 pub mod object_safety;
@@ -20,10 +21,28 @@ pub use call_bounds::{
 pub(in crate::sema) use call_bounds::{
     verify_callee_trait_bounds_with_tys, verify_dyn_coerce_bounds,
 };
-pub(in crate::sema) use solver::{resolve_future_output_ty, verify_future_trait_and_output};
-pub(in crate::sema) use std_traits::{
-    infer_std_call_ty, is_std_builtin_callee, is_std_rt_enabled,
+pub(in crate::sema) use dyn_coerce::{
+    is_d4_mutating_callee, is_d4_shared_borrow_callee, unwrap_box_dyn_trait, unwrap_box_inner_ty,
 };
+pub(in crate::sema) use solver::{resolve_future_output_ty, verify_future_trait_and_output};
+pub(in crate::sema) use std_traits::is_std_rt_enabled;
+
+#[inline]
+pub(in crate::sema) fn is_std_builtin_callee(cname: &str) -> bool {
+    std_traits::is_std_builtin_callee(cname) || dyn_coerce::is_d4_std_callee(cname)
+}
+
+#[inline]
+pub(in crate::sema) fn infer_std_call_ty(
+    table: &AstTable,
+    cname: &str,
+    args: &[crate::core::ExprId],
+    infer_arg: &mut dyn FnMut(crate::core::ExprId) -> Option<TypeId>,
+) -> Option<Option<TypeId>> {
+    dyn_coerce::infer_box_new_ty(table, cname, args, infer_arg)
+        .or_else(|| std_traits::infer_std_call_ty(table, cname, args, infer_arg))
+        .or_else(|| dyn_coerce::infer_d4_std_call_ty(table, cname, args, infer_arg))
+}
 
 pub(in crate::sema) fn verify_std_closure_call_bounds(
     table: &AstTable,
@@ -32,6 +51,18 @@ pub(in crate::sema) fn verify_std_closure_call_bounds(
     call_span: Span,
     diags: &mut Vec<SemaDiagnostic>,
 ) {
+    dyn_coerce::verify_d4_higher_order_call(
+        table,
+        cname,
+        arg_tys,
+        call_span,
+        diags,
+        &mut |ty, bound| {
+            let impls = collect_normalized_impls(table);
+            let mut slv = solver::TraitSolver::new(table, &impls);
+            slv.require_bound(&ParamEnv::empty(), ty, bound, call_span)
+        },
+    );
     std_traits::verify_std_closure_call_bounds_with(
         table,
         cname,
@@ -189,6 +220,11 @@ impl ParamEnv {
             return true;
         }
         generic_param_symbol_of(table, ty).is_some_and(|s| self.generic_names.contains(&s))
+    }
+
+    /// Returns `true` if `ty` contains `Self` or any generic parameter bound in `self`.
+    pub(super) fn contains_generic_or_self_ty(&self, table: &AstTable, ty: TypeId) -> bool {
+        contains_generic_or_self(table, ty, &self.generic_names)
     }
 
     pub(super) fn assumed_bounds_for<'a>(
@@ -790,6 +826,7 @@ fn verify_module_bounds_and_projections(
             if wp.target_ty != TypeId::UNKNOWN
                 && !env.is_generic_param(table, wp.target_ty)
                 && !wp.target_ty.is_self_type()
+                && !env.contains_generic_or_self_ty(table, wp.target_ty)
             {
                 let norm_target = projection::normalize_type_with_solver(&mut solver, &env, wp.target_ty);
                 for bound in &wp.bounds {

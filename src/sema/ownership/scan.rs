@@ -5,7 +5,8 @@
 
 use super::super::borrow::{BorrowChecker, FlowOp};
 use super::super::types::{
-    is_async_builtin_callee, is_atomic_builtin_callee, is_struct_non_copy, is_type_copy,
+    collect_match_pat_bindings, is_async_builtin_callee, is_atomic_builtin_callee,
+    is_struct_non_copy, is_type_copy,
 };
 use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
@@ -208,7 +209,28 @@ pub(in crate::sema) fn scan_last_uses(
             StmtView::Print { value, .. } | StmtView::Return(value) | StmtView::Expr(value) => {
                 scan_expr(table, value, idx, depth_anchors, sym_depths, checker);
             }
-            StmtView::Break | StmtView::Continue | StmtView::LetElse(_) => {}
+            StmtView::Break | StmtView::Continue => {}
+            StmtView::LetElse(le_idx) => {
+                if let Some(meta) = table.cold.let_else(le_idx).cloned() {
+                    scan_expr(table, meta.init, idx, depth_anchors, sym_depths, checker);
+                    depth_anchors.push(idx);
+                    scan_last_uses(
+                        table,
+                        meta.else_start as usize,
+                        meta.else_len as usize,
+                        depth_anchors,
+                        sym_depths,
+                        checker,
+                    );
+                    depth_anchors.pop();
+                    let mut binds = Vec::new();
+                    collect_match_pat_bindings(table, &meta.pat, TypeId::UNKNOWN, None, &mut binds);
+                    for (bsym, _) in binds {
+                        let prev = sym_depths.insert(bsym, cur_depth);
+                        saved_depths.push((bsym, prev));
+                    }
+                }
+            }
         }
     }
     for (sym, prev) in saved_depths.into_iter().rev() {
@@ -387,6 +409,11 @@ fn scan_expr(
                 checker,
             );
             for arm in table.pod.match_arms(arm_start, arm_count) {
+                if let Some(ext) = table.cold.match_arm_ext_by_span(arm.span) {
+                    if let Some(guard_eid) = ext.guard {
+                        scan_expr(table, guard_eid, stmt_idx, depth_anchors, sym_depths, checker);
+                    }
+                }
                 scan_expr(table, arm.body, stmt_idx, depth_anchors, sym_depths, checker);
             }
         }
@@ -441,7 +468,37 @@ fn expr_diverges(table: &AstTable, expr_id: ExprId, depth: usize) -> bool {
         return false;
     };
     match view {
-        ExprView::Call { callee, .. } => table.symbols.resolve(callee) == "intrinsic::abort",
+        ExprView::Call { callee, .. } => {
+            let cname = table.symbols.resolve(callee);
+            matches!(
+                cname,
+                "intrinsic::abort"
+                    | "process::exit"
+                    | "std::process::exit"
+                    | "process::abort"
+                    | "std::process::abort"
+                    | "process_exit"
+                    | "__rux_panic_msg"
+                    | "__rux_rt_panic_abort"
+                    | "__rux_assert_fail"
+                    | "panic"
+            ) || table
+                .functions
+                .iter()
+                .find(|f| f.name == callee)
+                .is_some_and(|f| f.return_ty == TypeId::NEVER)
+        }
+        ExprView::Match {
+            arm_start,
+            arm_count,
+            ..
+        } => {
+            let arms = table.pod.match_arms(arm_start, arm_count);
+            !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|arm| expr_diverges(table, arm.body, depth + 1))
+        }
         ExprView::UnsafeBlock(inner) => expr_diverges(table, inner, depth + 1),
         ExprView::Block {
             stmt_start,
@@ -493,6 +550,49 @@ pub(in crate::sema) fn stmts_diverge(table: &AstTable, start: usize, len: usize)
                     table.pod.expr_node(cond).map(|(v, _)| v),
                     Some(ExprView::BoolLit(true))
                 ) && then_div
+                {
+                    return true;
+                }
+            }
+            StmtView::While {
+                cond,
+                body_start,
+                body_len,
+            } => {
+                if matches!(
+                    table.pod.expr_node(cond).map(|(v, _)| v),
+                    Some(ExprView::BoolLit(true))
+                ) && !stmts_contain_direct_break(table, body_start as usize, body_len as usize)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_contain_direct_break(table: &AstTable, start: usize, len: usize) -> bool {
+    for idx in start..(start + len) {
+        let Some((stmt, _)) = table.pod.stmt_node(StmtId(idx as u32)) else {
+            break;
+        };
+        match stmt {
+            StmtView::Break => return true,
+            StmtView::IfStmt {
+                then_start,
+                then_len,
+                else_len,
+                ..
+            } => {
+                if stmts_contain_direct_break(table, then_start as usize, then_len as usize)
+                    || (else_len > 0
+                        && stmts_contain_direct_break(
+                            table,
+                            then_start as usize + then_len as usize,
+                            else_len as usize,
+                        ))
                 {
                     return true;
                 }

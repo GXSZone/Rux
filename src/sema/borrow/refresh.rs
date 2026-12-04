@@ -10,7 +10,7 @@ use super::super::types::{
     extract_field_access_chain, extract_field_path_shared, is_type_copy,
 };
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
 impl BorrowChecker {
     pub(super) fn commit_let_init(
@@ -75,14 +75,18 @@ impl BorrowChecker {
                 return;
             }
         }
-        let is_closure_or_tuple_init = matches!(
+        let is_struct_or_closure_holder = matches!(
             table.pod.expr_node(init).map(|(v, _)| v),
             Some(
                 ExprView::Closure { .. }
                     | ExprView::AsyncBlock { .. }
                     | ExprView::TupleLit { .. }
             )
-        );
+        ) || (matches!(effective_ty.classify(), TypeKind::Struct(_))
+            && matches!(
+                table.pod.expr_node(init).map(|(v, _)| v),
+                Some(ExprView::DynCoerce { .. } | ExprView::Call { .. })
+            ));
         for (bit, kind, lspan) in staged {
             self.loan_origins.insert(
                 bit,
@@ -92,13 +96,13 @@ impl BorrowChecker {
                     kind,
                 },
             );
-            if !is_closure_or_tuple_init {
+            if !is_struct_or_closure_holder {
                 self.ref_kinds.insert(name, kind);
             }
             self.push_holder_loan(name, bit, kind);
         }
         if let Some((ExprView::DynCoerce { is_mut, .. }, _)) = table.pod.expr_node(init) {
-            if !effective_ty.is_raw_ptr() {
+            if !effective_ty.is_raw_ptr() && !matches!(effective_ty.classify(), TypeKind::Struct(_)) {
                 self.ref_kinds.insert(
                     name,
                     if is_mut {
@@ -154,7 +158,10 @@ impl BorrowChecker {
         let (arr_bk, arr_fields) = self.collect_array_borrows_with_env(table, init, &env, 0);
         self.apply_collected_borrows_to_var(name, collected, arr_bk, arr_fields);
 
-        if !self.ref_kinds.contains_key(&name) {
+        if !self.ref_kinds.contains_key(&name)
+            && !(matches!(effective_ty.classify(), TypeKind::Struct(_))
+                && matches!(init_view, Some(ExprView::DynCoerce { .. })))
+        {
             if let Some(bk) = self.expr_borrowed_kind(table, init, 0) {
                 let is_deref_copy =
                     matches!(init_view, Some(ExprView::Deref(_))) && !non_copy_val;

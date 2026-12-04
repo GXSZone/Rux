@@ -3,11 +3,11 @@
 use super::super::diag::{SemaDiagnostic, SemaReport};
 use super::{
     collect_normalized_impls, hrtb, projection, resolve_type_by_name_str, solver,
-    substitute_bound, substitute_ty, ParamEnv,
+    substitute_bound, ParamEnv,
 };
 use crate::core::cold_meta::{ColdEntryUpdate, GenericParamKind, TraitBoundSpec, TraitExtKey};
 use crate::core::pod_ast::AstTable;
-use crate::core::{Span, SymbolId, TypeId, TypeKind};
+use crate::core::{Span, SymbolId, TypeId};
 use std::collections::HashMap;
 
 /// Checks explicit generic bounds and `__mono__` monomorphized suffix bounds at a call site.
@@ -93,7 +93,12 @@ pub fn verify_call_trait_bounds_with_mono_suffix(
     for (idx, &(_, param_ty)) in func.params.iter().enumerate() {
         if let Some(Some(actual_ty)) = arg_tys.get(idx) {
             if !matches!(*actual_ty, TypeId::UNKNOWN | TypeId::GENERIC_T) {
-                match_generic_pattern(param_ty, *actual_ty, &mut type_map);
+                super::dyn_coerce::match_generic_pattern_ext(
+                    table,
+                    param_ty,
+                    *actual_ty,
+                    &mut type_map,
+                );
             }
         }
     }
@@ -141,50 +146,17 @@ pub fn verify_call_trait_bounds_with_mono_suffix(
         }
     }
 
-    for wp in &meta.where_clauses {
-        let subst_target = substitute_ty(table, wp.target_ty, &type_map, None);
-        if matches!(subst_target, TypeId::UNKNOWN | TypeId::GENERIC_T) || subst_target.is_self_type() {
-            continue;
-        }
-        let norm = projection::normalize_type_with_solver(&mut solver, &env, subst_target);
-        for bound in &wp.bounds {
-            let sb = substitute_bound(table, bound, &type_map, None);
-            if let Some(diag) = solver.require_bound(&env, norm, &sb, call_span) {
+    super::dyn_coerce::verify_where_clauses(
+        table,
+        &meta.where_clauses,
+        &type_map,
+        &mut |target, sb| {
+            let norm = projection::normalize_type_with_solver(&mut solver, &env, target);
+            if let Some(diag) = solver.require_bound(&env, norm, sb, call_span) {
                 report.diagnostics.push(diag);
             }
-        }
-    }
-}
-
-fn match_generic_pattern(
-    pattern: TypeId,
-    actual: TypeId,
-    map: &mut HashMap<TypeId, TypeId>,
-) {
-    if pattern == TypeId::GENERIC_T {
-        map.entry(TypeId::GENERIC_T).or_insert(actual);
-        return;
-    }
-    if pattern.is_explicit_ref() && actual.is_explicit_ref() {
-        match_generic_pattern(pattern.strip_one_ref(), actual.strip_one_ref(), map);
-        return;
-    }
-    if let (Some(pi), Some(ai)) = (pattern.pin_inner_ty(), actual.pin_inner_ty()) {
-        match_generic_pattern(pi, ai, map);
-        return;
-    }
-    match (pattern.classify(), actual.classify()) {
-        (TypeKind::Vec(pe), TypeKind::Vec(ae)) => match_generic_pattern(pe, ae, map),
-        (TypeKind::Array(pe, _), TypeKind::Array(ae, _)) => match_generic_pattern(pe, ae, map),
-        (TypeKind::Map(pk, pv), TypeKind::Map(ak, av)) => {
-            match_generic_pattern(pk, ak, map);
-            match_generic_pattern(pv, av, map);
-        }
-        (TypeKind::RawPtr { inner: pi, .. }, TypeKind::RawPtr { inner: ai, .. }) => {
-            match_generic_pattern(pi, ai, map);
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 /// Normalizes all interned associated type projections in `table.cold` and records resolved types

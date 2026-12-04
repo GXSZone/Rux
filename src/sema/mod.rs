@@ -46,8 +46,9 @@ use ownership::{
     detect_iter_borrowed_collection, infer_init_types, scan_last_uses, stmts_diverge, MutOriginOp,
 };
 use types::{
-    array_elem_types_compatible, check_type_op, describe_type, set_ext_unsafe_hashes,
-    validate_repr_and_unions, SemaBorrowEnv, TypeCheckOp,
+    array_elem_types_compatible, check_let_else_meta, check_type_op, describe_type, is_type_copy,
+    resolve_tuple_field_ty, set_ext_unsafe_hashes, validate_repr_and_unions, SemaBorrowEnv,
+    TypeCheckOp,
 };
 use view_mask::{verify_trait_impls, ViewMaskIndex};
 
@@ -391,6 +392,15 @@ impl SemaAnalyzer {
                             },
                             report,
                         );
+                        borrow::fn_mut::check_callable_trait_assign_compat(
+                            table,
+                            checker,
+                            ty,
+                            init,
+                            sp,
+                            "let binding",
+                            report,
+                        );
                     }
                     let effective_ty = if ty == TypeId::UNKNOWN {
                         match checker.query(table, BorrowQuery::InferExprType(init)) { BorrowQueryResult::Type(t) => t, _ => None }.unwrap_or(ty)
@@ -510,18 +520,24 @@ impl SemaAnalyzer {
                     if let BorrowQueryResult::Type(Some(bty)) =
                         checker.query(table, BorrowQuery::LookupVarType(base))
                     {
-                        let fty_opt = match bty.strip_ref().classify() {
-                            TypeKind::Struct(sidx) => table
-                                .structs
-                                .get(sidx)
-                                .and_then(|s| s.fields.iter().find(|f| f.name == field))
-                                .map(|f| f.ty),
-                            TypeKind::Union(uidx) => table
-                                .cold
-                                .union_def(uidx)
-                                .and_then(|u| u.fields.iter().find(|f| f.name == field))
-                                .map(|f| f.ty),
-                            _ => None,
+                        let fty_opt = if let Some(elem_ty) =
+                            resolve_tuple_field_ty(table, bty, table.symbols.resolve(field))
+                        {
+                            Some(elem_ty)
+                        } else {
+                            match bty.strip_ref().classify() {
+                                TypeKind::Struct(sidx) => table
+                                    .structs
+                                    .get(sidx)
+                                    .and_then(|s| s.fields.iter().find(|f| f.name == field))
+                                    .map(|f| f.ty),
+                                TypeKind::Union(uidx) => table
+                                    .cold
+                                    .union_def(uidx)
+                                    .and_then(|u| u.fields.iter().find(|f| f.name == field))
+                                    .map(|f| f.ty),
+                                _ => None,
+                            }
                         };
                         if let Some(fty) = fty_opt {
                             if matches!(bty.strip_ref().classify(), TypeKind::Union(_)) {
@@ -921,7 +937,76 @@ impl SemaAnalyzer {
                         report,
                     );
                 }
-                StmtView::LetElse(_) => {}
+                StmtView::LetElse(le_idx) => {
+                    if let Some(meta) = table.cold.let_else(le_idx).cloned() {
+                        check_expr_in(
+                            table,
+                            view_masks,
+                            meta.init,
+                            in_loop,
+                            Self::check_stmts,
+                            checker,
+                            report,
+                        );
+                        let init_ty = match checker.query(table, BorrowQuery::InferExprType(meta.init)) {
+                            BorrowQueryResult::Type(Some(t)) => t,
+                            _ => TypeId::UNKNOWN,
+                        };
+                        let snap_before = match checker.flow(FlowOp::SnapshotBranch) {
+                            FlowResult::Snapshot(s) => s,
+                            _ => unreachable!(),
+                        };
+                        checker.flow(FlowOp::EnterScope);
+                        Self::check_stmts(
+                            table,
+                            view_masks,
+                            meta.else_start as usize,
+                            meta.else_len as usize,
+                            in_loop,
+                            checker,
+                            report,
+                        );
+                        checker.flow(FlowOp::ExitScope);
+                        checker.flow(FlowOp::RestoreBranch(&snap_before));
+                        let else_div = stmts_diverge(
+                            table,
+                            meta.else_start as usize,
+                            meta.else_len as usize,
+                        );
+                        let bindings = check_let_else_meta(table, &meta, init_ty, else_div, report);
+                        checker.check(
+                            table,
+                            BorrowCheckOp::BindExtendedBindings {
+                                bindings: &bindings,
+                                mutable: false,
+                                span: meta.span,
+                            },
+                            report,
+                        );
+                        let moves_non_copy = bindings.iter().any(|&(_, bty)| {
+                            !bty.is_explicit_ref()
+                                && bty != TypeId::UNKNOWN
+                                && !is_type_copy(table, bty)
+                        });
+                        if moves_non_copy {
+                            if let Some((ExprView::Var(src_sym), _)) = table.pod.expr_node(meta.init) {
+                                if !matches!(
+                                    checker.query(table, BorrowQuery::IsRefVar(src_sym)),
+                                    BorrowQueryResult::Bool(true)
+                                ) {
+                                    checker.check(
+                                        table,
+                                        BorrowCheckOp::CheckMoveSource {
+                                            source: src_sym,
+                                            span: meta.span,
+                                        },
+                                        report,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
             checker.flow(FlowOp::ReleaseExpiredNll(idx));
         }

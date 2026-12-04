@@ -7,7 +7,7 @@
 use super::scope::BorrowChecker;
 use super::super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
 use super::super::types::{
-    describe_type, extract_field_path_shared, parse_tuple_field_index, struct_has_drop_impl,
+    describe_type, extract_field_path_shared, resolve_tuple_field_ty, struct_has_drop_impl,
 };
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -95,8 +95,8 @@ impl BorrowChecker {
                 return;
             }
         }
-        if let Some(tmeta) = eff_ty.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
-            if parse_tuple_field_index(fname).is_some_and(|idx| idx < tmeta.elem_types.len()) {
+        if eff_ty.is_tuple() {
+            if resolve_tuple_field_ty(table, eff_ty, fname).is_some() {
                 return;
             }
             report.push_simple(
@@ -690,18 +690,24 @@ impl BorrowChecker {
         for &fld in &fields {
             if let Some(ty) = cur_ty {
                 self.verify_type_has_field(table, ty, Some(base), fld, span, report);
-                cur_ty = match ty.classify() {
-                    TypeKind::Struct(sidx) => table
-                        .structs
-                        .get(sidx)
-                        .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
-                        .map(|f| f.ty),
-                    TypeKind::Union(uidx) => table
-                        .cold
-                        .union_def(uidx)
-                        .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
-                        .map(|f| f.ty),
-                    _ => None,
+                cur_ty = if let Some(elem_ty) =
+                    resolve_tuple_field_ty(table, ty, table.symbols.resolve(fld))
+                {
+                    Some(elem_ty)
+                } else {
+                    match ty.strip_ref().classify() {
+                        TypeKind::Struct(sidx) => table
+                            .structs
+                            .get(sidx)
+                            .and_then(|sd| sd.fields.iter().find(|f| f.name == fld))
+                            .map(|f| f.ty),
+                        TypeKind::Union(uidx) => table
+                            .cold
+                            .union_def(uidx)
+                            .and_then(|ud| ud.fields.iter().find(|f| f.name == fld))
+                            .map(|f| f.ty),
+                        _ => None,
+                    }
                 };
             }
         }

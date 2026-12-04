@@ -206,11 +206,30 @@ impl BorrowChecker {
         let (view, _) = table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Borrow { kind, .. } | ExprView::BorrowField { kind, .. } => Some(kind),
-            ExprView::DynCoerce { is_mut, .. } => Some(if is_mut {
-                BorrowKind::Mutable
-            } else {
-                BorrowKind::Shared
-            }),
+            ExprView::DynCoerce {
+                expr,
+                vtable_spec_idx,
+                is_mut,
+            } => {
+                let is_owned_wrapper = self
+                    .infer_expr_type(table, expr)
+                    .is_some_and(|t| matches!(t.classify(), TypeKind::Struct(_)))
+                    || table
+                        .cold
+                        .pools()
+                        .vtable_specs
+                        .get(vtable_spec_idx as usize)
+                        .is_some_and(|vt| matches!(vt.dyn_ty.classify(), TypeKind::Struct(_)));
+                if is_owned_wrapper {
+                    None
+                } else {
+                    Some(if is_mut {
+                        BorrowKind::Mutable
+                    } else {
+                        BorrowKind::Shared
+                    })
+                }
+            }
             ExprView::Var(sym) => {
                 if masked.contains(&sym) {
                     None

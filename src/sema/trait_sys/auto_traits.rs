@@ -456,7 +456,9 @@ fn eval_marker_step(
         AutoTraitKind::Send => super::std_traits::StdMarkerKind::Send,
         AutoTraitKind::Sync => super::std_traits::StdMarkerKind::Sync,
     };
-    if let Some(decision) = super::std_traits::eval_std_marker_trait(table, std_kind, ty) {
+    if let Some(decision) = super::std_traits::eval_std_marker_trait(table, std_kind, ty)
+        .or_else(|| super::dyn_coerce::eval_d4_std_marker(table, std_kind, ty))
+    {
         return match decision {
             super::std_traits::StdMarkerDecision::Satisfied => AutoTraitOutcome::Satisfied,
             super::std_traits::StdMarkerDecision::Unsatisfied(reason) => {

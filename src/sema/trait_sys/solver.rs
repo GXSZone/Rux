@@ -361,7 +361,7 @@ impl<'a> TraitSolver<'a> {
         // 5. Built-in standard library traits for primitive and built-in container types.
         if trait_args.is_empty() {
             let canon = strip_trait_path(self.table.symbols.resolve(trait_name));
-            if let Some(out) = super::std_traits::check_std_trait_goal(
+            if let Some(out) = super::dyn_coerce::check_all_std_trait_goal(
                 self.table,
                 self.impls,
                 target_ty,

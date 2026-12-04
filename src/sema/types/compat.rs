@@ -30,6 +30,10 @@ pub(in crate::sema) trait SemaBorrowEnv {
     fn lookup_var_ty(&self, sym: SymbolId) -> Option<TypeId>;
     fn is_in_unsafe(&self) -> bool;
     fn is_ref_var(&self, sym: SymbolId) -> bool;
+    fn is_var_mutable(&self, sym: SymbolId) -> bool {
+        let _ = sym;
+        true
+    }
     fn ref_kind(&self, sym: SymbolId) -> Option<BorrowKind>;
     fn is_declared_var(&self, sym: SymbolId) -> bool;
     fn env_check_var_read(&mut self, table: &AstTable, sym: SymbolId, span: Span, report: &mut SemaReport);
@@ -418,9 +422,12 @@ pub(super) fn lookup_composite_field_ty(
                 .map(|f| f.ty);
         }
     }
-    if let Some(tmeta) = base.tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
-        let idx = parse_tuple_field_index(table.symbols.resolve(field))?;
-        return tmeta.elem_types.get(idx).copied();
+    if let Some(tmeta) = base.strip_ref().tuple_idx().and_then(|i| table.cold.tuple_meta(i)) {
+        if let Some(idx) = parse_tuple_field_index(table.symbols.resolve(field)) {
+            if let Some(&elem_ty) = tmeta.elem_types.get(idx) {
+                return Some(elem_ty);
+            }
+        }
     }
     if let Some(cmeta) = base.closure_idx().and_then(|i| table.cold.closure_meta(i)) {
         if let Some(sidx) = cmeta.env_struct_idx {

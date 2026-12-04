@@ -19,23 +19,29 @@ use crate::core::{BorrowKind, ExprId, Span, TypeId};
 enum FatPtrSource {
     Ref { inner: TypeId, is_mut: bool },
     Raw { inner: TypeId, is_mut: bool },
+    Boxed { inner: TypeId },
 }
 
 impl FatPtrSource {
     fn inner(self) -> TypeId {
         match self {
-            Self::Ref { inner, .. } | Self::Raw { inner, .. } => inner,
+            Self::Ref { inner, .. } | Self::Raw { inner, .. } | Self::Boxed { inner } => inner,
         }
     }
 
     fn is_mut(self) -> bool {
         match self {
             Self::Ref { is_mut, .. } | Self::Raw { is_mut, .. } => is_mut,
+            Self::Boxed { .. } => true,
         }
     }
 
     fn is_raw(self) -> bool {
         matches!(self, Self::Raw { .. })
+    }
+
+    fn is_boxed(self) -> bool {
+        matches!(self, Self::Boxed { .. })
     }
 }
 
@@ -78,12 +84,17 @@ pub(in crate::sema) fn effective_dyn_expr_ty(
     }
 }
 
-fn classify_fat_ptr_source(ty: TypeId) -> Option<FatPtrSource> {
+fn classify_fat_ptr_source(table: &AstTable, ty: TypeId) -> Option<FatPtrSource> {
     if let Some(pin_inner) = ty.pin_inner_ty() {
-        return classify_fat_ptr_source(pin_inner);
+        return classify_fat_ptr_source(table, pin_inner);
     }
     if let Some(bk) = ty.borrow_kind() {
         let inner = ty.strip_one_ref();
+        if let Some(box_inner) = super::super::trait_sys::unwrap_box_inner_ty(table, inner) {
+            if box_inner.is_dyn_trait() {
+                return Some(FatPtrSource::Boxed { inner: box_inner });
+            }
+        }
         return Some(FatPtrSource::Ref {
             inner,
             is_mut: bk == BorrowKind::Mutable,
@@ -91,6 +102,9 @@ fn classify_fat_ptr_source(ty: TypeId) -> Option<FatPtrSource> {
     }
     if let Some((inner, is_mut)) = ty.strip_one_raw_ptr() {
         return Some(FatPtrSource::Raw { inner, is_mut });
+    }
+    if let Some(box_inner) = super::super::trait_sys::unwrap_box_inner_ty(table, ty) {
+        return Some(FatPtrSource::Boxed { inner: box_inner });
     }
     None
 }
@@ -138,11 +152,11 @@ pub(in crate::sema) fn check_dyn_coerce(
 
     if let Some(src_ty) = src_ty_opt {
         if src_ty != TypeId::NEVER {
-            let Some(src_ptr) = classify_fat_ptr_source(src_ty) else {
+            let Some(src_ptr) = classify_fat_ptr_source(table, src_ty) else {
                 report.push_simple(
                     "E0308",
                     format!(
-                        "Mismatched types in trait object coercion: expected reference or pointer to `{}`, found `{}`",
+                        "Mismatched types in trait object coercion: expected reference, Box, or pointer to `{}`, found `{}`",
                         target_desc,
                         describe_type(table, src_ty)
                     ),
@@ -151,7 +165,7 @@ pub(in crate::sema) fn check_dyn_coerce(
                 return;
             };
 
-            if is_mut && !src_ptr.is_mut() {
+            if is_mut && !src_ptr.is_mut() && !src_ptr.is_boxed() {
                 if src_ptr.is_raw() {
                     report.push_simple(
                         "E0308",
@@ -296,7 +310,7 @@ pub(in crate::sema) fn check_dyn_call(
 
     if let Some(recv_ty) = effective_dyn_expr_ty(table, env, receiver) {
         if recv_ty != TypeId::NEVER {
-            let Some(src_ptr) = classify_fat_ptr_source(recv_ty) else {
+            let Some(src_ptr) = classify_fat_ptr_source(table, recv_ty) else {
                 report.push_simple(
                     "E0308",
                     format!(
@@ -318,7 +332,14 @@ pub(in crate::sema) fn check_dyn_call(
                     span,
                 );
             }
-            recv_is_mut = src_ptr.is_mut();
+            recv_is_mut = if src_ptr.is_boxed() {
+                match table.pod.expr_node(receiver).map(|(v, _)| v) {
+                    Some(ExprView::Var(sym)) => env.is_var_mutable(sym),
+                    _ => true,
+                }
+            } else {
+                src_ptr.is_mut()
+            };
             let inner = src_ptr.inner();
             if !matches!(inner, TypeId::UNKNOWN | TypeId::GENERIC_T) {
                 if !inner.is_dyn_trait() {
@@ -508,7 +529,8 @@ pub(in crate::sema) fn check_dyn_fat_ptr_assign(
     context: &str,
     report: &mut SemaReport,
 ) {
-    if !expected.is_dyn_fat_ptr() || value == ExprId::NONE {
+    let exp_box_dyn = super::super::trait_sys::unwrap_box_dyn_trait(table, expected);
+    if (!expected.is_dyn_fat_ptr() && exp_box_dyn.is_none()) || value == ExprId::NONE {
         return;
     }
     // `DynCoerce` runs its own full validation, but we also verify its output fat pointer matches `expected`.
@@ -518,10 +540,10 @@ pub(in crate::sema) fn check_dyn_fat_ptr_assign(
     if matches!(act_ty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER) {
         return;
     }
-    let Some(exp_ptr) = classify_fat_ptr_source(expected) else {
+    let Some(exp_ptr) = classify_fat_ptr_source(table, expected) else {
         return;
     };
-    let Some(act_ptr) = classify_fat_ptr_source(act_ty) else {
+    let Some(act_ptr) = classify_fat_ptr_source(table, act_ty) else {
         report.push_simple(
             "E0308",
             format!(
@@ -534,6 +556,20 @@ pub(in crate::sema) fn check_dyn_fat_ptr_assign(
         );
         return;
     };
+
+    if exp_ptr.is_boxed() != act_ptr.is_boxed() {
+        report.push_simple(
+            "E0308",
+            format!(
+                "Mismatched types in {}: expected `{}`, found `{}`",
+                context,
+                describe_type(table, expected),
+                describe_type(table, act_ty)
+            ),
+            span,
+        );
+        return;
+    }
 
     if exp_ptr.is_raw() != act_ptr.is_raw() {
         report.push_simple(
@@ -582,6 +618,41 @@ pub(in crate::sema) fn check_dyn_fat_ptr_assign(
         || matches!(exp_inner, TypeId::UNKNOWN | TypeId::GENERIC_T)
         || matches!(act_inner, TypeId::UNKNOWN | TypeId::GENERIC_T)
     {
+        return;
+    }
+
+    if exp_ptr.is_boxed() && !act_inner.is_dyn_trait() {
+        let Some(dyn_spec) = exp_inner
+            .dyn_trait_idx()
+            .and_then(|i| table.cold.pools().dyn_traits.get(i as usize))
+        else {
+            return;
+        };
+        let primary_bound = TraitBoundSpec {
+            trait_name: dyn_spec.trait_name,
+            type_args: dyn_spec.trait_args.clone(),
+            assoc_bindings: dyn_spec.assoc_bindings.clone(),
+            higher_ranked_lifetimes: Vec::new(),
+            is_negative: false,
+            is_maybe: false,
+            span,
+        };
+        if let Some(diag) = check_trait_object_safe_by_name(
+            table,
+            dyn_spec.trait_name,
+            &dyn_spec.assoc_bindings,
+            span,
+        ) {
+            report.diagnostics.push(diag);
+        }
+        verify_dyn_coerce_bounds(
+            table,
+            act_inner,
+            &primary_bound,
+            &dyn_spec.auto_bounds,
+            span,
+            report,
+        );
         return;
     }
 
@@ -659,4 +730,60 @@ fn resolve_dyn_assoc_ty(
         }
     }
     ty
+}
+
+/// Resolves the `Box<dyn Trait>` struct `TypeId` matching `dyn_base`, if registered.
+pub(super) fn find_box_dyn_struct_ty(table: &AstTable, dyn_base: TypeId) -> Option<TypeId> {
+    table
+        .structs
+        .iter()
+        .position(|sd| {
+            let sn = table.symbols.resolve(sd.name);
+            let short = sn.rsplit("::").next().unwrap_or(sn);
+            (short == "Box" || short.starts_with("Box__") || short.starts_with("Box<"))
+                && sd
+                    .fields
+                    .iter()
+                    .any(|f| f.ty.strip_one_raw_ptr().is_some_and(|(p, _)| p == dyn_base))
+        })
+        .map(|i| TypeId::struct_type(i as u32))
+}
+
+/// Resolves the `Output` return type of a `Fn` / `FnMut` / `FnOnce` trait object or `impl Trait`.
+pub(super) fn infer_dyn_or_impl_callable_ret(table: &AstTable, ty: TypeId) -> Option<TypeId> {
+    let stripped = ty.strip_one_ref();
+    let eff = super::super::trait_sys::unwrap_box_dyn_trait(table, stripped).unwrap_or(stripped);
+    if let Some(didx) = eff.dyn_trait_idx() {
+        let spec = table.cold.pools().dyn_traits.get(didx as usize)?;
+        let canon = strip_trait_path(table.symbols.resolve(spec.trait_name));
+        if matches!(canon, "Fn" | "FnMut" | "FnOnce") {
+            return Some(
+                spec.assoc_bindings
+                    .iter()
+                    .find(|ab| table.symbols.resolve(ab.name) == "Output")
+                    .map(|ab| ab.ty)
+                    .unwrap_or(TypeId::UNIT),
+            );
+        }
+    }
+    if let Some(it) = table.cold.find_impl_trait_by_type(eff) {
+        if let Some(resolved) = it.resolved_ty {
+            if let Some(cidx) = resolved.closure_idx() {
+                return table.cold.closure_meta(cidx).map(|m| m.return_ty);
+            }
+        }
+        for b in &it.bounds {
+            let canon = strip_trait_path(table.symbols.resolve(b.trait_name));
+            if matches!(canon, "Fn" | "FnMut" | "FnOnce") {
+                return Some(
+                    b.assoc_bindings
+                        .iter()
+                        .find(|ab| table.symbols.resolve(ab.name) == "Output")
+                        .map(|ab| ab.ty)
+                        .unwrap_or(TypeId::UNIT),
+                );
+            }
+        }
+    }
+    None
 }

@@ -207,7 +207,8 @@ pub(in crate::sema) fn is_mutating_collection_callee(
             | "String::push_byte"
             | "String::push"
             | "String::clear"
-    ) || (matches!(
+    ) || super::super::trait_sys::is_d4_mutating_callee(cname)
+        || (matches!(
         cname,
         "Self::push_str"
             | "Self::push"
@@ -231,7 +232,8 @@ pub(in crate::sema) fn is_shared_borrow_returning_callee(
             | "__rux_hashmap_slot_val"
             | "String::as_str"
             | "String::as_bytes"
-    ) || table
+    ) || super::super::trait_sys::is_d4_shared_borrow_callee(sub_name)
+        || table
         .functions
         .iter()
         .position(|f| f.name == callee)

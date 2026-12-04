@@ -6,6 +6,7 @@
 
 mod cast;
 mod env;
+pub(in crate::sema) mod fn_mut;
 mod path;
 mod place;
 mod refresh;
@@ -198,6 +199,11 @@ pub(in crate::sema) enum BorrowCheckOp<'a> {
         scrut_ty: Option<TypeId>,
         payload_info: Option<(TypeId, bool)>,
         is_borrowed_scrut: bool,
+    },
+    BindExtendedBindings {
+        bindings: &'a [(SymbolId, TypeId)],
+        mutable: bool,
+        span: Span,
     },
     CheckPatternRefMutScrutinee {
         scrutinee: ExprId,
@@ -595,6 +601,14 @@ impl BorrowChecker {
                 payload_info,
                 is_borrowed_scrut,
             )),
+            BorrowCheckOp::BindExtendedBindings {
+                bindings,
+                mutable,
+                span,
+            } => {
+                self.bind_extended_bindings(bindings, mutable, span);
+                BorrowCheckResult::None
+            }
             BorrowCheckOp::CheckPatternRefMutScrutinee {
                 scrutinee,
                 payload_info,
@@ -744,6 +758,11 @@ impl SemaBorrowEnv for BorrowChecker {
 
     fn is_ref_var(&self, sym: SymbolId) -> bool {
         self.is_ref_var(sym)
+    }
+
+    fn is_var_mutable(&self, sym: SymbolId) -> bool {
+        self.lookup_var_bit(sym)
+            .is_some_and(|b| self.is_binding_mutably_accessible(sym, b))
     }
 
     fn ref_kind(&self, sym: SymbolId) -> Option<BorrowKind> {

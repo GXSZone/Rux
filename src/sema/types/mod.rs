@@ -12,12 +12,17 @@ mod dyn_trait;
 mod elem_compat;
 mod float;
 pub mod pattern;
+pub mod tuple_pat;
 mod unsafe_op;
 
 pub(in crate::sema) use atomic::is_atomic_builtin_callee;
 pub(in crate::sema) use callable::{
     check_closure_call_sig, check_fn_ptr_call_sig, check_fn_ptr_or_tuple_assign,
     check_value_against_expected,
+};
+pub(in crate::sema) use tuple_pat::{
+    check_extended_match, check_let_else_meta, check_match_guard_expr,
+    collect_match_pat_bindings, find_match_arm_ext, resolve_tuple_field_ty,
 };
 pub(in crate::sema) use compat::{
     describe_type, extract_field_access_chain, extract_field_path_shared, is_async_builtin_callee,
@@ -37,7 +42,10 @@ use super::diagnostic::SemaReport;
 use atomic::{check_atomic_call, infer_atomic_call_ty};
 use callable::check_pin_assign_compat;
 use compat::{infer_builtin_call_ty, infer_concrete_ty, lookup_composite_field_ty};
-use dyn_trait::{check_dyn_call, check_dyn_coerce, check_dyn_fat_ptr_assign, unwrap_dyn_base};
+use dyn_trait::{
+    check_dyn_call, check_dyn_coerce, check_dyn_fat_ptr_assign, find_box_dyn_struct_ty,
+    infer_dyn_or_impl_callable_ret, unwrap_dyn_base,
+};
 use elem_compat::check_async_builtin_call;
 use float::{
     check_float_binary, check_float_call, check_float_cast, check_float_expr_assign,
@@ -541,6 +549,9 @@ fn infer_expr_type_depth(
                 if let Some(cidx) = vty.closure_idx() {
                     return table.cold.closure_meta(cidx).map(|m| m.return_ty);
                 }
+                if let Some(ret) = infer_dyn_or_impl_callable_ret(table, vty) {
+                    return Some(ret);
+                }
             }
             if let Some(std_res) = super::trait_sys::infer_std_call_ty(table, cname, args, &mut |eid| {
                 infer_expr_type_depth(table, var_types, var_structs, var_enums, eid, depth + 1)
@@ -673,6 +684,33 @@ fn infer_expr_type_depth(
                                 }
                             }
                         }
+                        StmtView::LetElse(le_idx) => {
+                            if let Some(meta) = table.cold.let_else(le_idx) {
+                                let it = infer_expr_type_depth(
+                                    table,
+                                    &sub_types,
+                                    &sub_structs,
+                                    &sub_enums,
+                                    meta.init,
+                                    depth + 1,
+                                )
+                                .unwrap_or(TypeId::UNKNOWN);
+                                let mut binds = Vec::new();
+                                collect_match_pat_bindings(table, &meta.pat, it, None, &mut binds);
+                                for (bsym, bty) in binds {
+                                    sub_types.insert(bsym, bty);
+                                    match bty.classify() {
+                                        TypeKind::Struct(si) => {
+                                            sub_structs.insert(bsym, si);
+                                        }
+                                        TypeKind::Enum(ei) => {
+                                            sub_enums.insert(bsym, ei);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -704,27 +742,8 @@ fn infer_expr_type_depth(
             list_len,
         } => {
             let elems = table.pod.expr_list(list_start, list_len);
-            let elem_tys: Vec<TypeId> = elems
-                .iter()
-                .map(|&e| {
-                    infer_expr_type_depth(table, var_types, var_structs, var_enums, e, depth + 1)
-                        .unwrap_or(TypeId::UNKNOWN)
-                })
-                .collect();
-            let exact = (0u32..)
-                .map_while(|i| table.cold.tuple_meta(i).map(|tm| (i, tm)))
-                .find(|(_, tm)| tm.elem_types == elem_tys)
-                .map(|(i, _)| TypeId::tuple(i));
-            exact.or_else(|| {
-                (0u32..)
-                    .map_while(|i| table.cold.tuple_meta(i).map(|tm| (i, tm)))
-                    .find(|(_, tm)| {
-                        tm.elem_types.len() == elem_tys.len()
-                            && tm.elem_types.iter().zip(elem_tys.iter()).all(|(&a, &b)| {
-                                a == b || a == TypeId::UNKNOWN || b == TypeId::UNKNOWN
-                            })
-                    })
-                    .map(|(i, _)| TypeId::tuple(i))
+            tuple_pat::infer_tuple_lit_type(table, elems, &mut |eid| {
+                infer_expr_type_depth(table, var_types, var_structs, var_enums, eid, depth + 1)
             })
         }
         ExprView::FnPtrCall { fn_expr, .. } => {
@@ -734,7 +753,7 @@ fn infer_expr_type_depth(
             } else if let Some(cidx) = fty.closure_idx() {
                 table.cold.closure_meta(cidx).map(|m| m.return_ty)
             } else {
-                None
+                infer_dyn_or_impl_callable_ret(table, fty)
             }
         }
         ExprView::DynCoerce {
@@ -747,15 +766,20 @@ fn infer_expr_type_depth(
             if dyn_base == TypeId::UNKNOWN {
                 return None;
             }
-            let src_is_raw = infer_expr_type_depth(
+            let src_ty = infer_expr_type_depth(
                 table,
                 var_types,
                 var_structs,
                 var_enums,
                 expr,
                 depth + 1,
-            )
-            .is_some_and(|t| t.is_raw_ptr());
+            );
+            if let Some(st) = src_ty {
+                if super::trait_sys::unwrap_box_inner_ty(table, st).is_some() {
+                    return Some(find_box_dyn_struct_ty(table, dyn_base).unwrap_or(vt.dyn_ty));
+                }
+            }
+            let src_is_raw = src_ty.is_some_and(|t| t.is_raw_ptr());
             if src_is_raw || vt.dyn_ty.is_raw_ptr() {
                 Some(TypeId::raw_ptr_of(dyn_base, is_mut))
             } else {
@@ -807,10 +831,33 @@ fn infer_expr_type_depth(
             let mut fallback: Option<TypeId> = None;
             for arm in table.pod.match_arms(arm_start, arm_count) {
                 let bind_cnt = (arm.binding_count as usize).min(arm.bindings.len());
-                let resolved = if bind_cnt > 0 {
+                let ext_opt = find_match_arm_ext(table, &arm);
+                let resolved = if bind_cnt > 0 || ext_opt.is_some() {
                     let mut arm_types = var_types.clone();
                     let mut arm_structs = var_structs.clone();
                     let mut arm_enums = var_enums.clone();
+                    if let Some(ext) = ext_opt {
+                        let mut ext_binds = Vec::new();
+                        collect_match_pat_bindings(
+                            table,
+                            &ext.pat,
+                            scrut_ty.unwrap_or(TypeId::UNKNOWN),
+                            None,
+                            &mut ext_binds,
+                        );
+                        for (bsym, bty) in ext_binds {
+                            arm_types.insert(bsym, bty);
+                            match bty.classify() {
+                                TypeKind::Struct(si) => {
+                                    arm_structs.insert(bsym, si);
+                                }
+                                TypeKind::Enum(ei) => {
+                                    arm_enums.insert(bsym, ei);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     for bi in 0..bind_cnt {
                         let bsym = arm.bindings[bi];
                         if bsym == SymbolId::NONE {

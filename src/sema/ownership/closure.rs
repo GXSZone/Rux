@@ -1,6 +1,9 @@
 //! Closure capture loan/move enforcement, `Fn`/`FnMut`/`FnOnce` invocation &
 //! call-once move semantics, and `FnPtrCall` verification for `rux::sema::ownership`.
 
+use super::super::borrow::fn_mut::{
+    check_fn_mut_capture_consistency, check_trait_callable_invocation, resolve_trait_callable,
+};
 use super::super::borrow::{
     BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult,
 };
@@ -10,9 +13,9 @@ use super::super::types::{
     is_type_copy, SemaBorrowEnv,
 };
 use super::{check_rvalue_index_move, extract_field_path};
-use crate::core::cold_meta::{CaptureMode, ClosureFnKind};
+use crate::core::cold_meta::ClosureFnKind;
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId};
+use crate::core::{ExprId, Span, SymbolId, TypeId};
 
 /// Enforces `ByRef`, `ByMutRef`, and `ByMove` borrow/move semantics for `ExprView::Closure`.
 ///
@@ -26,80 +29,7 @@ pub(in crate::sema) fn check_closure_captures(
     checker: &mut BorrowChecker,
     report: &mut SemaReport,
 ) -> bool {
-    let Some(meta) = table.cold.closure_meta(closure_idx).cloned() else {
-        return false;
-    };
-    if meta.captures.is_empty() {
-        return false;
-    }
-
-    for cap in &meta.captures {
-        let cap_sp = if cap.span.start < cap.span.end {
-            cap.span
-        } else {
-            sp
-        };
-        match cap.mode {
-            CaptureMode::ByRef => {
-                checker.check(
-                    table,
-                    BorrowCheckOp::AcquireVarLoan {
-                        kind: BorrowKind::Shared,
-                        target: cap.name,
-                        holder: assigned_to,
-                        span: cap_sp,
-                    },
-                    report,
-                );
-            }
-            CaptureMode::ByMutRef => {
-                checker.check(
-                    table,
-                    BorrowCheckOp::AcquireVarLoan {
-                        kind: BorrowKind::Mutable,
-                        target: cap.name,
-                        holder: assigned_to,
-                        span: cap_sp,
-                    },
-                    report,
-                );
-            }
-            CaptureMode::ByMove => {
-                let is_mut_ref_var = matches!(
-                    checker.query(table, BorrowQuery::IsRefVar(cap.name)),
-                    BorrowQueryResult::Bool(true)
-                ) && matches!(
-                    checker.query(table, BorrowQuery::RefKind(cap.name)),
-                    BorrowQueryResult::Borrow(Some(BorrowKind::Mutable))
-                );
-                let is_non_copy = (cap.ty != TypeId::UNKNOWN && !is_type_copy(table, cap.ty))
-                    || matches!(
-                        checker.query(table, BorrowQuery::VarIsNonCopy(cap.name)),
-                        BorrowQueryResult::Bool(true)
-                    );
-                if is_non_copy || is_mut_ref_var {
-                    checker.check(
-                        table,
-                        BorrowCheckOp::CheckMoveSource {
-                            source: cap.name,
-                            span: cap_sp,
-                        },
-                        report,
-                    );
-                } else {
-                    checker.check(
-                        table,
-                        BorrowCheckOp::CheckVarRead {
-                            sym: cap.name,
-                            span: cap_sp,
-                        },
-                        report,
-                    );
-                }
-            }
-        }
-    }
-    true
+    check_fn_mut_capture_consistency(table, closure_idx, assigned_to, sp, checker, report)
 }
 
 /// Validates an `ExprView::FnPtrCall` invocation (supporting both `FnPtr` and `ClosureTy`).
@@ -128,6 +58,13 @@ pub(in crate::sema) fn check_fn_ptr_call(
         }
         if let Some(cidx) = fty.closure_idx() {
             check_closure_var_invocation(table, cidx, fn_expr, args, sp, checker, report);
+            return;
+        }
+        if let Some(info) = resolve_trait_callable(table, fty) {
+            check_trait_callable_invocation(table, checker, fn_expr, &info, args, sp, report);
+            for (&exp_ty, &arg_eid) in info.param_types.iter().zip(args.iter()) {
+                apply_callable_arg_move(table, exp_ty, arg_eid, sp, checker, report);
+            }
             return;
         }
         if !matches!(fty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER) {
@@ -240,6 +177,50 @@ pub(in crate::sema) fn check_callable_local_var_call(
 
     if let Some(cidx) = vty.closure_idx() {
         check_closure_sym_invocation(table, cidx, callee, args, sp, checker, report);
+        return true;
+    }
+    if let Some(info) = resolve_trait_callable(table, vty) {
+        let synth_var = table.pod.expr_node(ExprId(0)).and_then(|(v, _)| match v {
+            ExprView::Var(s) if s == callee => Some(ExprId(0)),
+            _ => None,
+        });
+        if let Some(veid) = synth_var {
+            check_trait_callable_invocation(table, checker, veid, &info, args, sp, report);
+        } else {
+            let requires_mut = info.fn_kind == ClosureFnKind::FnMut;
+            if info.fn_kind == ClosureFnKind::FnOnce && !info.is_boxed && matches!(
+                checker.query(table, BorrowQuery::IsRefVar(callee)),
+                BorrowQueryResult::Bool(true)
+            ) {
+                super::emit_borrow_move_error(table, callee, None, sp, checker, report);
+            } else if info.fn_kind == ClosureFnKind::FnOnce {
+                checker.check(table, BorrowCheckOp::CheckMoveSource { source: callee, span: sp }, report);
+            } else {
+                checker.check(
+                    table,
+                    BorrowCheckOp::CheckClosureCallAccess {
+                        sym: callee,
+                        requires_mut,
+                        span: sp,
+                    },
+                    report,
+                );
+            }
+            for (&exp_ty, &arg_eid) in info.param_types.iter().zip(args.iter()) {
+                check_value_against_expected(
+                    table,
+                    checker,
+                    exp_ty,
+                    arg_eid,
+                    sp,
+                    "callable invocation",
+                    report,
+                );
+            }
+        }
+        for (&exp_ty, &arg_eid) in info.param_types.iter().zip(args.iter()) {
+            apply_callable_arg_move(table, exp_ty, arg_eid, sp, checker, report);
+        }
         return true;
     }
 

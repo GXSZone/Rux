@@ -21,7 +21,8 @@ use super::ownership::{
     extract_field_path, MutOriginOp,
 };
 use super::types::{
-    array_elem_types_compatible, check_type_op, describe_type, is_placeholder_enum_name,
+    array_elem_types_compatible, check_match_guard_expr, check_type_op,
+    collect_match_pat_bindings, describe_type, find_match_arm_ext, is_placeholder_enum_name,
     is_type_copy, TypeCheckOp,
 };
 use super::view_mask::ViewMaskIndex;
@@ -732,6 +733,39 @@ pub(super) fn check_expr_ctx(
                     BorrowCheckResult::MatchBindings(b) => b,
                     _ => [false; crate::core::pod_ast::MAX_MATCH_BINDINGS],
                 };
+                if let Some(ext) = find_match_arm_ext(table, arm) {
+                    let mut ext_binds = Vec::new();
+                    collect_match_pat_bindings(
+                        table,
+                        &ext.pat,
+                        scrut_ty.unwrap_or(TypeId::UNKNOWN),
+                        payload_info,
+                        &mut ext_binds,
+                    );
+                    if !ext_binds.is_empty() {
+                        checker.check(
+                            table,
+                            BorrowCheckOp::BindExtendedBindings {
+                                bindings: &ext_binds,
+                                mutable: false,
+                                span: arm.span,
+                            },
+                            report,
+                        );
+                    }
+                    if let Some(guard_eid) = ext.guard {
+                        check_expr_in(
+                            table,
+                            view_masks,
+                            guard_eid,
+                            in_loop,
+                            check_stmts,
+                            checker,
+                            report,
+                        );
+                        check_match_guard_expr(table, checker, guard_eid, arm.span, report);
+                    }
+                }
                 check_mut_origins(
                     table,
                     MutOriginOp::BindMatchArm {

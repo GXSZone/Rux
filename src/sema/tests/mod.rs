@@ -12,6 +12,7 @@ mod b1_traits;
 mod b2_gat_hrtb_closure;
 mod b3_dyn_trait;
 mod b4_async;
+mod d4_sema_features;
 mod legacy;
 mod m2b;
 mod phase_c_ffi;

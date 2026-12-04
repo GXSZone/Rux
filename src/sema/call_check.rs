@@ -25,6 +25,27 @@ use super::view_mask::ViewMaskIndex;
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
+fn verify_std_closure_args(
+    table: &AstTable,
+    checker: &BorrowChecker,
+    cname: &str,
+    call_args: &[ExprId],
+    sp: Span,
+    report: &mut SemaReport,
+) {
+    let std_arg_tys: Vec<_> = call_args
+        .iter()
+        .map(|&a| effective_call_arg_ty(table, checker, a))
+        .collect();
+    super::trait_sys::verify_std_closure_call_bounds(
+        table,
+        cname,
+        &std_arg_tys,
+        sp,
+        &mut report.diagnostics,
+    );
+}
+
 fn check_elem_borrow_path_indices_and_fields(
     table: &AstTable,
     view_masks: &ViewMaskIndex,
@@ -121,7 +142,7 @@ pub(super) fn check_call_expr(
             BorrowQueryResult::Bool(true)
         ) && matches!(
             checker.query(table, BorrowQuery::LookupVarType(callee)),
-            BorrowQueryResult::Type(Some(ty)) if ty.is_closure_ty() || ty.is_fn_ptr()
+            BorrowQueryResult::Type(Some(ty)) if super::borrow::fn_mut::is_any_callable_type(table, ty)
         );
         if is_local_callable {
             for &item in call_args {
@@ -243,6 +264,7 @@ pub(super) fn check_call_expr(
             check_mut_receiver_path(table, view_masks, first_arg, cname, sp, in_loop, cb, checker, report, 0);
             let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatOnly };
             check_type_op(table, checker, op, report);
+            verify_std_closure_args(table, checker, cname, call_args, sp, report);
             return;
         }
     }
@@ -296,13 +318,21 @@ pub(super) fn check_call_expr(
             if handled_recv {
                 let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
                 check_type_op(table, checker, op, report);
+                verify_std_closure_args(table, checker, cname, call_args, sp, report);
                 verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
                 return;
             }
         }
     }
     for (arg_idx, &item) in call_args.iter().enumerate() {
-        let holder = if arg_idx == 0 && is_pin_loan_wrapper_callee(cname) { assigned_to } else { None };
+        let holder = if arg_idx == 0
+            && (is_pin_loan_wrapper_callee(cname)
+                || matches!(cname, "Box::new" | "std::boxed::Box::new" | "boxed::Box::new"))
+        {
+            assigned_to
+        } else {
+            None
+        };
         (cb.check_expr)(table, view_masks, item, holder, cb.check_stmts, checker, report);
         if !builtin {
             apply_call_arg_ownership(table, callee, arg_idx, item, sp, checker, report);
@@ -319,8 +349,7 @@ pub(super) fn check_call_expr(
     }
     let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
     check_type_op(table, checker, op, report);
-    let std_arg_tys: Vec<_> = call_args.iter().map(|&a| effective_call_arg_ty(table, checker, a)).collect();
-    super::trait_sys::verify_std_closure_call_bounds(table, cname, &std_arg_tys, sp, &mut report.diagnostics);
+    verify_std_closure_args(table, checker, cname, call_args, sp, report);
     if !builtin {
         verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
     }
