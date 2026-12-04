@@ -89,7 +89,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
                 let tmp = self.alloc_agg(slots);
-                let owned = self.expr_owns_temp_agg(expr_id);
+                let owned = self.expr_owns_temp_agg(expr_id) && !self.expr_is_deref_borrow(expr_id);
                 let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
                 if owned {
                     self.push_stmt_temp_drop(tmp, ty, Some(expr_id));
@@ -167,7 +167,7 @@ impl<'a> FnLowerer<'a> {
             _ => {
                 let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
                 let tmp = self.alloc_agg(slots);
-                let owned = self.expr_owns_temp_agg(expr_id);
+                let owned = self.expr_owns_temp_agg(expr_id) && !self.expr_is_deref_borrow(expr_id);
                 let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
                 if owned {
                     self.push_stmt_temp_drop(tmp, ty, Some(expr_id));
@@ -469,7 +469,6 @@ impl<'a> FnLowerer<'a> {
                     self.var_regs.insert(psym, r);
                 }
             } else {
-                self.var_regs.insert(psym, r);
                 if pty == TypeId::STR || pty == TypeId::BYTES {
                     self.slice_vars.insert(psym);
                 }
@@ -477,6 +476,9 @@ impl<'a> FnLowerer<'a> {
                     dst: r,
                     param_idx: i as u8,
                 });
+                if !self.spill_addr_taken_scalar_param(psym, r, bare_pty) {
+                    self.var_regs.insert(psym, r);
+                }
             }
         }
     }

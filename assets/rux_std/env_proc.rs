@@ -300,6 +300,9 @@ pub mod std {
                 )
             };
             if n == 0u32 {
+                if unsafe { GetLastError() } != 203u32 {
+                    return Ok(String::new());
+                }
                 return Err(VarError::NotPresent);
             }
             if n <= 511u32 {
@@ -356,6 +359,22 @@ pub mod std {
             let cval: Vec<u8> = encode_cstr_nul(val);
             unsafe {
                 setenv(ckey.as_ptr(), cval.as_ptr(), 1);
+            }
+        }
+
+        #[cfg(windows)]
+        pub fn remove_var(key: &str) {
+            let wkey: Vec<u8> = encode_utf16_le_nul(key);
+            unsafe {
+                SetEnvironmentVariableW(wkey.as_ptr() as *const u16, core::ptr::null());
+            }
+        }
+
+        #[cfg(unix)]
+        pub fn remove_var(key: &str) {
+            let ckey: Vec<u8> = encode_cstr_nul(key);
+            unsafe {
+                unsetenv(ckey.as_ptr());
             }
         }
 
@@ -660,6 +679,9 @@ pub mod std {
             pub program: String,
             pub args: Vec<String>,
             pub cwd: String,
+            pub env_keys: Vec<String>,
+            pub env_vals: Vec<String>,
+            pub env_cleared: bool,
             pub stdin_cfg: Stdio,
             pub stdout_cfg: Stdio,
             pub stderr_cfg: Stdio,
@@ -671,6 +693,9 @@ pub mod std {
                     program: String::from(program),
                     args: Vec::new(),
                     cwd: String::new(),
+                    env_keys: Vec::new(),
+                    env_vals: Vec::new(),
+                    env_cleared: false,
                     stdin_cfg: Stdio::inherit(),
                     stdout_cfg: Stdio::inherit(),
                     stderr_cfg: Stdio::inherit(),
@@ -679,6 +704,28 @@ pub mod std {
 
             pub fn arg(&mut self, arg: &str) -> &mut Command {
                 self.args.push(String::from(arg));
+                self
+            }
+
+            pub fn args(&mut self, args: &[&str]) -> &mut Command {
+                let mut i: usize = 0usize;
+                while i < args.len() {
+                    self.args.push(String::from(args[i]));
+                    i += 1usize;
+                }
+                self
+            }
+
+            pub fn env(&mut self, key: &str, val: &str) -> &mut Command {
+                self.env_keys.push(String::from(key));
+                self.env_vals.push(String::from(val));
+                self
+            }
+
+            pub fn env_clear(&mut self) -> &mut Command {
+                self.env_keys.clear();
+                self.env_vals.clear();
+                self.env_cleared = true;
                 self
             }
 
@@ -844,6 +891,40 @@ pub mod std {
                     write_usize_le(si.as_mut_ptr(), 96usize, std_err);
                 }
 
+                let mut env_buf: Vec<u8> = Vec::new();
+                let has_custom_env: bool = self.env_cleared || !self.env_keys.is_empty();
+                if has_custom_env {
+                    let mut m_keys: Vec<String> = Vec::new();
+                    let mut m_vals: Vec<String> = Vec::new();
+                    if !self.env_cleared {
+                        let mut vs = super::env::vars();
+                        while let Option::Some(pair) = vs.next() {
+                            m_keys.push(pair.0);
+                            m_vals.push(pair.1);
+                        }
+                    }
+                    let mut ei: usize = 0usize;
+                    while ei < self.env_keys.len() {
+                        m_keys.push(String::from(self.env_keys[ei].as_str()));
+                        m_vals.push(String::from(self.env_vals[ei].as_str()));
+                        ei += 1usize;
+                    }
+                    let mut mi: usize = 0usize;
+                    while mi < m_keys.len() {
+                        let mut kv: String = String::from(m_keys[mi].as_str());
+                        kv.push_byte(61u8);
+                        kv.push_str(m_vals[mi].as_str());
+                        let wkv: Vec<u8> = super::env::encode_utf16_le_nul(kv.as_str());
+                        for wi in 0..wkv.len() {
+                            env_buf.push(wkv[wi]);
+                        }
+                        mi += 1usize;
+                    }
+                    env_buf.push(0u8);
+                    env_buf.push(0u8);
+                }
+                let env_ptr: *mut u8 = if has_custom_env { env_buf.as_mut_ptr() } else { core::ptr::null_mut() };
+                let cflags: u32 = if has_custom_env { 0x00000400u32 } else { 0u32 };
                 let mut pi: [u8; 24] = [0u8; 24];
                 let ok: i32 = unsafe {
                     CreateProcessW(
@@ -852,8 +933,8 @@ pub mod std {
                         core::ptr::null_mut(),
                         core::ptr::null_mut(),
                         inherit_handles,
-                        0u32,
-                        core::ptr::null_mut(),
+                        cflags,
+                        env_ptr,
                         cwd_ptr,
                         si.as_mut_ptr(),
                         pi.as_mut_ptr(),
@@ -949,6 +1030,15 @@ pub mod std {
                         j += 1usize;
                     }
                     argv.push(core::ptr::null());
+                    let mut ei: usize = 0usize;
+                    while ei < self.env_keys.len() {
+                        let ek: Vec<u8> = super::env::encode_cstr_nul(self.env_keys[ei].as_str());
+                        let ev: Vec<u8> = super::env::encode_cstr_nul(self.env_vals[ei].as_str());
+                        unsafe {
+                            setenv(ek.as_ptr(), ev.as_ptr(), 1);
+                        }
+                        ei += 1usize;
+                    }
                     unsafe {
                         execvp(prog_c.as_ptr(), argv.as_ptr());
                         _exit(127);

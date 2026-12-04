@@ -808,8 +808,8 @@ impl<'a> FnLowerer<'a> {
                                 .and_then(|t| t.strip_one_raw_ptr())
                                 .map(|(et, _)| et)
                                 .unwrap_or(TypeId::I32);
-                            return self.assign_indirect_slot_at_offset(
-                                ptr_slot, 0, elem_ty, exprs[1],
+                            return self.write_uninit_indirect_slot(
+                                ptr_slot, elem_ty, exprs[1],
                             );
                         }
                         _ => {}

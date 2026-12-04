@@ -355,14 +355,7 @@ impl<'a> FnLowerer<'a> {
             return last;
         }
         let vr = (self.eval_expr_cb)(self, value);
-        let fslots = self.scalar_slot_count(fty);
-        let tmp = self.alloc_agg(fslots);
-        self.emit_scalar_stack_store(tmp, 0, false, vr, fty);
-        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
-            ptr_slot,
-            src_slot: tmp,
-            slot_count: fslots,
-        }));
+        self.emit_ptr_store_bytes_exact(ptr_slot, 0, vr, fty);
         vr
     }
 

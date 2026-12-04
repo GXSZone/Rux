@@ -938,6 +938,11 @@ impl<'a> FnLowerer<'a> {
                     self.emit_store_mut_ptr(inner, dst_ptr_slot);
                 }
             }
+            ExprView::Transmute { expr: inner, target_ty }
+                if self.resolve_mir_ty(target_ty).borrow_kind() == Some(BorrowKind::Mutable) =>
+            {
+                let _ = self.lower_raw_ptr_into_slot(inner, dst_ptr_slot);
+            }
             _ => {
                 if let Some(loc) = self.resolve_place_loc(expr_id) {
                     match loc {
@@ -953,7 +958,7 @@ impl<'a> FnLowerer<'a> {
                             }));
                         }
                     }
-                } else {
+                } else if !self.try_store_rvalue_temp_mut_ptr(expr_id, dst_ptr_slot) {
                     let zr = self.alloc_reg();
                     self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
                     self.insts.push(MirInst::StackStore {

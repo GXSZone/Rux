@@ -23,12 +23,18 @@ pub(in crate::syntax) const SHARD_PROC_MACRO: &str =
     include_str!("../../assets/rux_std/proc_macro.rs");
 pub(in crate::syntax) const SHARD_COLLECTIONS_EXT: &str =
     include_str!("../../assets/rux_std/collections_ext.rs");
+pub(in crate::syntax) const SHARD_OS_EXT: &str =
+    include_str!("../../assets/rux_std/os_ext.rs");
+pub(in crate::syntax) const SHARD_SLICE_ITER_EXT: &str =
+    include_str!("../../assets/rux_std/slice_iter_ext.rs");
 
 /// Result of scanning crate tokens for `#![no_std]` and reachable `std` module requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::syntax) struct StdScanResult {
     pub has_no_std: bool,
     pub has_proc_macro: bool,
+    pub has_os_ext: bool,
+    pub has_slice_iter_ext: bool,
     pub mask: StdModuleMask,
     pub inject_mask: StdModuleMask,
 }
@@ -77,6 +83,8 @@ pub(in crate::syntax) fn scan_std_requirements(
         return StdScanResult {
             has_no_std: true,
             has_proc_macro: false,
+            has_os_ext: false,
+            has_slice_iter_ext: false,
             mask: StdModuleMask::NONE,
             inject_mask: StdModuleMask::NONE,
         };
@@ -84,11 +92,14 @@ pub(in crate::syntax) fn scan_std_requirements(
 
     let local_types = collect_local_type_decls(tokens, &lex_at);
     let mut has_proc_macro = false;
+    let mut has_os_ext = false;
+    let mut has_slice_iter_ext = false;
     let mut mask = StdModuleMask::NONE;
     let mut inject_mask = StdModuleMask::NONE;
     let mut imported_fs = false;
     let mut imported_env = false;
     let mut imported_proc = false;
+    let mut imported_path = false;
     let len = tokens.len();
     let mut i = 0usize;
 
@@ -102,6 +113,14 @@ pub(in crate::syntax) fn scan_std_requirements(
             }
             TokenKind::Ident => {
                 let lx = lex_at(i);
+                let prev_is_dot = i > 0 && tokens[i - 1].kind == TokenKind::Dot;
+                let next_is_call_or_turbo = tokens
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::LParen | TokenKind::ColonColon));
+                if prev_is_dot && next_is_call_or_turbo && is_slice_str_iter_ext_method(lx) {
+                    has_slice_iter_ext = true;
+                    mask.insert(StdModuleMask::CORE_ALLOC);
+                }
                 if lx == "proc_macro"
                     && (tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::ColonColon)
                         || (i > 0 && lex_at(i - 1) == "crate"))
@@ -131,13 +150,33 @@ pub(in crate::syntax) fn scan_std_requirements(
                         imported_env = true;
                     } else if sub1 == "process" && sub2.is_empty() {
                         imported_proc = true;
+                    } else if sub1 == "path" {
+                        imported_path = true;
+                        has_os_ext = true;
+                    }
+                    if matches!(sub1, "slice" | "iter")
+                        || (sub1 == "str" && is_slice_str_iter_ext_method(sub2))
+                    {
+                        has_slice_iter_ext = true;
+                    }
+                    if sub1 == "fs" && matches!(sub2, "read_dir" | "DirEntry" | "ReadDir") {
+                        has_os_ext = true;
                     }
                     classify_std_path_deps(sub1, sub2, &mut mask, &mut inject_mask);
                     // Handle grouped imports such as `use std::fs::{File, OpenOptions};`
                     if tokens.get(i + 3).is_some_and(|t| t.kind == TokenKind::ColonColon)
                         && tokens.get(i + 4).is_some_and(|t| t.kind == TokenKind::LBrace)
                     {
-                        scan_grouped_use_items(tokens, i + 5, &lex_at, sub1, &mut mask, &mut inject_mask);
+                        scan_grouped_use_items(
+                            tokens,
+                            i + 5,
+                            &lex_at,
+                            sub1,
+                            &mut mask,
+                            &mut inject_mask,
+                            &mut has_os_ext,
+                            &mut has_slice_iter_ext,
+                        );
                     }
                 } else if tokens
                     .get(i + 1)
@@ -145,6 +184,13 @@ pub(in crate::syntax) fn scan_std_requirements(
                 {
                     let sub = tokens.get(i + 2).map(|_| lex_at(i + 2)).unwrap_or("");
                     if lx == "fs" && imported_fs && !sub.is_empty() && !is_legacy_builtin_fs_item(sub) {
+                        inject_mask.insert(StdModuleMask::IO_FS);
+                        if matches!(sub, "read_dir" | "DirEntry" | "ReadDir") {
+                            has_os_ext = true;
+                        }
+                    } else if lx == "path" && imported_path && !sub.is_empty() {
+                        has_os_ext = true;
+                        mask.insert(StdModuleMask::IO_FS);
                         inject_mask.insert(StdModuleMask::IO_FS);
                     } else if lx == "env" && imported_env && !sub.is_empty() && sub != "args" {
                         inject_mask.insert(StdModuleMask::ENV_PROC);
@@ -155,13 +201,32 @@ pub(in crate::syntax) fn scan_std_requirements(
                         } else {
                             inject_mask.insert(StdModuleMask::ENV_PROC);
                         }
+                    } else if matches!(lx, "str" | "String" | "slice" | "iter")
+                        && is_slice_str_iter_ext_method(sub)
+                    {
+                        has_slice_iter_ext = true;
+                        mask.insert(StdModuleMask::CORE_ALLOC);
                     } else if !local_types.iter().any(|n| n == lx) {
                         let next_kind = tokens.get(i + 1).map(|t| t.kind);
-                        classify_unqualified_std_ident(lx, next_kind, &mut mask, &mut inject_mask);
+                        classify_unqualified_std_ident(
+                            lx,
+                            next_kind,
+                            &mut mask,
+                            &mut inject_mask,
+                            &mut has_os_ext,
+                            &mut has_slice_iter_ext,
+                        );
                     }
                 } else if !local_types.iter().any(|n| n == lx) {
                     let next_kind = tokens.get(i + 1).map(|t| t.kind);
-                    classify_unqualified_std_ident(lx, next_kind, &mut mask, &mut inject_mask);
+                    classify_unqualified_std_ident(
+                        lx,
+                        next_kind,
+                        &mut mask,
+                        &mut inject_mask,
+                        &mut has_os_ext,
+                        &mut has_slice_iter_ext,
+                    );
                 }
             }
             _ => {}
@@ -169,11 +234,19 @@ pub(in crate::syntax) fn scan_std_requirements(
         i += 1;
     }
 
+    let mask = resolve_transitive_std_mask(mask);
+    let inject_mask = resolve_transitive_std_mask(inject_mask);
+    if inject_mask.contains(StdModuleMask::IO_FS) {
+        has_os_ext = true;
+    }
+
     StdScanResult {
         has_no_std: false,
         has_proc_macro,
-        mask: resolve_transitive_std_mask(mask),
-        inject_mask: resolve_transitive_std_mask(inject_mask),
+        has_os_ext,
+        has_slice_iter_ext,
+        mask,
+        inject_mask,
     }
 }
 
@@ -238,6 +311,29 @@ fn is_legacy_builtin_fs_item(sub2: &str) -> bool {
     matches!(sub2, "read" | "write" | "read_to_string" | "metadata_len")
 }
 
+fn is_slice_str_iter_ext_method(name: &str) -> bool {
+    matches!(
+        name,
+        "lines"
+            | "split"
+            | "strip_prefix"
+            | "contains"
+            | "replace"
+            | "chars"
+            | "sort"
+            | "sort_by_key"
+            | "windows"
+            | "chunks"
+            | "binary_search"
+            | "zip"
+            | "any"
+            | "all"
+            | "filter_map"
+            | "collect_result"
+            | "from_utf8_lossy"
+    )
+}
+
 fn classify_std_path_deps(
     sub1: &str,
     sub2: &str,
@@ -245,15 +341,19 @@ fn classify_std_path_deps(
     inject_mask: &mut StdModuleMask,
 ) {
     match sub1 {
-        "boxed" | "rc" | "fmt" | "slice" | "alloc" => {
+        "boxed" | "rc" | "fmt" | "slice" | "alloc" | "iter" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
             inject_mask.insert(StdModuleMask::CORE_ALLOC);
         }
         "str" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
-            if sub2 == "from_utf8" {
+            if sub2 == "from_utf8" || is_slice_str_iter_ext_method(sub2) {
                 inject_mask.insert(StdModuleMask::CORE_ALLOC);
             }
+        }
+        "path" => {
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
         }
         "collections" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
@@ -317,6 +417,7 @@ fn classify_std_path_deps(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_grouped_use_items<'a>(
     tokens: &[Token],
     start: usize,
@@ -324,11 +425,23 @@ fn scan_grouped_use_items<'a>(
     sub1: &str,
     mask: &mut StdModuleMask,
     inject_mask: &mut StdModuleMask,
+    has_os_ext: &mut bool,
+    has_slice_iter_ext: &mut bool,
 ) {
     let mut k = start;
     while k < tokens.len() && tokens[k].kind != TokenKind::RBrace {
         if tokens[k].kind == TokenKind::Ident {
-            classify_std_path_deps(sub1, lex_at(k), mask, inject_mask);
+            let item = lex_at(k);
+            if sub1 == "fs" && matches!(item, "read_dir" | "DirEntry" | "ReadDir") {
+                *has_os_ext = true;
+            }
+            if sub1 == "str" && is_slice_str_iter_ext_method(item) {
+                *has_slice_iter_ext = true;
+            }
+            if matches!(sub1, "slice" | "iter") {
+                *has_slice_iter_ext = true;
+            }
+            classify_std_path_deps(sub1, item, mask, inject_mask);
         }
         k += 1;
     }
@@ -339,6 +452,8 @@ fn classify_unqualified_std_ident(
     next_kind: Option<TokenKind>,
     mask: &mut StdModuleMask,
     inject_mask: &mut StdModuleMask,
+    has_os_ext: &mut bool,
+    has_slice_iter_ext: &mut bool,
 ) {
     let is_path_or_generic = matches!(next_kind, Some(TokenKind::ColonColon | TokenKind::Lt));
     match ident {
@@ -349,6 +464,20 @@ fn classify_unqualified_std_ident(
         "BTreeMap" | "BTreeSet" | "VecDeque" if is_path_or_generic => {
             mask.insert(StdModuleMask::COLLECTIONS_EXT);
             inject_mask.insert(StdModuleMask::COLLECTIONS_EXT);
+        }
+        "Path" | "PathBuf" if is_path_or_generic => {
+            *has_os_ext = true;
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
+        }
+        "DirEntry" | "ReadDir" | "read_dir" => {
+            *has_os_ext = true;
+            mask.insert(StdModuleMask::IO_FS);
+            inject_mask.insert(StdModuleMask::IO_FS);
+        }
+        "collect_result" => {
+            *has_slice_iter_ext = true;
+            mask.insert(StdModuleMask::CORE_ALLOC);
         }
         "Formatter" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
@@ -490,10 +619,33 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
             "vars",
             "var",
             "set_var",
+            "remove_var",
             "current_dir",
             "temp_dir",
             "current_exe",
         ],
+        "std::path" => &["Path", "PathBuf"],
+        "std::slice" => &[
+            "SliceParts",
+            "from_raw_parts",
+            "sort",
+            "sort_by_key",
+            "split",
+            "windows",
+            "chunks",
+            "binary_search",
+        ],
+        "std::str" => &[
+            "from_utf8",
+            "is_ascii_byte",
+            "lines",
+            "split",
+            "strip_prefix",
+            "contains",
+            "replace",
+            "chars",
+        ],
+        "std::iter" => &["Iter", "Enumerate", "Zip", "collect_result"],
         "std::process" => &["Command", "Child", "Output", "ExitStatus", "Stdio", "exit"],
         "std::thread" => &["Thread", "JoinHandle", "spawn", "sleep", "yield_now", "current"],
         "std::sync" => &[
@@ -583,23 +735,43 @@ impl<'a> PodParser<'a> {
             ext.apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::StdTiered)));
             ext.apply_config(ExtConfigOp::SetStdMask(scan.mask));
         }
-        if scan.inject_mask.is_empty() && !scan.has_proc_macro {
+        if scan.inject_mask.is_empty()
+            && !scan.has_proc_macro
+            && !scan.has_os_ext
+            && !scan.has_slice_iter_ext
+        {
             return;
         }
 
-        let ordered_shards = [
-            (StdModuleMask::CORE_ALLOC, SHARD_CORE_ALLOC),
-            (StdModuleMask::COLLECTIONS_EXT, SHARD_COLLECTIONS_EXT),
-            (StdModuleMask::PANIC_TLS, SHARD_PANIC_TLS),
-            (StdModuleMask::IO_FS, SHARD_IO_FS),
-            (StdModuleMask::ENV_PROC, SHARD_ENV_PROC),
-            (StdModuleMask::SYNC_THREAD, SHARD_SYNC_THREAD),
-            (StdModuleMask::NET_TIME, SHARD_NET_TIME),
-        ];
-        for (bit, shard_src) in ordered_shards {
-            if scan.inject_mask.contains(bit) {
-                self.parse_embedded_std_shard(shard_src, parse_items);
-            }
+        let need_core = scan.inject_mask.contains(StdModuleMask::CORE_ALLOC)
+            || scan.has_slice_iter_ext
+            || scan.has_os_ext;
+        if need_core {
+            self.parse_embedded_std_shard(SHARD_CORE_ALLOC, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::COLLECTIONS_EXT) {
+            self.parse_embedded_std_shard(SHARD_COLLECTIONS_EXT, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::PANIC_TLS) {
+            self.parse_embedded_std_shard(SHARD_PANIC_TLS, parse_items);
+        }
+        if scan.has_os_ext {
+            self.parse_embedded_std_shard(SHARD_OS_EXT, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::IO_FS) {
+            self.parse_embedded_std_shard(SHARD_IO_FS, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::ENV_PROC) {
+            self.parse_embedded_std_shard(SHARD_ENV_PROC, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::SYNC_THREAD) {
+            self.parse_embedded_std_shard(SHARD_SYNC_THREAD, parse_items);
+        }
+        if scan.inject_mask.contains(StdModuleMask::NET_TIME) {
+            self.parse_embedded_std_shard(SHARD_NET_TIME, parse_items);
+        }
+        if scan.has_slice_iter_ext {
+            self.parse_embedded_std_shard(SHARD_SLICE_ITER_EXT, parse_items);
         }
         if scan.has_proc_macro {
             self.parse_embedded_std_shard(SHARD_PROC_MACRO, parse_items);
@@ -625,5 +797,32 @@ impl<'a> PodParser<'a> {
         self.tokens = saved_tokens;
         self.token_lexemes = saved_lexemes;
         self.cursor = saved_cursor;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave_d4_demand_driven_triggers_and_zero_bloat() {
+        let bare_src = "fn main() -> i32 { 42 }";
+        let bare_toks = SwarLexer::tokenize(bare_src);
+        let bare = scan_std_requirements(bare_src, &bare_toks, None);
+        assert!(!bare.has_os_ext && !bare.has_slice_iter_ext);
+        assert_eq!(bare.inject_mask, StdModuleMask::NONE);
+
+        let path_src = "use std::path::PathBuf;\nfn main() {}";
+        let path_toks = SwarLexer::tokenize(path_src);
+        let path_res = scan_std_requirements(path_src, &path_toks, None);
+        assert!(path_res.has_os_ext);
+        assert!(!path_res.has_slice_iter_ext);
+        assert!(path_res.inject_mask.contains(StdModuleMask::IO_FS));
+
+        let str_src = "fn f(s: &str) -> bool { s.contains(\"ok\") }";
+        let str_toks = SwarLexer::tokenize(str_src);
+        let str_res = scan_std_requirements(str_src, &str_toks, None);
+        assert!(str_res.has_slice_iter_ext);
+        assert!(!str_res.has_os_ext);
     }
 }

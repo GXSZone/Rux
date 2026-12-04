@@ -360,40 +360,6 @@ pub mod std {
                 self.len == 0usize
             }
         }
-
-        pub struct BTreeMap<K, V> {
-            pub root: *mut u8,
-            pub len: usize,
-            pub key_marker: *const K,
-            pub val_marker: *const V,
-        }
-
-        impl<K, V> BTreeMap<K, V> {
-            pub fn new() -> BTreeMap<K, V> {
-                BTreeMap {
-                    root: core::ptr::null_mut(),
-                    len: 0usize,
-                    key_marker: core::ptr::null(),
-                    val_marker: core::ptr::null(),
-                }
-            }
-
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.len
-            }
-
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.len == 0usize
-            }
-
-            #[inline]
-            pub fn clear(&mut self) {
-                self.root = core::ptr::null_mut();
-                self.len = 0usize;
-            }
-        }
     }
 
     pub mod rc {

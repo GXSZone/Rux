@@ -533,17 +533,22 @@ impl<'a> FnLowerer<'a> {
                                         }
                                     };
                                     if let Some((agg_ty, slots)) = resolved_agg {
-                                        let is_dyn_slice = is_promoted_dyn_str
-                                            || (is_str_like_ty(agg_ty)
-                                                && (agg_ty.strip_ref() != TypeId::STRING
-                                                    || self.is_dyn_slice_source_expr(init)
-                                                    || matches!(ty, TypeId::BYTES | TypeId::STR)));
-                                        let is_borrowed = !is_dyn_slice
-                                            && !agg_ty.is_dyn_fat_ptr()
+                                        let is_addr_borrow = !agg_ty.is_dyn_fat_ptr()
                                             && !ty.is_dyn_fat_ptr()
-                                            && (agg_ty.borrow_kind() == Some(BorrowKind::Shared)
-                                                || ty.borrow_kind() == Some(BorrowKind::Shared)
-                                                || self.infer_expr_is_borrowed_agg(init));
+                                            && (self.expr_is_addr_of_borrow(init)
+                                                || ty.borrow_kind().is_some()
+                                                || agg_ty.borrow_kind().is_some());
+                                        let is_dyn_slice = !is_addr_borrow
+                                            && (is_promoted_dyn_str
+                                                || (is_str_like_ty(agg_ty)
+                                                    && (agg_ty.strip_ref() != TypeId::STRING
+                                                        || self.is_dyn_slice_source_expr(init)
+                                                        || matches!(ty, TypeId::BYTES | TypeId::STR))));
+                                        let is_borrowed = is_addr_borrow
+                                            || (!is_dyn_slice
+                                                && !agg_ty.is_dyn_fat_ptr()
+                                                && !ty.is_dyn_fat_ptr()
+                                                && self.infer_expr_is_borrowed_agg(init));
                                         let mut collected_borrowed = HashSet::new();
                                         self.collect_borrowed_struct_fields(
                                             init,
@@ -1042,7 +1047,9 @@ impl<'a> FnLowerer<'a> {
                 StmtView::RawDerefAssign { ptr_expr, value } => {
                     last = self.lower_raw_deref_lvalue_assign(ptr_expr, value);
                 }
-                StmtView::LetElse(_) => {}
+                StmtView::LetElse(meta_idx) => {
+                    last = self.lower_let_else_stmt(meta_idx, shadowed_syms.as_deref_mut());
+                }
             }
             if matches!(stmt, StmtView::Return(_)) {
                 if let Some(top) = self.stmt_temp_drop_frames.last_mut() {

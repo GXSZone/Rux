@@ -65,7 +65,19 @@ impl<'a> FnLowerer<'a> {
         lhs: ExprId,
         rhs: ExprId,
     ) -> Option<u16> {
-        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+        let is_eq = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
+        let is_ord = matches!(
+            op,
+            BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::ULt
+                | BinaryOp::ULe
+                | BinaryOp::UGt
+                | BinaryOp::UGe
+        );
+        if !is_eq && !is_ord {
             return None;
         }
         let lhs_is_str = self
@@ -81,11 +93,15 @@ impl<'a> FnLowerer<'a> {
         }
         let (l_src, l_tmp) = self.prepare_str_input(lhs);
         let (r_src, r_tmp) = self.prepare_str_input(rhs);
-        let res = self.emit_rt(RtEmitOp::StrEq {
-            lhs: l_src,
-            rhs: r_src,
-            is_ne: op == BinaryOp::Ne,
-        });
+        let res = if is_eq {
+            self.emit_rt(RtEmitOp::StrEq {
+                lhs: l_src,
+                rhs: r_src,
+                is_ne: op == BinaryOp::Ne,
+            })
+        } else {
+            self.emit_str_lex_cmp(op, l_src, r_src)
+        };
         self.free_temp_str(r_tmp);
         self.free_temp_str(l_tmp);
         Some(res)

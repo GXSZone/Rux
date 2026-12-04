@@ -439,61 +439,15 @@ pub mod std {
             pub fn is_file(&self) -> bool { self.is_file }
         }
 
-        pub struct OsString {
-            pub inner: String,
-        }
-
-        impl OsString {
-            #[inline]
-            pub fn into_string(self) -> Result<String, i32> {
-                Ok(self.inner)
+        #[cfg(unix)]
+        fn encode_cstr(s: &str) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            let bytes = s.as_bytes();
+            for i in 0..bytes.len() {
+                out.push(bytes[i]);
             }
-        }
-
-        pub struct DirEntry {
-            pub path: String,
-            pub is_dir: bool,
-        }
-
-        impl DirEntry {
-            #[inline]
-            pub fn file_name(&self) -> OsString {
-                OsString { inner: String::from(self.path.as_str()) }
-            }
-
-            #[inline]
-            pub fn path(&self) -> String {
-                String::from(self.path.as_str())
-            }
-        }
-
-        pub struct ReadDir {
-            pub handle: usize,
-            pub entries: Vec<DirEntry>,
-            pub idx: usize,
-        }
-
-        impl ReadDir {
-            pub fn next(&mut self) -> Option<Result<DirEntry, i32>> {
-                if self.idx >= self.entries.len() {
-                    return None;
-                }
-                let e = &self.entries[self.idx];
-                let item: DirEntry = DirEntry {
-                    path: String::from(e.path.as_str()),
-                    is_dir: e.is_dir,
-                };
-                self.idx += 1usize;
-                Some(Ok(item))
-            }
-        }
-
-        pub struct File {
-            pub handle: usize,
-        }
-
-        pub struct OpenOptions {
-            pub read: bool, pub write: bool, pub create: bool, pub truncate: bool, pub append: bool, pub create_new: bool,
+            out.push(0u8);
+            out
         }
 
         #[cfg(windows)]
@@ -541,6 +495,125 @@ pub mod std {
             out.push(0u8);
             out.push(0u8);
             out
+        }
+
+        #[cfg(windows)]
+        pub fn metadata(path: &str) -> Result<Metadata, i32> {
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
+            let mut info: [u8; 36] = [0u8; 36];
+            let ok: i32 = unsafe {
+                GetFileAttributesExW(wbuf.as_ptr() as *const u16, 0u32, info.as_mut_ptr())
+            };
+            if ok == 0 {
+                return Err(-1);
+            }
+            let attrs: u32 = (info[0] as u32)
+                | ((info[1] as u32) << 8u32)
+                | ((info[2] as u32) << 16u32)
+                | ((info[3] as u32) << 24u32);
+            let sz_hi: u64 = ((info[28] as u64)
+                | ((info[29] as u64) << 8u64)
+                | ((info[30] as u64) << 16u64)
+                | ((info[31] as u64) << 24u64))
+                << 32u64;
+            let sz_lo: u64 = (info[32] as u64)
+                | ((info[33] as u64) << 8u64)
+                | ((info[34] as u64) << 16u64)
+                | ((info[35] as u64) << 24u64);
+            let is_dir: bool = (attrs & 16u32) != 0u32;
+            Ok(Metadata {
+                len: sz_hi | sz_lo,
+                is_dir,
+                is_file: !is_dir,
+            })
+        }
+
+        #[cfg(unix)]
+        pub fn metadata(path: &str) -> Result<Metadata, i32> {
+            let cbuf: Vec<u8> = encode_cstr(path);
+            let mut st_buf: [u8; 144] = [0u8; 144];
+            let rc: i32 = unsafe { stat(cbuf.as_ptr(), st_buf.as_mut_ptr()) };
+            if rc != 0 {
+                return Err(-1);
+            }
+            let mode: u32 = (st_buf[24] as u32)
+                | ((st_buf[25] as u32) << 8u32)
+                | ((st_buf[26] as u32) << 16u32)
+                | ((st_buf[27] as u32) << 24u32);
+            let is_dir: bool = (mode & 0xF000u32) == 0x4000u32;
+            Ok(Metadata { len: 0u64, is_dir, is_file: !is_dir })
+        }
+
+        pub struct OsString {
+            pub inner: String,
+        }
+
+        impl OsString {
+            #[inline]
+            pub fn into_string(self) -> Result<String, i32> {
+                Ok(self.inner)
+            }
+        }
+
+        pub struct DirEntry {
+            pub path: String,
+            pub is_dir: bool,
+        }
+
+        impl DirEntry {
+            pub fn file_name(&self) -> OsString {
+                let bytes = self.path.as_bytes();
+                let mut start: usize = 0usize;
+                let mut i: usize = bytes.len();
+                while i > 0usize {
+                    let b: u8 = bytes[i - 1usize];
+                    if b == 47u8 || b == 92u8 {
+                        start = i;
+                        break;
+                    }
+                    i -= 1usize;
+                }
+                OsString { inner: String::from(&self.path.as_str()[start..bytes.len()]) }
+            }
+
+            #[inline]
+            pub fn path(&self) -> super::path::PathBuf {
+                super::path::PathBuf::from(self.path.as_str())
+            }
+
+            #[inline]
+            pub fn metadata(&self) -> Result<Metadata, i32> {
+                metadata(self.path.as_str())
+            }
+        }
+
+        pub struct ReadDir {
+            pub handle: usize,
+            pub entries: Vec<DirEntry>,
+            pub idx: usize,
+        }
+
+        impl ReadDir {
+            pub fn next(&mut self) -> Option<Result<DirEntry, i32>> {
+                if self.idx >= self.entries.len() {
+                    return None;
+                }
+                let e = &self.entries[self.idx];
+                let item: DirEntry = DirEntry {
+                    path: String::from(e.path.as_str()),
+                    is_dir: e.is_dir,
+                };
+                self.idx += 1usize;
+                Some(Ok(item))
+            }
+        }
+
+        pub struct File {
+            pub handle: usize,
+        }
+
+        pub struct OpenOptions {
+            pub read: bool, pub write: bool, pub create: bool, pub truncate: bool, pub append: bool, pub create_new: bool,
         }
 
         impl File {
@@ -615,11 +688,7 @@ pub mod std {
                 if append {
                     flags |= 1024;
                 }
-                let mut cbuf: Vec<u8> = Vec::new();
-                for i in 0..path.len() {
-                    cbuf.push(path.as_bytes()[i]);
-                }
-                cbuf.push(0u8);
+                let cbuf: Vec<u8> = encode_cstr(path);
                 let fd: i32 = unsafe { open(cbuf.as_ptr(), flags, 420u32) };
                 if fd < 0 {
                     return Err(-1);
@@ -879,211 +948,131 @@ pub mod std {
         }
 
         #[cfg(windows)]
-        pub fn metadata(path: &str) -> Result<Metadata, i32> {
-            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
-            let mut info: [u8; 36] = [0u8; 36];
-            let ok: i32 = unsafe {
-                GetFileAttributesExW(wbuf.as_ptr() as *const u16, 0u32, info.as_mut_ptr())
-            };
-            if ok == 0 {
-                return Err(-1);
-            }
-            let attrs: u32 = (info[0] as u32)
-                | ((info[1] as u32) << 8u32)
-                | ((info[2] as u32) << 16u32)
-                | ((info[3] as u32) << 24u32);
-            let sz_hi: u64 = ((info[28] as u64)
-                | ((info[29] as u64) << 8u64)
-                | ((info[30] as u64) << 16u64)
-                | ((info[31] as u64) << 24u64))
-                << 32u64;
-            let sz_lo: u64 = (info[32] as u64)
-                | ((info[33] as u64) << 8u64)
-                | ((info[34] as u64) << 16u64)
-                | ((info[35] as u64) << 24u64);
-            let is_dir: bool = (attrs & 16u32) != 0u32;
-            Ok(Metadata {
-                len: sz_hi | sz_lo,
-                is_dir,
-                is_file: !is_dir,
-            })
-        }
-
-        #[cfg(unix)]
-        pub fn metadata(path: &str) -> Result<Metadata, i32> {
-            let mut cbuf: Vec<u8> = Vec::new();
-            for i in 0..path.len() {
-                cbuf.push(path.as_bytes()[i]);
-            }
-            cbuf.push(0u8);
-            let mut st_buf: [u8; 144] = [0u8; 144];
-            let rc: i32 = unsafe { stat(cbuf.as_ptr(), st_buf.as_mut_ptr()) };
-            if rc != 0 {
-                return Err(-1);
-            }
-            Ok(Metadata {
-                len: 0u64,
-                is_dir: false,
-                is_file: true,
-            })
-        }
-
-        #[cfg(windows)]
         pub fn create_dir_all(path: &str) -> Result<i32, i32> {
             let wbuf: Vec<u8> = encode_utf16_le_nul(path);
-            let ok: i32 = unsafe {
-                CreateDirectoryW(wbuf.as_ptr() as *const u16, core::ptr::null_mut())
-            };
-            if ok == 0 {
-                return Err(-1);
-            }
+            let ok: i32 = unsafe { CreateDirectoryW(wbuf.as_ptr() as *const u16, core::ptr::null_mut()) };
+            if ok == 0 { return Err(-1); }
             Ok(0)
         }
 
         #[cfg(unix)]
         pub fn create_dir_all(path: &str) -> Result<i32, i32> {
-            let mut cbuf: Vec<u8> = Vec::new();
-            for i in 0..path.len() {
-                cbuf.push(path.as_bytes()[i]);
-            }
-            cbuf.push(0u8);
-            let rc: i32 = unsafe { mkdir(cbuf.as_ptr(), 493u32) };
-            if rc != 0 {
-                return Err(-1);
-            }
+            let cbuf: Vec<u8> = encode_cstr(path);
+            if unsafe { mkdir(cbuf.as_ptr(), 493u32) } != 0 { return Err(-1); }
             Ok(0)
         }
 
         #[cfg(windows)]
         pub fn remove_file(path: &str) -> Result<i32, i32> {
             let wbuf: Vec<u8> = encode_utf16_le_nul(path);
-            let ok: i32 = unsafe { DeleteFileW(wbuf.as_ptr() as *const u16) };
-            if ok == 0 {
-                return Err(-1);
-            }
+            if unsafe { DeleteFileW(wbuf.as_ptr() as *const u16) } == 0 { return Err(-1); }
             Ok(0)
         }
 
         #[cfg(unix)]
         pub fn remove_file(path: &str) -> Result<i32, i32> {
-            let mut cbuf: Vec<u8> = Vec::new();
-            for i in 0..path.as_bytes().len() {
-                cbuf.push(path.as_bytes()[i]);
-            }
-            cbuf.push(0u8);
-            let rc: i32 = unsafe { unlink(cbuf.as_ptr()) };
-            if rc != 0 {
-                return Err(-1);
-            }
+            let cbuf: Vec<u8> = encode_cstr(path);
+            if unsafe { unlink(cbuf.as_ptr()) } != 0 { return Err(-1); }
             Ok(0)
         }
 
         #[cfg(windows)]
         pub fn remove_dir_all(path: &str) -> Result<i32, i32> {
             let wbuf: Vec<u8> = encode_utf16_le_nul(path);
-            let ok: i32 = unsafe { RemoveDirectoryW(wbuf.as_ptr() as *const u16) };
-            if ok == 0 {
-                return Err(-1);
-            }
+            if unsafe { RemoveDirectoryW(wbuf.as_ptr() as *const u16) } == 0 { return Err(-1); }
             Ok(0)
         }
 
         #[cfg(unix)]
         pub fn remove_dir_all(path: &str) -> Result<i32, i32> {
-            let mut cbuf: Vec<u8> = Vec::new();
-            for i in 0..path.len() {
-                cbuf.push(path.as_bytes()[i]);
-            }
-            cbuf.push(0u8);
-            let rc: i32 = unsafe { rmdir(cbuf.as_ptr()) };
-            if rc != 0 {
-                return Err(-1);
-            }
+            let cbuf: Vec<u8> = encode_cstr(path);
+            if unsafe { rmdir(cbuf.as_ptr()) } != 0 { return Err(-1); }
             Ok(0)
+        }
+
+        fn join_dir_entry(dir: &str, name: &str, sep: u8) -> String {
+            if dir.len() == 0usize {
+                return String::from(name);
+            }
+            let mut out: String = String::from(dir);
+            let db = dir.as_bytes();
+            let last: u8 = db[db.len() - 1usize];
+            if last != 47u8 && last != 92u8 {
+                out.push_byte(sep);
+            }
+            out.push_str(name);
+            out
         }
 
         #[cfg(windows)]
         pub fn read_dir(path: &str) -> Result<ReadDir, i32> {
-            let mut pattern: String = String::from(path);
-            if !pattern.is_empty() {
-                pattern.push_str("\\*");
-            } else {
-                pattern.push_str("*");
-            }
+            let mut pattern: String = join_dir_entry(path, "*", 92u8);
             let wbuf: Vec<u8> = encode_utf16_le_nul(pattern.as_str());
             let mut fdata: [u8; 592] = [0u8; 592];
-            let h: usize = unsafe {
-                FindFirstFileW(wbuf.as_ptr() as *const u16, fdata.as_mut_ptr())
-            };
+            let h: usize = unsafe { FindFirstFileW(wbuf.as_ptr() as *const u16, fdata.as_mut_ptr()) };
             if h == 0usize || h == 0xFFFFFFFFFFFFFFFFusize {
                 return Err(-1);
             }
             let mut entries: Vec<DirEntry> = Vec::new();
             loop {
-                let attrs: u32 = (fdata[0] as u32)
-                    | ((fdata[1] as u32) << 8u32)
-                    | ((fdata[2] as u32) << 16u32)
-                    | ((fdata[3] as u32) << 24u32);
+                let attrs: u32 = (fdata[0] as u32) | ((fdata[1] as u32) << 8u32)
+                    | ((fdata[2] as u32) << 16u32) | ((fdata[3] as u32) << 24u32);
                 let mut name: String = String::new();
                 let mut off: usize = 44usize;
                 while off + 1usize < 564usize {
                     let ch: u16 = (fdata[off] as u16) | ((fdata[off + 1usize] as u16) << 8u16);
-                    if ch == 0u16 {
-                        break;
-                    }
+                    if ch == 0u16 { break; }
                     if ch < 0x80u16 {
                         name.push_byte(ch as u8);
+                    } else if ch < 0x800u16 {
+                        name.push_byte((0xC0u16 | (ch >> 6u16)) as u8);
+                        name.push_byte((0x80u16 | (ch & 0x3Fu16)) as u8);
+                    } else {
+                        name.push_byte((0xE0u16 | (ch >> 12u16)) as u8);
+                        name.push_byte((0x80u16 | ((ch >> 6u16) & 0x3Fu16)) as u8);
+                        name.push_byte((0x80u16 | (ch & 0x3Fu16)) as u8);
                     }
                     off += 2usize;
                 }
                 if name.len() > 0usize && name.as_str() != "." && name.as_str() != ".." {
                     let is_d: bool = (attrs & 16u32) != 0u32;
-                    entries.push(DirEntry {
-                        path: name,
-                        is_dir: is_d,
-                    });
+                    entries.push(DirEntry { path: join_dir_entry(path, name.as_str(), 92u8), is_dir: is_d });
                 }
-                let has_next: i32 = unsafe { FindNextFileW(h, fdata.as_mut_ptr()) };
-                if has_next == 0 {
-                    break;
-                }
+                if unsafe { FindNextFileW(h, fdata.as_mut_ptr()) } == 0 { break; }
             }
-            unsafe {
-                FindClose(h);
-            }
-            Ok(ReadDir {
-                handle: 0usize,
-                entries,
-                idx: 0usize,
-            })
+            unsafe { FindClose(h); }
+            Ok(ReadDir { handle: 0usize, entries, idx: 0usize })
         }
 
         #[cfg(unix)]
         pub fn read_dir(path: &str) -> Result<ReadDir, i32> {
-            let mut cbuf: Vec<u8> = Vec::new();
-            for i in 0..path.len() {
-                cbuf.push(path.as_bytes()[i]);
-            }
-            cbuf.push(0u8);
+            let cbuf: Vec<u8> = encode_cstr(path);
             let dirp: *mut u8 = unsafe { opendir(cbuf.as_ptr()) };
             if core::ptr::is_null(dirp) {
                 return Err(-1);
             }
-            let entries: Vec<DirEntry> = Vec::new();
+            let mut entries: Vec<DirEntry> = Vec::new();
             loop {
                 let ent: *mut u8 = unsafe { readdir(dirp) };
-                if core::ptr::is_null(ent) {
-                    break;
+                if core::ptr::is_null(ent) { break; }
+                let dtype: u8 = unsafe { *ent.byte_add(18usize) };
+                let mut name: String = String::new();
+                let mut k: usize = 0usize;
+                while k < 255usize {
+                    let b: u8 = unsafe { *ent.byte_add(19usize + k) };
+                    if b == 0u8 { break; }
+                    name.push_byte(b);
+                    k += 1usize;
+                }
+                if name.len() > 0usize && name.as_str() != "." && name.as_str() != ".." {
+                    entries.push(DirEntry {
+                        path: join_dir_entry(path, name.as_str(), 47u8),
+                        is_dir: dtype == 4u8,
+                    });
                 }
             }
-            unsafe {
-                closedir(dirp);
-            }
-            Ok(ReadDir {
-                handle: 0usize,
-                entries,
-                idx: 0usize,
-            })
+            unsafe { closedir(dirp); }
+            Ok(ReadDir { handle: 0usize, entries, idx: 0usize })
         }
     }
 }

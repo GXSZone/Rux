@@ -340,6 +340,15 @@ impl<'a> FnLowerer<'a> {
                 return self.async_state_drop_resource(base_slot, midx, depth);
             }
             let sdef = self.table.structs.get(sidx)?;
+            if let Some(sp_res) = self.std_smart_ptr_drop_resource(base_slot, sidx) {
+                if matches!(
+                    sp_res,
+                    DropResource::StdSmartPtr { kind: crate::mir::drop_lower::StdSmartPtrKind::Box, inner_ty, .. }
+                        if inner_ty.is_dyn_trait()
+                ) {
+                    return Some(sp_res);
+                }
+            }
             if self.struct_has_direct_drop(sidx) {
                 if let Some((_, _, drop_fn)) = self.resolve_drop_fn_for_struct(sidx) {
                     return Some(DropResource::UserDrop {
@@ -348,6 +357,13 @@ impl<'a> FnLowerer<'a> {
                         struct_idx: sidx,
                     });
                 }
+            }
+            if let Some(drop_fn_sym) = self.resolve_collection_ext_drop_fn(sidx) {
+                return Some(DropResource::UserDrop {
+                    base_slot,
+                    drop_fn_sym,
+                    struct_idx: sidx,
+                });
             }
             if let Some(sp_res) = self.std_smart_ptr_drop_resource(base_slot, sidx) {
                 return Some(sp_res);
@@ -793,5 +809,27 @@ impl<'a> FnLowerer<'a> {
         }
 
         self.insts.push(MirInst::Label(done_lbl));
+    }
+
+    fn resolve_collection_ext_drop_fn(&self, struct_idx: usize) -> Option<crate::core::SymbolId> {
+        let sdef = self.table.structs.get(struct_idx)?;
+        let raw = self.table.symbols.resolve(sdef.name);
+        let short = raw.rsplit("::").next().unwrap_or(raw);
+        let is_ext = matches!(short, "BTreeMap" | "BTreeSet" | "VecDeque")
+            || short.starts_with("__BTreeMap_")
+            || short.starts_with("__BTreeSet_")
+            || short.starts_with("__VecDeque_")
+            || short.starts_with("BTreeMap__")
+            || short.starts_with("BTreeSet__")
+            || short.starts_with("VecDeque__");
+        if !is_ext {
+            return None;
+        }
+        let target_fn = format!("{}::__rux_drop", raw);
+        self.table
+            .functions
+            .iter()
+            .find(|f| self.table.symbols.resolve(f.name) == target_fn)
+            .map(|f| f.name)
     }
 }

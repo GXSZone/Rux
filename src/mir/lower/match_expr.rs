@@ -182,10 +182,34 @@ impl<'a> FnLowerer<'a> {
         let mut saw_wildcard = false;
 
         let done_lbl = self.alloc_label();
+        let scrut_ctx = super::aux_ext::match_ext::ScrutineeContext {
+            scrutinee,
+            tag_reg,
+            payload_base,
+            scrut_sym_opt,
+            scrut_agg_ty,
+            scrut_is_temp_owned,
+            dest_agg,
+            float_res,
+            result_reg,
+        };
         for (arm_idx, arm) in arms.iter().enumerate() {
             let arm_ref_mask = arm_refs.get(arm_idx).copied().unwrap_or(0);
             let arm_has_ref_binding = arm_ref_mask != 0;
             self.drop_tracker = snap_before.clone();
+            if let Some(is_uncond) = self.lower_match_ext_arm(
+                scrut_ctx,
+                arm,
+                arm_ref_mask,
+                done_lbl,
+                &mut arm_snaps,
+            ) {
+                if is_uncond {
+                    saw_wildcard = true;
+                    break;
+                }
+                continue;
+            }
             if arm.is_wildcard {
                 saw_wildcard = true;
                 if let Some((dbase, dty)) = dest_agg {

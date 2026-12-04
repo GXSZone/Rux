@@ -691,4 +691,39 @@ impl<'a> FnLowerer<'a> {
         });
         Some(dst)
     }
+
+    /// Materializes an rvalue (e.g., inline `ExprView::Closure`) into a temporary
+    /// stack slot and stores its address into `dst_ptr_slot`.
+    pub(in crate::mir::lower) fn try_store_rvalue_temp_mut_ptr(
+        &mut self,
+        expr_id: ExprId,
+        dst_ptr_slot: u16,
+    ) -> bool {
+        if let Some((agg_ty, slots)) = self.infer_expr_agg_info(expr_id) {
+            let tmp = self.alloc_agg(slots.max(1));
+            let owned = self.expr_owns_temp_agg(expr_id);
+            let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, agg_ty, owned);
+            if owned {
+                if let Some(res) = self.drop_resource_for_ty(tmp, agg_ty) {
+                    if let Some(frame) = self.stmt_temp_drop_frames.last_mut() {
+                        frame.push((tmp, res));
+                    }
+                }
+            }
+            self.emit_addr_of_slot(dst_ptr_slot, tmp);
+            return true;
+        }
+        if let Some(sty) = self.infer_expr_scalar_ty(expr_id, 0) {
+            let bare = sty.strip_ref();
+            if bare != TypeId::UNIT && bare != TypeId::NEVER {
+                let slots = self.scalar_slot_count(bare);
+                let tmp = self.alloc_agg(slots);
+                let vr = (self.eval_expr_cb)(self, expr_id);
+                self.emit_scalar_stack_store(tmp, 0, false, vr, bare);
+                self.emit_addr_of_slot(dst_ptr_slot, tmp);
+                return true;
+            }
+        }
+        false
+    }
 }

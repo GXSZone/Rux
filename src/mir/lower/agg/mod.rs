@@ -4,6 +4,7 @@ mod b2_agg;
 mod collections;
 mod inline;
 pub(in crate::mir::lower) mod scan_str;
+pub(in crate::mir::lower) mod tuple_n;
 
 use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::pod_ast::ExprView;

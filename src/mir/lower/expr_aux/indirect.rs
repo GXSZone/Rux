@@ -27,6 +27,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn emit_dyn_coerce_data_ptr(&mut self, expr: ExprId, dst_ptr_slot: u16) {
+        if self.try_emit_box_dyn_coerce_data_ptr(expr, dst_ptr_slot) {
+            return;
+        }
         let expr_view = self.table.pod.expr_node(expr).map(|(v, _)| v);
         if let Some((agg_ty, _)) = self.infer_expr_agg_info(expr) {
             if agg_ty.is_dyn_fat_ptr() {
@@ -202,6 +205,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_dyn_receiver_slot(&mut self, receiver: ExprId) -> u16 {
+        if let Some(slot) = self.try_lower_box_dyn_receiver_slot(receiver) {
+            return slot;
+        }
         if let Some((slot, ty)) =
             resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, receiver)
         {
