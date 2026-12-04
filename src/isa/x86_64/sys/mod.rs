@@ -4,9 +4,9 @@ pub(super) mod asm;
 pub(super) mod atomic;
 
 use super::enc::{
-    agg_slot_disp, emit_call_rel32, emit_load_rbp, emit_load_rbp64, emit_mov_reg_imm32,
-    emit_mov_rr32, emit_mov_rr64, emit_rbp_disp, load_vreg, store_vreg, store_vreg_wide, PhysReg,
-    EAX, ECX,
+    agg_slot_disp, emit_call_rel32, emit_lea_arg0_rip, emit_lea_arg1_rip, emit_load_rbp,
+    emit_load_rbp64, emit_mov_reg_imm32, emit_mov_rr32, emit_mov_rr64, emit_rbp_disp, load_vreg,
+    store_vreg, store_vreg_wide, PhysReg, EAX, ECX,
 };
 use super::fp::{self, FrameLayout};
 use super::frame::{ParamAbiTable, ParamSlotLoc};
@@ -82,9 +82,9 @@ fn emit_lea_rbp_arg(code: &mut Vec<u8>, abi: AbiKind, arg_idx: usize, disp: i32)
     emit_rbp_disp(code, reg_field, disp);
 }
 
-/// Emits M2-B `SysIntrinsic` calls (`FsReadAll`, `CliArgCount`, `CliArgAt`, `AssertFail`).
+/// Emits all `MirInst::SysCall` (`SysIntrinsic`) variants on x86-64.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_m2b_sys_intrinsic(
+pub(super) fn emit_syscall(
     code: &mut Vec<u8>,
     relocs: &mut Vec<CodeReloc>,
     abi: AbiKind,
@@ -94,9 +94,63 @@ pub(super) fn emit_m2b_sys_intrinsic(
     spill_slots: usize,
     agg_slots: usize,
     param_regs: &[PhysReg],
+    strings: &[String],
     op: SysIntrinsic,
 ) {
     match op {
+        SysIntrinsic::FsWrite {
+            path_str,
+            content_str,
+        } => {
+            let lea1 = emit_lea_arg0_rip(code, abi);
+            let lea2 = emit_lea_arg1_rip(code, abi);
+            let content_len = strings.get(content_str as usize).map(|s| s.len()).unwrap_or(0) as i32;
+            emit_mov_reg_imm32(code, param_regs[2], content_len);
+            let call_offset = emit_call_rel32(code);
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsWrite {
+                    path_str,
+                    content_str,
+                },
+                addr_load_offset: Some(lea1),
+                aux_addr_load_offset: Some(lea2),
+            });
+        }
+        SysIntrinsic::FsSize { path_str } => {
+            let lea1 = emit_lea_arg0_rip(code, abi);
+            let call_offset = emit_call_rel32(code);
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsSize { path_str },
+                addr_load_offset: Some(lea1),
+                aux_addr_load_offset: None,
+            });
+        }
+        SysIntrinsic::FsReadByte {
+            path_str,
+            index_reg,
+        } => {
+            load_vreg(code, plan, pool, cs_bytes, param_regs[1], index_reg);
+            let lea1 = emit_lea_arg0_rip(code, abi);
+            let call_offset = emit_call_rel32(code);
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsReadByte { path_str },
+                addr_load_offset: Some(lea1),
+                aux_addr_load_offset: None,
+            });
+        }
+        SysIntrinsic::OsAllocPage { size_reg } => {
+            load_vreg(code, plan, pool, cs_bytes, param_regs[0], size_reg);
+            let call_offset = emit_call_rel32(code);
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeOsAllocPage,
+                addr_load_offset: None,
+                aux_addr_load_offset: None,
+            });
+        }
         SysIntrinsic::FsReadAll {
             path_slot,
             dst_vec_slot,
@@ -150,7 +204,6 @@ pub(super) fn emit_m2b_sys_intrinsic(
                 aux_addr_load_offset: None,
             });
         }
-        _ => unreachable!(),
     }
     let _ = (EAX, ECX);
 }

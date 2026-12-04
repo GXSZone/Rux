@@ -2,12 +2,14 @@
 
 pub(super) mod asm;
 pub(super) mod atomic;
+pub(super) mod intrinsics;
+pub(super) mod vec;
 
 use super::enc::{
-    emit_agg_addr_x, emit_load_imm_w, enc_add_x_lsl, enc_b, enc_b_cond, enc_bl, enc_cmp_w_imm12,
-    enc_cmp_w_reg, enc_csel_w, enc_cset_w, enc_ldr_w_uoff, enc_movz_w, enc_msub_w,
-    enc_orr_x_lsl32, enc_str_w_uoff, enc_umaddl, phys_of, push_inst, read_vreg, read_vreg_into,
-    write_vreg_from, SCRATCH0, SCRATCH1, SCRATCH2,
+    emit_agg_addr_x, emit_load_imm_w, enc_add_x_lsl, enc_adr_x, enc_b, enc_b_cond, enc_bl,
+    enc_cmp_w_imm12, enc_cmp_w_reg, enc_csel_w, enc_cset_w, enc_ldr_w_uoff, enc_movz_w,
+    enc_msub_w, enc_orr_x_lsl32, enc_str_w_uoff, enc_umaddl, phys_of, push_inst, read_vreg,
+    read_vreg_into, write_vreg_from, SCRATCH0, SCRATCH1, SCRATCH2,
 };
 use crate::core::BinaryOp;
 use crate::isa::{CodeReloc, RelocTarget};
@@ -205,15 +207,80 @@ pub(super) fn emit_fast_vec_op(
     }
 }
 
-/// Emits M2-B `SysIntrinsic` calls (`FsReadAll`, `CliArgCount`, `CliArgAt`, `AssertFail`).
-/// Note: For `CliArgAt`, the caller must have loaded `idx_reg` into `w0` before calling this helper.
-pub(super) fn emit_m2b_sys_intrinsic(
+/// Emits all `MirInst::SysCall` (`SysIntrinsic`) variants on AArch64.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_syscall(
     code: &mut Vec<u8>,
     relocs: &mut Vec<CodeReloc>,
+    plan: &RegAllocPlan,
+    pool: &[(u8, bool)],
+    spill_word_base: usize,
     agg_word_base: usize,
+    strings: &[String],
     op: SysIntrinsic,
 ) {
     match op {
+        SysIntrinsic::FsWrite {
+            path_str,
+            content_str,
+        } => {
+            let addr_load_offset = code.len();
+            push_inst(code, enc_adr_x(0, 0));
+            let aux_addr_load_offset = code.len();
+            push_inst(code, enc_adr_x(1, 0));
+            let content_len = strings.get(content_str as usize).map(|s| s.len()).unwrap_or(0) as i32;
+            emit_load_imm_w(code, 2, content_len);
+            let call_offset = code.len();
+            push_inst(code, enc_bl(0));
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsWrite {
+                    path_str,
+                    content_str,
+                },
+                addr_load_offset: Some(addr_load_offset),
+                aux_addr_load_offset: Some(aux_addr_load_offset),
+            });
+        }
+        SysIntrinsic::FsSize { path_str } => {
+            let addr_load_offset = code.len();
+            push_inst(code, enc_adr_x(0, 0));
+            let call_offset = code.len();
+            push_inst(code, enc_bl(0));
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsSize { path_str },
+                addr_load_offset: Some(addr_load_offset),
+                aux_addr_load_offset: None,
+            });
+        }
+        SysIntrinsic::FsReadByte {
+            path_str,
+            index_reg,
+        } => {
+            read_vreg_into(code, plan, pool, spill_word_base, index_reg, 1);
+            let addr_load_offset = code.len();
+            push_inst(code, enc_adr_x(0, 0));
+            let call_offset = code.len();
+            push_inst(code, enc_bl(0));
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeFsReadByte { path_str },
+                addr_load_offset: Some(addr_load_offset),
+                aux_addr_load_offset: None,
+            });
+        }
+        SysIntrinsic::OsAllocPage { size_reg } => {
+            read_vreg_into(code, plan, pool, spill_word_base, size_reg, 0);
+            let call_offset = code.len();
+            push_inst(code, enc_bl(0));
+            relocs.push(CodeReloc {
+                call_offset,
+                target: RelocTarget::RuntimeOsAllocPage,
+                addr_load_offset: None,
+                aux_addr_load_offset: None,
+            });
+        }
         SysIntrinsic::FsReadAll {
             path_slot,
             dst_vec_slot,
@@ -243,8 +310,11 @@ pub(super) fn emit_m2b_sys_intrinsic(
                 aux_addr_load_offset: None,
             });
         }
-        SysIntrinsic::CliArgAt { dst_str_slot, .. } => {
-            // `w0` already holds `idx_reg`.
+        SysIntrinsic::CliArgAt {
+            idx_reg,
+            dst_str_slot,
+        } => {
+            read_vreg_into(code, plan, pool, spill_word_base, idx_reg, 0);
             emit_agg_addr_x(code, 1, agg_word_base, dst_str_slot);
             let call_offset = code.len();
             push_inst(code, enc_bl(0));
@@ -266,7 +336,6 @@ pub(super) fn emit_m2b_sys_intrinsic(
                 aux_addr_load_offset: None,
             });
         }
-        _ => unreachable!(),
     }
 }
 

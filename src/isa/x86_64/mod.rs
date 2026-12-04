@@ -6,7 +6,7 @@
 use crate::core::{AbiKind, BinaryOp, IsaKind};
 use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
-use crate::mir::{MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
+use crate::mir::{MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp};
 use std::collections::{HashMap, HashSet};
 
 mod c_abi;
@@ -637,82 +637,19 @@ fn emit_object_with_plan_and_c_abi(
                 if !call_save_xmms.is_empty() {
                     fp::emit_sysv_call_save_xmms(&mut code, &layout, &call_save_xmms);
                 }
-                match op {
-                    SysIntrinsic::FsWrite {
-                        path_str,
-                        content_str,
-                    } => {
-                        let lea1 = emit_lea_arg0_rip(&mut code, abi);
-                        let lea2 = emit_lea_arg1_rip(&mut code, abi);
-                        let content_len = mf
-                            .strings
-                            .get(content_str as usize)
-                            .map(|s| s.len())
-                            .unwrap_or(0) as i32;
-                        emit_mov_reg_imm32(&mut code, param_regs[2], content_len);
-                        let call_offset = emit_call_rel32(&mut code);
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsWrite {
-                                path_str,
-                                content_str,
-                            },
-                            addr_load_offset: Some(lea1),
-                            aux_addr_load_offset: Some(lea2),
-                        });
-                    }
-                    SysIntrinsic::FsSize { path_str } => {
-                        let lea1 = emit_lea_arg0_rip(&mut code, abi);
-                        let call_offset = emit_call_rel32(&mut code);
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsSize { path_str },
-                            addr_load_offset: Some(lea1),
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::FsReadByte {
-                        path_str,
-                        index_reg,
-                    } => {
-                        load_vreg(&mut code, &plan, pool, cs_bytes, param_regs[1], index_reg);
-                        let lea1 = emit_lea_arg0_rip(&mut code, abi);
-                        let call_offset = emit_call_rel32(&mut code);
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsReadByte { path_str },
-                            addr_load_offset: Some(lea1),
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::OsAllocPage { size_reg } => {
-                        load_vreg(&mut code, &plan, pool, cs_bytes, param_regs[0], size_reg);
-                        let call_offset = emit_call_rel32(&mut code);
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeOsAllocPage,
-                            addr_load_offset: None,
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::FsReadAll { .. }
-                    | SysIntrinsic::CliArgCount { .. }
-                    | SysIntrinsic::CliArgAt { .. }
-                    | SysIntrinsic::AssertFail { .. } => {
-                        sys::emit_m2b_sys_intrinsic(
-                            &mut code,
-                            &mut relocs,
-                            abi,
-                            &plan,
-                            pool,
-                            cs_bytes,
-                            effective_spill_slots,
-                            agg_slots,
-                            param_regs,
-                            op,
-                        );
-                    }
-                }
+                sys::emit_syscall(
+                    &mut code,
+                    &mut relocs,
+                    abi,
+                    &plan,
+                    pool,
+                    cs_bytes,
+                    effective_spill_slots,
+                    agg_slots,
+                    param_regs,
+                    &mf.strings,
+                    op,
+                );
                 if !call_save_xmms.is_empty() {
                     fp::emit_sysv_call_restore_xmms(&mut code, &layout, &call_save_xmms);
                 }
@@ -1091,8 +1028,4 @@ fn emit_object_with_plan_and_c_abi(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod b2_tests;
-#[cfg(test)]
-mod b3_tests;
+mod test_suite;

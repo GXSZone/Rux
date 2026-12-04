@@ -151,6 +151,8 @@ pub struct CodegenOptions {
     pub linker: Option<String>,
     pub link_args: Vec<String>,
     pub strip: Option<String>,
+    pub split_debuginfo: Option<String>,
+    pub dwarf_version: Option<u8>,
     pub lto: Option<String>,
     pub embed_bitcode: Option<bool>,
 }
@@ -415,6 +417,8 @@ fn apply_codegen_flag(cg: &mut CodegenOptions, spec: &str) {
             }
         }
         "strip" => cg.strip = val.map(|v| v.to_string()),
+        "split-debuginfo" => cg.split_debuginfo = val.map(|v| v.to_string()),
+        "dwarf-version" => cg.dwarf_version = val.and_then(|v| v.parse::<u8>().ok()),
         "lto" => cg.lto = val.map(|v| v.to_string()),
         "embed-bitcode" => {
             cg.embed_bitcode = Some(!matches!(val, Some("no") | Some("false")));

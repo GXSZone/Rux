@@ -31,7 +31,7 @@ use enc::enc_mov_w;
 use crate::core::{BinaryOp, IsaKind, TargetTriple};
 use crate::isa::{CAbiEmitContext, CodeReloc, ObjectCode, RelocTarget};
 use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
-use crate::mir::{MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp, SysIntrinsic};
+use crate::mir::{MirAtomicOp, MirFloatOp, MirFunction, MirInst, MirPtrOp, MirVecOp};
 use std::collections::HashMap;
 
 /// Leaf-function register pool (14 registers): `w12..w15`, `w19..w24`, `w9..w11`, `w25`.
@@ -674,82 +674,16 @@ fn emit_object_with_plan_for_target(
             }
 
             MirInst::SysCall { dst, op } => {
-                match op {
-                    SysIntrinsic::FsWrite {
-                        path_str,
-                        content_str,
-                    } => {
-                        let addr_load_offset = code.len();
-                        push_inst(&mut code, enc_adr_x(0, 0));
-                        let aux_addr_load_offset = code.len();
-                        push_inst(&mut code, enc_adr_x(1, 0));
-                        let content_len = mf
-                            .strings
-                            .get(content_str as usize)
-                            .map(|s| s.len())
-                            .unwrap_or(0) as i32;
-                        emit_load_imm_w(&mut code, 2, content_len);
-                        let call_offset = code.len();
-                        push_inst(&mut code, enc_bl(0));
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsWrite {
-                                path_str,
-                                content_str,
-                            },
-                            addr_load_offset: Some(addr_load_offset),
-                            aux_addr_load_offset: Some(aux_addr_load_offset),
-                        });
-                    }
-                    SysIntrinsic::FsSize { path_str } => {
-                        let addr_load_offset = code.len();
-                        push_inst(&mut code, enc_adr_x(0, 0));
-                        let call_offset = code.len();
-                        push_inst(&mut code, enc_bl(0));
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsSize { path_str },
-                            addr_load_offset: Some(addr_load_offset),
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::FsReadByte {
-                        path_str,
-                        index_reg,
-                    } => {
-                        read_vreg_into(&mut code, &plan, pool, spill_word_base, index_reg, 1);
-                        let addr_load_offset = code.len();
-                        push_inst(&mut code, enc_adr_x(0, 0));
-                        let call_offset = code.len();
-                        push_inst(&mut code, enc_bl(0));
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeFsReadByte { path_str },
-                            addr_load_offset: Some(addr_load_offset),
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::OsAllocPage { size_reg } => {
-                        read_vreg_into(&mut code, &plan, pool, spill_word_base, size_reg, 0);
-                        let call_offset = code.len();
-                        push_inst(&mut code, enc_bl(0));
-                        relocs.push(CodeReloc {
-                            call_offset,
-                            target: RelocTarget::RuntimeOsAllocPage,
-                            addr_load_offset: None,
-                            aux_addr_load_offset: None,
-                        });
-                    }
-                    SysIntrinsic::FsReadAll { .. }
-                    | SysIntrinsic::CliArgCount { .. }
-                    | SysIntrinsic::CliArgAt { .. }
-                    | SysIntrinsic::AssertFail { .. } => {
-                        if let SysIntrinsic::CliArgAt { idx_reg, .. } = op {
-                            read_vreg_into(&mut code, &plan, pool, spill_word_base, idx_reg, 0);
-                        }
-                        sys::emit_m2b_sys_intrinsic(&mut code, &mut relocs, agg_word_base, op);
-                    }
-                }
+                sys::emit_syscall(
+                    &mut code,
+                    &mut relocs,
+                    &plan,
+                    pool,
+                    spill_word_base,
+                    agg_word_base,
+                    &mf.strings,
+                    op,
+                );
                 write_vreg_from(&mut code, &plan, pool, spill_word_base, dst, 0);
             }
 
@@ -1028,7 +962,7 @@ fn emit_object_with_plan_for_target(
                 sys::asm::emit_inline_asm(&mut code, &plan, pool, spill_word_base, spec);
             }
             MirInst::Intrinsic(iop) => {
-                ptr::emit_intrinsic_op(
+                sys::intrinsics::emit_intrinsic_op(
                     &mut code,
                     &mut relocs,
                     &plan,
@@ -1081,8 +1015,4 @@ fn emit_object_with_plan_for_target(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod b2_tests;
-#[cfg(test)]
-mod b3_tests;
+mod test_suite;
