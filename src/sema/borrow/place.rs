@@ -139,6 +139,18 @@ impl BorrowChecker {
             );
             return;
         }
+        if eff_ty == TypeId::STRING {
+            if let Some(sdef) = table.structs.iter().find(|sd| {
+                matches!(
+                    table.symbols.resolve(sd.name),
+                    "std::string::String" | "alloc::string::String"
+                )
+            }) {
+                if sdef.fields.iter().any(|f| f.name == field) {
+                    return;
+                }
+            }
+        }
         if let TypeKind::Struct(sidx) = ty.classify() {
             let Some(sdef) = table.structs.get(sidx) else {
                 return;
