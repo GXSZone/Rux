@@ -1,11 +1,13 @@
-//! 64-bit integer and inline assembly expression lowering helpers for [super::super::fn_ctx::FnLowerer].
+//! 64-bit integer, inline assembly, and indirect/dyn-dispatch expression lowering helpers
+//! for [`crate::mir::fn_ctx::FnLowerer`].
 
-use crate::core::cold_meta::{Const64Kind};
-use crate::core::cold_meta::AsmDir;
+mod indirect;
+
+use crate::core::cold_meta::{AsmDir, Const64Kind};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, SymbolId, TypeId};
-use super::super::fn_ctx::FnLowerer;
-use super::super::ir::{MirAsmOperand, MirAsmSpec, MirInst, MirPtrOp};
+use crate::mir::fn_ctx::FnLowerer;
+use crate::mir::ir::{MirAsmOperand, MirAsmSpec, MirInst, MirPtrOp};
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn lower_int64_lit(&mut self, pool_idx: u32) -> u16 {

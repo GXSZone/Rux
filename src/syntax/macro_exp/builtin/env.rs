@@ -5,8 +5,8 @@
 //! recursive `include!` chains). Accessed file paths and queried environment keys are
 //! recorded in [`MacroEnvLog`] for Cargo `.d` dep-info generation.
 
-use super::hygiene::SyntaxContextId;
-use super::tt::{is_ident_leaf, DelimKind, MacroError, TokenStream, TokenTree};
+use crate::syntax::macro_exp::hygiene::SyntaxContextId;
+use crate::syntax::macro_exp::tt::{is_ident_leaf, DelimKind, MacroError, TokenStream, TokenTree};
 use crate::core::{Span, TypeId};
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use std::collections::HashMap;

@@ -1,7 +1,7 @@
 //! Shared parser cursor state, error list, and zero-cycle AST builder context for `rux::syntax`.
 
 use crate::core::cold_meta::{ClosureFnKind, InlineHint, LangItem, ProcMacroKind, UnionDef};
-use crate::core::ext_meta::{CfgEnv, ExtConfigOp, ExternLinkLib};
+use crate::core::ext_meta::{CfgEnv, ExtConfigOp, ExternAbi, ExternLinkLib};
 use crate::core::layout::ReprSpec;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, StmtView, StructDef};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -267,6 +267,10 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
     pub(in crate::syntax) parse_type_hook: fn(&mut PodParser<'_>) -> TypeId,
     pub(in crate::syntax) coerce_expected_hook: fn(&mut PodParser<'_>, ExprId, TypeId, Span) -> ExprId,
+    pub(in crate::syntax) is_extern_block_start_hook: Option<fn(&PodParser<'_>) -> bool>,
+    pub(in crate::syntax) parse_extern_block_hook: Option<fn(&mut PodParser<'_>, ParsedAttrFlags)>,
+    pub(in crate::syntax) parse_optional_extern_abi_hook: Option<fn(&mut PodParser<'_>) -> ExternAbi>,
+    pub(in crate::syntax) record_fn_export_meta_hook: Option<fn(&mut PodParser<'_>, usize, ExternAbi, &ParsedAttrFlags)>,
 }
 
 fn default_coerce_expected_hook(
@@ -386,6 +390,10 @@ impl<'a> PodParser<'a> {
             parse_expr_hook,
             parse_type_hook,
             coerce_expected_hook: default_coerce_expected_hook,
+            is_extern_block_start_hook: None,
+            parse_extern_block_hook: None,
+            parse_optional_extern_abi_hook: None,
+            record_fn_export_meta_hook: None,
         }
     }
 
@@ -447,6 +455,10 @@ impl<'a> PodParser<'a> {
         sub.cfg_env = self.cfg_env.clone();
         sub.has_explicit_cfg_env = self.has_explicit_cfg_env;
         sub.coerce_expected_hook = self.coerce_expected_hook;
+        sub.is_extern_block_start_hook = self.is_extern_block_start_hook;
+        sub.parse_extern_block_hook = self.parse_extern_block_hook;
+        sub.parse_optional_extern_abi_hook = self.parse_optional_extern_abi_hook;
+        sub.record_fn_export_meta_hook = self.record_fn_export_meta_hook;
         sub
     }
 

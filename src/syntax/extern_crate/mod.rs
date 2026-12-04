@@ -4,6 +4,7 @@
 //! Boundary invariant: depends strictly on `crate::core` and `crate::syntax`.
 
 mod dyn_coerce;
+mod extern_item;
 mod remap;
 mod remap_ast;
 mod table;
@@ -313,7 +314,9 @@ pub fn parse_module_with_externs(
     } else {
         format!("{}\n{}", pre, expanded)
     };
-    let mut table = PodParser::parse_module(&combined)?;
+    let mut table = PodParser::parse_module_with_extern_setup(&combined, None, |p| {
+        p.install_extern_parse_hooks()
+    })?;
     let state = inject_extern_crate_items(externs, &mut table);
     Ok((table, state))
 }

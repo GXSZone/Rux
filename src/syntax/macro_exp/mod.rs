@@ -6,12 +6,10 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-pub mod builtin_env;
-mod builtin_stmts;
+pub mod builtin;
 pub(in crate::syntax) mod format_args;
 pub mod fragments;
 pub mod hygiene;
-pub(in crate::syntax) mod legacy_builtin;
 pub mod matcher;
 pub mod proc_bridge;
 mod proc_derive;
@@ -24,8 +22,10 @@ mod tests;
 
 use crate::core::cold_meta::ProcMacroKind;
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
-pub use builtin_env::{expand_builtin_env_in_stream, MacroEnvContext, MacroEnvLog};
-use builtin_env::has_builtin_env_macro_hint;
+pub use builtin::env as builtin_env;
+pub use builtin::env::{expand_builtin_env_in_stream, MacroEnvContext, MacroEnvLog};
+use builtin::env::has_builtin_env_macro_hint;
+pub(in crate::syntax) use builtin::legacy as legacy_builtin;
 use hygiene::HygieneTable;
 use matcher::{parse_macro_rules_in_source, try_parse_macro_rules_at, MacroDef, MacroRegistry};
 use proc_bridge::{

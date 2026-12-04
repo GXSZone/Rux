@@ -423,7 +423,7 @@ unsafe fn test_ops(
 
     let mut callees = Vec::new();
     let mut dummy = false;
-    super::collect_stmt_calls_and_vars(
+    super::super::collect_stmt_calls_and_vars(
         &table,
         f.stmt_start as usize,
         f.stmt_len as usize,

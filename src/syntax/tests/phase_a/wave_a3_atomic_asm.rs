@@ -4,7 +4,7 @@ use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, StmtId, TypeId, TypeKind};
 use crate::syntax::lexer::{SwarLexer, TokenKind};
 use crate::syntax::PodParser;
-use super::collect_stmt_calls_and_vars;
+use super::super::collect_stmt_calls_and_vars;
 
 fn collect_inline_asms(table: &crate::core::pod_ast::AstTable, eid: ExprId, out: &mut Vec<u32>) {
     if eid == ExprId::NONE {

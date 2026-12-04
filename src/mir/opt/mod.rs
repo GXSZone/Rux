@@ -12,6 +12,7 @@ mod loop_opt;
 mod magic_div;
 mod passes;
 mod slot_promo;
+pub mod ssa;
 #[cfg(test)]
 #[path = "../tests/opt/mod.rs"]
 mod tests;

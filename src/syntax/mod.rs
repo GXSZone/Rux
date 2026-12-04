@@ -6,7 +6,6 @@
 mod crate_cfg;
 mod expr;
 pub mod extern_crate;
-mod extern_item;
 mod items;
 mod items_trait;
 pub mod lexer;
@@ -25,3 +24,33 @@ pub(in crate::syntax) use ty::generics;
 
 pub use lexer::{SwarLexer, Token, TokenKind};
 pub use parser::state::{ParseError, PodParser};
+
+impl<'a> PodParser<'a> {
+    pub fn parse_module(source: &'a str) -> Result<crate::core::pod_ast::AstTable, Vec<ParseError>> {
+        Self::parse_module_with_extern_setup(source, None, |p| p.install_extern_parse_hooks())
+    }
+
+    /// Parses `source` while evaluating `#[cfg(...)]` and `cfg!(...)` against `cfg_env`.
+    pub fn parse_module_with_cfg(
+        source: &'a str,
+        cfg_env: &crate::core::ext_meta::CfgEnv,
+    ) -> Result<crate::core::pod_ast::AstTable, Vec<ParseError>> {
+        Self::parse_module_with_extern_setup(source, Some(cfg_env), |p| {
+            p.install_extern_parse_hooks()
+        })
+    }
+
+    /// Parses `source` with optional pre-expanded `(tokens, lexemes)` and `cfg_env`.
+    pub fn parse_module_with_cfg_tokens(
+        source: &'a str,
+        expanded: Option<(Vec<Token>, Vec<String>)>,
+        cfg_env: &crate::core::ext_meta::CfgEnv,
+    ) -> Result<crate::core::pod_ast::AstTable, Vec<ParseError>> {
+        Self::parse_module_from_expanded_with_extern_setup(
+            source,
+            expanded,
+            Some(cfg_env),
+            |p| p.install_extern_parse_hooks(),
+        )
+    }
+}

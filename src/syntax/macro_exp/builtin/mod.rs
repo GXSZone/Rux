@@ -1,7 +1,10 @@
 //! Built-in statement/expression macro expansion (`print!`, `println!`,
 //! `assert!`, `assert_eq!`, `assert_ne!`, and `format!`) for `rux::syntax`.
 
-use super::legacy_builtin::{expr_may_have_side_effect, PrintHoistAction};
+pub mod env;
+pub(in crate::syntax) mod legacy;
+
+use legacy::{expr_may_have_side_effect, PrintHoistAction};
 use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, TypeId, TypeKind};
 use crate::syntax::lexer::{Token, TokenKind};

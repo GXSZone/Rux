@@ -4,16 +4,13 @@ mod b1_traits;
 mod b2_gat_hrtb_closure;
 mod b3_dyn_trait;
 mod b4_async;
+mod phase_a;
 mod phase_c;
 mod r10_generics;
 mod r10_inference;
 mod r3_borrow;
 mod r3_patterns;
 mod unit_core;
-mod wave_a1_float;
-mod wave_a2_unsafe;
-mod wave_a3_atomic_asm;
-mod wave_a5_attrs_intrinsics;
 
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{ExprId, StmtId};

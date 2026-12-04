@@ -17,6 +17,13 @@ pub(in crate::syntax) fn parse_abi_literal(raw: &str) -> Option<ExternAbi> {
 }
 
 impl<'a> PodParser<'a> {
+    pub(in crate::syntax) fn install_extern_parse_hooks(&mut self) {
+        self.is_extern_block_start_hook = Some(|p| p.is_extern_block_start());
+        self.parse_extern_block_hook = Some(|p, attrs| p.parse_extern_block(attrs));
+        self.parse_optional_extern_abi_hook = Some(|p| p.parse_optional_extern_abi());
+        self.record_fn_export_meta_hook =
+            Some(|p, fn_idx, abi, attrs| p.record_fn_export_meta(fn_idx, abi, attrs));
+    }
     /// Returns `true` when the parser cursor is at `[unsafe] extern ["ABI"] {`.
     pub(in crate::syntax) fn is_extern_block_start(&self) -> bool {
         let mut off = 0usize;
