@@ -5,8 +5,15 @@
 
 mod diagnostic;
 pub mod json_diag;
+pub mod lints;
+pub mod suggestions;
 
 pub use diagnostic::{edit_distance, suggest_closest, DiagnosticRenderer};
+pub use lints::run_lints;
+pub use suggestions::{
+    enrich_report_diagnostics, suggest_closest_with_distance, suggest_field, suggest_local_variable,
+    suggest_method,
+};
 
 use crate::core::Span;
 use std::collections::HashMap;
@@ -103,6 +110,18 @@ impl LintConfig {
     fn apply_single(&mut self, level: LintLevel, raw_name: &str) {
         let norm = Self::normalize_lint_name(raw_name);
         if norm.is_empty() {
+            return;
+        }
+        if norm == "unused" {
+            for member in [
+                "unused_variables",
+                "unused_mut",
+                "dead_code",
+                "unreachable_code",
+                "unused_imports",
+            ] {
+                self.apply_single(level, member);
+            }
             return;
         }
         if norm == "warnings" {

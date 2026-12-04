@@ -113,7 +113,7 @@ fn collect_sorted_annotations(diag: &SemaDiagnostic) -> Vec<(Span, char, String)
         };
         annotations.push((diag.span, '^', fallback.to_string()));
     }
-    annotations.sort_by_key(|(sp, _, _)| sp.start);
+    annotations.sort_by_key(|(sp, ch, _)| (sp.start, usize::from(*ch != '^'), sp.end));
     annotations
 }
 
@@ -126,6 +126,14 @@ fn compute_gutter(source: &str, default_line: usize, annotations: &[(Span, char,
     max_line.to_string().len().max(2)
 }
 
+fn char_col_offset(line_text: &str, byte_in_line: usize) -> usize {
+    let mut clamped = byte_in_line.min(line_text.len());
+    while clamped > 0 && !line_text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    line_text[..clamped].chars().count()
+}
+
 fn render_annotation_entry(
     out: &mut String,
     source: &str,
@@ -133,15 +141,25 @@ fn render_annotation_entry(
     ch: char,
     note: &str,
     gutter: usize,
+    prev_line: &mut Option<usize>,
 ) {
-    let (ln, col, l_start, l_end) = DiagnosticRenderer::locate_line(source, sp.start);
+    let (ln, _byte_col, l_start, l_end) = DiagnosticRenderer::locate_line(source, sp.start);
     let line_text = &source[l_start..l_end];
-    let raw_len = sp.end.saturating_sub(sp.start) as usize;
-    let max_rem = l_end.saturating_sub(sp.start as usize).max(1);
-    let caret_len = raw_len.clamp(1, max_rem);
+    let start_in_line = (sp.start as usize).saturating_sub(l_start).min(line_text.len());
+    let end_in_line = (sp.end as usize).clamp(start_in_line, line_text.len());
+    let pad = char_col_offset(line_text, start_in_line);
+    let end_col = char_col_offset(line_text, end_in_line);
+    let caret_len = end_col.saturating_sub(pad).max(1);
 
-    let _ = writeln!(out, " {:>width$} | {}", ln, line_text, width = gutter);
-    let pad = col.saturating_sub(1);
+    if let Some(prev) = *prev_line {
+        if ln > prev + 1 {
+            let _ = writeln!(out, "{:>width$}", "...", width = gutter);
+        }
+    }
+    if *prev_line != Some(ln) {
+        let _ = writeln!(out, " {:>width$} | {}", ln, line_text, width = gutter);
+        *prev_line = Some(ln);
+    }
     let underline: String = std::iter::repeat(ch).take(caret_len).collect();
     let _ = writeln!(
         out,
@@ -155,20 +173,41 @@ fn render_annotation_entry(
     );
 }
 
+fn render_diag_header(out: &mut String, diag: &SemaDiagnostic) {
+    if let Some(_lint) = diag.lint_name {
+        if diag.severity.is_warning() || !diag.code.starts_with('E') {
+            let _ = writeln!(out, "{}: {}", diag.severity.as_str(), diag.message);
+            return;
+        }
+    }
+    if diag.code.is_empty() {
+        let _ = writeln!(out, "{}: {}", diag.severity.as_str(), diag.message);
+    } else {
+        let _ = writeln!(out, "{}[{}]: {}", diag.severity.as_str(), diag.code, diag.message);
+    }
+}
+
 fn render_diag_footer(out: &mut String, diag: &SemaDiagnostic, gutter: usize) {
-    if let Some(help) = &diag.help {
+    let has_footer = diag.help.is_some() || diag.fix.is_some() || diag.lint_name.is_some();
+    if has_footer {
         let _ = writeln!(out, "{:width$} |", "", width = gutter + 1);
+    }
+    if let Some(help) = &diag.help {
         let _ = writeln!(out, "{:width$} = help: {}", "", help, width = gutter + 1);
     }
     if let Some(fix) = &diag.fix {
         let _ = writeln!(
             out,
-            "{:width$} = fix [{}]: `{}`",
+            "{:width$} = suggestion [{}]: `{}`",
             "",
             fix.title,
             fix.replacement.replace('\n', "\\n"),
             width = gutter + 1
         );
+    }
+    if let Some(lint) = diag.lint_name {
+        let tag = if diag.severity.is_warning() { "warn" } else { "deny" };
+        let _ = writeln!(out, "{:width$} = note: #[{}({})]", "", tag, lint, width = gutter + 1);
     }
 }
 
@@ -202,19 +241,16 @@ impl DiagnosticRenderer {
     pub fn render_sema(file_name: &str, source: &str, diag: &SemaDiagnostic) -> String {
         let mut out = String::with_capacity(384);
         let (p_line, p_col, _, _) = Self::locate_line(source, diag.span.start);
-        if diag.code.is_empty() {
-            let _ = writeln!(out, "{}: {}", diag.severity.as_str(), diag.message);
-        } else {
-            let _ = writeln!(out, "{}[{}]: {}", diag.severity.as_str(), diag.code, diag.message);
-        }
+        render_diag_header(&mut out, diag);
         let _ = writeln!(out, "  --> {}:{}:{}", file_name, p_line, p_col);
 
         let annotations = collect_sorted_annotations(diag);
         let gutter = compute_gutter(source, p_line, &annotations);
 
         let _ = writeln!(out, "{:width$} |", "", width = gutter + 1);
+        let mut prev_line = None;
         for (sp, ch, note) in &annotations {
-            render_annotation_entry(&mut out, source, *sp, *ch, note, gutter);
+            render_annotation_entry(&mut out, source, *sp, *ch, note, gutter, &mut prev_line);
         }
         render_diag_footer(&mut out, diag, gutter);
         out
@@ -224,5 +260,47 @@ impl DiagnosticRenderer {
     pub fn render_syntax(file_name: &str, source: &str, message: &str, span: Span) -> String {
         let diag = SemaDiagnostic::error("E0001", message.to_string(), span);
         Self::render_sema(file_name, source, &diag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sema::diag::{CodeFix, DiagSeverity, DiagnosticLabel};
+
+    #[test]
+    fn renders_multi_span_errors_and_lint_warnings_cleanly() {
+        let src = "fn main() {\n    let x = 1;\n    let y = 2;\n    let z = x;\n}\n";
+        let x_sp = Span::new(src.find("let x").unwrap() as u32, src.find("let x").unwrap() as u32 + 5);
+        let z_sp = Span::new(src.find("let z").unwrap() as u32, src.find("let z").unwrap() as u32 + 5);
+        let err = SemaDiagnostic::error("E0382", "Use of moved value `x`".into(), z_sp)
+            .with_labels(vec![
+                DiagnosticLabel { span: x_sp, message: "[1] value `x` moved here".into() },
+                DiagnosticLabel { span: z_sp, message: "[2] value used here after move".into() },
+            ])
+            .with_help(Some("borrow `&x` instead".into()));
+        let rendered_err = DiagnosticRenderer::render_sema("src/main.rs", src, &err);
+        assert!(rendered_err.contains("error[E0382]: Use of moved value `x`"));
+        assert!(rendered_err.contains("..."));
+        assert!(rendered_err.contains("^^^ [2] value used here after move"));
+        assert!(rendered_err.contains("--- [1] value `x` moved here"));
+        assert!(rendered_err.contains("= help: borrow `&x` instead"));
+
+        let warn = SemaDiagnostic::lint(
+            "unused_variables",
+            "unused_variables",
+            DiagSeverity::Warning,
+            "unused variable: `y`".into(),
+            Span::new(src.find("y =").unwrap() as u32, src.find("y =").unwrap() as u32 + 1),
+        )
+        .with_fix(Some(CodeFix {
+            title: "Prefix with `_`".into(),
+            span: Span::new(src.find("y =").unwrap() as u32, src.find("y =").unwrap() as u32 + 1),
+            replacement: "_y".into(),
+        }));
+        let rendered_warn = DiagnosticRenderer::render_sema("src/main.rs", src, &warn);
+        assert!(rendered_warn.starts_with("warning: unused variable: `y`"));
+        assert!(rendered_warn.contains("= suggestion [Prefix with `_`]: `_y`"));
+        assert!(rendered_warn.contains("= note: #[warn(unused_variables)]"));
     }
 }

@@ -12,7 +12,7 @@ pub(super) use super::call_check::{
     check_mut_receiver_path as call_check_mut_receiver_path, ExprCheckCallbacks, StmtCheckerFn,
 };
 use super::call_check::{check_call_expr, check_dyn_call_expr};
-use super::diagnostic::SemaReport;
+use super::diagnostic::{DiagnosticLabel, SemaReport};
 use super::ownership::async_check::{
     check_async_block, check_await_expr, pop_pending_tail, push_pending_tail,
 };
@@ -473,14 +473,28 @@ pub(super) fn check_expr_ctx(
                             ) && !array_elem_types_compatible(
                                 table, checker, item_ty, exp, item, exp_eid,
                             ) {
-                                report.push_simple(
+                                let item_sp = table.pod.expr_node(item).map(|(_, s)| s).unwrap_or(sp);
+                                let exp_sp = table.pod.expr_node(exp_eid).map(|(_, s)| s).unwrap_or(sp);
+                                report.push_rich(
                                     "E0308",
                                     format!(
                                         "Mismatched array element types: expected `{}`, found `{}`",
                                         describe_type(table, exp),
                                         describe_type(table, item_ty)
                                     ),
-                                    sp,
+                                    item_sp,
+                                    vec![
+                                        DiagnosticLabel {
+                                            span: exp_sp,
+                                            message: format!("expected because of element of type `{}`", describe_type(table, exp)),
+                                        },
+                                        DiagnosticLabel {
+                                            span: item_sp,
+                                            message: format!("expected `{}`, found `{}`", describe_type(table, exp), describe_type(table, item_ty)),
+                                        },
+                                    ],
+                                    Some("all elements of a fixed-size array literal must have the same type".into()),
+                                    None,
                                 );
                             } else if let (TypeKind::Enum(e_exp), TypeKind::Enum(e_act)) =
                                 (exp.classify(), item_ty.classify())

@@ -23,8 +23,8 @@ pub mod view_mask;
 mod tests;
 
 pub use diag::{
-    edit_distance, suggest_closest, CodeFix, DiagSeverity, DiagnosticLabel, DiagnosticRenderer,
-    LintConfig, LintLevel, SemaDiagnostic, SemaReport,
+    edit_distance, run_lints, suggest_closest, CodeFix, DiagSeverity, DiagnosticLabel,
+    DiagnosticRenderer, LintConfig, LintLevel, SemaDiagnostic, SemaReport,
 };
 pub use diag::json_diag::{
     format_json_artifact_notice, format_json_diagnostic, format_json_message,
@@ -87,12 +87,12 @@ pub struct SemaAnalyzer;
 impl SemaAnalyzer {
     /// Runs causal Polonius NLL split-field borrow verification, typo checks, `unsafe` boundary checks, and `match` exhaustiveness analysis.
     pub fn analyze(table: &AstTable) -> SemaReport {
-        Self::analyze_with_external_sigs_options(table, &[], &SemaOptions::default())
+        Self::analyze_core(table, &[], &SemaOptions::default(), false)
     }
 
     /// Runs semantic analysis with explicit [`SemaOptions`] (e.g. CLI lint flags and `--cap-lints`).
     pub fn analyze_with_options(table: &AstTable, options: &SemaOptions) -> SemaReport {
-        Self::analyze_with_external_sigs_options(table, &[], options)
+        Self::analyze_core(table, &[], options, true)
     }
 
     /// Runs semantic analysis together with cross-crate SVH, visibility, coherence, and signature checks.
@@ -100,7 +100,11 @@ impl SemaAnalyzer {
         table: &AstTable,
         blobs: &[crate::core::rmeta::CrateMetadataBlob],
     ) -> SemaReport {
-        Self::analyze_with_extern_crates_options(table, blobs, &SemaOptions::default())
+        let mut report = Self::analyze(table);
+        let cross = crate_resolve::analyze_cross_crate(table, blobs);
+        Self::merge_reports(&mut report, cross);
+        diag::enrich_report_diagnostics(table, &mut report);
+        report
     }
 
     /// Runs cross-crate semantic analysis with explicit [`SemaOptions`].
@@ -112,12 +116,13 @@ impl SemaAnalyzer {
         let mut report = Self::analyze_with_options(table, options);
         let cross = crate_resolve::analyze_cross_crate(table, blobs);
         Self::merge_reports(&mut report, cross);
+        diag::enrich_report_diagnostics(table, &mut report);
         report
     }
 
     /// Runs semantic analysis with external module function signatures (enforcing cross-module `FN_FLAG_UNSAFE` boundaries).
     pub fn analyze_with_external_sigs(table: &AstTable, ext_sigs: &[FunctionSignature]) -> SemaReport {
-        Self::analyze_with_external_sigs_options(table, ext_sigs, &SemaOptions::default())
+        Self::analyze_core(table, ext_sigs, &SemaOptions::default(), false)
     }
 
     /// Runs semantic analysis with external signatures and explicit [`SemaOptions`].
@@ -126,7 +131,15 @@ impl SemaAnalyzer {
         ext_sigs: &[FunctionSignature],
         options: &SemaOptions,
     ) -> SemaReport {
-        let _lint_config = options.lint_config();
+        Self::analyze_core(table, ext_sigs, options, true)
+    }
+
+    fn analyze_core(
+        table: &AstTable,
+        ext_sigs: &[FunctionSignature],
+        options: &SemaOptions,
+        run_lint_pass: bool,
+    ) -> SemaReport {
         let mut report = SemaReport {
             checked_functions: table.functions.len(),
             ..Default::default()
@@ -228,6 +241,10 @@ impl SemaAnalyzer {
             checker.flow(FlowOp::ExitScope);
         }
         let _ = set_ext_unsafe_hashes(prev_ext);
+        if run_lint_pass {
+            diag::run_lints(table, options.lint_config(), &mut report);
+        }
+        diag::enrich_report_diagnostics(table, &mut report);
         report
     }
 

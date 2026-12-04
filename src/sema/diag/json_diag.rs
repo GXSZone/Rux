@@ -146,12 +146,60 @@ fn push_json_span(
     out.push_str(",\"expansion\":null}");
 }
 
-fn push_json_help_children(out: &mut String, help: Option<&str>) {
+fn push_json_child_msg(
+    out: &mut String,
+    first: &mut bool,
+    level: &str,
+    message: &str,
+    span_entry: Option<(&str, &str, Span, &str, &str)>,
+) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
+    push_json_str(out, message);
+    out.push_str(",\"code\":null,\"level\":");
+    push_json_str(out, level);
+    out.push_str(",\"spans\":[");
+    if let Some((file_name, source, sp, title, replacement)) = span_entry {
+        push_json_span(out, file_name, source, sp, true, Some(title), Some(replacement));
+    }
+    out.push_str("],\"children\":[],\"rendered\":null}");
+}
+
+fn push_json_children(
+    out: &mut String,
+    file_name: &str,
+    source: &str,
+    diag: &SemaDiagnostic,
+    level: &str,
+) {
     out.push_str("],\"children\":[");
-    if let Some(help_text) = help {
-        out.push_str("{\"$message_type\":\"diagnostic\",\"message\":");
-        push_json_str(out, help_text);
-        out.push_str(",\"code\":null,\"level\":\"help\",\"spans\":[],\"children\":[],\"rendered\":null}");
+    let mut first = true;
+    if let Some(help_text) = &diag.help {
+        push_json_child_msg(out, &mut first, "help", help_text, None);
+    }
+    if let Some(lint) = diag.lint_name {
+        let tag = if level == "warning" { "warn" } else { "deny" };
+        let note = format!("#[{}({})]", tag, lint);
+        push_json_child_msg(out, &mut first, "note", &note, None);
+    }
+    if let Some(fix) = &diag.fix {
+        let msg = format!("suggestion: {}", fix.title);
+        push_json_child_msg(
+            out,
+            &mut first,
+            "help",
+            &msg,
+            Some((
+                file_name,
+                source,
+                fix.span,
+                fix.title.as_str(),
+                fix.replacement.as_str(),
+            )),
+        );
     }
     out.push_str("],\"rendered\":");
 }
@@ -172,9 +220,20 @@ pub fn format_json_diagnostic(
 ) -> String {
     let rendered = DiagnosticRenderer::render_sema(file_name, source, diag);
     let mut out = String::with_capacity(rendered.len() + 256);
-    push_json_diag_prefix(&mut out, &diag.message, Some(diag.code), level);
+    let effective_code = if !diag.code.is_empty() {
+        Some(diag.code)
+    } else {
+        diag.lint_name
+    };
+    push_json_diag_prefix(&mut out, &diag.message, effective_code, level);
     out.push_str(",\"spans\":[");
 
+    let primary_label = diag
+        .labels
+        .iter()
+        .find(|l| l.span == diag.span)
+        .map(|l| l.message.as_str())
+        .unwrap_or(diag.message.as_str());
     let replacement = diag.fix.as_ref().map(|f| f.replacement.as_str());
     push_json_span(
         &mut out,
@@ -182,10 +241,15 @@ pub fn format_json_diagnostic(
         source,
         diag.span,
         true,
-        Some(diag.message.as_str()),
+        Some(primary_label),
         replacement,
     );
+    let mut skipped_primary = false;
     for lbl in &diag.labels {
+        if !skipped_primary && lbl.span == diag.span && lbl.message == primary_label {
+            skipped_primary = true;
+            continue;
+        }
         out.push(',');
         push_json_span(
             &mut out,
@@ -197,7 +261,7 @@ pub fn format_json_diagnostic(
             None,
         );
     }
-    push_json_help_children(&mut out, diag.help.as_deref());
+    push_json_children(&mut out, file_name, source, diag, level);
     push_json_str(&mut out, &rendered);
     out.push('}');
     out
@@ -275,6 +339,38 @@ mod tests {
         assert!(json.contains("\"suggested_replacement\":\"1\""));
         assert!(json.contains("\"level\":\"help\""));
         assert!(json.contains("\"rendered\":"));
+    }
+
+    #[test]
+    fn json_warning_lint_emits_warn_note_child_and_warning_level() {
+        let src = "fn main() {\n    let unused_val = 1;\n}\n";
+        let start = src.find("unused_val").unwrap() as u32;
+        let diag = SemaDiagnostic::lint(
+            "unused_variables",
+            "unused_variables",
+            crate::sema::diag::DiagSeverity::Warning,
+            "unused variable: `unused_val`".into(),
+            Span::new(start, start + 10),
+        )
+        .with_help(Some(
+            "if this is intentional, prefix it with an underscore: `_unused_val`".into(),
+        ))
+        .with_fix(Some(CodeFix {
+            title: "Prefix with `_`".into(),
+            span: Span::new(start, start + 10),
+            replacement: "_unused_val".into(),
+        }));
+
+        let json = format_json_diagnostic("src/main.rs", src, &diag, "warning");
+        assert!(!json.contains('\n'));
+        assert!(json.contains("\"level\":\"warning\""));
+        assert!(json.contains("\"code\":{\"code\":\"unused_variables\",\"explanation\":null}"));
+        assert!(json.contains("\"level\":\"note\""));
+        assert!(json.contains("#[warn(unused_variables)]"));
+        assert!(json.contains("\"level\":\"help\""));
+        assert!(json.contains("suggestion: Prefix with `_`"));
+        assert!(json.contains("\"column_start\":9"));
+        assert!(json.contains("\"column_end\":19"));
     }
 
     #[test]
