@@ -12,6 +12,8 @@ pub mod mmap;
 pub mod pod_ast;
 mod pod_hash;
 pub mod pod_pool;
+pub mod rmeta;
+pub use rmeta as rmeta_types;
 pub mod slab_arena;
 
 pub use cold_meta::{ProcMacroKind, ProcMacroMeta};
@@ -1040,6 +1042,21 @@ impl SymbolInterner {
     #[inline]
     pub fn lookup(&self, text: &str) -> Option<SymbolId> {
         self.map.get(text).copied()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+
+    #[inline]
+    pub fn iter_strings(&self) -> &[String] {
+        &self.strings
     }
 
     pub fn resolve(&self, id: SymbolId) -> &str {

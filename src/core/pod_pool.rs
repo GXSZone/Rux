@@ -211,7 +211,7 @@ impl PodPool {
         }
     }
 
-    pub(in crate::core) fn encode_ruxast_snapshot(&self) -> Vec<u8> {
+    pub fn encode_ruxast_snapshot(&self) -> Vec<u8> {
         let expr_bytes_len = self.exprs.len() * std::mem::size_of::<PodExpr>();
         let stmt_bytes_len = self.stmts.len() * std::mem::size_of::<PodStmt>();
         let span_bytes_len = self.expr_spans.len() * std::mem::size_of::<Span>();
@@ -260,6 +260,149 @@ impl PodPool {
             }
         }
         buf
+    }
+
+    /// Encodes a complete lossless `RUXAST01` + `RUXAUX01` snapshot preserving spans, expr lists, and match arms.
+    pub fn encode_ruxast_full_snapshot(&self) -> Vec<u8> {
+        let mut buf = self.encode_ruxast_snapshot();
+        let pad = (8 - (buf.len() % 8)) % 8;
+        buf.resize(buf.len() + pad, 0);
+        buf.extend_from_slice(b"RUXAUX01");
+        buf.extend_from_slice(&(self.stmt_spans.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.expr_lists.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.match_arms.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.arm_mut_masks.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.arm_ref_masks.len() as u32).to_le_bytes());
+        for sp in &self.stmt_spans {
+            buf.extend_from_slice(&sp.start.to_le_bytes());
+            buf.extend_from_slice(&sp.end.to_le_bytes());
+        }
+        for id in &self.expr_lists {
+            buf.extend_from_slice(&id.0.to_le_bytes());
+        }
+        for arm in &self.match_arms {
+            buf.extend_from_slice(&arm.enum_name.0.to_le_bytes());
+            buf.extend_from_slice(&arm.variant_name.0.to_le_bytes());
+            buf.push(u8::from(arm.is_wildcard));
+            buf.push(arm.binding_count);
+            for b in &arm.bindings {
+                buf.extend_from_slice(&b.0.to_le_bytes());
+            }
+            buf.extend_from_slice(&arm.body.0.to_le_bytes());
+            buf.extend_from_slice(&arm.span.start.to_le_bytes());
+            buf.extend_from_slice(&arm.span.end.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.arm_mut_masks);
+        buf.extend_from_slice(&self.arm_ref_masks);
+        buf
+    }
+
+    /// Decodes a lossless `RUXAST01` (+ optional `RUXAUX01` trailer) snapshot into an owned [`PodPool`].
+    pub fn decode_ruxast_full_snapshot(raw: &[u8]) -> Result<Self, String> {
+        validate_ruxast_bytes(raw)?;
+        let header: PodAstHeader =
+            unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const PodAstHeader) };
+        let expr_count = header.expr_count as usize;
+        let stmt_count = header.stmt_count as usize;
+        let mut exprs = Vec::with_capacity(expr_count);
+        let mut expr_spans = Vec::with_capacity(expr_count);
+        let mut stmts = Vec::with_capacity(stmt_count);
+
+        let expr_off = header.exprs_offset as usize;
+        let stmt_off = header.stmts_offset as usize;
+        let span_off = header.spans_offset as usize;
+        unsafe {
+            for i in 0..expr_count {
+                let p = raw.as_ptr().add(expr_off + i * std::mem::size_of::<PodExpr>());
+                exprs.push(std::ptr::read_unaligned(p as *const PodExpr));
+                let sp = raw.as_ptr().add(span_off + i * std::mem::size_of::<Span>());
+                expr_spans.push(std::ptr::read_unaligned(sp as *const Span));
+            }
+            for i in 0..stmt_count {
+                let p = raw.as_ptr().add(stmt_off + i * std::mem::size_of::<PodStmt>());
+                stmts.push(std::ptr::read_unaligned(p as *const PodStmt));
+            }
+        }
+
+        let base_end = span_off + expr_count * std::mem::size_of::<Span>();
+        let aux_off = (base_end + 7) & !7;
+        let mut stmt_spans = vec![Span::default(); stmt_count];
+        let mut expr_lists = Vec::new();
+        let mut match_arms = Vec::new();
+        let mut arm_mut_masks = Vec::new();
+        let mut arm_ref_masks = Vec::new();
+
+        if aux_off + 28 <= raw.len() && &raw[aux_off..aux_off + 8] == b"RUXAUX01" {
+            let mut cur = aux_off + 8;
+            let take_u32 = |c: &mut usize| -> Result<u32, String> {
+                if *c + 4 > raw.len() {
+                    return Err("Truncated RUXAUX01 section".into());
+                }
+                let v = u32::from_le_bytes([raw[*c], raw[*c + 1], raw[*c + 2], raw[*c + 3]]);
+                *c += 4;
+                Ok(v)
+            };
+            let ss_len = take_u32(&mut cur)? as usize;
+            let el_len = take_u32(&mut cur)? as usize;
+            let ma_len = take_u32(&mut cur)? as usize;
+            let mm_len = take_u32(&mut cur)? as usize;
+            let rm_len = take_u32(&mut cur)? as usize;
+            stmt_spans.clear();
+            stmt_spans.reserve(ss_len);
+            for _ in 0..ss_len {
+                let start = take_u32(&mut cur)?;
+                let end = take_u32(&mut cur)?;
+                stmt_spans.push(Span { start, end });
+            }
+            expr_lists.reserve(el_len);
+            for _ in 0..el_len {
+                expr_lists.push(ExprId(take_u32(&mut cur)?));
+            }
+            match_arms.reserve(ma_len);
+            for _ in 0..ma_len {
+                let enum_name = crate::core::SymbolId(take_u32(&mut cur)?);
+                let variant_name = crate::core::SymbolId(take_u32(&mut cur)?);
+                if cur + 2 > raw.len() {
+                    return Err("Truncated MatchArm in RUXAUX01".into());
+                }
+                let is_wildcard = raw[cur] != 0;
+                let binding_count = raw[cur + 1];
+                cur += 2;
+                let mut bindings = [crate::core::SymbolId(0); crate::core::pod_ast::MAX_MATCH_BINDINGS];
+                for slot in &mut bindings {
+                    *slot = crate::core::SymbolId(take_u32(&mut cur)?);
+                }
+                let body = ExprId(take_u32(&mut cur)?);
+                let start = take_u32(&mut cur)?;
+                let end = take_u32(&mut cur)?;
+                match_arms.push(MatchArm {
+                    enum_name,
+                    variant_name,
+                    is_wildcard,
+                    bindings,
+                    binding_count,
+                    body,
+                    span: Span { start, end },
+                });
+            }
+            if cur + mm_len + rm_len > raw.len() {
+                return Err("Truncated MatchArm masks in RUXAUX01".into());
+            }
+            arm_mut_masks.extend_from_slice(&raw[cur..cur + mm_len]);
+            cur += mm_len;
+            arm_ref_masks.extend_from_slice(&raw[cur..cur + rm_len]);
+        }
+
+        Ok(Self {
+            exprs,
+            expr_spans,
+            stmts,
+            stmt_spans,
+            expr_lists,
+            match_arms,
+            arm_mut_masks,
+            arm_ref_masks,
+        })
     }
 }
 
@@ -316,7 +459,7 @@ pub fn validate_ruxast_bytes(raw: &[u8]) -> Result<(), String> {
 }
 
 /// Decodes an expression node and its span directly from a validated `RUXAST01` byte slice.
-pub(in crate::core) fn read_mapped_expr(raw: &[u8], id: ExprId) -> Option<(ExprView, Span)> {
+pub fn read_mapped_expr(raw: &[u8], id: ExprId) -> Option<(ExprView, Span)> {
     if raw.len() < std::mem::size_of::<PodAstHeader>() {
         return None;
     }
@@ -344,7 +487,7 @@ pub(in crate::core) fn read_mapped_expr(raw: &[u8], id: ExprId) -> Option<(ExprV
 }
 
 /// Decodes a statement node directly from a validated `RUXAST01` byte slice.
-pub(in crate::core) fn read_mapped_stmt(raw: &[u8], id: StmtId) -> Option<StmtView> {
+pub fn read_mapped_stmt(raw: &[u8], id: StmtId) -> Option<StmtView> {
     if raw.len() < std::mem::size_of::<PodAstHeader>() {
         return None;
     }

@@ -13,6 +13,11 @@ use std::collections::HashMap;
 
 #[path = "cold_stream.rs"]
 mod cold_stream;
+#[path = "rmeta/cold_codec.rs"]
+mod cold_codec;
+pub(in crate::core) use cold_codec::{
+    abi_from_u8, read_borrow_opt, write_borrow_opt, BinR, BinW,
+};
 
 /// Compiler-known language items registered via `#[lang = "..."]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
