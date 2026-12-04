@@ -4,10 +4,10 @@
 //! Boundary invariant: depends strictly one-way on `stmt`, `expr`, `parser`, `ty`,
 //! `state`, `items_trait`, and `lexer` (zero cyclic imports).
 
-use crate::core::cold_meta::{ColdReprTarget, CrateAttrOp, LangItem};
+use crate::core::cold_meta::{ColdReprTarget, CrateAttrOp, LangItem, TestAttrMeta};
 use crate::core::layout::{FieldLayoutInput, ReprKind, ReprSpec, ReprTarget};
 use crate::core::pod_ast::{
-    AstTable, EnumDef, EnumVariantDef, ImportDecl, StructFieldDef,
+    AstTable, EnumDef, EnumVariantDef, FnAttrFlags, ImportDecl, StructFieldDef,
 };
 use crate::core::Span;
 use crate::syntax::state::GenericTemplate;
@@ -138,9 +138,181 @@ impl<'a> PodParser<'a> {
         sub.parse_item_sequence(false);
     }
 
+    fn decode_attr_str_lit(raw: &str) -> String {
+        let inner = raw
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('0') => out.push('\0'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn collect_test_attr_meta_from_range(
+        &self,
+        start_cursor: usize,
+        end_cursor: usize,
+        flag_is_test: bool,
+        out: &mut TestAttrMeta,
+    ) {
+        if flag_is_test {
+            out.is_test = true;
+        }
+        if start_cursor + 2 >= end_cursor {
+            return;
+        }
+        if self.tokens[start_cursor + 1].kind == TokenKind::Bang {
+            return;
+        }
+        let mut i = start_cursor + 1;
+        if self.tokens[i].kind != TokenKind::LBracket {
+            return;
+        }
+        i += 1;
+        let limit = end_cursor.min(self.tokens.len());
+        while i < limit && self.tokens[i].kind != TokenKind::RBracket {
+            if self.tokens[i].kind == TokenKind::Comma {
+                i += 1;
+                continue;
+            }
+            let mut last_ident: Option<String> = None;
+            while i < limit && self.tokens[i].kind == TokenKind::Ident {
+                last_ident = Some(self.lex_at(i).to_string());
+                i += 1;
+                if i < limit && self.tokens[i].kind == TokenKind::ColonColon {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(attr_name) = last_ident else {
+                i += 1;
+                continue;
+            };
+            match attr_name.as_str() {
+                "test" => {
+                    out.is_test = true;
+                }
+                "ignore" => {
+                    out.is_ignore = true;
+                    if i + 1 < limit
+                        && self.tokens[i].kind == TokenKind::Eq
+                        && self.tokens[i + 1].kind == TokenKind::StrLit
+                    {
+                        out.ignore_reason =
+                            Some(Self::decode_attr_str_lit(self.lex_at(i + 1)));
+                        i += 2;
+                    }
+                }
+                "should_panic" => {
+                    out.should_panic = true;
+                    if i < limit && self.tokens[i].kind == TokenKind::LParen {
+                        i += 1;
+                        let mut depth = 1usize;
+                        while i < limit && depth > 0 {
+                            match self.tokens[i].kind {
+                                TokenKind::LParen => {
+                                    depth += 1;
+                                    i += 1;
+                                }
+                                TokenKind::RParen => {
+                                    depth -= 1;
+                                    i += 1;
+                                }
+                                TokenKind::Ident
+                                    if depth == 1
+                                        && self.lex_at(i) == "expected"
+                                        && i + 2 < limit
+                                        && self.tokens[i + 1].kind == TokenKind::Eq
+                                        && self.tokens[i + 2].kind == TokenKind::StrLit =>
+                                {
+                                    out.expected_panic =
+                                        Some(Self::decode_attr_str_lit(self.lex_at(i + 2)));
+                                    i += 3;
+                                }
+                                TokenKind::StrLit if depth == 1 && out.expected_panic.is_none() => {
+                                    out.expected_panic =
+                                        Some(Self::decode_attr_str_lit(self.lex_at(i)));
+                                    i += 1;
+                                }
+                                _ => {
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if i < limit && self.tokens[i].kind == TokenKind::LParen {
+                        i += 1;
+                        let mut depth = 1usize;
+                        while i < limit && depth > 0 {
+                            match self.tokens[i].kind {
+                                TokenKind::LParen => depth += 1,
+                                TokenKind::RParen => depth -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    } else if i < limit && self.tokens[i].kind == TokenKind::Eq {
+                        i += 1;
+                        if i < limit && self.tokens[i].kind != TokenKind::RBracket {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_pending_test_attr(&mut self, fn_before: usize, mut test_meta: TestAttrMeta) {
+        if self.table.functions.len() <= fn_before {
+            return;
+        }
+        let fn_idx = self.table.functions.len() - 1;
+        let cur = self.table.fn_attrs(fn_idx);
+        if cur.is_test {
+            test_meta.is_test = true;
+        }
+        if test_meta.is_test && !cur.is_test {
+            self.table.set_fn_attrs(
+                fn_idx,
+                FnAttrFlags {
+                    is_test: true,
+                    is_cfg_test: cur.is_cfg_test,
+                },
+            );
+        }
+        if test_meta.is_active() {
+            self.table.cold.set_fn_test_attr(fn_idx, test_meta);
+        }
+    }
+
     fn parse_item_sequence(&mut self, stop_on_rbrace: bool) {
         self.precollect_generic_fn_templates(stop_on_rbrace);
         let mut pending_attrs = ParsedAttrFlags::default();
+        let mut pending_test_meta = TestAttrMeta::default();
         while !self.is_eof() {
             if stop_on_rbrace && self.peek().kind == TokenKind::RBrace {
                 break;
@@ -151,7 +323,15 @@ impl<'a> PodParser<'a> {
             }
             if self.peek().kind == TokenKind::Hash {
                 let attr_span = self.peek().span;
+                let start_cursor = self.cursor;
                 let flags = self.parse_attribute_flags();
+                let end_cursor = self.cursor;
+                self.collect_test_attr_meta_from_range(
+                    start_cursor,
+                    end_cursor,
+                    flags.is_test,
+                    &mut pending_test_meta,
+                );
                 pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
@@ -161,6 +341,7 @@ impl<'a> PodParser<'a> {
             }
 
             let attrs = std::mem::take(&mut pending_attrs);
+            let test_meta = std::mem::take(&mut pending_test_meta);
             if attrs.cfg_disabled {
                 self.skip_prescan_item();
                 continue;
@@ -197,7 +378,9 @@ impl<'a> PodParser<'a> {
                             || (self.peek_n(1).kind == TokenKind::KwUnsafe
                                 && self.peek_n(2).kind == TokenKind::KwFn)) =>
                 {
-                    self.parse_async_function(attrs)
+                    let fn_before = self.table.functions.len();
+                    self.parse_async_function(attrs);
+                    self.record_pending_test_attr(fn_before, test_meta);
                 }
                 TokenKind::KwFn | TokenKind::KwUnsafe => {
                     if self.is_extern_block_start_hook.is_some_and(|f| f(self)) {
@@ -205,7 +388,9 @@ impl<'a> PodParser<'a> {
                             f(self, attrs);
                         }
                     } else {
+                        let fn_before = self.table.functions.len();
                         self.parse_function(attrs);
+                        self.record_pending_test_attr(fn_before, test_meta);
                     }
                 }
                 TokenKind::Ident if self.peek_lex() == "extern" => {
@@ -216,7 +401,9 @@ impl<'a> PodParser<'a> {
                             f(self, attrs);
                         }
                     } else {
+                        let fn_before = self.table.functions.len();
                         self.parse_function(attrs);
+                        self.record_pending_test_attr(fn_before, test_meta);
                     }
                 }
                 _ => {
@@ -801,5 +988,53 @@ impl<'a> PodParser<'a> {
             total_slots,
             span: Span::new(kw.span.start, rb.span.end),
         });
+    }
+}
+
+#[cfg(test)]
+mod test_attr_tests {
+    use crate::core::ext_meta::CfgEnv;
+    use crate::core::TargetTriple;
+    use crate::syntax::PodParser;
+
+    #[test]
+    fn parses_ignore_should_panic_and_cfg_test_items() {
+        let src = r#"
+#[cfg(test)]
+mod suite {
+    #[test]
+    #[ignore = "slow path"]
+    fn skipped() {}
+
+    #[test]
+    #[should_panic(expected = "boom \"here\"")]
+    fn panics() {}
+
+    #[ignore]
+    #[test]
+    #[should_panic]
+    fn both_attrs() {}
+}
+"#;
+        let mut test_cfg = CfgEnv::new(TargetTriple::host());
+        test_cfg.test_mode = true;
+        let test_ast = PodParser::parse_module_with_cfg(src, &test_cfg).expect("parse --test");
+        assert_eq!(test_ast.functions.len(), 3);
+
+        let m0 = test_ast.cold.fn_test_attr(0).expect("fn 0 test attr");
+        assert!(m0.is_test && m0.is_ignore && !m0.should_panic);
+        assert_eq!(m0.ignore_reason.as_deref(), Some("slow path"));
+
+        let m1 = test_ast.cold.fn_test_attr(1).expect("fn 1 test attr");
+        assert!(m1.is_test && !m1.is_ignore && m1.should_panic);
+        assert_eq!(m1.expected_panic.as_deref(), Some("boom \"here\""));
+
+        let m2 = test_ast.cold.fn_test_attr(2).expect("fn 2 test attr");
+        assert!(m2.is_test && m2.is_ignore && m2.should_panic);
+        assert!(test_ast.fn_attrs(2).is_test);
+
+        let norm_cfg = CfgEnv::new(TargetTriple::host());
+        let norm_ast = PodParser::parse_module_with_cfg(src, &norm_cfg).expect("parse normal");
+        assert!(norm_ast.functions.is_empty());
     }
 }

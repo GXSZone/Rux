@@ -581,6 +581,35 @@ impl crate::mir::MirLowerer {
         aux_ext::debug_map::attach_fn_debug_meta(mf, table, func, file_id, level, inst_spans, locals);
     }
 
+    /// Collects concrete `#[test]` metadata tuples `(name, symbol, is_ignore, ignore_reason, should_panic, expected_panic)`.
+    pub fn collect_test_metadata(
+        tables: &[(Option<&str>, &AstTable)],
+    ) -> Vec<(String, String, bool, String, bool, String)> {
+        aux_ext::test_harness::collect_test_cases(tables)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.name,
+                    c.symbol_name,
+                    c.is_ignore,
+                    c.ignore_reason.unwrap_or_default(),
+                    c.should_panic,
+                    c.expected_panic.unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// Synthesizes `__rux_test_dispatch` and merges a compiled test-runner `MirModule`
+    /// into `user_mir`, updating `entry_index` to `__rux_test_main`.
+    pub fn synthesize_test_harness(
+        user_mir: &mut MirModule,
+        harness_mir: MirModule,
+        test_symbols: &[String],
+    ) -> Result<(), String> {
+        aux_ext::test_harness::synthesize_test_harness(user_mir, harness_mir, test_symbols)
+    }
+
     /// Lowers a single `AstTable` module with optional source-level debug metadata.
     pub fn lower_module_with_debug(
         table: &AstTable,

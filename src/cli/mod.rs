@@ -7,9 +7,10 @@ mod proc_macro_support;
 mod project;
 mod rustc_args;
 mod rustc_compat;
+mod rustc_test_runner;
 
 use bloat_bench::{cmd_bench, cmd_bloat, cmd_fuzz, cmd_inspect};
-use commands::{cmd_build, cmd_cache, cmd_check, cmd_clean, cmd_run, cmd_test};
+use commands::{cmd_build, cmd_cache, cmd_check, cmd_clean, cmd_run, cmd_test_args};
 use project::die;
 use rux::core::{OptLevel, TargetTriple};
 use rux::service::{parse_memory_budget, LspServer, DEFAULT_MAX_CACHE_BYTES};
@@ -87,7 +88,7 @@ fn print_help() {
     println!("  rux run <file.rs|dir> [--opt] [--no-cache] [--max-cache <size>] [--args <a> <b>]");
     println!("  rux build <file.rs|dir> [--opt] [--target <triple>] [--no-cache] [--max-cache <size>] [--args <a> <b>] [--out <path>] [--max-memory <size>]");
     println!("  rux check <file.rs|dir> [--no-cache]");
-    println!("  rux test [file.rs|dir] [--opt] [--no-cache]");
+    println!("  rux test [file.rs|dir] [--opt] [--no-cache] [-- <libtest_args>]");
     println!("  rux cache [file.rs|dir]");
     println!("  rux clean [file.rs|dir]");
     println!("  rux bloat <file.rs|dir> [--opt] [--target <triple>]");
@@ -137,7 +138,7 @@ pub fn run(args: &[String]) {
             cmd_check(positional_file(args, "samples/showcase.rs"), no_cache);
         }
         "test" => {
-            cmd_test(positional_file(args, "."), parse_opt(args), no_cache);
+            cmd_test_args(args.get(2..).unwrap_or(&[]));
         }
         "cache" => {
             cmd_cache(positional_file(args, "."));

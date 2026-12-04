@@ -1,25 +1,23 @@
 //! Core CLI subcommand handlers: `check`, `run`, `build`, `test`, `cache`, and `clean`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use super::debug_opts::{
     emit_binary_with_debug_sidecars, lower_project_mir_with_debug, DebugOptions,
 };
 use super::project::{
-    die, load_project, load_project_for_target, relative_display_path, resolve_project_root,
-    try_readonly_cache, LoadedProject,
+    die, load_project, load_project_for_target, resolve_project_root, try_readonly_cache,
+    LoadedProject,
 };
 use rux::core::hash::fnv1a_64;
 use rux::core::pod_ast::AstTable;
 use rux::core::{OptLevel, TargetTriple};
 use rux::emit::JitExecutor;
 use rux::isa::{ObjectCode, RelocTarget};
-use rux::link::ext::ExtLinkOptions;
 use rux::link::{LinkedImage, StaticLinker};
-use rux::mir::{MirModule, MirVm};
+use rux::mir::MirVm;
 use rux::service::{
     clean_target_dir, compute_module_key_hash, inspect_cache, write_repacked_cache,
     CacheEntryPayload, FLAG_HAS_OBJ,
@@ -399,130 +397,20 @@ pub fn cmd_build_with_debug(
     }
 }
 
-fn collect_test_files(raw_path: &str) -> (PathBuf, Vec<PathBuf>) {
-    let p = Path::new(raw_path);
-    let root = resolve_project_root(raw_path);
-    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs") {
-        return (root, vec![p.to_path_buf()]);
-    }
-    let mut files = Vec::new();
-    let mut seen = HashSet::new();
-    let src_dir = root.join("src");
-    for candidate in [
-        src_dir.join("main.rs"),
-        src_dir.join("lib.rs"),
-        root.join("main.rs"),
-    ] {
-        if candidate.is_file() && seen.insert(candidate.clone()) {
-            files.push(candidate);
-        }
-    }
-    let tests_dir = root.join("tests");
-    if tests_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&tests_dir) {
-            let mut test_rs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs"))
-                .collect();
-            test_rs.sort();
-            for tf in test_rs {
-                if seen.insert(tf.clone()) {
-                    files.push(tf);
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        die(&format!(
-            "No `.rs` source or test files found under `{}`",
-            raw_path
-        ));
-    }
-    (root, files)
+pub fn cmd_test_args(args: &[String]) {
+    let opts = super::rustc_test_runner::parse_rux_test_args(args);
+    super::rustc_test_runner::run_rux_test_cli(&opts);
 }
 
-fn run_single_test_fn(
-    mir_mod: &mut MirModule,
-    fn_idx: usize,
-    opt: OptLevel,
-    ext_opts: &ExtLinkOptions,
-) -> Result<(), String> {
-    mir_mod.entry_index = fn_idx;
-    let img =
-        StaticLinker::link_host_jit_with_ext(mir_mod, opt, JitExecutor::host_callbacks(), ext_opts)?;
-    let rep = JitExecutor::execute_audited(&img, 0, 0)?;
-    if let Some(line) = rep.assertion_failed {
-        return Err(format!("assertion failed at line {}", line));
-    }
-    if rep.live_allocs != 0 {
-        return Err(format!(
-            "RAII heap leak detected ({} live allocations)",
-            rep.live_allocs
-        ));
-    }
-    if rep.exit_code != 0 {
-        return Err(format!("non-zero exit code {}", rep.exit_code));
-    }
-    Ok(())
-}
-
+#[allow(dead_code)]
 pub fn cmd_test(path: &str, opt: OptLevel, no_cache: bool) {
-    let t0 = Instant::now();
-    let (project_root, test_files) = collect_test_files(path);
-    let _ro_cache = try_readonly_cache(&project_root.join("target").join(".ruxcache"), no_cache);
-
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-
-    for file in &test_files {
-        let proj = load_project(&file.display().to_string());
-        let test_names: Vec<String> = (0..proj.entry_table.functions.len())
-            .filter(|&i| proj.entry_table.fn_attrs.get(i).is_some_and(|a| a.is_test))
-            .map(|i| {
-                proj.entry_table
-                    .symbols
-                    .resolve(proj.entry_table.functions[i].name)
-                    .to_string()
-            })
-            .collect();
-        if test_names.is_empty() {
-            continue;
-        }
-        let ext_opts = proj.ext_link_options();
-        let mut mir_mod = proj.lower_mir(opt);
-        let unit_label = relative_display_path(&project_root, file);
-        for tname in test_names {
-            let full_name = format!("{}::{}", unit_label, tname);
-            let Some(mir_idx) = mir_mod.functions.iter().position(|f| f.symbol_name == tname) else {
-                println!("test {} ... FAILED (test symbol missing in MIR)", full_name);
-                failed += 1;
-                continue;
-            };
-            match run_single_test_fn(&mut mir_mod, mir_idx, opt, &ext_opts) {
-                Ok(()) => {
-                    println!("test {} ... ok", full_name);
-                    passed += 1;
-                }
-                Err(reason) => {
-                    println!("test {} ... FAILED ({})", full_name, reason);
-                    failed += 1;
-                }
-            }
-        }
-    }
-
-    let status = if failed == 0 { "ok" } else { "FAILED" };
-    println!(
-        "\ntest result: {}. {} passed; {} failed; finished in {:?}",
-        status,
-        passed,
-        failed,
-        t0.elapsed()
-    );
-    if failed > 0 {
-        std::process::exit(1);
-    }
+    let opts = super::rustc_test_runner::TestCliOptions {
+        path: path.to_string(),
+        opt,
+        no_cache,
+        libtest_args: Vec::new(),
+    };
+    super::rustc_test_runner::run_rux_test_cli(&opts);
 }
 
 pub fn cmd_cache(path: &str) {
