@@ -562,7 +562,9 @@ impl<'a> PodParser<'a> {
             if !is_unsafe {
                 fn_start_span = self.peek().span;
             }
-            fn_abi = self.parse_optional_extern_abi();
+            fn_abi = self
+                .parse_optional_extern_abi_hook
+                .map_or(crate::core::ext_meta::ExternAbi::Rust, |f| f(self));
         }
         if self.peek().kind == TokenKind::KwFn
             && self.peek_n(1).kind == TokenKind::Ident
@@ -733,7 +735,9 @@ impl<'a> PodParser<'a> {
         self.table.set_fn_param_borrows(fn_idx, param_borrows);
         self.table.set_fn_param_muts(fn_idx, param_muts);
         self.table.set_fn_ret_borrow(fn_idx, return_borrow);
-        self.record_fn_export_meta(fn_idx, fn_abi, &attrs);
+        if let Some(f) = self.record_fn_export_meta_hook {
+            f(self, fn_idx, fn_abi, &attrs);
+        }
         if attrs.proc_macro_kind.is_some() {
             self.register_proc_macro_fn(&attrs, name, fn_idx, fn_span);
         }

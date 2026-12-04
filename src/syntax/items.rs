@@ -49,30 +49,10 @@ fn is_builtin_std_generic_template(name: &str) -> bool {
 }
 
 impl<'a> PodParser<'a> {
-    pub fn parse_module(source: &'a str) -> Result<AstTable, Vec<ParseError>> {
-        Self::parse_module_inner(source, None)
-    }
-
-    /// Parses `source` while evaluating `#[cfg(...)]` and `cfg!(...)` against `cfg_env`.
-    pub fn parse_module_with_cfg(
-        source: &'a str,
-        cfg_env: &crate::core::ext_meta::CfgEnv,
-    ) -> Result<AstTable, Vec<ParseError>> {
-        Self::parse_module_inner(source, Some(cfg_env))
-    }
-
-    /// Parses `source` with optional pre-expanded `(tokens, lexemes)` and `cfg_env`.
-    pub fn parse_module_with_cfg_tokens(
-        source: &'a str,
-        expanded: Option<(Vec<Token>, Vec<String>)>,
-        cfg_env: &crate::core::ext_meta::CfgEnv,
-    ) -> Result<AstTable, Vec<ParseError>> {
-        Self::parse_module_from_expanded(source, expanded, Some(cfg_env))
-    }
-
-    fn parse_module_inner(
+    pub(in crate::syntax) fn parse_module_with_extern_setup(
         source: &'a str,
         cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+        install_extern: fn(&mut PodParser<'_>),
     ) -> Result<AstTable, Vec<ParseError>> {
         let expanded = match crate::syntax::macro_exp::expand_source_tokens_scoped(source) {
             Ok(res) => res,
@@ -83,13 +63,14 @@ impl<'a> PodParser<'a> {
                 }]);
             }
         };
-        Self::parse_module_from_expanded(source, expanded, cfg_env)
+        Self::parse_module_from_expanded_with_extern_setup(source, expanded, cfg_env, install_extern)
     }
 
-    fn parse_module_from_expanded(
+    pub(in crate::syntax) fn parse_module_from_expanded_with_extern_setup(
         source: &'a str,
         expanded: Option<(Vec<Token>, Vec<String>)>,
         cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+        install_extern: fn(&mut PodParser<'_>),
     ) -> Result<AstTable, Vec<ParseError>> {
         let mut p = match expanded {
             Some((tokens, lexemes)) => Self::new(
@@ -115,6 +96,7 @@ impl<'a> PodParser<'a> {
                 .with_coerce_hook(Self::coerce_expr_dispatch_hook)
             }
         };
+        install_extern(&mut p);
         if let Some(env) = cfg_env {
             p = p.with_cfg_env(env.clone());
         }
@@ -218,8 +200,10 @@ impl<'a> PodParser<'a> {
                     self.parse_async_function(attrs)
                 }
                 TokenKind::KwFn | TokenKind::KwUnsafe => {
-                    if self.is_extern_block_start() {
-                        self.parse_extern_block(attrs);
+                    if self.is_extern_block_start_hook.is_some_and(|f| f(self)) {
+                        if let Some(f) = self.parse_extern_block_hook {
+                            f(self, attrs);
+                        }
                     } else {
                         self.parse_function(attrs);
                     }
@@ -227,8 +211,10 @@ impl<'a> PodParser<'a> {
                 TokenKind::Ident if self.peek_lex() == "extern" => {
                     if self.peek_n(1).kind == TokenKind::Ident && self.peek_n_lex(1) == "crate" {
                         self.parse_extern_crate_decl();
-                    } else if self.is_extern_block_start() {
-                        self.parse_extern_block(attrs);
+                    } else if self.is_extern_block_start_hook.is_some_and(|f| f(self)) {
+                        if let Some(f) = self.parse_extern_block_hook {
+                            f(self, attrs);
+                        }
                     } else {
                         self.parse_function(attrs);
                     }

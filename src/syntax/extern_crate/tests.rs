@@ -36,7 +36,10 @@ fn build_sample_dep_rmeta(crate_name: &str, svh_seed: &str) -> Vec<u8> {
         pub fn inc(x: i32) -> i32 { x + 1 }
         pub fn id<T>(v: T) -> T { v }
     "#;
-    let mut up = PodParser::parse_module(src).expect("parse upstream");
+    let mut up = PodParser::parse_module_with_extern_setup(src, None, |p| {
+        p.install_extern_parse_hooks()
+    })
+    .expect("parse upstream");
     let derive_sym = up.symbols.intern("MyDerive");
     let derive_fn = up.symbols.intern("derive_my");
     up.cold.push_proc_macro(ProcMacroMeta {
