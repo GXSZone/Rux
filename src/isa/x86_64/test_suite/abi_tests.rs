@@ -39,7 +39,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let obj_win = emit_object(&caller, AbiKind::Win64, true);
@@ -107,7 +107,7 @@ fn test_win64_and_sysv_call_ptr_arg_mask_and_ptr_op_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let c_win = emit_object(&callee, AbiKind::Win64, false);
@@ -190,7 +190,7 @@ fn test_ptr_op_preserves_sysv_rcx_param3_and_leaf_r10() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for abi in [AbiKind::Win64, AbiKind::SysV64] {
@@ -305,7 +305,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let obj_win = emit_object(&caller16, AbiKind::Win64, true);
@@ -348,7 +348,7 @@ fn test_win64_and_sysv_10_to_16_args_mixed_scalar_and_ptr_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let c_win = emit_object(&callee16, AbiKind::Win64, false);
@@ -469,7 +469,7 @@ fn test_x86_64_o0_fp_plan_sse2_encoding_win64_xmm_save_and_sysv_fp_rank() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let o0_plan = build_spill_only_plan(&fp_fn.insts);

@@ -263,7 +263,7 @@ mod tests {
             c_abi_sig_idx: None,
             export_symbol: None,
             c_call_metas: Vec::new(),
-            insts,
+            insts, debug_meta: None,
         }
     }
 
@@ -406,7 +406,7 @@ mod tests {
             name_to_fn: std::collections::HashMap::new(),
             vtables: Vec::new(),
             extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            c_abi_sigs: Vec::new(), source_files: None,
         };
         let (ret, _, _) = MirVm::execute_audited(&module, &[]).unwrap();
         // (4*6 - 4)*4 = 80; (2*3 + 3)*4 = 36; total = 116.

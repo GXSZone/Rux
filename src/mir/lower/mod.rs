@@ -366,7 +366,7 @@ impl<'a> FnLowerer<'a> {
             is_cold,
             c_abi_sig_idx,
             export_symbol,
-            c_call_metas: low.c_call_metas,
+            c_call_metas: low.c_call_metas, debug_meta: None,
         }
     }
 }

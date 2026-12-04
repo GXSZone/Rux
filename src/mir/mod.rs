@@ -1,4 +1,4 @@
-﻿//! # DP4 `mir` — Platform-Independent Three-Address MIR, AST Lowering, and Reference VM
+//! # DP4 `mir` — Platform-Independent Three-Address MIR, AST Lowering, and Reference VM
 //!
 //! Boundary invariant: depends solely on `crate::core` (orthogonal to `syntax`, `sema`, `isa`, and `emit`).
 
@@ -259,7 +259,7 @@ impl MirLowerer {
             name_to_fn,
             vtables,
             extern_imports: c_abi_ctx.extern_imports,
-            c_abi_sigs: c_abi_ctx.c_abi_sigs,
+            c_abi_sigs: c_abi_ctx.c_abi_sigs, source_files: None,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);
@@ -396,7 +396,7 @@ impl MirLowerer {
             name_to_fn,
             vtables,
             extern_imports: c_abi_ctx.extern_imports,
-            c_abi_sigs: c_abi_ctx.c_abi_sigs,
+            c_abi_sigs: c_abi_ctx.c_abi_sigs, source_files: None,
         };
         if opt == OptLevel::O2 {
             opt::optimize_mir_module(&mut module);

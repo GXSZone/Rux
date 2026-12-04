@@ -88,6 +88,8 @@ pub struct ObjectCode {
     pub regalloc: RegAllocPlan,
     pub data_sections: Vec<ExtObjData>,
     pub ext_relocs: Vec<ExtDataReloc>,
+    pub debug_lines: Vec<crate::core::debug_info::IsaDebugLine>,
+    pub frame_unwind: Option<crate::core::debug_info::IsaFrameUnwind>,
 }
 
 /// Read-only module C ABI metadata passed from `StaticLinker` into ISA codegen.

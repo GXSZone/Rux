@@ -668,7 +668,7 @@ mod tests {
             strings: Vec::new(),
             regalloc: RegAllocPlan::default(),
             data_sections: Vec::new(),
-            ext_relocs: Vec::new(),
+            ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
         };
         let linked = StaticLinker::link_standalone_objects_with_ext(
             &[main_obj],

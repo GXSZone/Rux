@@ -555,7 +555,7 @@ pub(in crate::link) fn link_objects_with_ext(
             strings: Vec::new(),
             regalloc: crate::mir::regalloc::RegAllocPlan::default(),
             data_sections: Vec::new(),
-            ext_relocs: Vec::new(),
+            ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
         });
         let mut proxy_offs = emitted_offsets.to_vec();
         proxy_offs.push(Some(0));
@@ -882,6 +882,6 @@ pub(in crate::link) fn link_objects_with_ext(
         rw_data,
         bss_size,
         exports,
-        std_rt_mask,
+        std_rt_mask, debug_info: None,
     })
 }

@@ -347,7 +347,7 @@ mod tests {
             insts: vec![
                 MirInst::LoadImm { dst: 0, imm: 42 },
                 MirInst::Ret { src: 0 },
-            ],
+            ], debug_meta: None,
         };
         let plain_words = decode_words(&emit_object(&plain, true).code);
         assert!(!plain_words.contains(&enc_add_4s(V_SCRATCH0, V_SCRATCH0, V_SCRATCH1)));
@@ -409,7 +409,7 @@ mod tests {
                     rhs: 5,
                 },
                 MirInst::Ret { src: 0 },
-            ],
+            ], debug_meta: None,
         };
 
         for o2 in [false, true] {
@@ -503,7 +503,7 @@ mod tests {
                 MirInst::SimdOp(sop(MirSimdKind::Dot4I32, 1, 8, 0, 4, 0)),
                 MirInst::SimdOp(sop(MirSimdKind::Sum4I32, 0xF, 1, 8, 0, 0)),
                 MirInst::Ret { src: 1 },
-            ],
+            ], debug_meta: None,
         };
         let module = MirModule {
             functions: vec![mf],
@@ -512,7 +512,7 @@ mod tests {
             name_to_fn: std::collections::HashMap::new(),
             vtables: Vec::new(),
             extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            c_abi_sigs: Vec::new(), source_files: None,
         };
         let (vm_sum, _, _) = MirVm::execute_audited(&module, &[]).unwrap();
         assert_eq!(vm_sum, neon_sum);

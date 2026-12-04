@@ -58,7 +58,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     assert!(!build_spill_only_plan(&leaf_static.insts).has_calls);
     assert!(
@@ -104,7 +104,7 @@ fn test_x86_64_init_static_str_encoding_leaf_plan_and_rodata_reloc() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let obj_io = emit_object(&io_static, AbiKind::Win64, true);
     assert!(obj_io.regalloc.has_calls);
@@ -154,7 +154,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     use crate::mir::CallArgEntry;
@@ -220,7 +220,7 @@ fn test_x86_64_r20_addr_of_slot_offset_ptr_vec_elem_and_deref_call_encoding() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for abi in [AbiKind::Win64, AbiKind::SysV64] {
@@ -376,7 +376,7 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
         ],
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let o0_plan = build_spill_only_plan(&mf.insts);
@@ -436,7 +436,7 @@ fn test_x86_64_inline_asm_rejects_unknown_mnemonic() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let _ = emit_object(&mf, AbiKind::Win64, false);
 }

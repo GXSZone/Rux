@@ -732,7 +732,7 @@ pub fn decode_object_bundle(bytes: &[u8]) -> Result<(usize, Vec<ObjectCode>), St
                 uses_call_span_pool: false,
             },
             data_sections: Vec::new(),
-            ext_relocs: Vec::new(),
+            ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
         });
     }
 

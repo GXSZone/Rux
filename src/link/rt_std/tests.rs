@@ -29,7 +29,7 @@ fn make_fn(name: &str, insts: Vec<MirInst>) -> MirFunction {
         is_cold: false,
         c_abi_sig_idx: None,
         export_symbol: None,
-        c_call_metas: Vec::new(),
+        c_call_metas: Vec::new(), debug_meta: None,
     }
 }
 
@@ -41,7 +41,7 @@ fn make_module(functions: Vec<MirFunction>) -> MirModule {
         name_to_fn: HashMap::new(),
         vtables: Vec::new(),
         extern_imports: Vec::new(),
-        c_abi_sigs: Vec::new(),
+        c_abi_sigs: Vec::new(), source_files: None,
     }
 }
 

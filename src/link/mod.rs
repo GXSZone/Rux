@@ -200,6 +200,7 @@ pub struct LinkedImage {
     pub bss_size: usize,
     pub exports: Vec<ExportSymbol>,
     pub std_rt_mask: u8,
+    pub debug_info: Option<crate::core::debug_info::DebugImageInfo>,
 }
 
 impl LinkedImage {

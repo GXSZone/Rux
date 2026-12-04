@@ -268,7 +268,7 @@ impl<'a> FnLowerer<'a> {
             is_cold: false,
             c_abi_sig_idx: None,
             export_symbol: None,
-            c_call_metas: Vec::new(),
+            c_call_metas: Vec::new(), debug_meta: None,
         });
         Some(box_name)
     }
@@ -860,7 +860,7 @@ impl<'a> FnLowerer<'a> {
             is_cold: false,
             c_abi_sig_idx: None,
             export_symbol: None,
-            c_call_metas: Vec::new(),
+            c_call_metas: Vec::new(), debug_meta: None,
         });
         wrap_name
     }
@@ -965,7 +965,7 @@ impl<'a> FnLowerer<'a> {
             is_cold: false,
             c_abi_sig_idx: None,
             export_symbol: None,
-            c_call_metas: Vec::new(),
+            c_call_metas: Vec::new(), debug_meta: None,
         });
         wrap_name
     }

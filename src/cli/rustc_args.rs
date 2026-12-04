@@ -182,6 +182,7 @@ pub struct RustcInvocation {
     pub test_mode: bool,
     pub cap_lints: Option<String>,
     pub codegen: CodegenOptions,
+    pub debuginfo: rux::core::debug_info::DebugInfoLevel,
     pub sysroot: Option<PathBuf>,
 }
 
@@ -213,6 +214,7 @@ impl Default for RustcInvocation {
                 opt_level: "0".to_string(),
                 ..CodegenOptions::default()
             },
+            debuginfo: rux::core::debug_info::DebugInfoLevel::None,
             sysroot: None,
         }
     }
@@ -265,6 +267,7 @@ pub fn should_dispatch_rustc(args: &[String]) -> bool {
             || a.starts_with("--sysroot=")
             || a == "-C"
             || a.starts_with("-C")
+            || a == "-g"
             || a.ends_with(".rs")
     })
 }
@@ -560,7 +563,19 @@ impl RustcInvocation {
             }
             i += 1;
         }
+        inv.debuginfo = Self::resolve_debug_info_level(&inv.codegen);
         Ok(inv)
+    }
+
+    /// Resolves the normalized `DebugInfoLevel` from `-g` and `-C debuginfo=...`.
+    pub fn resolve_debug_info_level(
+        cg: &CodegenOptions,
+    ) -> rux::core::debug_info::DebugInfoLevel {
+        match cg.debuginfo.as_deref() {
+            Some(raw) => rux::core::debug_info::DebugInfoLevel::from_rustc_arg(raw)
+                .unwrap_or(rux::core::debug_info::DebugInfoLevel::None),
+            None => rux::core::debug_info::DebugInfoLevel::None,
+        }
     }
 }
 
@@ -626,5 +641,34 @@ mod tests {
         assert_eq!(inv.crate_name.as_deref(), Some("foo"));
         assert_eq!(inv.prints, vec![PrintKind::Cfg]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_debug_info_level_from_g_and_c_debuginfo_flags() {
+        use rux::core::debug_info::DebugInfoLevel;
+
+        let default_inv = RustcInvocation::parse(&["rux".into(), "main.rs".into()]).unwrap();
+        assert_eq!(default_inv.debuginfo, DebugInfoLevel::None);
+
+        let g_inv = RustcInvocation::parse(&["rux".into(), "-g".into(), "main.rs".into()]).unwrap();
+        assert_eq!(g_inv.debuginfo, DebugInfoLevel::Full);
+
+        for (flag, expected) in [
+            ("debuginfo=0", DebugInfoLevel::None),
+            ("debuginfo=line-tables-only", DebugInfoLevel::LineTablesOnly),
+            ("debuginfo=1", DebugInfoLevel::Limited),
+            ("debuginfo=limited", DebugInfoLevel::Limited),
+            ("debuginfo=2", DebugInfoLevel::Full),
+            ("debuginfo=full", DebugInfoLevel::Full),
+        ] {
+            let inv = RustcInvocation::parse(&[
+                "rux".into(),
+                "-C".into(),
+                flag.into(),
+                "main.rs".into(),
+            ])
+            .unwrap();
+            assert_eq!(inv.debuginfo, expected, "failed for {}", flag);
+        }
     }
 }

@@ -1021,6 +1021,7 @@ pub struct MirFunction {
     pub c_abi_sig_idx: Option<u32>,
     pub export_symbol: Option<String>,
     pub c_call_metas: Vec<CAbiArgClass>,
+    pub debug_meta: Option<Box<crate::core::debug_info::MirFnDebugMeta>>,
 }
 
 impl MirFunction {
@@ -1089,6 +1090,7 @@ pub struct MirModule {
     pub vtables: Vec<MirVTable>,
     pub extern_imports: Vec<MirExternImport>,
     pub c_abi_sigs: Vec<CAbiSignature>,
+    pub source_files: Option<crate::core::debug_info::SourceFileTable>,
 }
 
 #[cfg(test)]

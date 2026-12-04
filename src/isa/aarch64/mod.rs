@@ -1040,7 +1040,7 @@ fn emit_object_with_plan_for_target(
         strings: mf.strings.clone(),
         regalloc: plan,
         data_sections: Vec::new(),
-        ext_relocs: Vec::new(),
+        ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     }
 }
 

@@ -16,7 +16,7 @@ pub(super) fn make_rux_obj(name: &str, code: Vec<u8>, relocs: Vec<CodeReloc>) ->
         strings: Vec::new(),
         regalloc: RegAllocPlan::default(),
         data_sections: Vec::new(),
-        ext_relocs: Vec::new(),
+        ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     }
 }
 

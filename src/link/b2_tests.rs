@@ -27,7 +27,7 @@ fn make_mir_fn(
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(),
         is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     }
 }
 
@@ -95,7 +95,7 @@ fn build_indirect_gc_module(use_qualified_ref: bool) -> MirModule {
         sym_to_fn: HashMap::new(),
         name_to_fn,
         vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     }
 }
 
@@ -167,7 +167,7 @@ fn test_static_linker_user_fn_addr_x64_pc_rel_patch() {
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(),
         vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
     let objects = StaticLinker::compile_module_objects(
         &module,
@@ -240,7 +240,7 @@ fn test_static_linker_a64_user_fn_addr_over_1mb_adrp_add_fallback() {
         relocs: Vec::new(),
         strings: Vec::new(),
         regalloc: RegAllocPlan::default(),
-        data_sections: Vec::new(), ext_relocs: Vec::new(),
+        data_sections: Vec::new(), ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     };
     let image = StaticLinker::link_standalone_objects(
         &[caller_obj, spacer_obj, far_obj],
@@ -314,7 +314,7 @@ fn test_static_linker_a64_negative_over_1mb_adrp_add_and_zero_overhead_when_unus
         relocs: Vec::new(),
         strings: Vec::new(),
         regalloc: RegAllocPlan::default(),
-        data_sections: Vec::new(), ext_relocs: Vec::new(),
+        data_sections: Vec::new(), ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     };
 
     let image = StaticLinker::link_standalone_objects(
@@ -361,7 +361,7 @@ fn test_static_linker_a64_negative_over_1mb_adrp_add_and_zero_overhead_when_unus
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(),
         vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
     let img_x64 = StaticLinker::link_standalone(&plain_mod, TargetTriple::X86_64Windows, OptLevel::O2)
         .unwrap();

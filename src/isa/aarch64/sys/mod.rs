@@ -519,7 +519,7 @@ mod a6_p2_tests {
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(), is_cold: false,
-            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
         };
 
         for use_14reg in [false, true] {
@@ -651,7 +651,7 @@ mod a6_p2_tests {
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(), is_cold: false,
-            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
         };
 
         let mut plan = build_o0_plan(&mf.insts);

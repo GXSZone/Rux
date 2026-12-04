@@ -207,7 +207,7 @@ mod tests {
             rw_data: Vec::new(),
             bss_size: 0,
             exports: Vec::new(),
-            std_rt_mask: 0,
+            std_rt_mask: 0, debug_info: None,
         }
     }
 

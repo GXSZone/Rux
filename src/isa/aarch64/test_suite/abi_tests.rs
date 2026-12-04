@@ -56,7 +56,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let callee = MirFunction {
@@ -110,7 +110,7 @@ fn test_aarch64_ptr_arg_mask_high_param_slot_and_stack_param() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let image = link_objects_for_verifier(&[
@@ -203,7 +203,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     // Parameter binding order mirrors `fn_ctx::bind_fn_params_on_entry`:
@@ -384,7 +384,7 @@ fn test_aarch64_ptr_op_before_scalar_params_preserves_w1_w2_w3() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for regalloc_o2 in [false, true] {
@@ -468,7 +468,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let callee16 = MirFunction {
@@ -517,7 +517,7 @@ fn test_aarch64_10_and_16_args_mixed_scalar_and_ptr_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     // Expected total: 248 + 100 + 205 + 309 = 862

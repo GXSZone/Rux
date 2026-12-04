@@ -162,7 +162,7 @@ fn test_mir_std_rt_vm_alloc_zeroed_realloc_dealloc_diff() {
         is_cold: false,
         c_abi_sig_idx: None,
         export_symbol: None,
-        c_call_metas: Vec::new(),
+        c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut name_to_fn = HashMap::new();
     name_to_fn.insert("main".to_string(), 0);
@@ -173,7 +173,7 @@ fn test_mir_std_rt_vm_alloc_zeroed_realloc_dealloc_diff() {
         name_to_fn: name_to_fn.clone(),
         vtables: Vec::new(),
         extern_imports: Vec::new(),
-        c_abi_sigs: Vec::new(),
+        c_abi_sigs: Vec::new(), source_files: None,
     };
     let (r0, _, a0) = MirVm::execute_audited(&m0, &[]).expect("VM alloc O0");
     assert_eq!(r0, 55);
@@ -188,7 +188,7 @@ fn test_mir_std_rt_vm_alloc_zeroed_realloc_dealloc_diff() {
         name_to_fn,
         vtables: Vec::new(),
         extern_imports: Vec::new(),
-        c_abi_sigs: Vec::new(),
+        c_abi_sigs: Vec::new(), source_files: None,
     };
     crate::mir::opt::optimize_mir_module(&mut m2);
     let (r2, _, a2) = MirVm::execute_audited(&m2, &[]).expect("VM alloc O2");

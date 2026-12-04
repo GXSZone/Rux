@@ -171,7 +171,7 @@ mod shared_dispatch_tests {
                     offset_in_code: 0,
                     is_data: false,
                 }],
-                std_rt_mask: 0,
+                std_rt_mask: 0, debug_info: None,
             };
             let bin = emit_shared_library(&img, Some("@rpath/libtest.dylib")).unwrap();
             assert_eq!(bin.target, target);

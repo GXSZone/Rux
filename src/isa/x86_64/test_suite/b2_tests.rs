@@ -23,7 +23,7 @@ fn make_fn(
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(),
         is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     }
 }
 
@@ -180,7 +180,7 @@ fn test_x64_call_indirect_9_fp_args_and_sret_deref_encoding() {
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(),
         is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for abi in [AbiKind::Win64, AbiKind::SysV64] {

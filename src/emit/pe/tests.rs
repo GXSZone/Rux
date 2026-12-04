@@ -49,7 +49,7 @@ fn test_pe_breakdown_matches_emitted_size_and_trims_idata() {
         rw_data: Vec::new(),
         bss_size: 0,
         exports: Vec::new(),
-        std_rt_mask: 0,
+        std_rt_mask: 0, debug_info: None,
     };
 
     let bd = PeEmitter::breakdown(&image).unwrap();
@@ -93,7 +93,7 @@ fn test_pe_dynamic_iat_remapping_preserves_cli_args_and_patches() {
         rw_data: Vec::new(),
         bss_size: 0,
         exports: Vec::new(),
-        std_rt_mask: 0,
+        std_rt_mask: 0, debug_info: None,
     };
     let patched_bd = PeEmitter::breakdown(&patched_img).unwrap();
     let patched_bin = PeEmitter::emit(&patched_img, 0, 0).unwrap();
@@ -134,7 +134,7 @@ fn test_pe_dynamic_iat_remapping_preserves_cli_args_and_patches() {
         rw_data: Vec::new(),
         bss_size: 0,
         exports: Vec::new(),
-        std_rt_mask: 0,
+        std_rt_mask: 0, debug_info: None,
     };
 
     let bd = PeEmitter::breakdown(&cli_image).unwrap();
@@ -194,7 +194,7 @@ fn test_pe_multi_dll_idata_data_bss_and_dyn_patch() {
         rw_data: vec![0x11, 0x22, 0x33, 0x44],
         bss_size: 4096,
         exports: Vec::new(),
-        std_rt_mask: 0,
+        std_rt_mask: 0, debug_info: None,
     };
 
     let bd = PeEmitter::breakdown(&image).unwrap();
@@ -314,7 +314,7 @@ fn test_pe_plt_thunk_abs64_pure_bss_and_edata_exports() {
                 is_data: true,
             },
         ],
-        std_rt_mask: 0,
+        std_rt_mask: 0, debug_info: None,
     };
 
     let bd = PeEmitter::breakdown(&image).unwrap();

@@ -686,7 +686,7 @@ impl StaticLinker {
             rw_data: Vec::new(),
             bss_size: 0,
             exports: Vec::new(),
-            std_rt_mask: std_needs.std_rt_mask(),
+            std_rt_mask: std_needs.std_rt_mask(), debug_info: None,
         })
     }
 

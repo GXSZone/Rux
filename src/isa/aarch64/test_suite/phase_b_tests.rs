@@ -108,7 +108,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let rec_bump_fn = MirFunction {
@@ -254,7 +254,7 @@ fn test_aarch64_recursive_ptr_op_execution_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for regalloc_o2 in [false, true] {
@@ -319,7 +319,7 @@ fn test_aarch64_m2b_unsigned_ops_and_branch_fusion_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for o2 in [false, true] {
@@ -453,7 +453,7 @@ fn test_aarch64_byte_ptr_ops_and_stack_direction_in_verifier_vm() {
         ],
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let expected = 250 + (-7) + 50_000 + (-1234) + 50_000 + 0x0102_0304 + 0x0040_1234 + 0x0040_1234;

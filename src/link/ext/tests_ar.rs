@@ -247,7 +247,7 @@ fn test_win64_dyn_import_static_rewrite_and_zero_bloat_fast_path() {
         is_cold: false,
         c_abi_sig_idx: None,
         export_symbol: None,
-        c_call_metas: Vec::new(),
+        c_call_metas: Vec::new(), debug_meta: None,
     };
     let mir_mod = MirModule {
         functions: vec![mf],
@@ -256,7 +256,7 @@ fn test_win64_dyn_import_static_rewrite_and_zero_bloat_fast_path() {
         name_to_fn: HashMap::from([("main".into(), 0)]),
         vtables: Vec::new(),
         extern_imports: Vec::new(),
-        c_abi_sigs: Vec::new(),
+        c_abi_sigs: Vec::new(), source_files: None,
     };
     let fast_img = StaticLinker::link_standalone(&mir_mod, TargetTriple::X86_64Windows, OptLevel::O2)
         .unwrap();
@@ -316,7 +316,7 @@ fn test_win64_dyn_import_static_rewrite_and_zero_bloat_fast_path() {
             kind: 0,
             addend: 0,
             target: RelocTarget::UserFn("search_lib_fn".into()),
-        }],
+        }], debug_lines: Vec::new(), frame_unwind: None,
     };
     let mir_with_export = MirModule {
         functions: vec![MirFunction {
@@ -335,7 +335,7 @@ fn test_win64_dyn_import_static_rewrite_and_zero_bloat_fast_path() {
             is_cold: false,
             c_abi_sig_idx: Some(0),
             export_symbol: Some("exported_cb".into()),
-            c_call_metas: vec![CAbiArgClass::Ignore],
+            c_call_metas: vec![CAbiArgClass::Ignore], debug_meta: None,
         }],
         entry_index: 0,
         sym_to_fn: HashMap::from([(SymbolId(2), 0)]),
@@ -348,7 +348,7 @@ fn test_win64_dyn_import_static_rewrite_and_zero_bloat_fast_path() {
             params: Vec::new(),
             is_variadic: false,
             fixed_param_count: 0,
-        }],
+        }], source_files: None,
     };
     let exp_img = StaticLinker::link_standalone_with_ext(
         &mir_with_export,

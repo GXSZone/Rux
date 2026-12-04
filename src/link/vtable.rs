@@ -233,7 +233,7 @@ mod tests {
                 strings: Vec::new(),
                 regalloc: RegAllocPlan::default(),
                 data_sections: Vec::new(),
-                ext_relocs: Vec::new(),
+                ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
             },
             ObjectCode {
                 symbol_name: "Impl::method".to_string(),
@@ -242,7 +242,7 @@ mod tests {
                 strings: Vec::new(),
                 regalloc: RegAllocPlan::default(),
                 data_sections: Vec::new(),
-                ext_relocs: Vec::new(),
+                ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
             },
         ];
 

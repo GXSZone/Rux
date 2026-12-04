@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use crate::core::SymbolId;
 use crate::isa::{CodeReloc, ObjectCode, RelocTarget};
 use crate::link::Win64Import;
@@ -17,7 +17,7 @@ fn make_dummy_obj(
         relocs,
         strings: strings.into_iter().map(String::from).collect(),
         regalloc: RegAllocPlan::default(),
-        data_sections: Vec::new(), ext_relocs: Vec::new(),
+        data_sections: Vec::new(), ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     }
 }
 
@@ -217,12 +217,12 @@ fn test_image_layout_stats_and_active_win64_imports() {
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(), is_cold: false,
-            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
         }],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(), vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     let img_no_cli =
@@ -299,7 +299,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let main_fn = MirFunction {
         name_sym: SymbolId(0),
@@ -436,7 +436,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let mut name_to_fn = HashMap::new();
@@ -447,7 +447,7 @@ fn test_static_linker_init_static_str_four_targets_over_64kb_and_arm64_exec() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn, vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     for target in [
@@ -580,7 +580,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let mut name_to_fn = HashMap::new();
@@ -590,7 +590,7 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn: name_to_fn.clone(), vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     let assert_fn = MirFunction {
@@ -613,14 +613,14 @@ fn test_m2b_arm64_linux_and_macos_fs_read_all_cli_args_assert_fail_zero_leak() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let assert_mod = MirModule {
         functions: vec![assert_fn],
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn, vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     let cli_args = vec!["prog".to_string(), ":arg1".to_string()];
@@ -664,7 +664,7 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut name_to_fn = HashMap::new();
     name_to_fn.insert("main".to_string(), 0);
@@ -673,7 +673,7 @@ fn test_m2b_unused_runtime_zero_bloat_on_four_targets() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn, vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     for target in [
@@ -769,7 +769,7 @@ fn test_float_rodata_8b_aligned_dedup_icf_and_zero_bloat_for_int_only() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut name_to_fn = HashMap::new();
     name_to_fn.insert("main".to_string(), 0);
@@ -778,7 +778,7 @@ fn test_float_rodata_8b_aligned_dedup_icf_and_zero_bloat_for_int_only() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn, vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
     for target in [
         TargetTriple::X86_64Windows,
@@ -938,7 +938,7 @@ fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut name_to_fn = HashMap::new();
     name_to_fn.insert("main".to_string(), 0);
@@ -947,7 +947,7 @@ fn test_arm64_standalone_float_print_and_8b_rodata_in_verifier_vm() {
         entry_index: 0,
         sym_to_fn: HashMap::new(),
         name_to_fn, vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
@@ -1011,7 +1011,7 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let no_print64_fn = MirFunction {
         name_sym: SymbolId(0),
@@ -1036,7 +1036,7 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let make_mod = |f: MirFunction| {
         let mut name_to_fn = HashMap::new();
@@ -1046,7 +1046,7 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
             entry_index: 0,
             sym_to_fn: HashMap::new(),
             name_to_fn, vtables: Vec::new(),
-            extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+            extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
         }
     };
 
@@ -1095,7 +1095,7 @@ fn test_wave_a3_int64_print_zero_bloat_and_on_demand_synthesis() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mod_print = make_mod(print64_fn);
     for target in [TargetTriple::AArch64Linux, TargetTriple::AArch64MacOS] {
@@ -1155,7 +1155,7 @@ fn test_wave_a5_intrinsics_zero_bloat_and_abort_link() {
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(),
             is_cold: false,
-            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
         };
         let mut name_to_fn = HashMap::new();
         name_to_fn.insert("main".to_string(), 0);
@@ -1164,7 +1164,7 @@ fn test_wave_a5_intrinsics_zero_bloat_and_abort_link() {
             entry_index: 0,
             sym_to_fn: HashMap::new(),
             name_to_fn, vtables: Vec::new(),
-            extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+            extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
         }
     };
 

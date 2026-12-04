@@ -7,6 +7,7 @@ pub mod c_abi;
 pub mod cold;
 pub use cold as cold_meta;
 pub use cold::stream as cold_stream;
+pub mod debug_info;
 pub mod ext_meta;
 pub mod hash;
 pub mod layout;

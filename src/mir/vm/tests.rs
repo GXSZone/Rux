@@ -1,4 +1,4 @@
-﻿    use super::*;
+    use super::*;
     use crate::core::SymbolId;
     use crate::mir::{MirFunction, MirOptStats};
 
@@ -16,7 +16,7 @@
             ptr_offsets: Vec::new(),
             opt_stats: MirOptStats::default(),
             inline_hint: Default::default(), is_cold: false,
-            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+            c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
         };
         let mut name_to_fn = HashMap::new();
         name_to_fn.insert("main".to_string(), 0);
@@ -27,7 +27,7 @@
             name_to_fn,
             vtables: Vec::new(),
             extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            c_abi_sigs: Vec::new(), source_files: None,
         }
     }
 

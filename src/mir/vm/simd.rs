@@ -601,7 +601,7 @@ mod tests {
                     rhs: 4,
                 },
                 MirInst::Ret { src: 0 },
-            ],
+            ], debug_meta: None,
         };
         let module = crate::mir::MirModule {
             functions: vec![mf],
@@ -610,7 +610,7 @@ mod tests {
             name_to_fn: std::collections::HashMap::new(),
             vtables: Vec::new(),
             extern_imports: Vec::new(),
-            c_abi_sigs: Vec::new(),
+            c_abi_sigs: Vec::new(), source_files: None,
         };
         let (ret, _, audit) = MirVm::execute_audited(&module, &[]).unwrap();
         // (5*3*2)*4 = 120, plus 120 from Load4I32, plus 2.5*4 = 10 -> 250.

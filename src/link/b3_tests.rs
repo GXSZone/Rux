@@ -29,7 +29,7 @@ fn make_mir_fn(
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(),
         is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     }
 }
 
@@ -212,7 +212,7 @@ fn test_static_linker_vtable_gc_roots_polymorphic_dispatch_and_x64_a64_o0_o2() {
                 methods: vec!["DeadImpl::unused".to_string()],
             },
         ],
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     for target in [
@@ -374,7 +374,7 @@ fn test_static_linker_icf_deduplicates_identical_vtables_and_folded_methods() {
                 methods: vec!["Impl2::m".to_string()],
             },
         ],
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
 
     for target in [TargetTriple::X86_64Windows, TargetTriple::AArch64Linux] {
@@ -497,7 +497,7 @@ fn test_static_linker_a64_vtable_over_1mb_adrp_add_fallback_and_zero_bloat() {
         relocs: Vec::new(),
         strings: Vec::new(),
         regalloc: RegAllocPlan::default(),
-        data_sections: Vec::new(), ext_relocs: Vec::new(),
+        data_sections: Vec::new(), ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     };
 
     let vtables = vec![crate::link::LinkVTable {
@@ -548,7 +548,7 @@ fn test_static_linker_a64_vtable_over_1mb_adrp_add_fallback_and_zero_bloat() {
         sym_to_fn: HashMap::new(),
         name_to_fn: HashMap::new(),
         vtables: Vec::new(),
-        extern_imports: Vec::new(), c_abi_sigs: Vec::new(),
+        extern_imports: Vec::new(), c_abi_sigs: Vec::new(), source_files: None,
     };
     for target in [
         TargetTriple::X86_64Windows,

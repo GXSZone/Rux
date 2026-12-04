@@ -188,7 +188,7 @@ mod tests {
     use crate::mir::regalloc::RegAllocPlan;
 
     fn make_obj(name: &str, code: Vec<u8>, relocs: Vec<CodeReloc>) -> ObjectCode {
-        ObjectCode { symbol_name: name.into(), code, relocs, strings: vec![], regalloc: RegAllocPlan::default(), data_sections: vec![], ext_relocs: vec![] }
+        ObjectCode { symbol_name: name.into(), code, relocs, strings: vec![], regalloc: RegAllocPlan::default(), data_sections: vec![], ext_relocs: vec![], debug_lines: Vec::new(), frame_unwind: None }
     }
 
     #[test]

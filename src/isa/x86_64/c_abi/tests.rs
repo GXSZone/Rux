@@ -29,7 +29,7 @@ fn make_c_fn(
         is_cold: false,
         c_abi_sig_idx,
         export_symbol: None,
-        c_call_metas: Vec::new(),
+        c_call_metas: Vec::new(), debug_meta: None,
     }
 }
 

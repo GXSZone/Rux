@@ -1,4 +1,4 @@
-﻿//! # DP5a `isa::x86_64` -- Native x86-64 Machine-Code Encoder (Win64 & SysV64 Dual ABI)
+//! # DP5a `isa::x86_64` -- Native x86-64 Machine-Code Encoder (Win64 & SysV64 Dual ABI)
 //!
 //! Boundary invariant: depends strictly on `crate::core`, `crate::mir`, and top-level `crate::isa`
 //! contracts. Isolated from `syntax`, `sema`, `aarch64`, `link`, `emit`, and `service`.
@@ -1033,7 +1033,7 @@ fn emit_object_with_plan_and_c_abi(
         strings: mf.strings.clone(),
         regalloc: plan,
         data_sections: Vec::new(),
-        ext_relocs: Vec::new(),
+        ext_relocs: Vec::new(), debug_lines: Vec::new(), frame_unwind: None,
     }
 }
 

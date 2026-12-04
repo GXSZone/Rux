@@ -129,7 +129,7 @@ fn test_x86_64_wave_a3_64bit_plan_zero_bloat_div_cvt_atomic_and_asm() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let o0 = super::super::wide64::build_spill_only_plan(&mf.insts, &mf.inline_asms, &mf.call_args_pool);
@@ -199,7 +199,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut alu_plan = build_spill_only_plan(&alu_fn.insts);
     alu_plan.locations.insert(0, RegLocation::Phys(0)); // r10d
@@ -244,7 +244,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut swap_plan = build_spill_only_plan(&swap_params_fn.insts);
     swap_plan.locations.insert(0, RegLocation::Phys(7)); // esi
@@ -337,7 +337,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     let mut fast_plan = build_spill_only_plan(&fast_fn.insts);
@@ -412,7 +412,7 @@ fn test_x86_64_wave_a6_p2_inplace_physreg_select_bce_slotfield_and_shrink_wrap()
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     let mut edge_plan = build_spill_only_plan(&edge_fn.insts);
     edge_plan.has_calls = false;

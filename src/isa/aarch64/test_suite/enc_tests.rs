@@ -66,7 +66,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
     assert!(!build_o0_plan(&leaf_static.insts).has_calls);
     assert!(!LinearScanRegAlloc::allocate(&leaf_static.insts, IsaKind::AArch64).has_calls);
@@ -135,7 +135,7 @@ fn test_aarch64_init_static_str_encoding_and_verifier_vm_over_64kb() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for o2 in [false, true] {
@@ -256,7 +256,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     use crate::mir::CallArgEntry;
@@ -319,7 +319,7 @@ fn test_arm64_r20_addr_of_slot_offset_ptr_and_deref_call_exec() {
         ptr_offsets: Vec::new(),
         opt_stats: MirOptStats::default(),
         inline_hint: Default::default(), is_cold: false,
-        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(),
+        c_abi_sig_idx: None, export_symbol: None, c_call_metas: Vec::new(), debug_meta: None,
     };
 
     for o2 in [false, true] {

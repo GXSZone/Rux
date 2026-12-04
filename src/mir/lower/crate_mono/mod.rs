@@ -277,7 +277,7 @@ fn lower_prepared_module(table: &AstTable, opt: OptLevel, target: TargetTriple) 
         name_to_fn,
         vtables,
         extern_imports: c_abi_ctx.extern_imports,
-        c_abi_sigs: c_abi_ctx.c_abi_sigs,
+        c_abi_sigs: c_abi_ctx.c_abi_sigs, source_files: None,
     };
     if opt == OptLevel::O2 {
         optimize_mir_module(&mut module);

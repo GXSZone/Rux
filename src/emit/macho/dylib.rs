@@ -1032,7 +1032,7 @@ mod tests {
                     is_data: true,
                 },
             ],
-            std_rt_mask: 0,
+            std_rt_mask: 0, debug_info: None,
         };
 
         let bin = MachOEmitter::emit_dylib(&img, Some("@rpath/libdemo.dylib")).unwrap();
