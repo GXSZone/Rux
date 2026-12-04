@@ -260,6 +260,7 @@ impl MacroExpander {
             self.registry.register(def);
         }
         let expanded = self.expand_stream(&remaining)?;
+        LAST_SCOPED_ENV_LOG.with(|cell| cell.borrow_mut().merge_from(&self.env_log));
         Ok(render_hygienic_source(&expanded, &self.hygiene))
     }
 
@@ -406,7 +407,10 @@ pub(in crate::syntax) fn expand_source_tokens_scoped(
             LAST_SCOPED_ENV_LOG.with(|cell| *cell.borrow_mut() = log);
             Ok(Some((tokens, lexemes)))
         }
-        None => Ok(None),
+        None => {
+            LAST_SCOPED_ENV_LOG.with(|cell| cell.borrow_mut().clear());
+            Ok(None)
+        }
     }
 }
 

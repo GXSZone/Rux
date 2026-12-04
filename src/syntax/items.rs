@@ -11,7 +11,7 @@ use crate::core::pod_ast::{
 };
 use crate::core::Span;
 use crate::syntax::state::GenericTemplate;
-use crate::syntax::lexer::{SwarLexer, TokenKind};
+use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use crate::syntax::parser::layout::ParsedStructField;
 use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 
@@ -28,12 +28,38 @@ impl<'a> PodParser<'a> {
         Self::parse_module_inner(source, Some(cfg_env))
     }
 
+    /// Parses `source` with optional pre-expanded `(tokens, lexemes)` and `cfg_env`.
+    pub fn parse_module_with_cfg_tokens(
+        source: &'a str,
+        expanded: Option<(Vec<Token>, Vec<String>)>,
+        cfg_env: &crate::core::ext_meta::CfgEnv,
+    ) -> Result<AstTable, Vec<ParseError>> {
+        Self::parse_module_from_expanded(source, expanded, Some(cfg_env))
+    }
+
     fn parse_module_inner(
         source: &'a str,
         cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
     ) -> Result<AstTable, Vec<ParseError>> {
-        let mut p = match crate::syntax::macro_exp::expand_source_tokens_scoped(source) {
-            Ok(Some((tokens, lexemes))) => Self::new(
+        let expanded = match crate::syntax::macro_exp::expand_source_tokens_scoped(source) {
+            Ok(res) => res,
+            Err(err) => {
+                return Err(vec![ParseError {
+                    message: err.message().to_string(),
+                    span: err.span(),
+                }]);
+            }
+        };
+        Self::parse_module_from_expanded(source, expanded, cfg_env)
+    }
+
+    fn parse_module_from_expanded(
+        source: &'a str,
+        expanded: Option<(Vec<Token>, Vec<String>)>,
+        cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+    ) -> Result<AstTable, Vec<ParseError>> {
+        let mut p = match expanded {
+            Some((tokens, lexemes)) => Self::new(
                 source,
                 tokens,
                 Self::parse_mono_slice_items,
@@ -43,7 +69,7 @@ impl<'a> PodParser<'a> {
             )
             .with_token_lexemes(lexemes)
             .with_coerce_hook(Self::coerce_expr_dispatch_hook),
-            Ok(None) => {
+            None => {
                 let tokens = SwarLexer::tokenize(source);
                 Self::new(
                     source,
@@ -54,12 +80,6 @@ impl<'a> PodParser<'a> {
                     Self::parse_type_dispatch_hook,
                 )
                 .with_coerce_hook(Self::coerce_expr_dispatch_hook)
-            }
-            Err(err) => {
-                return Err(vec![ParseError {
-                    message: err.message().to_string(),
-                    span: err.span(),
-                }]);
             }
         };
         if let Some(env) = cfg_env {

@@ -11,7 +11,7 @@ use rux::core::rmeta::{
     mangle_crate_pub_symbol, CrateMetadataBlob, ExportedMacroRule, ExternCrateRef,
 };
 use rux::core::{BorrowKind, OptLevel, SymbolId, TargetTriple, TypeId, TypeKind};
-use rux::emit::{emit_binary, write_binary_to_file};
+use rux::emit::{emit_binary, emit_shared_library, write_binary_to_file};
 use rux::link::ext::{ExtExportSpec, ExtInput, ExtLinkOptions};
 use rux::link::{emit_relocatable_object, StaticLinker};
 use rux::mir::{prepare_extern_mono_ast, ExternCrateRegistry, MirLowerer, MirModule};
@@ -25,8 +25,9 @@ use rux::service::{
     RmetaBuildInput, EDITION_2015, EDITION_2018, EDITION_2021, EDITION_2024,
 };
 use rux::syntax::extern_crate::{
-    expand_source_with_externs, inject_extern_crate_items, ExternCrateTable,
+    expand_source_with_externs_in_dir, inject_extern_crate_items, ExternCrateTable,
 };
+use rux::syntax::macro_exp::{expand_source_tokens_scoped_with_env, take_last_macro_env_log};
 use rux::syntax::{PodParser, SwarLexer, TokenKind};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -403,40 +404,74 @@ fn render_extern_predecls(externs: &ExternCrateTable) -> String {
     out
 }
 
+fn record_macro_env_deps(files: Vec<PathBuf>, dep_paths: &mut Vec<PathBuf>) {
+    for p in files {
+        if !dep_paths.iter().any(|existing| existing == &p) {
+            dep_paths.push(p);
+        }
+    }
+}
+
+fn macro_err_failure(inv: &RustcInvocation, file_disp: &str, src: &str, msg: &str, span: rux::core::Span) -> CompileFailure {
+    let line = if inv.error_format == ErrorFormat::Json {
+        format_json_syntax_diagnostic(file_disp, src, msg, span)
+    } else {
+        DiagnosticRenderer::render_syntax(file_disp, src, msg, span)
+    };
+    CompileFailure { stderr_lines: vec![line] }
+}
+
 fn parse_source_with_externs_and_cfg(
     inv: &RustcInvocation,
-    file_disp: &str,
+    file_path: &Path,
     src: &str,
     externs: &ExternCrateTable,
     cfg_env: &CfgEnv,
+    dep_paths: &mut Vec<PathBuf>,
 ) -> Result<AstTable, CompileFailure> {
-    let parse_res = if externs.is_empty() {
-        PodParser::parse_module_with_cfg(src, cfg_env)
+    let file_disp = file_path.display().to_string();
+    let base_dir = file_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let _ = take_last_macro_env_log();
+
+    let combined_buf: String;
+    let parse_src: &str = if externs.is_empty() {
+        src
     } else {
-        let expanded = expand_source_with_externs(src, externs).map_err(|err| {
-            let line = if inv.error_format == ErrorFormat::Json {
-                format_json_syntax_diagnostic(file_disp, src, err.message(), err.span())
-            } else {
-                DiagnosticRenderer::render_syntax(file_disp, src, err.message(), err.span())
-            };
-            CompileFailure { stderr_lines: vec![line] }
-        })?;
+        let expanded = expand_source_with_externs_in_dir(src, externs, base_dir)
+            .map_err(|err| macro_err_failure(inv, &file_disp, src, err.message(), err.span()))?;
+        record_macro_env_deps(take_last_macro_env_log().accessed_files, dep_paths);
         let pre = render_extern_predecls(externs);
-        let combined = if pre.is_empty() { expanded } else { format!("{}\n{}", pre, expanded) };
-        PodParser::parse_module_with_cfg(&combined, cfg_env).map(|mut table| {
-            let _ = inject_extern_crate_items(externs, &mut table);
-            table
-        })
+        combined_buf = if pre.is_empty() { expanded } else { format!("{}\n{}", pre, expanded) };
+        &combined_buf
     };
+
+    let pre_expanded = match expand_source_tokens_scoped_with_env(parse_src, base_dir) {
+        Ok(Some((tokens, lexemes, env_log))) => {
+            record_macro_env_deps(env_log.accessed_files, dep_paths);
+            Some((tokens, lexemes))
+        }
+        Ok(None) => {
+            record_macro_env_deps(take_last_macro_env_log().accessed_files, dep_paths);
+            None
+        }
+        Err(err) => return Err(macro_err_failure(inv, &file_disp, parse_src, err.message(), err.span())),
+    };
+
+    let parse_res = PodParser::parse_module_with_cfg_tokens(parse_src, pre_expanded, cfg_env).map(|mut table| {
+        if !externs.is_empty() {
+            let _ = inject_extern_crate_items(externs, &mut table);
+        }
+        table
+    });
 
     parse_res.map_err(|errs| {
         let mut lines: Vec<String> = errs
             .iter()
             .map(|err| {
                 if inv.error_format == ErrorFormat::Json {
-                    format_json_syntax_diagnostic(file_disp, src, &err.message, err.span)
+                    format_json_syntax_diagnostic(&file_disp, parse_src, &err.message, err.span)
                 } else {
-                    DiagnosticRenderer::render_syntax(file_disp, src, &err.message, err.span)
+                    DiagnosticRenderer::render_syntax(&file_disp, parse_src, &err.message, err.span)
                 }
             })
             .collect();
@@ -590,7 +625,7 @@ fn build_ext_link_options(
     opts
 }
 
-fn collect_cdylib_exports(ast: &AstTable, crate_name: &str, svh: u64, mir_mod: &MirModule) -> Vec<ExtExportSpec> {
+fn collect_cdylib_exports(ct: CrateType, ast: &AstTable, crate_name: &str, svh: u64, mir_mod: &MirModule) -> Vec<ExtExportSpec> {
     let mut exports = Vec::new();
     let mut seen = HashSet::new();
     for mf in &mir_mod.functions {
@@ -599,6 +634,20 @@ fn collect_cdylib_exports(ast: &AstTable, crate_name: &str, svh: u64, mir_mod: &
                 exports.push(ExtExportSpec {
                     export_name: exp.clone(),
                     internal_symbol: mf.symbol_name.clone(),
+                    is_data: false,
+                });
+            }
+        }
+    }
+    if ct == CrateType::ProcMacro {
+        for pm in ast.cold.pools().proc_macro_defs {
+            let macro_name = ast.symbols.resolve(pm.macro_name);
+            let fn_name = ast.symbols.resolve(pm.fn_name);
+            let pm_sym = format!("__rux_pm_{}", macro_name.replace('-', "_"));
+            if mir_mod.name_to_fn.contains_key(fn_name) && seen.insert(pm_sym.clone()) {
+                exports.push(ExtExportSpec {
+                    export_name: pm_sym,
+                    internal_symbol: fn_name.to_string(),
                     is_data: false,
                 });
             }
@@ -706,7 +755,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     dep_paths.push(input_path.clone());
 
     let macro_rules = extract_exported_macro_rules(&entry_src);
-    let mut entry_table = parse_source_with_externs_and_cfg(inv, &entry_disp, &entry_src, &externs, &cfg_env)?;
+    let mut entry_table = parse_source_with_externs_and_cfg(inv, input_path, &entry_src, &externs, &cfg_env, &mut dep_paths)?;
     entry_table.cold.pools_mut().ext.apply_config(ExtConfigOp::SetCrateType(Some(primary_ct)));
     run_sema_and_check(inv, &entry_disp, &entry_src, &mut entry_table, &externs)?;
 
@@ -726,8 +775,8 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             let sub_disp = sub_path.display().to_string();
             let sub_src = fs::read_to_string(&sub_path)
                 .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_disp, e)))?;
-            dep_paths.push(sub_path);
-            let mut sub_table = parse_source_with_externs_and_cfg(inv, &sub_disp, &sub_src, &externs, &cfg_env)?;
+            dep_paths.push(sub_path.clone());
+            let mut sub_table = parse_source_with_externs_and_cfg(inv, &sub_path, &sub_src, &externs, &cfg_env, &mut dep_paths)?;
             run_sema_and_check(inv, &sub_disp, &sub_src, &mut sub_table, &externs)?;
             for imp in &sub_table.imports {
                 let dep = sub_table.symbols.resolve(imp.module_name).to_string();
@@ -861,14 +910,18 @@ fn emit_link_artifact(
         }
         CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro => {
             let mut shared_opts = ext_opts.clone();
-            for exp in collect_cdylib_exports(entry_table, crate_name, svh, mir_mod) {
+            for exp in collect_cdylib_exports(ct, entry_table, crate_name, svh, mir_mod) {
                 if !shared_opts.exports.iter().any(|e| e.export_name == exp.export_name) {
                     shared_opts.exports.push(exp);
                 }
             }
             let img = StaticLinker::link_standalone_with_ext(mir_mod, target, opt, &shared_opts)?;
-            // Companion executable emission until Wave C4 W3 `emit_shared_library` merges.
-            let bin = emit_binary(&img, 0, 0)?;
+            let out_name = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| ArtifactNameSpec::new(crate_name, ct, "", target).file_name());
+            let bin = emit_shared_library(&img, Some(&out_name))?;
             write_binary_to_file(&bin, out_path)
         }
     }

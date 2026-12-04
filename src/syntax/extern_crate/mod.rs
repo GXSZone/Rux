@@ -61,20 +61,33 @@ pub fn register_extern_macros(
     Ok(count)
 }
 
-/// Expands `source` using all `#[macro_export] macro_rules!` and proc macros from `externs`.
-pub fn expand_source_with_externs(
+/// Expands `source` using all `#[macro_export] macro_rules!` and proc macros from `externs`
+/// with `base_dir` for relative `include*!` path resolution.
+pub fn expand_source_with_externs_in_dir(
     source: &str,
     externs: &ExternCrateTable,
+    base_dir: Option<&std::path::Path>,
 ) -> Result<String, MacroError> {
     if externs.is_empty() {
         return Ok(source.to_string());
     }
     let mut expander = MacroExpander::new();
+    if let Some(dir) = base_dir {
+        expander.set_base_dir(dir);
+    }
     let registered = register_extern_macros(externs, &mut expander)?;
     if registered == 0 && !source.contains("macro_rules") {
         return Ok(source.to_string());
     }
     expander.expand_source_macros(source)
+}
+
+/// Expands `source` using all `#[macro_export] macro_rules!` and proc macros from `externs`.
+pub fn expand_source_with_externs(
+    source: &str,
+    externs: &ExternCrateTable,
+) -> Result<String, MacroError> {
+    expand_source_with_externs_in_dir(source, externs, None)
 }
 
 fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {

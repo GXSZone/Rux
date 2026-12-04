@@ -254,6 +254,13 @@ pub fn should_dispatch_rustc(args: &[String]) -> bool {
             || a == "--error-format"
             || a.starts_with("--error-format=")
             || a == "--cfg"
+            || a.starts_with("--cfg=")
+            || a == "--check-cfg"
+            || a.starts_with("--check-cfg=")
+            || a == "--cap-lints"
+            || a.starts_with("--cap-lints=")
+            || a == "--sysroot"
+            || a.starts_with("--sysroot=")
             || a == "-C"
             || a.starts_with("-C")
             || a.ends_with(".rs")
@@ -461,13 +468,23 @@ impl RustcInvocation {
                 inv.target_raw = Some(v);
             } else if let Some(rest) = a.strip_prefix("--extern=").or_else(|| (a == "--extern").then_some("")) {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "--extern")?;
-                if let Some((name, path)) = v.split_once('=') {
+                if let Some((raw_name, path)) = v.split_once('=') {
+                    let name = raw_name
+                        .strip_prefix("priv:")
+                        .or_else(|| raw_name.strip_prefix("noprelude:"))
+                        .unwrap_or(raw_name)
+                        .to_string();
                     inv.externs.push(ExternSpec {
-                        name: name.to_string(),
+                        name,
                         path: Some(PathBuf::from(path)),
                     });
                 } else {
-                    inv.externs.push(ExternSpec { name: v, path: None });
+                    let name = v
+                        .strip_prefix("priv:")
+                        .or_else(|| v.strip_prefix("noprelude:"))
+                        .unwrap_or(&v)
+                        .to_string();
+                    inv.externs.push(ExternSpec { name, path: None });
                 }
             } else if let Some(rest) = a.strip_prefix("--cfg=").or_else(|| (a == "--cfg").then_some("")) {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "--cfg")?;
@@ -491,6 +508,9 @@ impl RustcInvocation {
             } else if let Some(rest) = a.strip_prefix("--sysroot=").or_else(|| (a == "--sysroot").then_some("")) {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "--sysroot")?;
                 inv.sysroot = Some(PathBuf::from(v));
+            } else if let Some(rest) = a.strip_prefix("--codegen=").or_else(|| (a == "--codegen").then_some("")) {
+                let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "--codegen")?;
+                apply_codegen_flag(&mut inv.codegen, &v);
             } else if let Some(rest) = a.strip_prefix("-C") {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "-C")?;
                 apply_codegen_flag(&mut inv.codegen, &v);
@@ -500,7 +520,23 @@ impl RustcInvocation {
             } else if let Some(rest) = a.strip_prefix("-l") {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "-l")?;
                 inv.link_libs.push(parse_link_lib(&v));
-            } else if matches!(a, "-W" | "-A" | "-D" | "-F" | "-Z") {
+            } else if matches!(
+                a,
+                "-W" | "-A"
+                    | "-D"
+                    | "-F"
+                    | "-Z"
+                    | "--allow"
+                    | "--warn"
+                    | "--deny"
+                    | "--forbid"
+                    | "--color"
+                    | "--diagnostic-width"
+                    | "--remap-path-prefix"
+                    | "--env-set"
+                    | "--extern-location"
+                    | "--explain"
+            ) {
                 let _ = take_val(&args, &mut i, None, a)?;
             } else if a == "-vV" {
                 inv.version_only = true;
