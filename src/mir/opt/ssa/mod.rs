@@ -1,203 +1,159 @@
-//! Control-Flow Graph (CFG), Reverse Postorder (RPO), and Cooper-Harvey-Kennedy
-//! dominator-tree foundation for SSA-based `rux::mir::opt` passes.
+//! Wave D1 SSA middle-end optimization pipeline and public CFG/dominator interface.
+//!
+//! Wires `cfg`, `dom`, `ssa_build`, `sccp`, `gvn`, `licm_ssa`, `ivsr`, `loop_vec`,
+//! and `phi_elim` into [`optimize_ssa`].
+
+mod cfg;
+mod dom;
+mod gvn;
+mod ivsr;
+mod licm_ssa;
+mod loop_vec;
+mod phi_elim;
+mod sccp;
+mod ssa_build;
 
 use super::{OptCostBudget, SsaOptReport, SsaPassConfig};
 use crate::mir::MirInst;
-use std::collections::HashMap;
 
-/// Runs Wave D1 SSA optimization passes (SCCP, GVN, LICM, IVSR, and controlled vectorization)
-/// over `mir` under `config` and `budget`, preserving `agg_slots` requirements via `out_agg_slots`.
-pub fn optimize_ssa(
-    mir: &[MirInst],
-    _agg_slots: &mut usize,
-    _config: &SsaPassConfig,
-    _budget: &OptCostBudget,
-) -> (Vec<MirInst>, SsaOptReport) {
-    (mir.to_vec(), SsaOptReport::default())
-}
-
-/// Dense zero-based basic-block index inside a [`MirCfg`].
-pub type BlockId = usize;
-
-/// Control-flow terminator deduced at the end of a MIR basic block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MirTerminator {
-    Fallthrough { next: BlockId },
-    Jump { target: BlockId },
-    BranchIfZero { cond_reg: u16, zero_target: BlockId, fallthrough: BlockId },
-    Return,
-}
-
-/// Contiguous slice `inst_start..inst_end` of [`MirInst`] forming one basic block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MirBasicBlock {
-    id: BlockId,
-    entry_label: Option<u16>,
-    inst_start: usize,
-    inst_end: usize,
-    preds: Vec<BlockId>,
-    succs: Vec<BlockId>,
-    terminator: MirTerminator,
-}
-
-impl MirBasicBlock {
-    pub fn id(&self) -> BlockId { self.id }
-    pub fn entry_label(&self) -> Option<u16> { self.entry_label }
-    pub fn inst_range(&self) -> std::ops::Range<usize> { self.inst_start..self.inst_end }
-    pub fn preds(&self) -> &[BlockId] { &self.preds }
-    pub fn succs(&self) -> &[BlockId] { &self.succs }
-    pub fn terminator(&self) -> MirTerminator { self.terminator }
-}
+pub use cfg::{BlockId, MirBasicBlock, MirTerminator};
 
 /// Control-flow graph, reverse postorder traversal, and immediate-dominator tree
 /// built over a flat slice of [`MirInst`].
 #[derive(Debug, Clone)]
 pub struct MirCfg {
-    blocks: Vec<MirBasicBlock>,
-    rpo_order: Vec<BlockId>,
-    rpo_pos: Vec<usize>,
-    idom: Vec<Option<BlockId>>,
+    cfg: cfg::CfgGraph,
+    dom: dom::DomTree,
 }
 
 impl MirCfg {
     /// Partitions `insts` into basic blocks, links CFG edges, and computes RPO + idoms.
     pub fn build(insts: &[MirInst]) -> Self {
-        if insts.is_empty() {
-            return Self { blocks: Vec::new(), rpo_order: Vec::new(), rpo_pos: Vec::new(), idom: Vec::new() };
-        }
-        let mut starts = vec![false; insts.len()];
-        starts[0] = true;
-        for (idx, &inst) in insts.iter().enumerate() {
-            if matches!(inst, MirInst::Label(_)) { starts[idx] = true; }
-            if matches!(inst, MirInst::Jump(_) | MirInst::JumpIfZero { .. } | MirInst::Ret { .. }) && idx + 1 < insts.len() {
-                starts[idx + 1] = true;
-            }
-        }
-        let mut ranges = Vec::new();
-        let mut cur = 0usize;
-        for idx in 1..insts.len() {
-            if starts[idx] { ranges.push((cur, idx)); cur = idx; }
-        }
-        ranges.push((cur, insts.len()));
-
-        let mut lbl_map: HashMap<u16, BlockId> = HashMap::new();
-        for (bb_id, &(s, _)) in ranges.iter().enumerate() {
-            if let MirInst::Label(lbl) = insts[s] { lbl_map.insert(lbl, bb_id); }
-        }
-        let n = ranges.len();
-        let mut blocks: Vec<MirBasicBlock> = ranges.iter().enumerate().map(|(id, &(inst_start, inst_end))| {
-            let entry_label = match insts[inst_start] { MirInst::Label(l) => Some(l), _ => None };
-            let fall = (id + 1 < n).then_some(id + 1);
-            let (terminator, succs) = match insts[inst_end - 1] {
-                MirInst::Jump(l) => lbl_map.get(&l).copied().map_or((MirTerminator::Return, Vec::new()), |t| (MirTerminator::Jump { target: t }, vec![t])),
-                MirInst::JumpIfZero { cond_reg, target_label } => match (lbl_map.get(&target_label).copied(), fall) {
-                    (Some(z), Some(f)) if z != f => (MirTerminator::BranchIfZero { cond_reg, zero_target: z, fallthrough: f }, vec![z, f]),
-                    (Some(z), _) => (MirTerminator::Jump { target: z }, vec![z]),
-                    (None, Some(f)) => (MirTerminator::Fallthrough { next: f }, vec![f]),
-                    (None, None) => (MirTerminator::Return, Vec::new()),
-                },
-                MirInst::Ret { .. } => (MirTerminator::Return, Vec::new()),
-                _ => fall.map_or((MirTerminator::Return, Vec::new()), |next| (MirTerminator::Fallthrough { next }, vec![next])),
-            };
-            MirBasicBlock { id, entry_label, inst_start, inst_end, preds: Vec::new(), succs, terminator }
-        }).collect();
-
-        for bb in 0..n {
-            for s in blocks[bb].succs.clone() { blocks[s].preds.push(bb); }
-        }
-        let mut visited = vec![false; n];
-        let mut post = Vec::with_capacity(n);
-        compute_postorder(0, &blocks, &mut visited, &mut post);
-        post.reverse();
-        let mut rpo_pos = vec![usize::MAX; n];
-        for (pos, &bb) in post.iter().enumerate() { rpo_pos[bb] = pos; }
-        let idom = compute_idom(&blocks, &post, &rpo_pos);
-        Self { blocks, rpo_order: post, rpo_pos, idom }
+        let cfg = cfg::CfgGraph::build(insts);
+        let dom = dom::DomTree::build(&cfg.blocks);
+        Self { cfg, dom }
     }
 
-    pub fn block_count(&self) -> usize { self.blocks.len() }
-    pub fn block(&self, id: BlockId) -> Option<&MirBasicBlock> { self.blocks.get(id) }
-    pub fn rpo_order(&self) -> &[BlockId] { &self.rpo_order }
-    pub fn is_reachable(&self, id: BlockId) -> bool { self.rpo_pos.get(id).is_some_and(|&p| p != usize::MAX) }
-    pub fn idom(&self, id: BlockId) -> Option<BlockId> { self.idom.get(id).copied().flatten() }
+    pub fn block_count(&self) -> usize { self.cfg.blocks.len() }
+    pub fn block(&self, id: BlockId) -> Option<&MirBasicBlock> { self.cfg.blocks.get(id) }
+    pub fn rpo_order(&self) -> &[BlockId] { self.dom.rpo_slice() }
+    pub fn is_reachable(&self, id: BlockId) -> bool { self.dom.is_reachable(id) }
+    pub fn idom(&self, id: BlockId) -> Option<BlockId> { self.dom.idom(id) }
 
     /// Returns `true` when block `dom` dominates block `node` (reflexive on reachable blocks).
     pub fn dominates(&self, dom: BlockId, node: BlockId) -> bool {
-        if !self.is_reachable(dom) || !self.is_reachable(node) { return false; }
-        let mut cur = Some(node);
-        while let Some(b) = cur {
-            if b == dom { return true; }
-            let parent = self.idom[b];
-            if parent == Some(b) { break; }
-            cur = parent;
-        }
-        false
+        self.dom.dominates(dom, node)
     }
 
     /// Computes dominance frontiers `DF[bb]` for every block in the CFG.
     pub fn compute_dominance_frontiers(&self) -> Vec<Vec<BlockId>> {
-        let mut df = vec![Vec::new(); self.blocks.len()];
-        for bb in &self.blocks {
-            if bb.preds.len() < 2 || !self.is_reachable(bb.id) { continue; }
-            let Some(bb_idom) = self.idom[bb.id] else { continue };
-            for &p in &bb.preds {
-                if !self.is_reachable(p) { continue; }
-                let mut runner = p;
-                while runner != bb_idom {
-                    if !df[runner].contains(&bb.id) { df[runner].push(bb.id); }
-                    let Some(next) = self.idom[runner] else { break };
-                    if next == runner { break; }
-                    runner = next;
-                }
-            }
-        }
-        df
+        self.dom.compute_dominance_frontiers(&self.cfg.blocks)
     }
 }
 
-fn compute_postorder(bb: BlockId, blocks: &[MirBasicBlock], visited: &mut [bool], out: &mut Vec<BlockId>) {
-    if visited[bb] { return; }
-    visited[bb] = true;
-    for &succ in &blocks[bb].succs { compute_postorder(succ, blocks, visited, out); }
-    out.push(bb);
-}
+/// Runs Wave D1 SSA optimization passes (SCCP, GVN, LICM, IVSR, and controlled vectorization)
+/// over `mir` under `config` and `budget`, allocating vector scratch via `agg_slots`.
+pub fn optimize_ssa(
+    mir: &[MirInst],
+    agg_slots: &mut usize,
+    config: &SsaPassConfig,
+    budget: &OptCostBudget,
+) -> (Vec<MirInst>, SsaOptReport) {
+    if mir.len() <= 1 || cfg::has_opaque_vreg_pools(mir) {
+        return (mir.to_vec(), SsaOptReport::default());
+    }
 
-fn compute_idom(blocks: &[MirBasicBlock], rpo: &[BlockId], rpo_pos: &[usize]) -> Vec<Option<BlockId>> {
-    let mut idom = vec![None; blocks.len()];
-    if rpo.is_empty() { return idom; }
-    idom[0] = Some(0);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bb in rpo.iter().skip(1) {
-            let mut new_idom = None;
-            for &p in &blocks[bb].preds {
-                if idom[p].is_none() { continue; }
-                new_idom = Some(match new_idom {
-                    None => p,
-                    Some(prev) => intersect_doms(p, prev, &idom, rpo_pos),
-                });
-            }
-            if new_idom.is_some() && new_idom != idom[bb] {
-                idom[bb] = new_idom;
-                changed = true;
-            }
+    let cfg = cfg::CfgGraph::build(mir);
+    let mut dom = dom::DomTree::build(&cfg.blocks);
+    let Some(mut ssa) = ssa_build::build_ssa(mir, &cfg, &dom) else {
+        return (mir.to_vec(), SsaOptReport::default());
+    };
+
+    let mut report = SsaOptReport {
+        phi_inserted: ssa.phi_inserted,
+        ..Default::default()
+    };
+
+    if config.enable_sccp {
+        let cfg_changed = sccp::run_sccp(&mut ssa, &mut report);
+        if cfg_changed {
+            dom = ssa.rebuild_cfg_and_dom();
         }
     }
-    idom
-}
 
-fn intersect_doms(mut b1: BlockId, mut b2: BlockId, idom: &[Option<BlockId>], rpo_pos: &[usize]) -> BlockId {
-    while b1 != b2 {
-        while rpo_pos[b1] > rpo_pos[b2] { b1 = idom[b1].expect("reachable predecessor must have idom"); }
-        while rpo_pos[b2] > rpo_pos[b1] { b2 = idom[b2].expect("reachable predecessor must have idom"); }
+    if config.enable_gvn {
+        gvn::run_gvn(&mut ssa, &dom, &mut report);
     }
-    b1
+
+    if config.enable_licm {
+        licm_ssa::run_licm(&mut ssa, &mut dom, budget, &mut report);
+    }
+
+    if config.enable_ivsr {
+        ivsr::run_ivsr(&mut ssa, &mut dom, &mut report);
+    }
+
+    let prev_agg_slots = *agg_slots;
+    if config.enable_vectorize {
+        loop_vec::run_loop_vec(&mut ssa, &mut dom, agg_slots, budget, &mut report);
+    }
+
+    let Some(out) = phi_elim::eliminate_phis(ssa, config.enable_coalesce_hints) else {
+        *agg_slots = prev_agg_slots;
+        return (mir.to_vec(), SsaOptReport::default());
+    };
+
+    // Enforce strict size-growth budget when no vectorization occurred and `max_fn_growth_insts == 0`.
+    if report.vectorized_loops == 0
+        && budget.max_fn_growth_insts == 0
+        && out.len() > mir.len()
+    {
+        *agg_slots = prev_agg_slots;
+        return (mir.to_vec(), SsaOptReport::default());
+    }
+
+    (out, report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{BinaryOp, SymbolId};
+    use crate::mir::{MirFunction, MirModule, MirOptStats, MirSimdKind, MirVecOp, MirVm};
+    use std::collections::HashMap;
+
+    fn eval_mir(insts: Vec<MirInst>, args: &[i32]) -> i32 {
+        let mf = MirFunction {
+            name_sym: SymbolId(1),
+            symbol_name: "main".to_string(),
+            agg_slots: 16,
+            strings: Vec::new(),
+            callees: Vec::new(),
+            float_consts: Vec::new(),
+            inline_asms: Vec::new(),
+            call_args_pool: Vec::new(),
+            ptr_offsets: Vec::new(),
+            insts,
+            opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(),
+            is_cold: false,
+            c_abi_sig_idx: None,
+            export_symbol: None,
+            c_call_metas: Vec::new(),
+        };
+        let mut name_to_fn = HashMap::new();
+        name_to_fn.insert("main".to_string(), 0);
+        let module = MirModule {
+            functions: vec![mf],
+            entry_index: 0,
+            sym_to_fn: HashMap::new(),
+            name_to_fn,
+            vtables: Vec::new(),
+            extern_imports: Vec::new(),
+            c_abi_sigs: Vec::new(),
+        };
+        MirVm::execute(&module, args).0
+    }
 
     #[test]
     fn test_cfg_diamond_dominators_and_frontier() {
@@ -214,7 +170,9 @@ mod tests {
         let cfg = MirCfg::build(&insts);
         assert_eq!(cfg.block_count(), 4);
         assert_eq!(cfg.rpo_order()[0], 0);
-        for bb in 0..4 { assert!(cfg.dominates(0, bb)); }
+        for bb in 0..4 {
+            assert!(cfg.dominates(0, bb));
+        }
         assert_eq!(cfg.idom(1), Some(0));
         assert_eq!(cfg.idom(2), Some(0));
         assert_eq!(cfg.idom(3), Some(0));
@@ -242,5 +200,103 @@ mod tests {
         assert!(cfg.dominates(1, 2));
         assert_eq!(cfg.idom(2), Some(1));
         assert_eq!(cfg.idom(4), Some(1));
+    }
+
+    #[test]
+    fn test_optimize_ssa_full_pipeline_equivalence_and_telemetry() {
+        // Combines constant branch pruning (SCCP), redundant op (GVN), invariant load (LICM),
+        // and loop stride multiply (IVSR).
+        let raw = vec![
+            MirInst::LoadParam { dst: 0, param_idx: 0 }, // n
+            MirInst::LoadParam { dst: 1, param_idx: 1 }, // stride
+            MirInst::LoadImm { dst: 2, imm: 4 },
+            MirInst::LoadImm { dst: 3, imm: 4 },
+            MirInst::BinOp { op: BinaryOp::Eq, dst: 4, lhs: 2, rhs: 3 },
+            MirInst::JumpIfZero { cond_reg: 4, target_label: 99 }, // dead branch
+            MirInst::LoadImm { dst: 5, imm: 0 },                    // sum = 0
+            MirInst::LoadImm { dst: 6, imm: 0 },                    // i = 0
+            MirInst::LoadImm { dst: 7, imm: 1 },
+            MirInst::Label(0),
+            MirInst::StackLoad { dst: 8, base_slot: 0, index_reg: 0, has_index: false }, // invariant
+            MirInst::BinOp { op: BinaryOp::Lt, dst: 9, lhs: 6, rhs: 0 },
+            MirInst::JumpIfZero { cond_reg: 9, target_label: 1 },
+            MirInst::BinOp { op: BinaryOp::Mul, dst: 10, lhs: 6, rhs: 1 }, // i * stride
+            MirInst::BinOp { op: BinaryOp::Add, dst: 11, lhs: 10, rhs: 8 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 12, lhs: 1, rhs: 6 }, // redundant? used once
+            MirInst::BinOp { op: BinaryOp::Add, dst: 13, lhs: 6, rhs: 1 }, // commutative duplicate
+            MirInst::BinOp { op: BinaryOp::Add, dst: 14, lhs: 11, rhs: 12 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 15, lhs: 14, rhs: 13 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 5, lhs: 5, rhs: 15 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 6, lhs: 6, rhs: 7 },
+            MirInst::Jump(0),
+            MirInst::Label(99),
+            MirInst::LoadImm { dst: 5, imm: -777 },
+            MirInst::Label(1),
+            MirInst::Ret { src: 5 },
+        ];
+
+        let mut agg_slots = 4usize;
+        let (opt, report) = optimize_ssa(
+            &raw,
+            &mut agg_slots,
+            &SsaPassConfig::o2_default(),
+            &OptCostBudget::release_default(),
+        );
+        assert!(report.phi_inserted >= 2);
+        assert!(report.sccp_folded >= 1);
+        assert!(report.gvn_eliminated >= 1);
+        assert!(report.licm_hoisted >= 1);
+        assert!(report.ivsr_reduced >= 1);
+        assert!(!opt.iter().any(|i| matches!(i, MirInst::LoadImm { imm: -777, .. })));
+
+        for (n, stride) in [(0, 5), (1, 5), (6, 3), (12, 7)] {
+            assert_eq!(eval_mir(raw.clone(), &[n, stride]), eval_mir(opt.clone(), &[n, stride]));
+        }
+    }
+
+    #[test]
+    fn test_optimize_ssa_controlled_simd_budget_and_call_safety() {
+        // 1) Controlled SimdOp emission when trip_count >= vectorize_min_trip.
+        let vec_loop = vec![
+            MirInst::LoadImm { dst: 0, imm: 0 },
+            MirInst::LoadImm { dst: 1, imm: 0 },
+            MirInst::LoadImm { dst: 2, imm: 12 },
+            MirInst::LoadImm { dst: 3, imm: 1 },
+            MirInst::Label(0),
+            MirInst::BinOp { op: BinaryOp::Lt, dst: 4, lhs: 1, rhs: 2 },
+            MirInst::JumpIfZero { cond_reg: 4, target_label: 1 },
+            MirInst::VecOp(MirVecOp::Get { dst: 5, base_slot: 0, index_reg: 1 }),
+            MirInst::BinOp { op: BinaryOp::Add, dst: 0, lhs: 0, rhs: 5 },
+            MirInst::BinOp { op: BinaryOp::Add, dst: 1, lhs: 1, rhs: 3 },
+            MirInst::Jump(0),
+            MirInst::Label(1),
+            MirInst::Ret { src: 0 },
+        ];
+        let mut agg = 4usize;
+        let (opt_vec, rep_vec) = optimize_ssa(
+            &vec_loop,
+            &mut agg,
+            &SsaPassConfig::o2_default(),
+            &OptCostBudget::release_default(),
+        );
+        assert_eq!(rep_vec.vectorized_loops, 1);
+        assert!(agg > 4);
+        assert!(opt_vec.iter().any(|i| matches!(i, MirInst::SimdOp(s) if s.kind == MirSimdKind::Add4I32)));
+
+        // 2) Functions with pooled Call args are returned unchanged to protect `call_args_pool`.
+        let call_fn = vec![
+            MirInst::LoadParam { dst: 0, param_idx: 0 },
+            MirInst::Call { dst: 1, callee_idx: 0, arg_start: 0, arg_count: 1, ret_flags: 0 },
+            MirInst::Ret { src: 1 },
+        ];
+        let mut agg_c = 0usize;
+        let (out_c, rep_c) = optimize_ssa(
+            &call_fn,
+            &mut agg_c,
+            &SsaPassConfig::o2_default(),
+            &OptCostBudget::release_default(),
+        );
+        assert_eq!(out_c, call_fn);
+        assert_eq!(rep_c, SsaOptReport::default());
     }
 }
