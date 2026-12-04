@@ -8,6 +8,7 @@
 //! Boundary invariant: depends strictly on `crate::core` and `crate::link::LinkedImage`
 //! (plus parent `EmittedBinary`), maintaining zero cross-coupling with sibling `emit` backends.
 
+pub mod dwarf;
 mod dyn_elf;
 mod dyn_so;
 mod tables;
@@ -29,11 +30,17 @@ pub struct ElfEmitter;
 impl ElfEmitter {
     /// Returns true when `image` needs zero dynamic tables, RW `.data`/`.bss`, or exports.
     #[inline]
-    fn is_static_fast_path(image: &LinkedImage) -> bool {
+    fn has_static_layout(image: &LinkedImage) -> bool {
         image.ext_dyn_imports.is_empty()
             && image.rw_data.is_empty()
             && image.bss_size == 0
             && image.exports.is_empty()
+    }
+
+    /// Returns true when `image` needs zero dynamic tables, RW `.data`/`.bss`, exports, or DWARF sections.
+    #[inline]
+    fn is_static_fast_path(image: &LinkedImage) -> bool {
+        Self::has_static_layout(image) && image.debug_info.is_none()
     }
 
     /// Returns the exact ELF64 container byte breakdown for `image`.
@@ -55,6 +62,28 @@ impl ElfEmitter {
                 ));
             }
         };
+        if image.debug_info.is_some() {
+            let bin = Self::emit(image, 0, 0)?;
+            let header_bytes = if Self::has_static_layout(image) {
+                HEADER_TOTAL_SIZE
+            } else {
+                let has_dyn = !image.ext_dyn_imports.is_empty() || !image.exports.is_empty();
+                let phnum = if has_dyn { 5 } else { 2 };
+                tables::EHDR_SIZE + phnum * tables::PHDR_SIZE
+            };
+            return Ok(ContainerBreakdown {
+                target: image.target,
+                header_bytes,
+                startup_stub_bytes: stub.len(),
+                text_section_raw: stub.len() + image.code.len(),
+                idata_section_raw: 0,
+                idata_payload_bytes: 0,
+                rodata_bytes: image.sections.rodata_bytes,
+                linkedit_bytes: 0,
+                total_bytes: bin.bytes.len(),
+                active_imports: Vec::new(),
+            });
+        }
         if !Self::is_static_fast_path(image) {
             return dyn_elf::dynamic_breakdown(image, &stub);
         }
@@ -106,6 +135,14 @@ impl ElfEmitter {
                 ));
             }
         };
+        if let Some(debug_info) = image.debug_info.as_ref() {
+            return if Self::has_static_layout(image) {
+                dwarf::emit_static_debug_elf(image, debug_info, e_machine, p_align, &stub)
+            } else {
+                let base_bin = dyn_elf::emit_dynamic(image, &stub)?;
+                dwarf::append_debug_sections_to_elf(image, debug_info, base_bin, stub.len())
+            };
+        }
         if !Self::is_static_fast_path(image) {
             return dyn_elf::emit_dynamic(image, &stub);
         }
