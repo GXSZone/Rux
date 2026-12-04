@@ -7,6 +7,7 @@
 mod async_check;
 pub mod borrow;
 mod call_check;
+pub mod crate_resolve;
 pub mod diagnostic;
 mod expr_check;
 mod extern_check;
@@ -57,6 +58,17 @@ impl SemaAnalyzer {
     /// Runs causal Polonius NLL split-field borrow verification, typo checks, `unsafe` boundary checks, and `match` exhaustiveness analysis.
     pub fn analyze(table: &AstTable) -> SemaReport {
         Self::analyze_with_external_sigs(table, &[])
+    }
+
+    /// Runs semantic analysis together with cross-crate SVH, visibility, coherence, and signature checks.
+    pub fn analyze_with_extern_crates(
+        table: &AstTable,
+        blobs: &[crate::core::rmeta::CrateMetadataBlob],
+    ) -> SemaReport {
+        let mut report = Self::analyze(table);
+        let cross = crate_resolve::analyze_cross_crate(table, blobs);
+        Self::merge_reports(&mut report, cross);
+        report
     }
 
     /// Runs semantic analysis with external module function signatures (enforcing cross-module `FN_FLAG_UNSAFE` boundaries).

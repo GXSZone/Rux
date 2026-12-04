@@ -17,6 +17,10 @@ mod tests;
 pub mod vm;
 
 pub use ir::*;
+pub use lower::crate_mono::{
+    compute_mono_sig_hash, instantiate_cross_crate_fn, lower_with_extern_crates,
+    prepare_extern_mono_ast, ExternCrateRegistry, MonoInstantiationRequest, UpstreamCrateUnit,
+};
 pub use vm::{HeapAudit, MirVm};
 
 use crate::core::pod_ast::{AstTable, FunctionDef};
@@ -407,5 +411,18 @@ impl MirLowerer {
         opt: OptLevel,
     ) -> MirFunction {
         lower::compile_fn(table, &[], None, func, concrete_ty, opt, true, 0, None)
+    }
+
+    /// Lowers a downstream `AstTable` against an [`ExternCrateRegistry`], monomorphizing
+    /// cross-crate generic/`#[inline]` functions into `_RM_*` symbols and lowering
+    /// non-generic `pub` imports as `MirExternImport` external calls.
+    pub fn lower_module_with_extern_crates(
+        table: &AstTable,
+        registry: &ExternCrateRegistry,
+        opt: OptLevel,
+        target: crate::core::TargetTriple,
+    ) -> MirModule {
+        let prepared = prepare_extern_mono_ast(table, registry, &[]);
+        Self::lower_module_for_target(&prepared, opt, target)
     }
 }
