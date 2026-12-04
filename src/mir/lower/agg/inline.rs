@@ -88,14 +88,18 @@ impl<'a> FnLowerer<'a> {
             };
             let needs_ref_id = param_is_borrowed
                 && crate::mir::agg_help::ty_needs_ref_identity(callee_table, callee_bare_ty, 0);
-            if (param_is_mut_borrow
-                && (callee_escaping_muts.contains(&psym)
-                    || self.resolve_indirect_target(arg_eid).is_some()))
-                || needs_ref_id
+            let yields_mut = !is_fat && self.expr_yields_dynamic_mut_ptr(arg_eid);
+            if !matches!(pty, TypeId::STR | TypeId::BYTES)
+                && ((param_is_mut_borrow
+                    && (callee_escaping_muts.contains(&psym)
+                        || self.resolve_indirect_target(arg_eid).is_some()
+                        || yields_mut))
+                    || (param_is_borrowed && yields_mut && self.is_agg_ty(callee_bare_ty))
+                    || needs_ref_id)
             {
                 let ptr_slot = self.alloc_agg(2);
                 self.emit_store_mut_ptr(arg_eid, ptr_slot);
-                let bare_ty = if needs_ref_id {
+                let bare_ty = if needs_ref_id || (yields_mut && self.is_agg_ty(callee_bare_ty)) {
                     callee_bare_ty
                 } else if pty.borrow_kind() == Some(BorrowKind::Mutable) {
                     strip_mut_ref_target(pty)
@@ -450,6 +454,15 @@ impl<'a> FnLowerer<'a> {
             if let Some(bp) = bound_params.get(i) {
                 match bp {
                     &InlineBoundParam::Agg(bslot, bty, is_ref, opt_hint, ref borrowed_fields) => {
+                        let (bslot, bty) = if matches!(pty.strip_ref(), TypeId::STR | TypeId::BYTES) {
+                            if let Some(slice_slot) = self.coerce_agg_slot_to_slice(bslot, bty, None) {
+                                (slice_slot, pty.strip_ref())
+                            } else {
+                                (bslot, bty)
+                            }
+                        } else {
+                            (bslot, bty)
+                        };
                         self.agg_vars.insert(psym, (bslot, bty));
                         let mut bslots = self.agg_type_slots(bty);
                         if let Some((pty_h, pslots)) = opt_hint {

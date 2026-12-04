@@ -13,7 +13,9 @@ use crate::core::pod_ast::{
     AstTable, ConstDef, EnumDef, EnumVariantDef, FunctionDef, FunctionSignature, ImportDecl,
     StructDef, TraitDef, TraitImplDef,
 };
-use crate::core::rmeta::{mangle_crate_pub_symbol, CrateExportEntry, ExportItemKind};
+use crate::core::rmeta::{
+    is_implicit_std_item_name, mangle_crate_pub_symbol, CrateExportEntry, ExportItemKind,
+};
 use crate::core::{
     Span, StructFieldDef, SymbolId, TypeId, FN_FLAG_EXPORTED, FN_FLAG_EXTERN,
 };
@@ -22,6 +24,14 @@ use std::collections::HashMap;
 impl<'a> CrateAstRemapper<'a> {
     fn preallocate_types(&mut self, dst_imports: &mut Vec<SymbolId>) {
         for (up_idx, st) in self.blob.structs.iter().enumerate() {
+            let raw = up_sym_str(self.blob, st.name);
+            if is_implicit_std_item_name(raw) {
+                let raw_sym = self.dst.symbols.intern(raw);
+                if let Some(pos) = self.dst.structs.iter().position(|d| d.name == raw_sym) {
+                    self.struct_map.insert(up_idx, pos);
+                }
+                continue;
+            }
             let name = self.remap_qual_sym(st.name);
             dst_imports.push(name);
             let pos = self
@@ -46,6 +56,14 @@ impl<'a> CrateAstRemapper<'a> {
             self.struct_map.insert(up_idx, pos);
         }
         for (up_idx, en) in self.blob.enums.iter().enumerate() {
+            let raw = up_sym_str(self.blob, en.name);
+            if is_implicit_std_item_name(raw) {
+                let raw_sym = self.dst.symbols.intern(raw);
+                if let Some(pos) = self.dst.enums.iter().position(|d| d.name == raw_sym) {
+                    self.enum_map.insert(up_idx, pos);
+                }
+                continue;
+            }
             let name = self.remap_qual_sym(en.name);
             dst_imports.push(name);
             let pos = self
@@ -95,6 +113,9 @@ impl<'a> CrateAstRemapper<'a> {
         state: &mut InjectedExternState,
     ) {
         for up_idx in 0..self.blob.structs.len() {
+            if is_implicit_std_item_name(up_sym_str(self.blob, self.blob.structs[up_idx].name)) {
+                continue;
+            }
             let st = self.blob.structs[up_idx].clone();
             let dst_idx = self.struct_map[&up_idx];
             let fields = st
@@ -130,6 +151,9 @@ impl<'a> CrateAstRemapper<'a> {
                 .set_repr(ColdReprTarget::Struct(dst_idx), repr);
         }
         for up_idx in 0..self.blob.enums.len() {
+            if is_implicit_std_item_name(up_sym_str(self.blob, self.blob.enums[up_idx].name)) {
+                continue;
+            }
             let en = self.blob.enums[up_idx].clone();
             let dst_idx = self.enum_map[&up_idx];
             let variants = en
@@ -185,6 +209,9 @@ impl<'a> CrateAstRemapper<'a> {
             });
         }
         for tr in &self.blob.traits.clone() {
+            if is_implicit_std_item_name(up_sym_str(self.blob, tr.name)) {
+                continue;
+            }
             let name = self.remap_qual_sym(tr.name);
             dst_imports.push(name);
             let required_methods = tr
@@ -271,6 +298,11 @@ impl<'a> CrateAstRemapper<'a> {
             }
         }
         for ti in &self.blob.trait_impls.clone() {
+            let raw_tr = up_sym_str(self.blob, ti.trait_name);
+            let raw_st = up_sym_str(self.blob, ti.struct_name);
+            if is_implicit_std_item_name(raw_tr) || is_implicit_std_item_name(raw_st) {
+                continue;
+            }
             let def = TraitImplDef {
                 trait_name: self.remap_qual_sym(ti.trait_name),
                 struct_name: self.remap_qual_sym(ti.struct_name),
@@ -296,6 +328,11 @@ impl<'a> CrateAstRemapper<'a> {
                 .unwrap_or(0),
         ) as u32;
         for imp_ext in self.up_cold.pools().trait_impl_exts.to_vec() {
+            let raw_tr = up_sym_str(self.blob, imp_ext.trait_name);
+            let raw_tg = up_sym_str(self.blob, imp_ext.target_name);
+            if is_implicit_std_item_name(raw_tr) || is_implicit_std_item_name(raw_tg) {
+                continue;
+            }
             let impl_idx = next_impl_idx;
             next_impl_idx += 1;
             let remapped_imp = TraitImplExt {
@@ -354,6 +391,10 @@ impl<'a> CrateAstRemapper<'a> {
 
         for up_idx in 0..self.blob.functions.len() {
             let func = self.blob.functions[up_idx].clone();
+            let raw_fn_name = up_sym_str(self.blob, func.name);
+            if is_implicit_std_item_name(raw_fn_name) {
+                continue;
+            }
             let exp_opt = export_by_fn_idx.get(&up_idx).cloned();
             let cold_attrs = self.up_cold.fn_attrs(up_idx);
             let inline_hint = exp_opt
@@ -594,5 +635,6 @@ pub fn inject_extern_crate_items(
             }
         }
     }
+    super::dyn_coerce::coerce_extern_dyn_calls(dst);
     state
 }

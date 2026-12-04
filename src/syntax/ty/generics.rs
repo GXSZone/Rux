@@ -439,15 +439,16 @@ fn unify_pattern(
     if pat.len() >= 4
         && pat[1].1 == "<"
         && pat.last().map(|t| t.1.as_str()) == Some(">")
-        && arg.len() >= 4
-        && arg[0] == pat[0].1
-        && arg[1] == "<"
         && arg.last().map(|s| s.as_str()) == Some(">")
     {
-        let p_parts = split_top_level_commas_pat(&pat[2..pat.len() - 1]);
-        let a_parts = split_top_level_commas_str(&arg[2..arg.len() - 1]);
-        for (pp, ap) in p_parts.iter().zip(a_parts.iter()) {
-            unify_pattern(pp, ap, tp_set, bindings);
+        if let Some(a_lt) = arg.iter().position(|s| s == "<") {
+            if a_lt >= 1 && arg[a_lt - 1] == pat[0].1 {
+                let p_parts = split_top_level_commas_pat(&pat[2..pat.len() - 1]);
+                let a_parts = split_top_level_commas_str(&arg[a_lt + 1..arg.len() - 1]);
+                for (pp, ap) in p_parts.iter().zip(a_parts.iter()) {
+                    unify_pattern(pp, ap, tp_set, bindings);
+                }
+            }
         }
     }
 }
@@ -481,6 +482,8 @@ pub(in crate::syntax) fn unify_generic_type_args(
 fn extract_impl_method_param_tokens(
     tokens: &[(bool, String)],
     method_name: &str,
+    tmpl_name: &str,
+    type_params: &[String],
 ) -> Option<Vec<Vec<(bool, String)>>> {
     let mut brace_depth = 0usize;
     let mut i = 0usize;
@@ -511,7 +514,6 @@ fn extract_impl_method_param_tokens(
             let mut angle = 0usize;
             let mut paren = 0usize;
             let mut brack = 0usize;
-            let mut has_self = false;
             while cur < tokens.len() {
                 let (is_id, ref plx) = tokens[cur];
                 if angle == 0 && paren == 0 && brack == 0 && (plx == ")" || plx == ",") {
@@ -519,7 +521,24 @@ fn extract_impl_method_param_tokens(
                         if let Some(ci) = cur_toks.iter().position(|(_, s)| s == ":") {
                             params.push(cur_toks[(ci + 1)..].to_vec());
                         } else if cur_toks.iter().any(|(_, s)| s == "self") {
-                            has_self = true;
+                            let mut expanded = Vec::new();
+                            let short = tmpl_name.rsplit("::").next().unwrap_or(tmpl_name);
+                            for (tid, ts) in &cur_toks {
+                                if ts == "self" {
+                                    expanded.push((true, short.to_string()));
+                                    if !type_params.is_empty() {
+                                        expanded.push((false, "<".to_string()));
+                                        for (ti, tp) in type_params.iter().enumerate() {
+                                            if ti > 0 { expanded.push((false, ",".to_string())); }
+                                            expanded.push((true, tp.clone()));
+                                        }
+                                        expanded.push((false, ">".to_string()));
+                                    }
+                                } else {
+                                    expanded.push((*tid, ts.clone()));
+                                }
+                            }
+                            params.push(expanded);
                         }
                         cur_toks.clear();
                     }
@@ -542,9 +561,7 @@ fn extract_impl_method_param_tokens(
                 cur_toks.push((is_id, plx.clone()));
                 cur += 1;
             }
-            if !has_self {
-                return Some(params);
-            }
+            return Some(params);
         }
         i += 1;
     }
@@ -565,7 +582,9 @@ pub(in crate::syntax) fn infer_struct_type_args_from_method(
         if imp.trait_prefix.is_some() {
             continue;
         }
-        let Some(param_toks) = extract_impl_method_param_tokens(&imp.body_tokens, method_name) else {
+        let Some(param_toks) = extract_impl_method_param_tokens(
+            &imp.body_tokens, method_name, &tmpl.name, &tmpl.type_params,
+        ) else {
             continue;
         };
         if param_toks.len() != arg_type_srcs.len() {
@@ -706,16 +725,13 @@ pub(in crate::syntax) fn build_trait_default_method_source(
             }
         }
 
-        if is_ident && lx == "Self" && i + 2 < toks.len() && toks[i + 1].1 == "::" && toks[i + 2].0
-        {
+        if is_ident && lx == "Self" && i + 2 < toks.len() && toks[i + 1].1 == "::" && toks[i + 2].0 {
             let member = &toks[i + 2].1;
             if let Some(rep) = assoc_map.get(member) {
                 out.push_str(rep);
                 out.push(' ');
                 i += 3;
-                if i < toks.len() && toks[i].1 == "<" {
-                    i = skip_balanced_angles_lexeme(toks, i);
-                }
+                if i < toks.len() && toks[i].1 == "<" { i = skip_balanced_angles_lexeme(toks, i); }
                 continue;
             }
             out.push_str(&cand.target_prefix);
@@ -725,7 +741,6 @@ pub(in crate::syntax) fn build_trait_default_method_source(
             i += 3;
             continue;
         }
-
         if is_ident && lx == "Self" {
             out.push_str(&cand.target_src);
             out.push(' ');

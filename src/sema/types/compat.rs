@@ -852,6 +852,7 @@ pub(in crate::sema) fn is_async_builtin_callee(cname: &str) -> bool {
             | "Context::from_waker"
             | "Context::waker"
             | "Waker::noop"
+            | "Waker::from_raw"
             | "Waker::wake"
             | "Waker::wake_by_ref"
             | "Waker::clone"

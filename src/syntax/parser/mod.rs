@@ -582,15 +582,18 @@ impl<'a> PodParser<'a> {
             if mname == "starts_with" && args.len() == 1 {
                 return Some(self.push_recv_call("__rux_str_starts_with", expr, args, sp));
             }
-            if mname == "parse"
-                && args.is_empty()
-                && method_targs
+            if mname == "parse" && args.is_empty() {
+                if method_targs.first().is_some_and(|t| t == "TokenStream" || t == "proc_macro::TokenStream") {
+                    return Some(self.push_recv_call("proc_macro::parse_token_stream", expr, &[], sp));
+                }
+                if method_targs
                     .first()
                     .map(|t| matches!(t.as_str(), "i32" | "isize" | "i64" | "_"))
                     .unwrap_or(true)
-            {
-                let _ = ensure_builtin_enum(&mut self.table, "Result");
-                return Some(self.push_recv_call("__rux_str_parse_i32", expr, &[], sp));
+                {
+                    let _ = ensure_builtin_enum(&mut self.table, "Result");
+                    return Some(self.push_recv_call("__rux_str_parse_i32", expr, &[], sp));
+                }
             }
         }
         if mname == "len" && args.is_empty() && (self.is_slice_expr(expr) || self.is_array_expr(expr).is_some()) {

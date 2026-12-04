@@ -57,6 +57,10 @@ path = "tests/phase_c/cross_crate_rlib_test.rs"
 name = "rustc_cargo_protocol_test"
 path = "tests/phase_c/rustc_cargo_protocol_test.rs"
 
+[[test]]
+name = "workspace_cargo_e2e_test"
+path = "tests/phase_c/workspace_cargo_e2e_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

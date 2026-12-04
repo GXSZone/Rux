@@ -220,6 +220,7 @@ fn build_upstream_unit() -> UpstreamCrateUnit {
         struct_field_borrows: Vec::new(),
         ruxast_bytes,
         cold_bytes,
+        type_arena: crate::core::snapshot_type_arena(),
     };
     UpstreamCrateUnit::from_blob(blob).expect("decode unit")
 }

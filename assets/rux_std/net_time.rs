@@ -180,6 +180,61 @@ pub mod std {
             pub fd: usize,
         }
 
+        pub struct Incoming {
+            pub fd: usize,
+        }
+
+        fn parse_ipv4_port_str(s: &str) -> Result<SocketAddr, i32> {
+            let bytes = s.as_bytes();
+            let mut octets: [u8; 4] = [0u8; 4];
+            let mut oi: usize = 0usize;
+            let mut acc: u32 = 0u32;
+            let mut has_digit: bool = false;
+            let mut i: usize = 0usize;
+            let n: usize = bytes.len();
+            while i < n {
+                let b: u8 = bytes[i];
+                if b >= 48u8 && b <= 57u8 {
+                    acc = acc * 10u32 + ((b - 48u8) as u32);
+                    if acc > 65535u32 {
+                        return Err(-1);
+                    }
+                    has_digit = true;
+                } else if b == 46u8 {
+                    if !has_digit || oi >= 3usize || acc > 255u32 {
+                        return Err(-1);
+                    }
+                    octets[oi] = acc as u8;
+                    oi += 1usize;
+                    acc = 0u32;
+                    has_digit = false;
+                } else if b == 58u8 {
+                    if !has_digit || oi != 3usize || acc > 255u32 {
+                        return Err(-1);
+                    }
+                    octets[3] = acc as u8;
+                    oi = 4usize;
+                    acc = 0u32;
+                    has_digit = false;
+                } else {
+                    return Err(-1);
+                }
+                i += 1usize;
+            }
+            if oi != 4usize || !has_digit || acc > 65535u32 {
+                return Err(-1);
+            }
+            Ok(SocketAddr {
+                ip: Ipv4Addr {
+                    a: octets[0],
+                    b: octets[1],
+                    c: octets[2],
+                    d: octets[3],
+                },
+                port: acc as u16,
+            })
+        }
+
         pub struct UdpSocket {
             pub fd: usize,
         }
@@ -256,6 +311,11 @@ pub mod std {
                     return Err(-1);
                 }
                 Ok(TcpStream { fd: s as usize })
+            }
+
+            pub fn connect_str(addr: &str) -> Result<TcpStream, i32> {
+                let sa: SocketAddr = parse_ipv4_port_str(addr)?;
+                TcpStream::connect(sa)
             }
 
             #[cfg(windows)]
@@ -388,6 +448,11 @@ pub mod std {
         }
 
         impl TcpListener {
+            pub fn bind_str(addr: &str) -> Result<TcpListener, i32> {
+                let sa: SocketAddr = parse_ipv4_port_str(addr)?;
+                TcpListener::bind(sa)
+            }
+
             #[cfg(windows)]
             pub fn bind(addr: SocketAddr) -> Result<TcpListener, i32> {
                 ensure_wsa();
@@ -437,11 +502,11 @@ pub mod std {
             }
 
             #[cfg(windows)]
-            pub fn accept(&self) -> Result<TcpStream, i32> {
+            fn accept_fd(fd: usize) -> Result<TcpStream, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: i32 = 16;
                 let client: usize =
-                    unsafe { accept(self.fd, sa.as_mut_ptr(), &mut slen as *mut i32) };
+                    unsafe { accept(fd, sa.as_mut_ptr(), &mut slen as *mut i32) };
                 if client == 0xFFFFFFFFFFFFFFFFusize {
                     return Err(-1);
                 }
@@ -449,17 +514,21 @@ pub mod std {
             }
 
             #[cfg(unix)]
-            pub fn accept(&self) -> Result<TcpStream, i32> {
+            fn accept_fd(fd: usize) -> Result<TcpStream, i32> {
                 let mut sa: [u8; 16] = [0u8; 16];
                 let mut slen: u32 = 16u32;
                 let client: i32 =
-                    unsafe { accept(self.fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) };
+                    unsafe { accept(fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) };
                 if client < 0 {
                     return Err(-1);
                 }
                 Ok(TcpStream {
                     fd: client as usize,
                 })
+            }
+
+            pub fn accept(&self) -> Result<TcpStream, i32> {
+                TcpListener::accept_fd(self.fd)
             }
 
             #[cfg(windows)]
@@ -482,6 +551,16 @@ pub mod std {
                     return Err(-1);
                 }
                 Ok(decode_sockaddr_in(&sa))
+            }
+
+            pub fn incoming(&self) -> Incoming {
+                Incoming { fd: self.fd }
+            }
+        }
+
+        impl Incoming {
+            pub fn next(&mut self) -> Option<Result<TcpStream, i32>> {
+                Some(TcpListener::accept_fd(self.fd))
             }
         }
 

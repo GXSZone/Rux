@@ -220,6 +220,142 @@ pub struct CrateMetadataBlob {
     pub struct_field_borrows: Vec<Vec<Option<BorrowKind>>>,
     pub ruxast_bytes: Vec<u8>,
     pub cold_bytes: Vec<u8>,
+    pub type_arena: Vec<(u8, u32, u32)>,
+}
+
+impl CrateMetadataBlob {
+    /// Decodes a composite `TypeId` (`INTERNED_TAG`) against this crate's own `type_arena`
+    /// snapshot, falling back to the current process arena for in-memory test blobs.
+    #[inline]
+    pub fn decode_type_entry(&self, ty: TypeId) -> Option<(u8, u32, u32)> {
+        if !ty.is_interned() {
+            return None;
+        }
+        if !self.type_arena.is_empty() {
+            return self.type_arena.get(ty.interned_idx()).copied();
+        }
+        ty.lookup_interned_raw()
+    }
+}
+
+/// Returns `true` when `name` is an implicitly injected `std`/`core`/builtin item or
+/// compiler-synthesized instantiation that must not leak across crate metadata boundaries.
+pub fn is_implicit_std_item_name(name: &str) -> bool {
+    const STD_MONO_PREFIXES: &[&str] = &[
+        "Box__",
+        "Rc__",
+        "RcBox__",
+        "Arc__",
+        "ArcInner__",
+        "Mutex__",
+        "MutexGuard__",
+        "RwLock__",
+        "RwLockReadGuard__",
+        "RwLockWriteGuard__",
+        "OnceLock__",
+        "Sender__",
+        "Receiver__",
+        "ChannelPair__",
+        "ChannelShared__",
+        "BufReader__",
+        "BufWriter__",
+        "JoinHandle__",
+        "LocalKey__",
+    ];
+    if name.starts_with("std::")
+        || name.starts_with("core::")
+        || name.starts_with("proc_macro::")
+        || name.starts_with("__Option_")
+        || name.starts_with("__Result_")
+        || name.starts_with("__Poll_")
+        || name.starts_with("__AsyncState_")
+        || name.starts_with("__Closure")
+        || name.starts_with("__rux_")
+    {
+        return true;
+    }
+    name.split("::").any(|seg| {
+        matches!(
+            seg,
+            "Drop"
+                | "Copy"
+                | "Clone"
+                | "Send"
+                | "Sync"
+                | "Sized"
+                | "Unpin"
+                | "Future"
+                | "Fn"
+                | "FnMut"
+                | "FnOnce"
+                | "Read"
+                | "Write"
+                | "BufRead"
+                | "Seek"
+                | "Option"
+                | "Result"
+                | "Poll"
+                | "Pin"
+                | "Context"
+                | "Waker"
+                | "RawWaker"
+                | "RawWakerVTable"
+                | "Box"
+                | "Rc"
+                | "RcBox"
+                | "Arc"
+                | "ArcInner"
+                | "Mutex"
+                | "MutexGuard"
+                | "RwLock"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "Condvar"
+                | "OnceLock"
+                | "Sender"
+                | "Receiver"
+                | "ChannelPair"
+                | "ChannelShared"
+                | "BufReader"
+                | "BufWriter"
+                | "File"
+                | "OpenOptions"
+                | "DirEntry"
+                | "ReadDir"
+                | "Metadata"
+                | "OsString"
+                | "JoinHandle"
+                | "ThreadState"
+                | "TcpListener"
+                | "TcpStream"
+                | "UdpSocket"
+                | "Incoming"
+                | "SocketAddr"
+                | "Ipv4Addr"
+                | "Instant"
+                | "Duration"
+                | "PanicInfo"
+                | "Location"
+                | "LocalKey"
+                | "TokenStream"
+                | "Command"
+                | "Output"
+                | "ExitStatus"
+                | "Stdio"
+                | "Stdin"
+                | "Stdout"
+                | "Stderr"
+                | "Args"
+                | "Vars"
+                | "VarError"
+        ) || STD_MONO_PREFIXES.iter().any(|pfx| seg.starts_with(pfx))
+            || seg.starts_with("__Option_")
+            || seg.starts_with("__Result_")
+            || seg.starts_with("__Poll_")
+            || seg.starts_with("__AsyncState_")
+            || seg.starts_with("__Closure")
+            || seg.starts_with("__rux_")
+    })
 }
 
 /// Computes deterministic Strict Version Hash (`SVH`) for crate metadata compatibility.
@@ -398,6 +534,11 @@ pub fn encode_exports_section(blob: &CrateMetadataBlob) -> Vec<u8> {
     w.slice(&blob.struct_field_borrows, |w, fs| {
         w.slice(fs, |w, &b| write_borrow_opt(w, b));
     });
+    w.slice(&blob.type_arena, |w, &(k, a, b)| {
+        w.u8(k);
+        w.u32(a);
+        w.u32(b);
+    });
     w.buf
 }
 
@@ -548,6 +689,11 @@ pub fn decode_rmeta_blob(raw: &[u8]) -> Result<CrateMetadataBlob, String> {
     let fn_ret_borrows = r.vec(read_borrow_opt)?;
     let struct_has_drop = r.vec(|r| r.bool())?;
     let struct_field_borrows = r.vec(|r| r.vec(read_borrow_opt))?;
+    let type_arena = if r.remaining() > 0 {
+        r.vec(|r| Ok((r.u8()?, r.u32()?, r.u32()?)))?
+    } else {
+        Vec::new()
+    };
 
     Ok(CrateMetadataBlob {
         header,
@@ -572,6 +718,7 @@ pub fn decode_rmeta_blob(raw: &[u8]) -> Result<CrateMetadataBlob, String> {
         struct_field_borrows,
         ruxast_bytes,
         cold_bytes,
+        type_arena,
     })
 }
 

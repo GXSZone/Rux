@@ -257,7 +257,24 @@ fn try_invoke_dylib(
         Ok(l) => l,
         Err(msg) => return DylibDispatchResult::MissingSymbolOrLoad(msg),
     };
-    let per_macro_sym = format!("__rux_pm_{}", macro_name.replace('-', "_"));
+    let norm = macro_name.replace('-', "_");
+    for str_sym in [
+        format!("__rux_pm_str_fn_{}", norm),
+        format!("__rux_pm_str_derive_{}", norm),
+        format!("__rux_pm_str_attr_{}", norm),
+    ] {
+        if let Some(raw_ptr) = lib.symbol(&str_sym) {
+            // SAFETY: Symbol adheres to `RuxProcDispatchFn` receiving UTF-8 token source.
+            let func: RuxProcDispatchFn = unsafe { std::mem::transmute(raw_ptr) };
+            let src_in = input.to_source_string();
+            let in_b = src_in.as_bytes();
+            let res = run_buffer_protocol(dylib_path, span, decode_packet, |out_ptr, out_cap, out_len| unsafe {
+                func(in_b.as_ptr(), in_b.len(), out_ptr, out_cap, out_len)
+            });
+            return DylibDispatchResult::Expanded(res);
+        }
+    }
+    let per_macro_sym = format!("__rux_pm_{}", norm);
     for sym_name in [per_macro_sym.as_str(), "__rux_proc_macro_dispatch", "RUXTS01"] {
         if let Some(raw_ptr) = lib.symbol(sym_name) {
             // SAFETY: Symbol adheres to `RuxProcDispatchFn` C-ABI contract.

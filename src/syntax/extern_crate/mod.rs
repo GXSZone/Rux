@@ -3,6 +3,7 @@
 //!
 //! Boundary invariant: depends strictly on `crate::core` and `crate::syntax`.
 
+mod dyn_coerce;
 mod remap;
 mod remap_ast;
 mod table;
@@ -10,6 +11,7 @@ mod table;
 mod tests;
 
 pub use remap::inject_extern_crate_items;
+use crate::core::rmeta::is_implicit_std_item_name;
 pub use table::{
     extract_rmeta_from_rlib, resolve_extern_path, ExternCrateEntry, ExternCrateTable,
     ExternItemKind, InjectedExternState, ResolvedExternItem, StagedExternFnTemplate,
@@ -19,7 +21,7 @@ use self::table::{qualify_extern_name, up_sym_str};
 use crate::core::cold_meta::AstColdMeta;
 use crate::core::pod_ast::AstTable;
 use crate::core::rmeta::CrateMetadataBlob;
-use crate::core::{BorrowKind, TypeId, TypeKind};
+use crate::core::{TypeId, TypeKind};
 use crate::syntax::macro_exp::proc_bridge::ProcMacroEntry;
 use crate::syntax::macro_exp::tt::MacroError;
 use crate::syntax::macro_exp::MacroExpander;
@@ -90,22 +92,55 @@ pub fn expand_source_with_externs(
     expand_source_with_externs_in_dir(source, externs, None)
 }
 
-fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
+/// Renders lightweight upstream type/trait/const declarations for `PodParser` name resolution.
+pub fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
     let mut out = String::new();
     let mut seen_crates = HashSet::new();
     for entry in externs.iter() {
         if !seen_crates.insert(entry.crate_name.clone()) {
             continue;
         }
-        if entry.blob.structs.is_empty()
-            && entry.blob.enums.is_empty()
-            && entry.blob.traits.is_empty()
-            && entry.blob.constants.is_empty()
+        let structs: Vec<_> = entry
+            .blob
+            .structs
+            .iter()
+            .filter(|st| !is_implicit_std_item_name(up_sym_str(&entry.blob, st.name)))
+            .collect();
+        let enums: Vec<_> = entry
+            .blob
+            .enums
+            .iter()
+            .filter(|en| !is_implicit_std_item_name(up_sym_str(&entry.blob, en.name)))
+            .collect();
+        let traits: Vec<_> = entry
+            .blob
+            .traits
+            .iter()
+            .filter(|tr| !is_implicit_std_item_name(up_sym_str(&entry.blob, tr.name)))
+            .collect();
+        let constants: Vec<_> = entry
+            .blob
+            .constants
+            .iter()
+            .filter(|c| !is_implicit_std_item_name(up_sym_str(&entry.blob, c.name)))
+            .collect();
+        let generic_templates: Vec<_> = entry
+            .cold
+            .pools()
+            .generic_templates
+            .iter()
+            .filter(|gt| !is_implicit_std_item_name(&gt.name))
+            .collect();
+        if structs.is_empty()
+            && enums.is_empty()
+            && traits.is_empty()
+            && constants.is_empty()
+            && generic_templates.is_empty()
         {
             continue;
         }
         out.push_str(&format!("mod {} {{\n", entry.crate_name));
-        for st in &entry.blob.structs {
+        for st in structs {
             let short = up_sym_str(&entry.blob, st.name)
                 .rsplit("::")
                 .next()
@@ -120,7 +155,7 @@ fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
             }
             out.push_str("}\n");
         }
-        for en in &entry.blob.enums {
+        for en in enums {
             let short = up_sym_str(&entry.blob, en.name)
                 .rsplit("::")
                 .next()
@@ -140,19 +175,46 @@ fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
             }
             out.push_str("}\n");
         }
-        for tr in &entry.blob.traits {
+        for tr in traits {
             let short = up_sym_str(&entry.blob, tr.name)
                 .rsplit("::")
                 .next()
                 .unwrap_or("T");
             out.push_str(&format!("  pub trait {} {{}}\n", short));
         }
-        for c in &entry.blob.constants {
+        for c in constants {
             let short = up_sym_str(&entry.blob, c.name)
                 .rsplit("::")
                 .next()
                 .unwrap_or("C");
             out.push_str(&format!("  pub const {}: i32 = {};\n", short, c.value));
+        }
+        for gt in generic_templates {
+            if gt.is_copy {
+                out.push_str("  #[derive(Copy, Clone)]\n");
+            }
+            let kw = if gt.is_enum { "enum" } else { "struct" };
+            let tparams = gt.type_params.join(", ");
+            let body: String = gt
+                .body_tokens
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!("  pub {} {}<{}> {}\n", kw, gt.name, tparams, body));
+            for imp in &gt.impl_blocks {
+                if imp.trait_prefix.is_some() {
+                    continue;
+                }
+                let itp = imp.impl_type_params.join(", ");
+                let ibody: String = imp
+                    .body_tokens
+                    .iter()
+                    .map(|(_, s)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("  impl<{}> {}<{}> {}\n", itp, gt.name, tparams, ibody));
+            }
         }
         out.push_str("}\n");
     }
@@ -160,22 +222,23 @@ fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
 }
 
 fn format_upstream_type(blob: &CrateMetadataBlob, cold: &AstColdMeta, ty: TypeId) -> String {
-    if let Some(bk) = ty.borrow_kind() {
-        let inner = ty.strip_one_ref();
-        if inner != ty {
-            return format!(
-                "{}{}",
-                if bk == BorrowKind::Mutable { "&mut " } else { "&" },
-                format_upstream_type(blob, cold, inner)
-            );
-        }
-    }
-    if let Some((inner, mutable)) = ty.strip_one_raw_ptr() {
-        return format!(
-            "{}{}",
-            if mutable { "*mut " } else { "*const " },
-            format_upstream_type(blob, cold, inner)
-        );
+    if let Some((kind, a, b)) = blob.decode_type_entry(ty) {
+        return match kind {
+            0 => format!("Vec<{}>", format_upstream_type(blob, cold, TypeId(a))),
+            1 => format!(
+                "HashMap<{}, {}>",
+                format_upstream_type(blob, cold, TypeId(a)),
+                format_upstream_type(blob, cold, TypeId(b))
+            ),
+            2 => format!("[{}; {}]", format_upstream_type(blob, cold, TypeId(a)), b),
+            3 => format!("&{}", format_upstream_type(blob, cold, TypeId(a))),
+            4 => format!("&mut {}", format_upstream_type(blob, cold, TypeId(a))),
+            5 => format!("*const {}", format_upstream_type(blob, cold, TypeId(a))),
+            6 => format!("*mut {}", format_upstream_type(blob, cold, TypeId(a))),
+            14 => format!("Pin<{}>", format_upstream_type(blob, cold, TypeId(a))),
+            17 => format!("[{}]", format_upstream_type(blob, cold, TypeId(a))),
+            _ => "i32".to_string(),
+        };
     }
     match ty.classify() {
         TypeKind::Struct(idx) => blob

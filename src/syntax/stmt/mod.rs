@@ -259,8 +259,16 @@ impl<'a> PodParser<'a> {
             if sym == SymbolId::NONE {
                 continue;
             }
-            let f_name = format!("_{}", idx);
-            let f_sym = self.table.symbols.intern(&f_name);
+            let f_sym = match tup_ty.classify() {
+                TypeKind::Struct(sidx) => self
+                    .table
+                    .structs
+                    .get(sidx)
+                    .and_then(|sd| sd.fields.get(idx))
+                    .map(|f| f.name)
+                    .unwrap_or_else(|| self.table.symbols.intern(&format!("_{}", idx))),
+                _ => self.table.symbols.intern(&format!("_{}", idx)),
+            };
             let base_e = self.table.pod.push_expr(ExprView::Var(tup_sym), full_sp);
             let fa = self.table.pod.push_expr(
                 ExprView::FieldAccess {

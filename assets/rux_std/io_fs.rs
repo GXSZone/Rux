@@ -73,43 +73,24 @@ pub mod std {
     pub mod io {
         #[derive(Copy, Clone)]
         pub enum ErrorKind {
-            NotFound,
-            PermissionDenied,
-            AlreadyExists,
-            WouldBlock,
-            InvalidInput,
-            UnexpectedEof,
-            BrokenPipe,
-            Other,
+            NotFound, PermissionDenied, AlreadyExists, WouldBlock, InvalidInput, UnexpectedEof, BrokenPipe, Other,
         }
 
         #[derive(Copy, Clone)]
-        pub struct Error {
-            pub kind: ErrorKind,
-            pub code: i32,
-        }
+        pub struct Error { pub kind: ErrorKind, pub code: i32 }
 
         impl Error {
             #[inline]
-            pub fn new(kind: ErrorKind, code: i32) -> Error {
-                Error { kind, code }
-            }
+            pub fn new(kind: ErrorKind, code: i32) -> Error { Error { kind, code } }
 
             #[inline]
             pub fn from_raw_os_error(code: i32) -> Error {
-                let kind: ErrorKind = if code == 2 {
-                    ErrorKind::NotFound
-                } else if code == 5 || code == 13 {
-                    ErrorKind::PermissionDenied
-                } else if code == 17 || code == 80 || code == 183 {
-                    ErrorKind::AlreadyExists
-                } else if code == 11 || code == 35 || code == 10035 {
-                    ErrorKind::WouldBlock
-                } else if code == 32 || code == 109 {
-                    ErrorKind::BrokenPipe
-                } else {
-                    ErrorKind::Other
-                };
+                let kind: ErrorKind = if code == 2 { ErrorKind::NotFound }
+                    else if code == 5 || code == 13 { ErrorKind::PermissionDenied }
+                    else if code == 17 || code == 80 || code == 183 { ErrorKind::AlreadyExists }
+                    else if code == 11 || code == 35 || code == 10035 { ErrorKind::WouldBlock }
+                    else if code == 32 || code == 109 { ErrorKind::BrokenPipe }
+                    else { ErrorKind::Other };
                 Error { kind, code }
             }
 
@@ -120,17 +101,10 @@ pub mod std {
             }
 
             #[cfg(unix)]
-            pub fn last_os_error() -> Error {
-                Error {
-                    kind: ErrorKind::Other,
-                    code: -1,
-                }
-            }
+            pub fn last_os_error() -> Error { Error { kind: ErrorKind::Other, code: -1 } }
 
             #[inline]
-            pub fn kind(&self) -> ErrorKind {
-                self.kind
-            }
+            pub fn kind(&self) -> ErrorKind { self.kind }
         }
 
         #[derive(Copy, Clone)]
@@ -465,9 +439,32 @@ pub mod std {
             pub fn is_file(&self) -> bool { self.is_file }
         }
 
+        pub struct OsString {
+            pub inner: String,
+        }
+
+        impl OsString {
+            #[inline]
+            pub fn into_string(self) -> Result<String, i32> {
+                Ok(self.inner)
+            }
+        }
+
         pub struct DirEntry {
             pub path: String,
             pub is_dir: bool,
+        }
+
+        impl DirEntry {
+            #[inline]
+            pub fn file_name(&self) -> OsString {
+                OsString { inner: String::from(self.path.as_str()) }
+            }
+
+            #[inline]
+            pub fn path(&self) -> String {
+                String::from(self.path.as_str())
+            }
         }
 
         pub struct ReadDir {
@@ -476,71 +473,27 @@ pub mod std {
             pub idx: usize,
         }
 
-        pub struct OpenOptions {
-            pub read: bool,
-            pub write: bool,
-            pub create: bool,
-            pub truncate: bool,
-            pub append: bool,
-            pub create_new: bool,
+        impl ReadDir {
+            pub fn next(&mut self) -> Option<Result<DirEntry, i32>> {
+                if self.idx >= self.entries.len() {
+                    return None;
+                }
+                let e = &self.entries[self.idx];
+                let item: DirEntry = DirEntry {
+                    path: String::from(e.path.as_str()),
+                    is_dir: e.is_dir,
+                };
+                self.idx += 1usize;
+                Some(Ok(item))
+            }
         }
 
-        impl OpenOptions {
-            pub fn new() -> OpenOptions {
-                OpenOptions {
-                    read: false,
-                    write: false,
-                    create: false,
-                    truncate: false,
-                    append: false,
-                    create_new: false,
-                }
-            }
+        pub struct File {
+            pub handle: usize,
+        }
 
-            pub fn read(&mut self, read: bool) -> &mut OpenOptions {
-                self.read = read;
-                self
-            }
-
-            pub fn write(&mut self, write: bool) -> &mut OpenOptions {
-                self.write = write;
-                self
-            }
-
-            pub fn create(&mut self, create: bool) -> &mut OpenOptions {
-                self.create = create;
-                self
-            }
-
-            pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions {
-                self.truncate = truncate;
-                self
-            }
-
-            pub fn append(&mut self, append: bool) -> &mut OpenOptions {
-                self.append = append;
-                self
-            }
-
-            pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions {
-                self.create_new = create_new;
-                self
-            }
-
-            pub fn open(&self, path: &str) -> Result<File, i32> {
-                let mut disp_create: bool = self.create;
-                if self.create_new {
-                    disp_create = true;
-                }
-                File::open_with_flags(
-                    path,
-                    self.read,
-                    self.write,
-                    disp_create,
-                    self.truncate,
-                    self.append,
-                )
-            }
+        pub struct OpenOptions {
+            pub read: bool, pub write: bool, pub create: bool, pub truncate: bool, pub append: bool, pub create_new: bool,
         }
 
         #[cfg(windows)]
@@ -588,10 +541,6 @@ pub mod std {
             out.push(0u8);
             out.push(0u8);
             out
-        }
-
-        pub struct File {
-            pub handle: usize,
         }
 
         impl File {
@@ -684,10 +633,6 @@ pub mod std {
 
             pub fn create(path: &str) -> Result<File, i32> {
                 File::open_with_flags(path, false, true, true, true, false)
-            }
-
-            pub fn options() -> OpenOptions {
-                OpenOptions::new()
             }
 
             #[cfg(windows)]
@@ -786,6 +731,23 @@ pub mod std {
                 }
             }
 
+            pub fn write_all(&mut self, buf: &[u8]) -> Result<i32, super::io::Error> {
+                let len: usize = buf.len();
+                let mut sent: usize = 0usize;
+                let ptr: *const u8 = buf.as_ptr();
+                while sent < len {
+                    let n: usize = match unsafe { self.write_raw(ptr.byte_add(sent), len - sent) } {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Err(super::io::Error::from_raw_os_error(e)),
+                    };
+                    if n == 0usize {
+                        return Err(super::io::Error::new(super::io::ErrorKind::Other, 0));
+                    }
+                    sent += n;
+                }
+                Ok(0)
+            }
+
             pub fn flush(&mut self) -> Result<i32, super::io::Error> {
                 Ok(0)
             }
@@ -861,6 +823,39 @@ pub mod std {
                         close(self.handle as i32);
                     }
                 }
+            }
+        }
+
+        impl OpenOptions {
+            pub fn new() -> OpenOptions {
+                OpenOptions { read: false, write: false, create: false, truncate: false, append: false, create_new: false }
+            }
+            pub fn read(&mut self, read: bool) -> &mut OpenOptions { self.read = read; self }
+            pub fn write(&mut self, write: bool) -> &mut OpenOptions { self.write = write; self }
+            pub fn create(&mut self, create: bool) -> &mut OpenOptions { self.create = create; self }
+            pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions { self.truncate = truncate; self }
+            pub fn append(&mut self, append: bool) -> &mut OpenOptions { self.append = append; self }
+            pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions { self.create_new = create_new; self }
+
+            pub fn open(&self, path: &str) -> Result<File, i32> {
+                let mut disp_create: bool = self.create;
+                if self.create_new {
+                    disp_create = true;
+                }
+                File::open_with_flags(
+                    path,
+                    self.read,
+                    self.write,
+                    disp_create,
+                    self.truncate,
+                    self.append,
+                )
+            }
+        }
+
+        impl File {
+            pub fn options() -> OpenOptions {
+                OpenOptions::new()
             }
         }
 

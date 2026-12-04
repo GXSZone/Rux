@@ -162,6 +162,20 @@ impl TypeId {
         }
     }
 
+    #[inline(always)]
+    pub const fn is_interned(self) -> bool { (self.0 & Self::INTERNED_TAG) != 0 }
+
+    #[inline(always)]
+    pub const fn interned_idx(self) -> usize { (self.0 & !Self::INTERNED_TAG) as usize }
+
+    #[inline]
+    pub fn lookup_interned_raw(self) -> Option<(u8, u32, u32)> { self.lookup_interned() }
+
+    #[inline]
+    pub fn from_interned_raw(kind: u8, first: u32, second: u32) -> TypeId {
+        TypeId(Self::INTERNED_TAG | type_arena::intern_kind(kind, first, second))
+    }
+
     #[inline]
     pub fn atomic_info(self) -> Option<(TypeId, u8)> {
         if let Some((7, inner, _)) = self.lookup_interned() {
@@ -821,7 +835,15 @@ mod type_arena {
             .get(idx)
             .map(|e| (e.kind, e.first, e.second))
     }
+
+    pub(super) fn snapshot() -> Vec<(u8, u32, u32)> {
+        let guard = arena().read().unwrap_or_else(|e| e.into_inner());
+        guard.entries.iter().map(|e| (e.kind, e.first, e.second)).collect()
+    }
 }
+
+/// Captures a point-in-time snapshot of the composite `TypeId` arena for `.rmeta` serialization.
+pub fn snapshot_type_arena() -> Vec<(u8, u32, u32)> { type_arena::snapshot() }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]

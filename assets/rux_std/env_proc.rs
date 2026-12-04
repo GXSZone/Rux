@@ -90,13 +90,6 @@ pub mod std {
             Args { idx: 0, total }
         }
 
-        pub fn vars() -> Vars {
-            Vars {
-                items: Vec::new(),
-                idx: 0usize,
-            }
-        }
-
         #[cfg(windows)]
         pub(super) fn encode_utf16_le_nul(s: &str) -> Vec<u8> {
             let mut out: Vec<u8> = Vec::new();
@@ -189,6 +182,82 @@ pub mod std {
                 i += 1usize;
             }
             out
+        }
+
+        #[cfg(windows)]
+        fn collect_env_vars() -> Vec<String> {
+            let mut items: Vec<String> = Vec::new();
+            let block: *const u16 = unsafe { GetEnvironmentStringsW() };
+            if !core::ptr::is_null(block as *const u8) {
+                let mut off: usize = 0usize;
+                let raw: *const u8 = block as *const u8;
+                loop {
+                    let mut len: usize = 0usize;
+                    loop {
+                        let b0: u16 = unsafe { *raw.byte_add((off + len) * 2usize) } as u16;
+                        let b1: u16 = unsafe { *raw.byte_add((off + len) * 2usize + 1usize) } as u16;
+                        if (b0 | (b1 << 8u16)) == 0u16 {
+                            break;
+                        }
+                        len += 1usize;
+                    }
+                    if len == 0usize {
+                        break;
+                    }
+                    let entry: String = decode_utf16_le(unsafe { raw.byte_add(off * 2usize) }, len);
+                    items.push(entry);
+                    off += len + 1usize;
+                }
+                unsafe {
+                    FreeEnvironmentStringsW(block);
+                }
+            }
+            items
+        }
+
+        #[cfg(unix)]
+        fn collect_env_vars() -> Vec<String> {
+            Vec::new()
+        }
+
+        pub fn vars() -> Vars {
+            Vars { items: collect_env_vars(), idx: 0usize }
+        }
+
+        impl Vars {
+            pub fn next(&mut self) -> Option<(String, String)> {
+                while self.idx < self.items.len() {
+                    let s: &str = self.items[self.idx].as_str();
+                    self.idx += 1usize;
+                    let bytes = s.as_bytes();
+                    let n: usize = bytes.len();
+                    let mut eq_pos: usize = n;
+                    let mut i: usize = 0usize;
+                    while i < n {
+                        if bytes[i] == 61u8 {
+                            eq_pos = i;
+                            break;
+                        }
+                        i += 1usize;
+                    }
+                    if eq_pos > 0usize && eq_pos < n {
+                        let mut k: String = String::new();
+                        let mut v: String = String::new();
+                        let mut j: usize = 0usize;
+                        while j < eq_pos {
+                            k.push_byte(bytes[j]);
+                            j += 1usize;
+                        }
+                        j = eq_pos + 1usize;
+                        while j < n {
+                            v.push_byte(bytes[j]);
+                            j += 1usize;
+                        }
+                        return Some((k, v));
+                    }
+                }
+                None
+            }
         }
 
         #[cfg(unix)]

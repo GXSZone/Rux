@@ -8,6 +8,7 @@ use crate::link::ext::reloc::patch_byte_slice_handle;
 use crate::link::ext::{align_up, PoolStrEntry};
 use crate::link::runtime::align_buf;
 use crate::link::LinkVTable;
+use crate::mir::MirExternImport;
 use std::collections::{BTreeSet, HashMap};
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x20;
@@ -122,7 +123,21 @@ pub fn emit_relocatable_object(
     vtables: &[LinkVTable],
     public_mangled: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
-    let unit = prepare_unit(target, crate_name, svh, objects, vtables, public_mangled)?;
+    emit_relocatable_object_with_externs(target, crate_name, svh, objects, vtables, public_mangled, &[])
+}
+
+/// Emits a target-native relocatable object file with explicit `extern_imports` metadata so
+/// `RelocTarget::DynImport` call sites resolve to real external import symbols instead of placeholders.
+pub fn emit_relocatable_object_with_externs(
+    target: TargetTriple,
+    crate_name: &str,
+    svh: u64,
+    objects: &[ObjectCode],
+    vtables: &[LinkVTable],
+    public_mangled: &[(String, String)],
+    extern_imports: &[MirExternImport],
+) -> Result<Vec<u8>, String> {
+    let unit = prepare_unit(target, crate_name, svh, objects, vtables, public_mangled, extern_imports)?;
     match target {
         TargetTriple::X86_64Windows => emit_coff_x86_64(&unit),
         TargetTriple::X86_64Linux => emit_elf64(&unit, EM_X86_64),
@@ -230,6 +245,7 @@ fn prepare_unit(
     objects: &[ObjectCode],
     vtables: &[LinkVTable],
     public_mangled: &[(String, String)],
+    extern_imports: &[MirExternImport],
 ) -> Result<PreparedRelocUnit, String> {
     let isa = target.isa();
     let fn_align = if isa == IsaKind::X86_64 { 16 } else { 4 };
@@ -386,8 +402,29 @@ fn prepare_unit(
                     let kind = if isa == IsaKind::X86_64 { IrRelocKind::X64RipDisp32 } else { IrRelocKind::A64AdrLo21 };
                     relocs.push(IrReloc { bucket: fn_bucket, offset: fn_base + pos, kind, target: IrTarget::RodataOff(f_off), addend: 0 });
                 }
-                RelocTarget::DynImport { group_idx, sym_idx } => {
-                    push_call(&mut relocs, rel.call_offset, IrTarget::ExternalSym(format!("__rux_dyn_import_{}_{}", group_idx, sym_idx)));
+                RelocTarget::DynImport { group_idx: _, sym_idx } => {
+                    let sym_name = extern_imports
+                        .get(*sym_idx as usize)
+                        .map(|imp| imp.link_name.as_str())
+                        .ok_or_else(|| {
+                            format!(
+                                "DynImport sym_idx {} out of bounds in `{}`",
+                                sym_idx, obj.symbol_name
+                            )
+                        })?;
+                    let is_win64_iat_call = target == TargetTriple::X86_64Windows
+                        && obj.code.get(rel.call_offset..rel.call_offset + 2) == Some(&[0xFF, 0x15]);
+                    if is_win64_iat_call {
+                        relocs.push(IrReloc {
+                            bucket: fn_bucket,
+                            offset: fn_base + rel.call_offset + 2,
+                            kind: IrRelocKind::X64RipDisp32,
+                            target: IrTarget::ExternalSym(format!("__imp_{}", sym_name)),
+                            addend: 0,
+                        });
+                    } else {
+                        push_call(&mut relocs, rel.call_offset, IrTarget::ExternalSym(sym_name.to_string()));
+                    }
                 }
                 _ => {}
             }
@@ -398,6 +435,13 @@ fn prepare_unit(
             let tgt = match &drel.target {
                 RelocTarget::UserFn(n) | RelocTarget::UserFnAddr { fn_name: n } => lookup_fn(n),
                 RelocTarget::RodataAddr { str_idx } => IrTarget::RodataOff(fn_strings[fn_idx][*str_idx as usize].raw_off),
+                RelocTarget::DynImport { group_idx: _, sym_idx } => {
+                    let sym_name = extern_imports
+                        .get(*sym_idx as usize)
+                        .map(|imp| imp.link_name.clone())
+                        .ok_or_else(|| format!("ExtDataReloc DynImport sym_idx {} out of bounds", sym_idx))?;
+                    IrTarget::ExternalSym(sym_name)
+                }
                 _ => continue,
             };
             relocs.push(IrReloc { bucket, offset: base_off + drel.offset, kind: if drel.kind == 0 { IrRelocKind::DataAbs64 } else { IrRelocKind::DataRel32 }, target: tgt, addend: drel.addend });

@@ -28,7 +28,13 @@ fn format_dylib_name(target: TargetTriple, raw_lib: &str) -> String {
     let trimmed = raw_lib.trim();
     match target {
         TargetTriple::X86_64Windows => {
-            if trimmed.contains('.') {
+            if trimmed.eq_ignore_ascii_case("legacy_stdio_definitions")
+                || trimmed.eq_ignore_ascii_case("msvcrt")
+            {
+                "msvcrt.dll".to_string()
+            } else if trimmed.eq_ignore_ascii_case("ucrt") {
+                "ucrtbase.dll".to_string()
+            } else if trimmed.contains('.') {
                 trimmed.to_string()
             } else {
                 format!("{}.dll", trimmed)
@@ -485,6 +491,27 @@ pub(in crate::link) fn patch_all_ext_relocs(
                 None
             };
 
+            let stripped_imp = sym.name.strip_prefix("__imp_").unwrap_or(&sym.name);
+            if sym.name.starts_with("__imp_")
+                && local_resolved.is_none()
+                && !ext_sym_table.contains_key(&sym.name)
+                && !sec_placed.in_rw_data
+            {
+                if let Some(static_sym) = ext_sym_table.get(stripped_imp).copied() {
+                    let patch_off = sec_placed.local_offset + rel.offset;
+                    if isa == IsaKind::X86_64
+                        && patch_off >= 2
+                        && is_valid_patch_slice(code, patch_off - 2, 6)
+                        && code[patch_off - 2] == 0xFF
+                        && code[patch_off - 1] == 0x15
+                    {
+                        patch_call_reloc(code, isa, patch_off - 2, static_sym.vaddr)?;
+                        code[patch_off + 3] = 0x90;
+                        continue;
+                    }
+                }
+            }
+
             let resolved_sym = local_resolved.or_else(|| ext_sym_table.get(&sym.name).copied());
 
             if let Some(target_sym) = resolved_sym {
@@ -508,7 +535,6 @@ pub(in crate::link) fn patch_all_ext_relocs(
                     is_coff,
                 )?;
             } else {
-                let stripped_imp = sym.name.strip_prefix("__imp_").unwrap_or(&sym.name);
                 let matched_import = import_entries
                     .get(stripped_imp)
                     .map(|e| (e.dll_name.clone(), e.raw_import_name.clone()))
@@ -524,6 +550,15 @@ pub(in crate::link) fn patch_all_ext_relocs(
                                     .unwrap_or_else(|| default_crt_lib(target).to_string());
                                 (lib, m.link_name.clone())
                             })
+                    })
+                    .or_else(|| {
+                        sym.name.starts_with("__imp_").then(|| {
+                            let lib = dylib_hints
+                                .first()
+                                .map(|h| format_dylib_name(target, h))
+                                .unwrap_or_else(|| default_crt_lib(target).to_string());
+                            (lib, stripped_imp.to_string())
+                        })
                     });
 
                 if sym.binding == ExtSymBinding::Weak && matched_import.is_none() {

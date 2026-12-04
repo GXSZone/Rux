@@ -278,17 +278,37 @@ impl<'a> PodParser<'a> {
         }
         let assign_op = self.advance();
         let target_sym_ty = self.resolve_sym_type_with_overrides(target, &HashMap::new());
+        let guard_info = target_sym_ty.and_then(|t| self.sync_guard_struct_info(t));
         let is_raw_ptr = target_sym_ty.is_some_and(|t| t.is_raw_ptr());
-        let target_ty = target_sym_ty.map(|t| {
-            if let Some((inner, _)) = t.strip_one_raw_ptr() {
-                inner
-            } else {
-                t.strip_ref()
-            }
-        });
+        let target_ty = if let Some((_, inner_ty)) = guard_info {
+            Some(inner_ty)
+        } else {
+            target_sym_ty.map(|t| {
+                if let Some((inner, _)) = t.strip_one_raw_ptr() {
+                    inner
+                } else {
+                    t.strip_ref()
+                }
+            })
+        };
         let rhs = self.parse_rhs_with_expected_lhs_ty(if segs.is_empty() { target_ty } else { None });
         out.extend(self.pending_stmts.drain(..));
         if segs.is_empty() {
+            if let Some((guard_pfx, _)) = guard_info {
+                let g_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
+                let value = if Self::compound_binop_for_token(assign_op.kind).is_some() {
+                    let g_read = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
+                    let lhs_val = self.push_recv_call(&format!("{}::get", guard_pfx), g_read, &[], ptr_tok.span);
+                    self.build_compound_value(assign_op.kind, lhs_val, rhs, st.span.start)
+                } else {
+                    rhs
+                };
+                let semi = self.expect(TokenKind::Semi, "`;`");
+                let full_sp = Span::new(st.span.start, semi.span.end);
+                let set_call = self.push_recv_call(&format!("{}::set", guard_pfx), g_var, &[value], full_sp);
+                out.push((StmtView::Expr(set_call), full_sp));
+                return;
+            }
             let value = if Self::compound_binop_for_token(assign_op.kind).is_some() {
                 let ptr_var = self.table.pod.push_expr(ExprView::Var(target), ptr_tok.span);
                 let deref_lhs = self.table.pod.push_expr(ExprView::Deref(ptr_var), ptr_tok.span);

@@ -133,6 +133,7 @@ fn build_sample_dep_rmeta(crate_name: &str, svh_seed: &str) -> Vec<u8> {
         struct_field_borrows: up.struct_field_borrows,
         ruxast_bytes,
         cold_bytes,
+        type_arena: crate::core::snapshot_type_arena(),
     };
     let exports_bytes = encode_exports_section(&blob);
     let exports_off = 64 + crate_name.len() as u32;

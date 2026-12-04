@@ -471,10 +471,17 @@ pub fn check_cross_crate_coherence(
             upstream_types.insert(qual_in_crate(&blob.crate_name, raw));
         }
         for ti in &blob.trait_impls {
+            let raw_tr = up_sym(blob, ti.trait_name);
+            let raw_ty = up_sym(blob, ti.struct_name);
+            if crate::core::rmeta::is_implicit_std_item_name(raw_tr)
+                || crate::core::rmeta::is_implicit_std_item_name(raw_ty)
+            {
+                continue;
+            }
             all_impls.push(CrossCrateImplKey {
                 owner_crate: Some(blob.crate_name.clone()),
-                trait_name: qual_in_crate(&blob.crate_name, up_sym(blob, ti.trait_name)),
-                target_name: qual_in_crate(&blob.crate_name, up_sym(blob, ti.struct_name)),
+                trait_name: qual_in_crate(&blob.crate_name, raw_tr),
+                target_name: qual_in_crate(&blob.crate_name, raw_ty),
                 span: ti.span,
             });
         }
@@ -484,6 +491,11 @@ pub fn check_cross_crate_coherence(
         let ext = table.cold.pools().trait_impl_exts.iter().find(|e| e.impl_idx as usize == idx);
         let trait_str = table.symbols.resolve(ti.trait_name).to_string();
         let target_str = table.symbols.resolve(ti.struct_name).to_string();
+        if crate::core::rmeta::is_implicit_std_item_name(&trait_str)
+            || crate::core::rmeta::is_implicit_std_item_name(&target_str)
+        {
+            continue;
+        }
         let target_ty = ext.map_or(TypeId::UNKNOWN, |e| e.target_ty);
 
         if is_foreign_trait_cross_crate(table, ti.trait_name, &upstream_traits) {
@@ -798,6 +810,7 @@ mod tests {
             struct_field_borrows: Vec::new(),
             ruxast_bytes: Vec::new(),
             cold_bytes: Vec::new(),
+            type_arena: Vec::new(),
         }
     }
 

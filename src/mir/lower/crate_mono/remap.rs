@@ -129,7 +129,9 @@ impl<'a> MonoAstRemapper<'a> {
             is_copy: st.is_copy,
             span: st.span,
         });
-        let fields = st
+        let has_generic = self.generic_subst != TypeId::UNKNOWN
+            && st.fields.iter().any(|f| f.ty == TypeId::GENERIC_T);
+        let mut fields: Vec<StructFieldDef> = st
             .fields
             .iter()
             .map(|f| StructFieldDef {
@@ -140,6 +142,18 @@ impl<'a> MonoAstRemapper<'a> {
                 span: f.span,
             })
             .collect();
+        if has_generic && !fields.is_empty() {
+            let mut cur_slot = 0u32;
+            for f in &mut fields {
+                let slots = crate::mir::agg_help::agg_type_slots(self.dst, f.ty).max(1) as u32;
+                f.slot_index = cur_slot;
+                f.offset_bytes = cur_slot * 4;
+                cur_slot += slots;
+            }
+            self.dst.structs[pos].total_slots = cur_slot.max(1);
+            self.dst.structs[pos].size_bytes = self.dst.structs[pos].total_slots * 4;
+            self.dst.structs[pos].align_bytes = 4;
+        }
         self.dst.structs[pos].fields = fields;
         let has_drop = self
             .unit
@@ -253,138 +267,156 @@ impl<'a> MonoAstRemapper<'a> {
         if ty == TypeId::GENERIC_T && self.generic_subst != TypeId::UNKNOWN {
             return self.generic_subst;
         }
-        if let Some(bk) = ty.borrow_kind() {
-            let inner = ty.strip_one_ref();
-            return if inner != ty {
-                TypeId::ref_of_elem(self.remap_type(inner, depth + 1), bk)
-            } else {
-                ty
+        if let Some((kind, a, b)) = self.unit.blob.decode_type_entry(ty) {
+            return match kind {
+                0 => TypeId::vec_of(self.remap_type(TypeId(a), depth + 1)),
+                1 => TypeId::map_of(
+                    self.remap_type(TypeId(a), depth + 1),
+                    self.remap_type(TypeId(b), depth + 1),
+                ),
+                2 => TypeId::array_of(self.remap_type(TypeId(a), depth + 1), b),
+                3 => TypeId::ref_of_elem(
+                    self.remap_type(TypeId(a), depth + 1),
+                    crate::core::BorrowKind::Shared,
+                ),
+                4 => TypeId::ref_of_elem(
+                    self.remap_type(TypeId(a), depth + 1),
+                    crate::core::BorrowKind::Mutable,
+                ),
+                5 => TypeId::raw_ptr_of(self.remap_type(TypeId(a), depth + 1), false),
+                6 => TypeId::raw_ptr_of(self.remap_type(TypeId(a), depth + 1), true),
+                7 => TypeId::atomic_ptr_of(self.remap_type(TypeId(a), depth + 1)),
+                8 => {
+                    if let Some(sig) = self.unit.cold.fn_ptr_sig(a).cloned() {
+                        let (abi, is_variadic) = self.unit.cold.pools().ext.fn_ptr_abi(a);
+                        let param_types = sig
+                            .param_types
+                            .iter()
+                            .map(|&p| self.remap_type(p, depth + 1))
+                            .collect();
+                        let return_ty = self.remap_type(sig.return_ty, depth + 1);
+                        let hrtb_lifetimes = sig
+                            .hrtb_lifetimes
+                            .iter()
+                            .map(|&s| self.remap_sym(s))
+                            .collect();
+                        self.dst.cold.intern_fn_ptr_with_abi(
+                            FnPtrSig {
+                                param_types,
+                                return_ty,
+                                is_unsafe: sig.is_unsafe,
+                                hrtb_lifetimes,
+                                span: sig.span,
+                            },
+                            abi,
+                            is_variadic,
+                        )
+                    } else {
+                        ty
+                    }
+                }
+                9 => {
+                    if let Some(meta) = self.unit.cold.tuple_meta(a).cloned() {
+                        let elem_types = meta
+                            .elem_types
+                            .iter()
+                            .map(|&e| self.remap_type(e, depth + 1))
+                            .collect();
+                        self.dst.cold.intern_tuple(TupleMeta { elem_types, ..meta })
+                    } else {
+                        ty
+                    }
+                }
+                10 => {
+                    if let Some(meta) = self.unit.cold.pools().assoc_projs.get(a as usize).cloned() {
+                        let proj = AssocProjMeta {
+                            self_ty: self.remap_type(meta.self_ty, depth + 1),
+                            trait_name: meta.trait_name.map(|s| self.remap_qual_sym(s)),
+                            trait_args: meta
+                                .trait_args
+                                .iter()
+                                .map(|&t| self.remap_type(t, depth + 1))
+                                .collect(),
+                            assoc_name: self.remap_sym(meta.assoc_name),
+                            gat_args: meta
+                                .gat_args
+                                .iter()
+                                .map(|&t| self.remap_type(t, depth + 1))
+                                .collect(),
+                            resolved_ty: meta.resolved_ty.map(|t| self.remap_type(t, depth + 1)),
+                            span: meta.span,
+                        };
+                        self.dst.cold.intern_assoc_proj(proj)
+                    } else {
+                        ty
+                    }
+                }
+                12 => {
+                    if let Some(spec) = self.unit.cold.pools().dyn_traits.get(a as usize).cloned() {
+                        let remapped = DynTraitSpec {
+                            trait_name: self.remap_qual_sym(spec.trait_name),
+                            trait_args: spec
+                                .trait_args
+                                .iter()
+                                .map(|&t| self.remap_type(t, depth + 1))
+                                .collect(),
+                            assoc_bindings: spec
+                                .assoc_bindings
+                                .iter()
+                                .map(|b| AssocBindingSpec {
+                                    name: self.remap_sym(b.name),
+                                    ty: self.remap_type(b.ty, depth + 1),
+                                    span: b.span,
+                                })
+                                .collect(),
+                            auto_bounds: spec
+                                .auto_bounds
+                                .iter()
+                                .map(|&s| self.remap_qual_sym(s))
+                                .collect(),
+                            lifetime_bound: spec.lifetime_bound.map(|s| self.remap_sym(s)),
+                            span: spec.span,
+                        };
+                        self.dst.cold.intern_dyn_trait(remapped)
+                    } else {
+                        ty
+                    }
+                }
+                13 => {
+                    if let Some(meta) = self
+                        .unit
+                        .cold
+                        .pools()
+                        .impl_trait_bounds
+                        .get(a as usize)
+                        .cloned()
+                    {
+                        let itb = ImplTraitBoundsMeta {
+                            bounds: meta
+                                .bounds
+                                .iter()
+                                .map(|b| self.remap_trait_bound(b, depth + 1))
+                                .collect(),
+                            lifetime_bounds: meta
+                                .lifetime_bounds
+                                .iter()
+                                .map(|&s| self.remap_sym(s))
+                                .collect(),
+                            resolved_ty: meta.resolved_ty.map(|t| self.remap_type(t, depth + 1)),
+                            is_return_position: meta.is_return_position,
+                            span: meta.span,
+                        };
+                        self.dst.cold.intern_impl_trait_bounds(itb)
+                    } else {
+                        ty
+                    }
+                }
+                14 => TypeId::pin_ty(self.remap_type(TypeId(a), depth + 1)),
+                16 => TypeId::c_variadic(),
+                17 => TypeId::slice_of(self.remap_type(TypeId(a), depth + 1)),
+                18 => TypeId::extern_opaque(self.remap_qual_sym(SymbolId(a))),
+                _ => ty,
             };
-        }
-        if let Some((inner, mutable)) = ty.strip_one_raw_ptr() {
-            return TypeId::raw_ptr_of(self.remap_type(inner, depth + 1), mutable);
-        }
-        if let Some(inner) = ty.pin_inner_ty() {
-            return TypeId::pin_ty(self.remap_type(inner, depth + 1));
-        }
-        if let Some(elem) = ty.slice_elem_ty() {
-            return TypeId::slice_of(self.remap_type(elem, depth + 1));
-        }
-        if let Some(sym) = ty.extern_opaque_sym() {
-            return TypeId::extern_opaque(self.remap_qual_sym(sym));
-        }
-        if let Some(tidx) = ty.tuple_idx() {
-            if let Some(meta) = self.unit.cold.tuple_meta(tidx).cloned() {
-                let elem_types = meta
-                    .elem_types
-                    .iter()
-                    .map(|&e| self.remap_type(e, depth + 1))
-                    .collect();
-                return self.dst.cold.intern_tuple(TupleMeta { elem_types, ..meta });
-            }
-            return ty;
-        }
-        if let Some(fidx) = ty.fn_ptr_idx() {
-            if let Some(sig) = self.unit.cold.fn_ptr_sig(fidx).cloned() {
-                let (abi, is_variadic) = self.unit.cold.pools().ext.fn_ptr_abi(fidx);
-                let param_types = sig
-                    .param_types
-                    .iter()
-                    .map(|&p| self.remap_type(p, depth + 1))
-                    .collect();
-                let return_ty = self.remap_type(sig.return_ty, depth + 1);
-                let hrtb_lifetimes = sig
-                    .hrtb_lifetimes
-                    .iter()
-                    .map(|&s| self.remap_sym(s))
-                    .collect();
-                return self.dst.cold.intern_fn_ptr_with_abi(
-                    FnPtrSig {
-                        param_types,
-                        return_ty,
-                        is_unsafe: sig.is_unsafe,
-                        hrtb_lifetimes,
-                        span: sig.span,
-                    },
-                    abi,
-                    is_variadic,
-                );
-            }
-            return ty;
-        }
-        if let Some(didx) = ty.dyn_trait_idx() {
-            if let Some(spec) = self.unit.cold.pools().dyn_traits.get(didx as usize).cloned() {
-                let remapped = DynTraitSpec {
-                    trait_name: self.remap_qual_sym(spec.trait_name),
-                    trait_args: spec
-                        .trait_args
-                        .iter()
-                        .map(|&t| self.remap_type(t, depth + 1))
-                        .collect(),
-                    assoc_bindings: spec
-                        .assoc_bindings
-                        .iter()
-                        .map(|b| AssocBindingSpec {
-                            name: self.remap_sym(b.name),
-                            ty: self.remap_type(b.ty, depth + 1),
-                            span: b.span,
-                        })
-                        .collect(),
-                    auto_bounds: spec
-                        .auto_bounds
-                        .iter()
-                        .map(|&s| self.remap_qual_sym(s))
-                        .collect(),
-                    lifetime_bound: spec.lifetime_bound.map(|s| self.remap_sym(s)),
-                    span: spec.span,
-                };
-                return self.dst.cold.intern_dyn_trait(remapped);
-            }
-            return ty;
-        }
-        if ty.assoc_proj_idx().is_some() {
-            if let Some(meta) = self.unit.cold.find_assoc_proj_by_type(ty).cloned() {
-                let proj = AssocProjMeta {
-                    self_ty: self.remap_type(meta.self_ty, depth + 1),
-                    trait_name: meta.trait_name.map(|s| self.remap_qual_sym(s)),
-                    trait_args: meta
-                        .trait_args
-                        .iter()
-                        .map(|&t| self.remap_type(t, depth + 1))
-                        .collect(),
-                    assoc_name: self.remap_sym(meta.assoc_name),
-                    gat_args: meta
-                        .gat_args
-                        .iter()
-                        .map(|&t| self.remap_type(t, depth + 1))
-                        .collect(),
-                    resolved_ty: meta.resolved_ty.map(|t| self.remap_type(t, depth + 1)),
-                    span: meta.span,
-                };
-                return self.dst.cold.intern_assoc_proj(proj);
-            }
-            return ty;
-        }
-        if ty.impl_trait_idx().is_some() {
-            if let Some(meta) = self.unit.cold.find_impl_trait_by_type(ty).cloned() {
-                let itb = ImplTraitBoundsMeta {
-                    bounds: meta
-                        .bounds
-                        .iter()
-                        .map(|b| self.remap_trait_bound(b, depth + 1))
-                        .collect(),
-                    lifetime_bounds: meta
-                        .lifetime_bounds
-                        .iter()
-                        .map(|&s| self.remap_sym(s))
-                        .collect(),
-                    resolved_ty: meta.resolved_ty.map(|t| self.remap_type(t, depth + 1)),
-                    is_return_position: meta.is_return_position,
-                    span: meta.span,
-                };
-                return self.dst.cold.intern_impl_trait_bounds(itb);
-            }
-            return ty;
         }
         match ty.classify() {
             TypeKind::Struct(idx) => TypeId::struct_type(self.ensure_struct_remapped(idx) as u32),

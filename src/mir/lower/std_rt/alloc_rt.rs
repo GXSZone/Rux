@@ -269,7 +269,12 @@ impl<'a> FnLowerer<'a> {
             }));
             (tmp, clean_ty)
         } else {
-            let ety = self.resolve_val_ty(receiver).strip_ref();
+            let raw_ty = self.resolve_val_ty(receiver);
+            let ety = if matches!(raw_ty, TypeId::STR | TypeId::BYTES) {
+                raw_ty
+            } else {
+                raw_ty.strip_ref()
+            };
             let slots = self.agg_type_slots(ety).max(4);
             let tmp = self.alloc_agg(slots);
             let _ = (self.eval_agg_cb)(self, receiver, tmp, ety);
@@ -357,7 +362,12 @@ impl<'a> FnLowerer<'a> {
         self.infer_expr_agg_info(eid)
             .map(|(t, _)| t)
             .or_else(|| self.infer_expr_scalar_ty(eid, 0))
-            .unwrap_or(TypeId::I32)
+            .unwrap_or_else(|| match self.table.pod.expr_node(eid).map(|(v, _)| v) {
+                Some(ExprView::StrLit(_)) => TypeId::STR,
+                Some(ExprView::ByteStrLit(_)) => TypeId::BYTES,
+                Some(ExprView::BoolLit(_)) => TypeId::BOOL,
+                _ => TypeId::I32,
+            })
     }
 
     fn store_value_at_ptr(&mut self, ptr_slot: u16, byte_off: u32, eid: ExprId, val_ty: TypeId) {

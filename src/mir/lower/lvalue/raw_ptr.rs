@@ -557,4 +557,138 @@ impl<'a> FnLowerer<'a> {
         }));
         Some(dst)
     }
+
+    pub(in crate::mir::lower) fn expr_yields_dynamic_mut_ptr(&self, expr_id: ExprId) -> bool {
+        if self.expr_yields_mut_ptr(expr_id, 0).is_none() {
+            return false;
+        }
+        if resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, expr_id).is_some()
+        {
+            return false;
+        }
+        let eid = self.unwrap_pin_expr(expr_id);
+        match self.table.pod.expr_node(eid).map(|(v, _)| v) {
+            Some(ExprView::Borrow { target, .. }) => {
+                self.mut_ptr_vars.contains_key(&target)
+                    || self.ptr_origins.contains_key(&target)
+                    || self.elem_borrow_origins.contains_key(&target)
+            }
+            Some(ExprView::BorrowField { base, .. }) => {
+                self.mut_ptr_vars.contains_key(&base)
+                    || self.elem_borrow_origins.contains_key(&base)
+            }
+            _ => true,
+        }
+    }
+
+    pub(in crate::mir::lower) fn expr_yields_any_ref(
+        &self,
+        expr_id: ExprId,
+        depth: usize,
+    ) -> bool {
+        if expr_id == ExprId::NONE || depth >= 16 {
+            return false;
+        }
+        if self.expr_yields_mut_ptr(expr_id, 0).is_some() {
+            return true;
+        }
+        let expr_id = self.unwrap_pin_expr(expr_id);
+        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
+            return false;
+        };
+        match view {
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
+                self.expr_yields_any_ref(then_expr, depth + 1)
+                    || (has_else && self.expr_yields_any_ref(else_expr, depth + 1))
+            }
+            ExprView::Match {
+                arm_start,
+                arm_count,
+                ..
+            } => self
+                .table
+                .pod
+                .match_arms(arm_start, arm_count)
+                .iter()
+                .any(|arm| self.expr_yields_any_ref(arm.body, depth + 1)),
+            ExprView::Block { tail, .. } | ExprView::UnsafeBlock(tail) => {
+                self.expr_yields_any_ref(tail, depth + 1)
+            }
+            ExprView::Call { callee, .. } => {
+                self.resolve_ast_callee(callee).is_some_and(|(ct, _, f)| {
+                    f.return_ty.borrow_kind().is_some()
+                        || ct
+                            .functions
+                            .iter()
+                            .position(|cf| std::ptr::eq(cf, f))
+                            .and_then(|idx| ct.ret_borrow(idx))
+                            .is_some()
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn emit_rvalue_temp_addr(&mut self, expr_id: ExprId, dst_ptr_slot: u16) {
+        let tmp = if let Some((val_ty, slots)) = self.infer_expr_agg_info(expr_id) {
+            let slot = self.alloc_agg(slots.max(1));
+            let _ = self.lower_owned_agg_into_slots(expr_id, slot, val_ty);
+            self.push_stmt_temp_drop(slot, val_ty, Some(expr_id));
+            slot
+        } else {
+            let val_ty = self.infer_expr_scalar_ty(expr_id, 0).unwrap_or(TypeId::I32);
+            let slots = self.scalar_slot_count(val_ty).max(1);
+            let vr = (self.eval_expr_cb)(self, expr_id);
+            let slot = self.alloc_agg(slots);
+            self.emit_scalar_stack_store(slot, 0, false, vr, val_ty);
+            slot
+        };
+        self.insts.push(MirInst::PtrOp(MirPtrOp::AddrOfSlot {
+            ptr_slot: dst_ptr_slot,
+            base_slot: tmp,
+            index_reg: 0,
+            has_index: false,
+        }));
+    }
+
+    pub(in crate::mir::lower) fn coerce_agg_slot_to_slice(
+        &mut self,
+        src_slot: u16,
+        src_ty: TypeId,
+        dst_slice_slot: Option<u16>,
+    ) -> Option<u16> {
+        let len_imm = match src_ty.strip_ref().classify() {
+            TypeKind::Array(_, n) | TypeKind::ArrayI32(n) => Some(n as i32),
+            TypeKind::Vec(_) => None,
+            _ => return None,
+        };
+        let dst = dst_slice_slot.unwrap_or_else(|| self.alloc_agg(4));
+        if let Some(len) = len_imm {
+            self.emit_addr_of_slot(dst, src_slot);
+            let lr = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: lr, imm: len });
+            self.insts.push(MirInst::StackStore {
+                base_slot: dst + 2,
+                index_reg: 0,
+                has_index: false,
+                src: lr,
+            });
+        } else {
+            let _ = self.copy_agg_slots(src_slot, dst, 3);
+        }
+        let zr = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+        self.insts.push(MirInst::StackStore {
+            base_slot: dst + 3,
+            index_reg: 0,
+            has_index: false,
+            src: zr,
+        });
+        Some(dst)
+    }
 }

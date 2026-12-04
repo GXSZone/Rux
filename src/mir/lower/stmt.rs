@@ -4,7 +4,7 @@ use crate::core::pod_ast::{ExprView, StmtView};
 use crate::core::{BorrowKind, StmtId, SymbolId, TypeId, TypeKind};
 use super::super::agg_help::{
     expr_has_borrow_root, is_str_like_ty, resolve_nested_agg_slot, resolve_struct_field_layout,
-    strip_mut_ref_target,
+    strip_mut_ref_target, ty_needs_ref_identity,
 };
 use super::super::drop_lower::{DropResource, DropScopeTracker};
 use super::super::fn_ctx::{FnLowerer, PtrOrigin, SavedSymBinding};
@@ -394,11 +394,29 @@ impl<'a> FnLowerer<'a> {
                                 let mut_ptr_bare_ty = if !is_promoted_dyn_str
                                     && !matches!(init_view, ExprView::ArrayLit { .. })
                                 {
-                                    self.expr_yields_mut_ptr(init, 0).or_else(|| {
-                                        (ty.borrow_kind() == Some(BorrowKind::Mutable)
-                                            && !ty.is_dyn_fat_ptr())
+                                    self.expr_yields_mut_ptr(init, 0)
+                                        .or_else(|| {
+                                            (ty.borrow_kind() == Some(BorrowKind::Mutable)
+                                                && !ty.is_dyn_fat_ptr())
                                             .then(|| strip_mut_ref_target(ty))
-                                    })
+                                        })
+                                        .or_else(|| {
+                                            self.expr_yields_any_ref(init, 0)
+                                                .then(|| {
+                                                    if ty != TypeId::UNKNOWN {
+                                                        self.resolve_mir_ty(ty).strip_ref()
+                                                    } else {
+                                                        self.infer_expr_agg_info(init)
+                                                            .map(|(t, _)| t.strip_ref())
+                                                            .unwrap_or(TypeId::UNKNOWN)
+                                                    }
+                                                })
+                                                .filter(|&bare| {
+                                                    bare != TypeId::UNKNOWN
+                                                        && self.is_agg_ty(bare)
+                                                        && ty_needs_ref_identity(self.table, bare, 0)
+                                                })
+                                        })
                                 } else {
                                     None
                                 };

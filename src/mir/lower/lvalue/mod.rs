@@ -876,8 +876,12 @@ impl<'a> FnLowerer<'a> {
                 self.emit_store_mut_ptr(inner, dst_ptr_slot);
             }
             ExprView::If { .. } | ExprView::Match { .. } | ExprView::Block { .. } => {
-                let dest_ty = self.mut_ptr_eval_dest_ty(expr_id);
-                let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, dest_ty);
+                if self.expr_yields_any_ref(expr_id, 0) {
+                    let dest_ty = self.mut_ptr_eval_dest_ty(expr_id);
+                    let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, dest_ty);
+                } else {
+                    self.emit_rvalue_temp_addr(expr_id, dst_ptr_slot);
+                }
             }
             ExprView::Call {
                 callee,
@@ -888,9 +892,11 @@ impl<'a> FnLowerer<'a> {
                 if cname == "__elem_borrow" && arg_count >= 1 {
                     let last = *self.table.pod.expr_list(list_start, arg_count).last().unwrap();
                     self.emit_store_mut_ptr(last, dst_ptr_slot);
-                } else {
+                } else if self.expr_yields_any_ref(expr_id, 0) {
                     let dest_ty = self.mut_ptr_eval_dest_ty(expr_id);
                     let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, dest_ty);
+                } else {
+                    self.emit_rvalue_temp_addr(expr_id, dst_ptr_slot);
                 }
             }
             ExprView::Deref(inner) => {
@@ -916,6 +922,18 @@ impl<'a> FnLowerer<'a> {
                             let _ = self.copy_agg_slots(bslot, dst_ptr_slot, 2);
                         }
                     }
+                } else if self
+                    .infer_expr_agg_info(inner)
+                    .is_some_and(|(pty, _)| pty.is_raw_ptr() && !pty.is_dyn_fat_ptr())
+                    || matches!(
+                        self.table.pod.expr_node(inner).map(|(v, _)| v),
+                        Some(ExprView::Call { callee, .. })
+                            if self
+                                .resolve_ast_callee(callee)
+                                .is_some_and(|(_, _, f)| f.return_ty.is_raw_ptr())
+                    )
+                {
+                    let _ = self.lower_raw_ptr_into_slot(inner, dst_ptr_slot);
                 } else {
                     self.emit_store_mut_ptr(inner, dst_ptr_slot);
                 }

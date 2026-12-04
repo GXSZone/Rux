@@ -437,7 +437,30 @@ impl<'a> PodParser<'a> {
                 }
                 _ => self.table.pod.push_expr(ExprView::UnaryNeg(rhs), sp),
             },
-            PrefixOpKind::Star => self.table.pod.push_expr(ExprView::Deref(rhs), sp),
+            PrefixOpKind::Star => {
+                if let Some((guard_pfx, _)) = self
+                    .resolve_expr_type(rhs)
+                    .and_then(|t| self.sync_guard_struct_info(t))
+                {
+                    return self.push_recv_call(&format!("{}::get", guard_pfx), rhs, &[], sp);
+                }
+                if let Some(arc_pfx) = self.resolve_expr_type(rhs).and_then(|t| {
+                    let TypeKind::Struct(sidx) = t.strip_ref().classify() else {
+                        return None;
+                    };
+                    let sname = self.table.symbols.resolve(self.table.structs.get(sidx)?.name);
+                    (sname == "std::sync::Arc"
+                        || sname.starts_with("std::sync::Arc_")
+                        || sname == "Arc"
+                        || sname.starts_with("Arc_"))
+                    .then(|| sname.to_string())
+                }) {
+                    if self.has_method_or_template(&arc_pfx, "deref_inner") {
+                        return self.push_recv_call(&format!("{}::deref_inner", arc_pfx), rhs, &[], sp);
+                    }
+                }
+                self.table.pod.push_expr(ExprView::Deref(rhs), sp)
+            }
         }
     }
 
@@ -750,7 +773,7 @@ impl<'a> PodParser<'a> {
                             continue;
                         }
 
-                        let struct_prefix = self
+                        let mut struct_prefix = self
                             .infer_expr_struct_idx(expr)
                             .and_then(|sidx| self.table.structs.get(sidx))
                             .map(|sd| self.table.symbols.resolve(sd.name).to_string())
@@ -819,6 +842,28 @@ impl<'a> PodParser<'a> {
                                 }
                             })
                             .unwrap_or_else(|| "Self".to_string());
+
+                        if (struct_prefix == "std::sync::Arc"
+                            || struct_prefix.starts_with("std::sync::Arc_")
+                            || struct_prefix == "Arc"
+                            || struct_prefix.starts_with("Arc_"))
+                            && !self.has_method_or_template(&struct_prefix, &mname)
+                            && self.has_method_or_template(&struct_prefix, "deref_inner")
+                        {
+                            expr = self.push_recv_call(
+                                &format!("{}::deref_inner", struct_prefix),
+                                expr,
+                                &[],
+                                sp,
+                            );
+                            if let Some(inner_pfx) = self
+                                .infer_expr_struct_idx(expr)
+                                .and_then(|sidx| self.table.structs.get(sidx))
+                                .map(|sd| self.table.symbols.resolve(sd.name).to_string())
+                            {
+                                struct_prefix = inner_pfx;
+                            }
+                        }
 
                         let _ = self.ensure_trait_default_method_monomorphized(&struct_prefix, &mname);
                         if mname == "clone"
@@ -940,4 +985,27 @@ impl<'a> PodParser<'a> {
         expr
     }
 
+    pub(in crate::syntax) fn sync_guard_struct_info(&self, ty: TypeId) -> Option<(String, TypeId)> {
+        let TypeKind::Struct(sidx) = ty.strip_ref().classify() else {
+            return None;
+        };
+        let sd = self.table.structs.get(sidx)?;
+        let sname = self.table.symbols.resolve(sd.name);
+        let short = sname.rsplit("::").next().unwrap_or(sname);
+        let trimmed = short.strip_prefix("__").unwrap_or(short);
+        if trimmed.starts_with("MutexGuard")
+            || trimmed.starts_with("RwLockReadGuard")
+            || trimmed.starts_with("RwLockWriteGuard")
+        {
+            let inner_ty = sd
+                .fields
+                .get(1)
+                .and_then(|f| f.ty.strip_one_raw_ptr())
+                .map(|(inner, _)| inner)
+                .unwrap_or(TypeId::I32);
+            Some((sname.to_string(), inner_ty))
+        } else {
+            None
+        }
+    }
 }

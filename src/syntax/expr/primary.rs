@@ -657,6 +657,8 @@ impl<'a> PodParser<'a> {
                 let final_name = if joined == "std::thread::spawn" && args.len() == 1 {
                     self.ensure_thread_spawn_join_handle(args[0]);
                     joined
+                } else if let Some(net_fn) = self.rewrite_std_net_str_call(&joined, &args) {
+                    net_fn
                 } else {
                     self.resolve_qualified_std_generic_call(&joined, &explicit_targs, &args)
                         .or_else(|| self.try_monomorphize_fn_call(&joined, &explicit_targs, &args))
@@ -782,6 +784,8 @@ impl<'a> PodParser<'a> {
                 let norm_callee = if norm_target == "std::thread::spawn" && args.len() == 1 {
                     self.ensure_thread_spawn_join_handle(args[0]);
                     norm_target
+                } else if let Some(net_fn) = self.rewrite_std_net_str_call(&norm_target, &args) {
+                    net_fn
                 } else {
                     let mono_name = self
                         .try_monomorphize_fn_call(&target_name, &explicit_targs, &args)
@@ -1054,19 +1058,14 @@ impl<'a> PodParser<'a> {
             self.record_match_hint_from_arm_types(match_eid, &[(then_expr, then_ty), (else_expr, else_ty)]);
             return match_eid;
         }
-        let prev_exp_float = self.expected_float_ty;
-        let prev_exp_int = self.expected_int_ty;
-        self.expected_float_ty = None;
-        self.expected_int_ty = None;
+        let (prev_exp_float, prev_exp_int) = (self.expected_float_ty, self.expected_int_ty);
+        (self.expected_float_ty, self.expected_int_ty) = (None, None);
         let cond = self.parse_sub_expr(0);
-        self.expected_float_ty = prev_exp_float;
-        self.expected_int_ty = prev_exp_int;
+        (self.expected_float_ty, self.expected_int_ty) = (prev_exp_float, prev_exp_int);
         self.expect(TokenKind::LBrace, "`{`");
         let then_expr = self.parse_sub_expr(0);
         let rb_then = self.expect(TokenKind::RBrace, "`}`");
-        let mut else_expr = ExprId::NONE;
-        let mut has_else = false;
-        let mut end_pos = rb_then.span.end;
+        let (mut else_expr, mut has_else, mut end_pos) = (ExprId::NONE, false, rb_then.span.end);
         if self.peek().kind == TokenKind::KwElse {
             self.advance();
             if self.peek().kind == TokenKind::KwIf {
@@ -1081,14 +1080,18 @@ impl<'a> PodParser<'a> {
                 end_pos = self.expect(TokenKind::RBrace, "`}`").span.end;
             }
         }
-        self.table.pod.push_expr(
-            ExprView::If {
-                cond,
-                then_expr,
-                else_expr,
-                has_else,
-            },
-            Span::new(kw_tok.span.start, end_pos),
-        )
+        let view = ExprView::If { cond, then_expr, else_expr, has_else };
+        self.table.pod.push_expr(view, Span::new(kw_tok.span.start, end_pos))
+    }
+
+    fn rewrite_std_net_str_call(&self, name: &str, args: &[ExprId]) -> Option<String> {
+        if args.len() == 1 && (self.is_slice_expr(args[0]) || self.is_string_expr(args[0])) {
+            return match name {
+                "std::net::TcpListener::bind" => Some("std::net::TcpListener::bind_str".to_string()),
+                "std::net::TcpStream::connect" => Some("std::net::TcpStream::connect_str".to_string()),
+                _ => None,
+            };
+        }
+        None
     }
 }

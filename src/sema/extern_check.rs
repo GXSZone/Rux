@@ -301,9 +301,10 @@ pub(super) fn check_extern_fn_call(
             && decl.abi == crate::core::ext_meta::ExternAbi::Rust
             && cname.contains("::")
             && exp_ty.is_explicit_ref()
+            && !exp_ty.is_dyn_fat_ptr()
             && !matches!(
                 table.pod.expr_node(arg_eid).map(|(v, _)| v),
-                Some(ExprView::Borrow { .. })
+                Some(ExprView::Borrow { .. } | ExprView::DynCoerce { .. })
             );
         let check_ty = if is_rust_method_autoref {
             exp_ty.strip_one_ref()

@@ -52,7 +52,15 @@ impl<'a> MonoAstRemapper<'a> {
     fn remap_callee_symbol(&mut self, sym: SymbolId, args: &[ExprId]) -> SymbolId {
         let raw = up_sym(&self.unit.blob, sym).to_string();
         let resolved = self.import_aliases.get(&raw).cloned().unwrap_or_else(|| {
-            if !raw.contains("::") && self.unit.blob.functions.iter().any(|f| f.name == sym) {
+            let in_unit = !raw.starts_with("std::")
+                && !raw.starts_with("core::")
+                && self
+                    .unit
+                    .blob
+                    .functions
+                    .iter()
+                    .any(|f| up_sym(&self.unit.blob, f.name) == raw);
+            if in_unit {
                 qual_name(self.crate_name, &raw)
             } else {
                 raw.clone()

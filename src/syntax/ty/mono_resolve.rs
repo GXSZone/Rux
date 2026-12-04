@@ -896,7 +896,7 @@ impl<'a> PodParser<'a> {
         explicit_targs: &[String],
         args: &[ExprId],
     ) -> Option<String> {
-        if !(joined.starts_with("std::") || joined.starts_with("core::")) {
+        if !joined.contains("::") {
             return None;
         }
         let (prefix, method) = joined.rsplit_once("::")?;
@@ -940,11 +940,9 @@ pub(super) fn resolve_std_generic_template_name<'a>(
     if generic_templates.contains_key(raw_name) {
         return Some(raw_name);
     }
-    if raw_name.starts_with("std::") || raw_name.starts_with("core::") {
-        if let Some((_, short)) = raw_name.rsplit_once("::") {
-            if generic_templates.contains_key(short) {
-                return Some(short);
-            }
+    if let Some((_, short)) = raw_name.rsplit_once("::") {
+        if generic_templates.contains_key(short) {
+            return Some(short);
         }
     }
     None

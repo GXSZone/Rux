@@ -6,9 +6,10 @@
 use crate::core::cold_meta::{
     AssocBindingSpec, AssocProjMeta, AssocTypeSpec, AsyncMachineMeta, AsyncSuspendVarSpec,
     AstColdMeta, CaptureMode, ClosureCaptureSpec, ClosureFnKind, ClosureMeta, DynCallMeta,
-    DynTraitSpec, FnPtrSig, FnTraitBoundsMeta, GenericParamKind, GenericParamSpec,
-    ImplTraitBoundsMeta, InlineHint, LangItem, ProcMacroKind, ProcMacroMeta, TraitBoundSpec,
-    TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef, VTableMeta, WherePredicateSpec,
+    DynTraitSpec, ExportedGenericImpl, ExportedGenericTemplate, FnPtrSig, FnTraitBoundsMeta,
+    GenericParamKind, GenericParamSpec, ImplTraitBoundsMeta, InlineHint, LangItem, ProcMacroKind,
+    ProcMacroMeta, TraitBoundSpec, TraitDefExt, TraitImplExt, TraitMethodSig, TupleMeta, UnionDef,
+    VTableMeta, WherePredicateSpec,
 };
 use crate::core::ext_meta::{
     AstExtMeta, CrateType, ExternAbi, ExternFnDecl, ExternLinkLib, ExternStaticDecl, FnExportMeta,
@@ -77,6 +78,11 @@ pub(in crate::core) struct BinR<'a> {
 impl<'a> BinR<'a> {
     pub(in crate::core) fn new(raw: &'a [u8]) -> Self {
         Self { raw, pos: 0 }
+    }
+
+    #[inline]
+    pub(in crate::core) fn remaining(&self) -> usize {
+        self.raw.len().saturating_sub(self.pos)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
@@ -671,6 +677,27 @@ impl AstColdMeta {
             w.span(pm.span);
         });
         encode_ext_meta(&self.ext, &mut w);
+        w.slice(&self.generic_templates, |w, gt| {
+            w.str(&gt.name);
+            w.bool(gt.is_copy);
+            w.bool(gt.is_enum);
+            w.slice(&gt.type_params, |w, tp| w.str(tp));
+            w.slice(&gt.body_tokens, |w, (is_id, lex)| {
+                w.bool(*is_id);
+                w.str(lex);
+            });
+            w.slice(&gt.impl_blocks, |w, imp| {
+                w.bool(imp.trait_prefix.is_some());
+                if let Some(tp) = &imp.trait_prefix {
+                    w.str(tp);
+                }
+                w.slice(&imp.impl_type_params, |w, tp| w.str(tp));
+                w.slice(&imp.body_tokens, |w, (is_id, lex)| {
+                    w.bool(*is_id);
+                    w.str(lex);
+                });
+            });
+        });
         w.buf
     }
 
@@ -930,6 +957,24 @@ impl AstColdMeta {
             })
         })?;
         cold.ext = decode_ext_meta(&mut r)?;
+        if r.remaining() > 0 {
+            cold.generic_templates = r.vec(|r| {
+                Ok(ExportedGenericTemplate {
+                    name: r.str()?,
+                    is_copy: r.bool()?,
+                    is_enum: r.bool()?,
+                    type_params: r.vec(|r| r.str())?,
+                    body_tokens: r.vec(|r| Ok((r.bool()?, r.str()?)))?,
+                    impl_blocks: r.vec(|r| {
+                        Ok(ExportedGenericImpl {
+                            trait_prefix: if r.bool()? { Some(r.str()?) } else { None },
+                            impl_type_params: r.vec(|r| r.str())?,
+                            body_tokens: r.vec(|r| Ok((r.bool()?, r.str()?)))?,
+                        })
+                    })?,
+                })
+            })?;
+        }
         Ok(cold)
     }
 }

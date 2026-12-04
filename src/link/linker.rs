@@ -42,8 +42,14 @@ impl StaticLinker {
 
     fn build_mir_ext_opts(mir_mod: &MirModule, base: Option<&ExtLinkOptions>) -> ExtLinkOptions {
         let mut opts = base.cloned().unwrap_or_default();
-        if opts.extern_imports.is_empty() && !mir_mod.extern_imports.is_empty() {
+        if !mir_mod.extern_imports.is_empty() {
+            let extra = std::mem::take(&mut opts.extern_imports);
             opts.extern_imports = mir_mod.extern_imports.clone();
+            for imp in extra {
+                if !opts.extern_imports.iter().any(|e| e.link_name == imp.link_name) {
+                    opts.extern_imports.push(imp);
+                }
+            }
         }
         for mf in &mir_mod.functions {
             if let Some(ref exp_name) = mf.export_symbol {

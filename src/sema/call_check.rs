@@ -163,6 +163,10 @@ pub(super) fn check_call_expr(
     let call_args = table.pod.expr_list(list_start, arg_count);
     let cname = table.symbols.resolve(callee);
     let builtin = is_builtin_callee(cname);
+    let is_catch_unwind = matches!(
+        cname,
+        "std::panic::catch_unwind" | "panic::catch_unwind" | "catch_unwind"
+    );
     if !builtin && !table.functions.iter().any(|f| f.name == callee) {
         let is_local_callable = matches!(
             checker.query(table, BorrowQuery::IsDeclaredVar(callee)),
@@ -185,7 +189,9 @@ pub(super) fn check_call_expr(
     }
     if !builtin {
         if let Some(f) = table.functions.iter().find(|f| f.name == callee) {
-            if !f.is_generic && call_args.len() != f.params.len() {
+            let arity_ok =
+                call_args.len() == f.params.len() || (is_catch_unwind && call_args.len() == 1);
+            if !f.is_generic && !arity_ok {
                 report.push_simple(
                     "E0401",
                     format!(
@@ -433,6 +439,9 @@ pub(super) fn check_call_expr(
         if !builtin {
             apply_call_arg_ownership(table, callee, arg_idx, item, sp, checker, report);
         }
+    }
+    if is_catch_unwind && call_args.len() == 1 {
+        return;
     }
     if !builtin {
         check_closure_trait_method_call(table, callee, call_args, sp, checker, report);
@@ -1069,30 +1078,11 @@ pub(super) fn check_mut_receiver_path(
             );
             if tail != ExprId::NONE {
                 check_mut_receiver_path(
-                    table,
-                    view_masks,
-                    tail,
-                    cname,
-                    sp,
-                    in_loop,
-                    cb,
-                    checker,
-                    report,
-                    depth + 1,
+                    table, view_masks, tail, cname, sp, in_loop, cb, checker, report, depth + 1,
                 );
             }
             checker.flow(FlowOp::ExitScope);
         }
-        _ => {
-            (cb.check_expr_in)(
-                table,
-                view_masks,
-                expr_id,
-                in_loop,
-                cb.check_stmts,
-                checker,
-                report,
-            );
-        }
+        _ => (cb.check_expr_in)(table, view_masks, expr_id, in_loop, cb.check_stmts, checker, report),
     }
 }

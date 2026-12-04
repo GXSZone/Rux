@@ -774,6 +774,20 @@ impl<'a> FnLowerer<'a> {
                         CallArgEntry::KIND_PTR,
                     );
                 }
+                if self.expr_yields_dynamic_mut_ptr(arg_eid)
+                    || (param_is_borrowed
+                        && param_is_agg
+                        && !matches!(pty, TypeId::STR | TypeId::BYTES)
+                        && crate::mir::agg_help::ty_needs_ref_identity(self.table, pty, 0))
+                {
+                    let ptr_slot = self.alloc_agg(2);
+                    self.emit_store_mut_ptr(arg_eid, ptr_slot);
+                    return CallArgEntry::new(
+                        ptr_slot,
+                        CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+                        CallArgEntry::KIND_PTR,
+                    );
+                }
             }
 
             if (pty.is_raw_ptr() && !pty.is_dyn_fat_ptr()) || pty.is_fn_ptr() {
@@ -891,8 +905,14 @@ impl<'a> FnLowerer<'a> {
                                 }
                             }
                         }
+                        let pass_slot = if matches!(pty, TypeId::STR | TypeId::BYTES) {
+                            self.coerce_agg_slot_to_slice(src_slot, src_ty, None)
+                                .unwrap_or(src_slot)
+                        } else {
+                            src_slot
+                        };
                         return CallArgEntry::new(
-                            src_slot,
+                            pass_slot,
                             CallArgEntry::IS_PTR,
                             CallArgEntry::KIND_PTR,
                         );
@@ -944,9 +964,15 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 if param_is_borrowed {
-                    if let Some((slot, _)) = self.eval_temp_agg_borrowed_slot_arr(arg_eid) {
+                    if let Some((slot, slot_ty)) = self.eval_temp_agg_borrowed_slot_arr(arg_eid) {
+                        let pass_slot = if matches!(pty, TypeId::STR | TypeId::BYTES) {
+                            self.coerce_agg_slot_to_slice(slot, slot_ty, None)
+                                .unwrap_or(slot)
+                        } else {
+                            slot
+                        };
                         return CallArgEntry::new(
-                            slot,
+                            pass_slot,
                             CallArgEntry::IS_PTR,
                             CallArgEntry::KIND_PTR,
                         );

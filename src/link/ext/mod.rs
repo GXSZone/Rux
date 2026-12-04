@@ -16,7 +16,7 @@ mod tests;
 #[cfg(test)]
 mod tests_ar;
 
-pub use reloc_emit::emit_relocatable_object;
+pub use reloc_emit::{emit_relocatable_object, emit_relocatable_object_with_externs};
 
 use self::ar::{register_object_symbols, ArArchive};
 use self::coff::parse_coff_obj;
@@ -462,6 +462,18 @@ pub(in crate::link) fn link_objects_with_ext(
             }
         }
     }
+    for vt in vtables {
+        if let Some(df) = &vt.drop_fn {
+            if !defined.contains(df) {
+                undefined.insert(df.clone());
+            }
+        }
+        for m in &vt.methods {
+            if !defined.contains(m) {
+                undefined.insert(m.clone());
+            }
+        }
+    }
 
     let mut ext_objects = explicit_ext_objs;
     for obj in &ext_objects {
@@ -575,15 +587,44 @@ pub(in crate::link) fn link_objects_with_ext(
     let rodata_start = code.len();
     let fn_strings = append_strings(&mut code, objects, &emitted_offsets)?;
     let float_pool = append_floats(&mut code, objects, &emitted_offsets);
-    let vtable_offsets = append_vtable_pool(
-        &mut code,
-        vtables,
-        objects,
-        &emitted_offsets,
-        opt == OptLevel::O2,
-        gc_entry.is_some(),
-        &mut symbol_offsets,
-    )?;
+    let vtable_offsets = if vtables.is_empty() || ext_objects.is_empty() {
+        append_vtable_pool(
+            &mut code,
+            vtables,
+            objects,
+            &emitted_offsets,
+            opt == OptLevel::O2,
+            gc_entry.is_some(),
+            &mut symbol_offsets,
+        )?
+    } else {
+        let mut vt_syms = symbol_offsets.clone();
+        for (o_idx, obj) in ext_objects.iter().enumerate() {
+            for sym in &obj.symbols {
+                if sym.name.is_empty() || sym.binding == ExtSymBinding::Undefined {
+                    continue;
+                }
+                if let Some(placed) = sym.section_idx.and_then(|si| ext_sec_placed[o_idx][si]) {
+                    vt_syms.entry(sym.name.clone()).or_insert(placed.local_offset + sym.offset as usize);
+                }
+            }
+        }
+        let res = append_vtable_pool(
+            &mut code,
+            vtables,
+            objects,
+            &emitted_offsets,
+            opt == OptLevel::O2,
+            gc_entry.is_some(),
+            &mut vt_syms,
+        )?;
+        for (vt, off_opt) in vtables.iter().zip(res.iter()) {
+            if let (Some(off), false) = (off_opt, vt.symbol_name.is_empty()) {
+                symbol_offsets.entry(vt.symbol_name.clone()).or_insert(*off);
+            }
+        }
+        res
+    };
 
     let mut rux_data_placed: Vec<Vec<PlacedSection>> = vec![Vec::new(); objects.len()];
     for (o_idx, obj) in objects.iter().enumerate() {
@@ -686,6 +727,18 @@ pub(in crate::link) fn link_objects_with_ext(
                     bss_size += sec.bss_size;
                 }
                 _ => {}
+            }
+        }
+    }
+    for vt in vtables {
+        if let Some(df) = &vt.drop_fn {
+            if !defined.contains(df) {
+                undefined.insert(df.clone());
+            }
+        }
+        for m in &vt.methods {
+            if !defined.contains(m) {
+                undefined.insert(m.clone());
             }
         }
     }

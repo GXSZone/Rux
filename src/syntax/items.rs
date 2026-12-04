@@ -15,6 +15,39 @@ use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use crate::syntax::parser::layout::ParsedStructField;
 use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 
+fn is_builtin_std_generic_template(name: &str) -> bool {
+    crate::core::rmeta::is_implicit_std_item_name(name)
+        || matches!(
+            name,
+            "Box"
+                | "Vec"
+                | "HashMap"
+                | "BTreeMap"
+                | "Rc"
+                | "Arc"
+                | "Mutex"
+                | "RwLock"
+                | "OnceLock"
+                | "Sender"
+                | "Receiver"
+                | "JoinHandle"
+                | "BufReader"
+                | "BufWriter"
+                | "Option"
+                | "Result"
+                | "Poll"
+                | "Pin"
+                | "ChannelPair"
+                | "ChannelShared"
+                | "MutexGuard"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "RcBox"
+                | "ArcInner"
+                | "LocalKey"
+        )
+}
+
 impl<'a> PodParser<'a> {
     pub fn parse_module(source: &'a str) -> Result<AstTable, Vec<ParseError>> {
         Self::parse_module_inner(source, None)
@@ -88,6 +121,31 @@ impl<'a> PodParser<'a> {
         p.apply_lazy_std_injection(Self::parse_std_shard_items);
         p.parse_item_sequence(false);
         if p.errors.is_empty() {
+            let mut exported: Vec<_> = p
+                .generic_templates
+                .iter()
+                .filter(|(name, _)| !is_builtin_std_generic_template(name))
+                .collect();
+            exported.sort_by(|a, b| a.0.cmp(b.0));
+            *p.table.cold.pools_mut().generic_templates = exported
+                .into_iter()
+                .map(|(_, gt)| crate::core::cold_meta::ExportedGenericTemplate {
+                    name: gt.name.clone(),
+                    is_copy: gt.is_copy,
+                    is_enum: gt.is_enum,
+                    type_params: gt.type_params.clone(),
+                    body_tokens: gt.body_tokens.clone(),
+                    impl_blocks: gt
+                        .impl_blocks
+                        .iter()
+                        .map(|imp| crate::core::cold_meta::ExportedGenericImpl {
+                            trait_prefix: imp.trait_prefix.clone(),
+                            impl_type_params: imp.impl_type_params.clone(),
+                            body_tokens: imp.body_tokens.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
             Ok(p.table)
         } else {
             Err(p.errors)
@@ -167,7 +225,9 @@ impl<'a> PodParser<'a> {
                     }
                 }
                 TokenKind::Ident if self.peek_lex() == "extern" => {
-                    if self.is_extern_block_start() {
+                    if self.peek_n(1).kind == TokenKind::Ident && self.peek_n_lex(1) == "crate" {
+                        self.parse_extern_crate_decl();
+                    } else if self.is_extern_block_start() {
                         self.parse_extern_block(attrs);
                     } else {
                         self.parse_function(attrs);
@@ -186,6 +246,17 @@ impl<'a> PodParser<'a> {
                 }
             }
         }
+    }
+
+    fn parse_extern_crate_decl(&mut self) {
+        self.advance(); // `extern`
+        self.advance(); // `crate`
+        let _ = self.expect_idx(TokenKind::Ident, "crate name");
+        if self.peek().kind == TokenKind::KwAs {
+            self.advance();
+            let _ = self.expect_idx(TokenKind::Ident, "crate alias");
+        }
+        let _ = self.expect(TokenKind::Semi, "`;`");
     }
 
     fn parse_mod_decl(&mut self, attrs: ParsedAttrFlags) {
@@ -251,7 +322,7 @@ impl<'a> PodParser<'a> {
         if resolved.is_empty() {
             return;
         }
-        if matches!(resolved[0].as_str(), "std" | "core") {
+        if matches!(resolved[0].as_str(), "std" | "core" | "proc_macro") {
             let joined = resolved.join("::");
             self.register_std_use(&joined, alias.as_deref(), is_glob);
             return;

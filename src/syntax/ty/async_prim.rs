@@ -529,6 +529,63 @@ impl<'a> PodParser<'a> {
         fn_sym
     }
 
+    fn normalize_raw_waker_vtable_arg(&mut self, eid: ExprId, sp: Span) -> ExprId {
+        match self.table.pod.expr_node(eid).map(|(v, _)| v) {
+            Some(ExprView::UnsafeBlock(inner)) => {
+                let norm = self.normalize_raw_waker_vtable_arg(inner, sp);
+                if norm != inner {
+                    return self.table.pod.push_expr(ExprView::UnsafeBlock(norm), sp);
+                }
+            }
+            Some(ExprView::Block {
+                stmt_start,
+                stmt_len: 0,
+                tail,
+            }) if tail != ExprId::NONE => {
+                let norm = self.normalize_raw_waker_vtable_arg(tail, sp);
+                if norm != tail {
+                    return self.table.pod.push_expr(
+                        ExprView::Block {
+                            stmt_start,
+                            stmt_len: 0,
+                            tail: norm,
+                        },
+                        sp,
+                    );
+                }
+            }
+            Some(ExprView::Deref(ptr_expr)) => {
+                let inner_ty = self
+                    .resolve_expr_type(eid)
+                    .unwrap_or(TypeId::UNKNOWN);
+                if inner_ty != TypeId::UNKNOWN {
+                    return self.table.pod.push_expr(
+                        ExprView::Cast {
+                            expr: ptr_expr,
+                            ty: TypeId::raw_ptr_of(inner_ty, false),
+                        },
+                        sp,
+                    );
+                }
+                return ptr_expr;
+            }
+            _ => {}
+        }
+        if let Some(vt_ty) = self.resolve_elem_expr_type_preserving_borrow(eid) {
+            if vt_ty.borrow_kind().is_some() {
+                let ptr_ty = TypeId::raw_ptr_of(vt_ty.strip_one_ref(), false);
+                return self.table.pod.push_expr(
+                    ExprView::Cast {
+                        expr: eid,
+                        ty: ptr_ty,
+                    },
+                    sp,
+                );
+            }
+        }
+        eid
+    }
+
     pub(in crate::syntax) fn try_lower_async_primitive_path_call(
         &mut self,
         joined: &str,
@@ -536,6 +593,46 @@ impl<'a> PodParser<'a> {
         sp: Span,
     ) -> Option<ExprId> {
         let short = strip_async_std_prefix(joined);
+        if short == "RawWaker::new" && args.len() == 2 {
+            let arg1 = self.normalize_raw_waker_vtable_arg(args[1], sp);
+            let callee = self.table.symbols.intern("RawWaker::new");
+            let (list_start, arg_count) = self.table.pod.push_expr_list(&[args[0], arg1]);
+            return Some(self.table.pod.push_expr(
+                ExprView::Call {
+                    callee,
+                    list_start,
+                    arg_count,
+                },
+                sp,
+            ));
+        }
+        if short == "Future::poll" && !args.is_empty() {
+            if let Some(pin_ty) = self.resolve_elem_expr_type_preserving_borrow(args[0]) {
+                if let Some(call) = self.lower_pin_poll_call(args[0], pin_ty, &args[1..], sp) {
+                    return Some(call);
+                }
+            }
+        }
+        if joined != short
+            && matches!(
+                short,
+                "RawWakerVTable::new"
+                    | "Waker::from_raw"
+                    | "Context::from_waker"
+                    | "Pin::new"
+            )
+        {
+            let callee = self.table.symbols.intern(short);
+            let (list_start, arg_count) = self.table.pod.push_expr_list(args);
+            return Some(self.table.pod.push_expr(
+                ExprView::Call {
+                    callee,
+                    list_start,
+                    arg_count,
+                },
+                sp,
+            ));
+        }
         if short == "Pin::new_unchecked" && args.len() == 1 {
             let ptr_ty = self
                 .resolve_elem_expr_type_preserving_borrow(args[0])
@@ -550,6 +647,48 @@ impl<'a> PodParser<'a> {
                 },
                 sp,
             ));
+        }
+        None
+    }
+
+    fn lower_pin_poll_call(
+        &mut self,
+        pin_expr: ExprId,
+        pin_ty: TypeId,
+        rest_args: &[ExprId],
+        sp: Span,
+    ) -> Option<ExprId> {
+        if !pin_ty.is_pin() {
+            return None;
+        }
+        let inner_ptr_ty = pin_ty.pin_inner_ty().unwrap_or(TypeId::UNKNOWN);
+        let target_ty = inner_ptr_ty.strip_ref();
+        if let Some(midx) = target_ty.future_sm_idx() {
+            if let Some(poll_sym) = self
+                .table
+                .cold
+                .async_machine_meta(midx)
+                .map(|m| m.poll_fn_name)
+            {
+                let mut full = Vec::with_capacity(1 + rest_args.len());
+                full.push(pin_expr);
+                full.extend_from_slice(rest_args);
+                let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
+                return Some(self.table.pod.push_expr(
+                    ExprView::Call {
+                        callee: poll_sym,
+                        list_start,
+                        arg_count,
+                    },
+                    sp,
+                ));
+            }
+        }
+        if let crate::core::TypeKind::Struct(sidx) = target_ty.classify() {
+            if let Some(sd) = self.table.structs.get(sidx) {
+                let poll_name = format!("{}::poll", self.table.symbols.resolve(sd.name));
+                return Some(self.push_recv_call(&poll_name, pin_expr, rest_args, sp));
+            }
         }
         None
     }
@@ -576,34 +715,8 @@ impl<'a> PodParser<'a> {
                 ));
             }
             if mname == "poll" {
-                let inner_ptr_ty = recv_ty.pin_inner_ty().unwrap_or(TypeId::UNKNOWN);
-                let target_ty = inner_ptr_ty.strip_ref();
-                if let Some(midx) = target_ty.future_sm_idx() {
-                    if let Some(poll_sym) = self
-                        .table
-                        .cold
-                        .async_machine_meta(midx)
-                        .map(|m| m.poll_fn_name)
-                    {
-                        let mut full = Vec::with_capacity(1 + args.len());
-                        full.push(expr);
-                        full.extend_from_slice(args);
-                        let (list_start, arg_count) = self.table.pod.push_expr_list(&full);
-                        return Some(self.table.pod.push_expr(
-                            ExprView::Call {
-                                callee: poll_sym,
-                                list_start,
-                                arg_count,
-                            },
-                            sp,
-                        ));
-                    }
-                }
-                if let crate::core::TypeKind::Struct(sidx) = target_ty.classify() {
-                    if let Some(sd) = self.table.structs.get(sidx) {
-                        let poll_name = format!("{}::poll", self.table.symbols.resolve(sd.name));
-                        return Some(self.push_recv_call(&poll_name, expr, args, sp));
-                    }
+                if let Some(call) = self.lower_pin_poll_call(expr, recv_ty, args, sp) {
+                    return Some(call);
                 }
             }
         }

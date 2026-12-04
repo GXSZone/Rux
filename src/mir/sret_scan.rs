@@ -433,6 +433,17 @@ fn fn_uses_str_sret_inner(
     if !visited.insert(ptr) {
         return false;
     }
+    if table
+        .cold
+        .query_crate_attr(crate::core::cold_meta::CrateAttrQuery::RlibCrate)
+        || all_modules.iter().any(|(_, m)| {
+            m.cold
+                .query_crate_attr(crate::core::cold_meta::CrateAttrQuery::RlibCrate)
+        })
+        || func.stmt_len == 0
+    {
+        return true;
+    }
     if func.receiver_struct.is_some()
         || func.params.iter().any(|&(_, raw_pty)| {
             let pty = resolve_mir_type(table, raw_pty);

@@ -347,8 +347,10 @@ impl MacroExpander {
     fn expand_scoped_source_with_env_impl(
         source: &str,
         base_dir: Option<&Path>,
+        extra_proc_macros: &[ProcMacroEntry],
     ) -> Result<Option<(Vec<Token>, Vec<String>, MacroEnvLog)>, MacroError> {
-        if !source.contains("macro_rules")
+        if extra_proc_macros.is_empty()
+            && !source.contains("macro_rules")
             && !source.contains("derive")
             && !source.contains("proc_macro")
             && !has_env_proc_macro_hint(source)
@@ -359,6 +361,9 @@ impl MacroExpander {
         let mut expander = MacroExpander::new();
         if let Some(dir) = base_dir {
             expander.set_base_dir(dir);
+        }
+        for pm in extra_proc_macros {
+            expander.register_proc_macro(pm.clone());
         }
         Ok(expander
             .expand_scoped_source_inner(source)?
@@ -420,7 +425,16 @@ pub fn expand_source_tokens_scoped_with_env(
     source: &str,
     base_dir: Option<&Path>,
 ) -> Result<Option<(Vec<Token>, Vec<String>, MacroEnvLog)>, MacroError> {
-    MacroExpander::expand_scoped_source_with_env_impl(source, base_dir)
+    MacroExpander::expand_scoped_source_with_env_impl(source, base_dir, &[])
+}
+
+/// Scope-aware macro preprocessor with externally discovered `proc-macro` dylib entries.
+pub fn expand_source_tokens_scoped_with_proc_macros(
+    source: &str,
+    base_dir: Option<&Path>,
+    proc_macros: &[ProcMacroEntry],
+) -> Result<Option<(Vec<Token>, Vec<String>, MacroEnvLog)>, MacroError> {
+    MacroExpander::expand_scoped_source_with_env_impl(source, base_dir, proc_macros)
 }
 
 #[cfg(test)]

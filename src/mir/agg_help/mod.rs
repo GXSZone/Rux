@@ -649,6 +649,12 @@ pub(in crate::mir) fn ty_needs_ref_identity(
     if res.is_atomic() {
         return true;
     }
+    if let Some(tidx) = res.tuple_idx() {
+        return table
+            .cold
+            .tuple_meta(tidx)
+            .is_some_and(|m| m.elem_types.iter().any(|&et| ty_needs_ref_identity(table, et, depth + 1)));
+    }
     match res.classify() {
         TypeKind::Struct(sidx) => {
             let Some(sd) = table.structs.get(sidx) else {

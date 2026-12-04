@@ -1,20 +1,24 @@
 //! `rustc`-compatible CLI driver (`-vV`, `--print`, `--emit=dep-info,metadata,link`,
 //! `--error-format=json`, `--extern`, `-L`, `-l`, `-C`, and Cargo multi-crate builds).
 
+use super::proc_macro_support::{
+    augment_proc_macro_source, discover_dylib_proc_macros, mask_proc_macro_crate_uses,
+};
 use super::rustc_args::{
     Edition, EmitKind, ErrorFormat, LibSearchKind, PanicStrategy, PrintKind, RustcInvocation,
 };
-use rux::core::cold_meta::AstColdMeta;
 use rux::core::ext_meta::{CfgEnv, CrateType, ExtConfigOp, LinkLibKind};
 use rux::core::pod_ast::AstTable;
 use rux::core::rmeta::{
-    mangle_crate_pub_symbol, CrateMetadataBlob, ExportedMacroRule, ExternCrateRef,
+    decode_cold_meta_snapshot, mangle_crate_pub_symbol, ExportedMacroRule, ExternCrateRef,
 };
-use rux::core::{BorrowKind, OptLevel, SymbolId, TargetTriple, TypeId, TypeKind};
+use rux::core::{OptLevel, TargetTriple};
 use rux::emit::{emit_binary, emit_shared_library, write_binary_to_file};
 use rux::link::ext::{ExtExportSpec, ExtInput, ExtLinkOptions};
-use rux::link::{emit_relocatable_object, StaticLinker};
-use rux::mir::{prepare_extern_mono_ast, ExternCrateRegistry, MirLowerer, MirModule};
+use rux::link::{emit_relocatable_object_with_externs, StaticLinker};
+use rux::mir::{
+    prepare_extern_mono_ast, ExternCrateRegistry, MirExternImport, MirLowerer, MirModule,
+};
 use rux::sema::{
     format_json_artifact_notice, format_json_diagnostic, format_json_message,
     format_json_syntax_diagnostic, populate_ast_view_masks, DiagnosticRenderer, SemaAnalyzer,
@@ -25,9 +29,13 @@ use rux::service::{
     RmetaBuildInput, EDITION_2015, EDITION_2018, EDITION_2021, EDITION_2024,
 };
 use rux::syntax::extern_crate::{
-    expand_source_with_externs_in_dir, inject_extern_crate_items, ExternCrateTable,
+    expand_source_with_externs_in_dir, inject_extern_crate_items, render_extern_type_predecls,
+    ExternCrateTable,
 };
-use rux::syntax::macro_exp::{expand_source_tokens_scoped_with_env, take_last_macro_env_log};
+use rux::syntax::macro_exp::{
+    expand_source_tokens_scoped_with_proc_macros, proc_bridge::ProcMacroEntry,
+    take_last_macro_env_log,
+};
 use rux::syntax::{PodParser, SwarLexer, TokenKind};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -280,6 +288,11 @@ fn find_extern_in_search_dirs(crate_name: &str, lib_dirs: &[super::rustc_args::L
                 if fname.starts_with(&pfx) && fname.ends_with(".rlib") {
                     return Some(p);
                 }
+                if (fname.starts_with(&format!("{}-", norm)) && fname.ends_with(".dll"))
+                    || (fname.starts_with(&pfx) && (fname.ends_with(".so") || fname.ends_with(".dylib")))
+                {
+                    return Some(p);
+                }
                 if fallback_rmeta.is_none() && fname.starts_with(&pfx) && fname.ends_with(".rmeta") {
                     fallback_rmeta = Some(p);
                 }
@@ -292,18 +305,35 @@ fn find_extern_in_search_dirs(crate_name: &str, lib_dirs: &[super::rustc_args::L
     None
 }
 
+struct ResolvedExterns {
+    table: ExternCrateTable,
+    proc_macros: Vec<ProcMacroEntry>,
+    pm_crates: HashSet<String>,
+}
+
 fn resolve_all_externs(
     inv: &RustcInvocation,
     dep_paths: &mut Vec<PathBuf>,
     link_inputs: &mut Vec<ExtInput>,
-) -> Result<ExternCrateTable, CompileFailure> {
+) -> Result<ResolvedExterns, CompileFailure> {
     let mut externs = ExternCrateTable::new();
+    let mut proc_macros = Vec::new();
+    let mut pm_crates = HashSet::new();
     for spec in &inv.externs {
-        let path = spec
+        let Some(path) = spec
             .path
             .clone()
             .or_else(|| find_extern_in_search_dirs(&spec.name, &inv.lib_dirs))
-            .ok_or_else(|| CompileFailure::single(inv, Some("E0463"), &format!("can't find crate for `{}`", spec.name)))?;
+        else {
+            if matches!(spec.name.as_str(), "proc_macro" | "std" | "core" | "alloc") {
+                continue;
+            }
+            return Err(CompileFailure::single(
+                inv,
+                Some("E0463"),
+                &format!("can't find crate for `{}`", spec.name),
+            ));
+        };
         if !path.is_file() {
             return Err(CompileFailure::single(
                 inv,
@@ -318,90 +348,18 @@ fn resolve_all_externs(
                 .insert_from_path(&spec.name, &path)
                 .map_err(|e| CompileFailure::single(inv, Some("E0463"), &e))?;
         }
+        if matches!(ext.as_str(), "dll" | "so" | "dylib") {
+            let discovered = discover_dylib_proc_macros(&path);
+            if !discovered.is_empty() {
+                pm_crates.insert(spec.name.replace('-', "_"));
+                proc_macros.extend(discovered);
+            }
+        }
         if matches!(ext.as_str(), "rlib" | "a" | "lib" | "o" | "obj" | "") {
             link_inputs.push(ExtInput::FilePath(path));
         }
     }
-    Ok(externs)
-}
-
-fn up_sym<'a>(blob: &'a CrateMetadataBlob, sym: SymbolId) -> &'a str {
-    if sym == SymbolId::NONE {
-        ""
-    } else {
-        blob.symbols.get(sym.0 as usize).map(String::as_str).unwrap_or("")
-    }
-}
-
-fn short_up_sym<'a>(blob: &'a CrateMetadataBlob, sym: SymbolId, fallback: &'a str) -> &'a str {
-    up_sym(blob, sym).rsplit("::").next().filter(|s| !s.is_empty()).unwrap_or(fallback)
-}
-
-fn format_up_type(blob: &CrateMetadataBlob, cold: &AstColdMeta, ty: TypeId) -> String {
-    if let Some(bk) = ty.borrow_kind() {
-        let inner = ty.strip_one_ref();
-        if inner != ty {
-            let p = if bk == BorrowKind::Mutable { "&mut " } else { "&" };
-            return format!("{}{}", p, format_up_type(blob, cold, inner));
-        }
-    }
-    if let Some((inner, mutable)) = ty.strip_one_raw_ptr() {
-        let p = if mutable { "*mut " } else { "*const " };
-        return format!("{}{}", p, format_up_type(blob, cold, inner));
-    }
-    match ty.classify() {
-        TypeKind::Struct(i) => blob.structs.get(i).map(|s| short_up_sym(blob, s.name, "i32")).unwrap_or("i32").into(),
-        TypeKind::Enum(i) => blob.enums.get(i).map(|e| short_up_sym(blob, e.name, "i32")).unwrap_or("i32").into(),
-        TypeKind::Union(i) => cold.union_def(i).map(|u| short_up_sym(blob, u.name, "i32")).unwrap_or("i32").into(),
-        TypeKind::Vec(e) => format!("Vec<{}>", format_up_type(blob, cold, e)),
-        TypeKind::Map(k, v) => format!("HashMap<{}, {}>", format_up_type(blob, cold, k), format_up_type(blob, cold, v)),
-        TypeKind::ArrayI32(n) => format!("[i32; {}]", n),
-        TypeKind::Array(e, n) => format!("[{}; {}]", format_up_type(blob, cold, e), n),
-        TypeKind::RawPtr { inner, mutable } => {
-            format!("{}{}", if mutable { "*mut " } else { "*const " }, format_up_type(blob, cold, inner))
-        }
-        TypeKind::Primitive(lbl) => if matches!(lbl, "?" | "Custom" | "T" | "Self") { "i32" } else { lbl }.into(),
-    }
-}
-
-fn render_extern_predecls(externs: &ExternCrateTable) -> String {
-    let mut out = String::new();
-    let mut seen = HashSet::new();
-    for entry in externs.iter() {
-        let b = &entry.blob;
-        if !seen.insert(&entry.crate_name)
-            || (b.structs.is_empty() && b.enums.is_empty() && b.traits.is_empty() && b.constants.is_empty())
-        {
-            continue;
-        }
-        out.push_str(&format!("mod {} {{\n", entry.crate_name));
-        for st in &b.structs {
-            let fs: Vec<String> = st.fields.iter()
-                .map(|f| format!("pub {}: {}", up_sym(b, f.name), format_up_type(b, &entry.cold, f.ty)))
-                .collect();
-            out.push_str(&format!("  pub struct {} {{ {} }}\n", short_up_sym(b, st.name, "S"), fs.join(", ")));
-        }
-        for en in &b.enums {
-            let vs: Vec<String> = en.variants.iter().map(|v| {
-                let vn = up_sym(b, v.name);
-                if v.payload_types.is_empty() {
-                    vn.to_string()
-                } else {
-                    let args: Vec<String> = v.payload_types.iter().map(|&t| format_up_type(b, &entry.cold, t)).collect();
-                    format!("{}({})", vn, args.join(", "))
-                }
-            }).collect();
-            out.push_str(&format!("  pub enum {} {{ {} }}\n", short_up_sym(b, en.name, "E"), vs.join(", ")));
-        }
-        for tr in &b.traits {
-            out.push_str(&format!("  pub trait {} {{}}\n", short_up_sym(b, tr.name, "T")));
-        }
-        for c in &b.constants {
-            out.push_str(&format!("  pub const {}: i32 = {};\n", short_up_sym(b, c.name, "C"), c.value));
-        }
-        out.push_str("}\n");
-    }
-    out
+    Ok(ResolvedExterns { table: externs, proc_macros, pm_crates })
 }
 
 fn record_macro_env_deps(files: Vec<PathBuf>, dep_paths: &mut Vec<PathBuf>) {
@@ -425,27 +383,29 @@ fn parse_source_with_externs_and_cfg(
     inv: &RustcInvocation,
     file_path: &Path,
     src: &str,
-    externs: &ExternCrateTable,
+    resolved: &ResolvedExterns,
     cfg_env: &CfgEnv,
     dep_paths: &mut Vec<PathBuf>,
 ) -> Result<AstTable, CompileFailure> {
+    let externs = &resolved.table;
     let file_disp = file_path.display().to_string();
     let base_dir = file_path.parent().filter(|p| !p.as_os_str().is_empty());
     let _ = take_last_macro_env_log();
+    let masked_src = mask_proc_macro_crate_uses(src, &resolved.pm_crates);
 
     let combined_buf: String;
     let parse_src: &str = if externs.is_empty() {
-        src
+        &masked_src
     } else {
-        let expanded = expand_source_with_externs_in_dir(src, externs, base_dir)
+        let expanded = expand_source_with_externs_in_dir(&masked_src, externs, base_dir)
             .map_err(|err| macro_err_failure(inv, &file_disp, src, err.message(), err.span()))?;
         record_macro_env_deps(take_last_macro_env_log().accessed_files, dep_paths);
-        let pre = render_extern_predecls(externs);
+        let pre = render_extern_type_predecls(externs);
         combined_buf = if pre.is_empty() { expanded } else { format!("{}\n{}", pre, expanded) };
         &combined_buf
     };
 
-    let pre_expanded = match expand_source_tokens_scoped_with_env(parse_src, base_dir) {
+    let pre_expanded = match expand_source_tokens_scoped_with_proc_macros(parse_src, base_dir, &resolved.proc_macros) {
         Ok(Some((tokens, lexemes, env_log))) => {
             record_macro_env_deps(env_log.accessed_files, dep_paths);
             Some((tokens, lexemes))
@@ -601,6 +561,7 @@ fn run_sema_and_check(
 fn build_ext_link_options(
     inv: &RustcInvocation,
     tables: &[&AstTable],
+    externs: &ExternCrateTable,
     base_inputs: Vec<ExtInput>,
 ) -> ExtLinkOptions {
     let mut opts = ExtLinkOptions {
@@ -620,6 +581,26 @@ fn build_ext_link_options(
     for table in tables {
         for lib in table.cold.pools().ext.view().link_libs {
             push_lib(lib.name.clone(), lib.kind);
+        }
+    }
+    for entry in externs.iter() {
+        for lib in &entry.blob.link_libs {
+            push_lib(lib.name.clone(), lib.kind);
+        }
+        if !entry.blob.cold_bytes.is_empty() {
+            if let Ok(cold) = decode_cold_meta_snapshot(&entry.blob.cold_bytes) {
+                for ext_fn in &cold.pools().ext.extern_fns {
+                    if !opts.extern_imports.iter().any(|i| i.link_name == ext_fn.link_name) {
+                        opts.extern_imports.push(MirExternImport {
+                            link_name: ext_fn.link_name.clone(),
+                            lib_name: ext_fn.lib_name.clone(),
+                            abi: ext_fn.abi,
+                            c_abi_sig_idx: u32::MAX,
+                            is_variadic: ext_fn.is_variadic,
+                        });
+                    }
+                }
+            }
         }
     }
     opts
@@ -747,17 +728,30 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let cfg_env = build_cfg_env(inv, target, opt);
     let mut dep_paths = Vec::new();
     let mut link_inputs = Vec::new();
-    let externs = resolve_all_externs(inv, &mut dep_paths, &mut link_inputs)?;
+    let resolved_ext = resolve_all_externs(inv, &mut dep_paths, &mut link_inputs)?;
+    let externs = &resolved_ext.table;
 
     let entry_disp = input_path.display().to_string();
-    let entry_src = fs::read_to_string(input_path)
+    let raw_entry_src = fs::read_to_string(input_path)
         .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", entry_disp, e)))?;
     dep_paths.push(input_path.clone());
+    let entry_src = if primary_ct == CrateType::ProcMacro {
+        augment_proc_macro_source(&raw_entry_src)
+    } else {
+        raw_entry_src
+    };
 
     let macro_rules = extract_exported_macro_rules(&entry_src);
-    let mut entry_table = parse_source_with_externs_and_cfg(inv, input_path, &entry_src, &externs, &cfg_env, &mut dep_paths)?;
+    let is_linkable_lib = inv.crate_types.iter().any(|ct| {
+        matches!(
+            ct,
+            CrateType::Rlib | CrateType::Lib | CrateType::Staticlib | CrateType::Dylib | CrateType::Cdylib
+        )
+    });
+    let mut entry_table = parse_source_with_externs_and_cfg(inv, input_path, &entry_src, &resolved_ext, &cfg_env, &mut dep_paths)?;
+    entry_table.cold.apply_crate_attr(rux::core::cold_meta::CrateAttrOp::RlibCrate(is_linkable_lib));
     entry_table.cold.pools_mut().ext.apply_config(ExtConfigOp::SetCrateType(Some(primary_ct)));
-    run_sema_and_check(inv, &entry_disp, &entry_src, &mut entry_table, &externs)?;
+    run_sema_and_check(inv, &entry_disp, &entry_src, &mut entry_table, externs)?;
 
     let base_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
     let entry_stem = input_path.file_stem().and_then(|s| s.to_str());
@@ -768,7 +762,10 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let mut queue: Vec<String> = entry_table.imports.iter().map(|imp| entry_table.symbols.resolve(imp.module_name).to_string()).collect();
     let mut extra_modules: Vec<(String, AstTable)> = Vec::new();
     while let Some(mod_name) = queue.pop() {
-        if externs.get(&mod_name).is_some() || !visited.insert(mod_name.clone()) {
+        if externs.get(&mod_name).is_some()
+            || resolved_ext.pm_crates.contains(&mod_name)
+            || !visited.insert(mod_name.clone())
+        {
             continue;
         }
         if let Some(sub_path) = resolve_rust_submodule(base_dir, entry_stem, &mod_name) {
@@ -776,8 +773,9 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             let sub_src = fs::read_to_string(&sub_path)
                 .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_disp, e)))?;
             dep_paths.push(sub_path.clone());
-            let mut sub_table = parse_source_with_externs_and_cfg(inv, &sub_path, &sub_src, &externs, &cfg_env, &mut dep_paths)?;
-            run_sema_and_check(inv, &sub_disp, &sub_src, &mut sub_table, &externs)?;
+            let mut sub_table = parse_source_with_externs_and_cfg(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, &mut dep_paths)?;
+            sub_table.cold.apply_crate_attr(rux::core::cold_meta::CrateAttrOp::RlibCrate(is_linkable_lib));
+            run_sema_and_check(inv, &sub_disp, &sub_src, &mut sub_table, externs)?;
             for imp in &sub_table.imports {
                 let dep = sub_table.symbols.resolve(imp.module_name).to_string();
                 if !visited.contains(&dep) {
@@ -808,7 +806,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     for (_, t) in &extra_modules {
         table_refs.push(t);
     }
-    let ext_opts = build_ext_link_options(inv, &table_refs, link_inputs);
+    let ext_opts = build_ext_link_options(inv, &table_refs, externs, link_inputs);
 
     let mir_mod = if extra_modules.is_empty() {
         if externs.is_empty() {
@@ -846,7 +844,15 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             EmitKind::Obj => {
                 let objects = StaticLinker::compile_module_objects(&mir_mod, target, opt);
                 let pub_syms = collect_exported_fn_symbols(&entry_table, &crate_name, svh);
-                let obj = emit_relocatable_object(target, &crate_name, svh, &objects, &[], &pub_syms)
+                let obj = emit_relocatable_object_with_externs(
+                    target,
+                    &crate_name,
+                    svh,
+                    &objects,
+                    &[],
+                    &pub_syms,
+                    &mir_mod.extern_imports,
+                )
                     .map_err(|e| CompileFailure::single(inv, None, &e))?;
                 let ext = if target == TargetTriple::X86_64Windows { "obj" } else { "o" };
                 let p = explicit_path.clone().unwrap_or_else(|| out_dir.join(format!("{}{}.{}", crate_name, extra, ext)));
@@ -894,7 +900,15 @@ fn emit_link_artifact(
         CrateType::Rlib | CrateType::Lib | CrateType::Staticlib => {
             let objects = StaticLinker::compile_module_objects(mir_mod, target, opt);
             let public_mangled = collect_exported_fn_symbols(entry_table, crate_name, svh);
-            let obj_bytes = emit_relocatable_object(target, crate_name, svh, &objects, &[], &public_mangled)?;
+            let obj_bytes = emit_relocatable_object_with_externs(
+                target,
+                crate_name,
+                svh,
+                &objects,
+                &[],
+                &public_mangled,
+                &mir_mod.extern_imports,
+            )?;
             let obj_name = default_rlib_object_name(crate_name, svh, target);
             let archive = if ct == CrateType::Staticlib {
                 pack_staticlib_archive(&obj_name, &obj_bytes)?

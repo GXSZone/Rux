@@ -147,24 +147,38 @@ impl<'a> FnLowerer<'a> {
                 (false, src_slot, lreg)
             }
             _ => {
-                let (src, tmp) = self.prepare_str_input(arg_expr);
-                temp_to_free = tmp;
-                match src {
-                    StrSource::DynStringSlot(src_slot) => {
-                        let lreg = self.alloc_reg();
-                        self.insts.push(MirInst::StackLoad {
-                            dst: lreg,
-                            base_slot: src_slot + 2,
-                            index_reg: 0,
-                            has_index: false,
-                        });
-                        (false, src_slot, lreg)
-                    }
-                    StrSource::SliceHandle(sreg) => {
-                        let lreg = self.alloc_reg();
-                        self.insts
-                            .push(MirInst::SliceLen { dst: lreg, src: sreg });
-                        (true, sreg, lreg)
+                if !self.allow_byte_slice_handle && self.is_slice_handle_expr(arg_expr) {
+                    let tmp = self.alloc_agg(4);
+                    let _ = self.lower_owned_agg_into_slots(arg_expr, tmp, TypeId::STR);
+                    let lreg = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad {
+                        dst: lreg,
+                        base_slot: tmp + 2,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    temp_to_free = Some(tmp);
+                    (false, tmp, lreg)
+                } else {
+                    let (src, tmp) = self.prepare_str_input(arg_expr);
+                    temp_to_free = tmp;
+                    match src {
+                        StrSource::DynStringSlot(src_slot) => {
+                            let lreg = self.alloc_reg();
+                            self.insts.push(MirInst::StackLoad {
+                                dst: lreg,
+                                base_slot: src_slot + 2,
+                                index_reg: 0,
+                                has_index: false,
+                            });
+                            (false, src_slot, lreg)
+                        }
+                        StrSource::SliceHandle(sreg) => {
+                            let lreg = self.alloc_reg();
+                            self.insts
+                                .push(MirInst::SliceLen { dst: lreg, src: sreg });
+                            (true, sreg, lreg)
+                        }
                     }
                 }
             }
@@ -198,9 +212,17 @@ impl<'a> FnLowerer<'a> {
                     } else {
                         (self.resolve_vec_slot(args[0]), None)
                     };
-                let val_reg = (self.eval_expr_cb)(self, args[1]);
-                let buf_slot = self.alloc_agg(12);
-                self.emit_push_int_for_expr(dest_slot, args[1], val_reg, buf_slot);
+                let is_str_val = self
+                    .infer_expr_agg_info(args[1])
+                    .is_some_and(|(ty, _)| is_str_like_ty(ty.strip_ref()))
+                    || self.is_slice_handle_expr(args[1]);
+                if is_str_val {
+                    self.lower_string_push_str(dest_slot, args[1]);
+                } else {
+                    let val_reg = (self.eval_expr_cb)(self, args[1]);
+                    let buf_slot = self.alloc_agg(12);
+                    self.emit_push_int_for_expr(dest_slot, args[1], val_reg, buf_slot);
+                }
                 if let Some(wb) = writeback {
                     self.emit_elem_borrow_writeback(&wb);
                 }

@@ -1,7 +1,7 @@
 //! Array, Vec, HashMap, and String aggregate MIR lowering methods for [crate::mir::fn_ctx::FnLowerer].
 
 use crate::core::pod_ast::ExprView;
-use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
+use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, subword_array_elem_bytes};
 use crate::mir::fn_ctx::FnLowerer;
 use crate::mir::ir::{MirInst, MirVecOp};
@@ -165,6 +165,8 @@ impl<'a> FnLowerer<'a> {
         last_r
     }
 
+    /// Materializes a 4-slot borrowed slice descriptor `{ ptr, 0, len, 0 }` for
+    /// fixed-size stack arrays or `Vec` buffers when passed to `&[T]` / `&mut [T]`.
     pub(super) fn lower_subslice_into_slots(
         &mut self,
         base: ExprId,
@@ -172,7 +174,46 @@ impl<'a> FnLowerer<'a> {
         end: ExprId,
         dest_base: u16,
     ) -> u16 {
-        let (src, tmp) = if let Some((slot, ty)) = self.eval_temp_agg_borrowed_slot_arr(base) {
+        let borrowed = self.eval_temp_agg_borrowed_slot_arr(base);
+        if let Some((slot, ty)) = borrowed {
+            let bare_ty = ty.strip_ref();
+            let is_byte_arr = matches!(bare_ty.classify(), TypeKind::Array(e, _) if e == TypeId::U8);
+            let is_byte_vec = matches!(bare_ty.classify(), TypeKind::Vec(e) if e == TypeId::U8);
+            if is_byte_arr || is_byte_vec {
+                let sr = (self.eval_expr_cb)(self, start);
+                let er = (self.eval_expr_cb)(self, end);
+                let len_r = self.alloc_reg();
+                self.insts.push(MirInst::BinOp {
+                    op: BinaryOp::Sub,
+                    dst: len_r,
+                    lhs: er,
+                    rhs: sr,
+                });
+                if is_byte_arr {
+                    let bp = self.alloc_agg(2);
+                    self.emit_addr_of_slot(bp, slot);
+                    self.emit_offset_bytes(dest_base, bp, 0, sr, 1, false);
+                } else {
+                    self.emit_offset_bytes(dest_base, slot, 0, sr, 1, false);
+                }
+                self.insts.push(MirInst::StackStore {
+                    base_slot: dest_base + 2,
+                    index_reg: 0,
+                    has_index: false,
+                    src: len_r,
+                });
+                let zr = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+                self.insts.push(MirInst::StackStore {
+                    base_slot: dest_base + 3,
+                    index_reg: 0,
+                    has_index: false,
+                    src: zr,
+                });
+                return 0;
+            }
+        }
+        let (src, tmp) = if let Some((slot, ty)) = borrowed {
             if is_str_like_ty(ty) {
                 (StrSource::DynStringSlot(slot), None)
             } else {

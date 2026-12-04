@@ -156,7 +156,12 @@ pub(in crate::sema) fn check_fn_ptr_call(
                     sp,
                 );
             }
-            if !func.is_generic && args.len() != func.params.len() {
+            let is_catch_unwind = matches!(
+                table.symbols.resolve(sym),
+                "std::panic::catch_unwind" | "panic::catch_unwind" | "catch_unwind"
+            );
+            let arity_ok = args.len() == func.params.len() || (is_catch_unwind && args.len() == 1);
+            if !func.is_generic && !arity_ok {
                 report.push_simple(
                     "E0401",
                     format!(
@@ -167,6 +172,12 @@ pub(in crate::sema) fn check_fn_ptr_call(
                     ),
                     sp,
                 );
+            }
+            if is_catch_unwind && args.len() == 1 {
+                for &arg_eid in args {
+                    let _ = checker.query(table, crate::sema::borrow::BorrowQuery::InferExprType(arg_eid));
+                }
+                return;
             }
             let param_tys: Vec<TypeId> = func.params.iter().map(|&(_, ty)| ty).collect();
             for (&exp_ty, &arg_eid) in param_tys.iter().zip(args.iter()) {

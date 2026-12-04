@@ -279,6 +279,11 @@ pub mod std {
                 let off: usize = if rem == 0usize { header } else { header + eff_al - rem };
                 unsafe { (self.ptr as *const u8).byte_add(off) as *const T }
             }
+
+            #[inline]
+            pub fn deref_inner(&self) -> &T {
+                unsafe { &*self.as_ptr() }
+            }
         }
 
         impl<T> Drop for Arc<T> {
@@ -415,15 +420,19 @@ pub mod std {
         impl<T> Drop for MutexGuard<T> {
             #[cfg(windows)]
             fn drop(&mut self) {
-                unsafe {
-                    ReleaseSRWLockExclusive(self.lock_ptr);
+                if !core::ptr::is_null(self.lock_ptr) {
+                    unsafe {
+                        ReleaseSRWLockExclusive(self.lock_ptr);
+                    }
                 }
             }
 
             #[cfg(unix)]
             fn drop(&mut self) {
-                unsafe {
-                    pthread_mutex_unlock(self.lock_ptr);
+                if !core::ptr::is_null(self.lock_ptr) {
+                    unsafe {
+                        pthread_mutex_unlock(self.lock_ptr);
+                    }
                 }
             }
         }
@@ -598,37 +607,38 @@ pub mod std {
             }
 
             #[cfg(windows)]
-            pub fn notify_one(&mut self) {
+            pub fn notify_one(&self) {
                 unsafe {
-                    WakeConditionVariable(self.cond_bytes.as_mut_ptr() as *mut u8);
+                    WakeConditionVariable(self.cond_bytes.as_ptr() as *mut u8);
                 }
             }
 
             #[cfg(unix)]
-            pub fn notify_one(&mut self) {
+            pub fn notify_one(&self) {
                 unsafe {
-                    pthread_cond_signal(self.cond_bytes.as_mut_ptr() as *mut u8);
+                    pthread_cond_signal(self.cond_bytes.as_ptr() as *mut u8);
                 }
             }
 
             #[cfg(windows)]
-            pub fn notify_all(&mut self) {
+            pub fn notify_all(&self) {
                 unsafe {
-                    WakeAllConditionVariable(self.cond_bytes.as_mut_ptr() as *mut u8);
+                    WakeAllConditionVariable(self.cond_bytes.as_ptr() as *mut u8);
                 }
             }
 
             #[cfg(unix)]
-            pub fn notify_all(&mut self) {
+            pub fn notify_all(&self) {
                 unsafe {
-                    pthread_cond_broadcast(self.cond_bytes.as_mut_ptr() as *mut u8);
+                    pthread_cond_broadcast(self.cond_bytes.as_ptr() as *mut u8);
                 }
             }
 
             #[cfg(windows)]
-            pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
+            pub fn wait<T>(&self, mut guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
                 let lp: *mut u8 = guard.lock_ptr;
                 let dp: *mut T = guard.data_ptr;
+                guard.lock_ptr = core::ptr::null_mut();
                 unsafe {
                     SleepConditionVariableSRW(
                         self.cond_bytes.as_ptr() as *mut u8,
@@ -644,9 +654,10 @@ pub mod std {
             }
 
             #[cfg(unix)]
-            pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
+            pub fn wait<T>(&self, mut guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
                 let lp: *mut u8 = guard.lock_ptr;
                 let dp: *mut T = guard.data_ptr;
+                guard.lock_ptr = core::ptr::null_mut();
                 unsafe {
                     pthread_cond_wait(self.cond_bytes.as_ptr() as *mut u8, lp);
                 }

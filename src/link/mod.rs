@@ -249,5 +249,5 @@ pub struct LinkVTable {
 }
 
 pub use ext::dedup::is_weak_odr_symbol;
-pub use ext::emit_relocatable_object;
+pub use ext::{emit_relocatable_object, emit_relocatable_object_with_externs};
 pub use linker::StaticLinker;

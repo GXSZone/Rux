@@ -452,6 +452,7 @@ pub struct ProcMacroMeta {
 
 const CRATE_FLAG_NO_STD: u8 = 1 << 0;
 const CRATE_FLAG_NO_MAIN: u8 = 1 << 1;
+const CRATE_FLAG_RLIB: u8 = 1 << 2;
 
 /// Composite kind selector for representation metadata queries and updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +484,7 @@ pub enum FnColdAttr {
 pub enum CrateAttrOp {
     NoStd(bool),
     NoMain(bool),
+    RlibCrate(bool),
     Feature(String),
     LangItem(LangItem, SymbolId),
 }
@@ -492,6 +494,7 @@ pub enum CrateAttrOp {
 pub enum CrateAttrQuery<'a> {
     NoStd,
     NoMain,
+    RlibCrate,
     Feature(&'a str),
     LangItemSymbol(SymbolId),
 }
@@ -585,6 +588,7 @@ pub struct ColdPools<'a> {
     pub dyn_calls: &'a [DynCallMeta],
     pub async_machines: &'a [AsyncMachineMeta],
     pub proc_macro_defs: &'a [ProcMacroMeta],
+    pub generic_templates: &'a [ExportedGenericTemplate],
     pub ext: &'a AstExtMeta,
 }
 
@@ -602,6 +606,7 @@ pub struct ColdPoolsMut<'a> {
     pub dyn_calls: &'a mut [DynCallMeta],
     pub async_machines: &'a mut [AsyncMachineMeta],
     pub proc_macro_defs: &'a mut [ProcMacroMeta],
+    pub generic_templates: &'a mut Vec<ExportedGenericTemplate>,
     pub ext: &'a mut AstExtMeta,
 }
 
@@ -611,6 +616,25 @@ pub(in crate::core) enum ColdStreamKind<'a> {
     UnionInterface(&'a SymbolInterner),
     CrateTraitInterface(&'a SymbolInterner),
     Repr(ReprSpec),
+}
+
+/// Exported generic `impl<...>` block snapshot serialized in `.rmeta` cold metadata.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExportedGenericImpl {
+    pub trait_prefix: Option<String>,
+    pub impl_type_params: Vec<String>,
+    pub body_tokens: Vec<(bool, String)>,
+}
+
+/// Exported user generic `struct<T>` / `enum<T>` template serialized in `.rmeta` cold metadata.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExportedGenericTemplate {
+    pub name: String,
+    pub is_copy: bool,
+    pub is_enum: bool,
+    pub type_params: Vec<String>,
+    pub body_tokens: Vec<(bool, String)>,
+    pub impl_blocks: Vec<ExportedGenericImpl>,
 }
 
 /// Cold metadata storage attached to `AstTable`.
@@ -674,6 +698,8 @@ pub struct AstColdMeta {
     pub(super) proc_macro_defs: Vec<ProcMacroMeta>,
     /// Phase C external FFI, crate, and `cfg` extension metadata facade (0 heap cost until used).
     pub ext: AstExtMeta,
+    /// User-defined generic `struct<T>` / `enum<T>` templates exported for cross-crate instantiation.
+    pub(in crate::core) generic_templates: Vec<ExportedGenericTemplate>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -710,6 +736,7 @@ impl AstColdMeta {
             dyn_calls: &self.dyn_calls,
             async_machines: &self.async_machines,
             proc_macro_defs: &self.proc_macro_defs,
+            generic_templates: &self.generic_templates,
             ext: &self.ext,
         }
     }
@@ -729,6 +756,7 @@ impl AstColdMeta {
             dyn_calls: &mut self.dyn_calls,
             async_machines: &mut self.async_machines,
             proc_macro_defs: &mut self.proc_macro_defs,
+            generic_templates: &mut self.generic_templates,
             ext: &mut self.ext,
         }
     }
@@ -811,6 +839,7 @@ impl AstColdMeta {
         match op {
             CrateAttrOp::NoStd(enabled) => self.set_crate_flag(CRATE_FLAG_NO_STD, enabled),
             CrateAttrOp::NoMain(enabled) => self.set_crate_flag(CRATE_FLAG_NO_MAIN, enabled),
+            CrateAttrOp::RlibCrate(enabled) => self.set_crate_flag(CRATE_FLAG_RLIB, enabled),
             CrateAttrOp::Feature(feat) => {
                 if !self.features.iter().any(|f| f == &feat) {
                     self.features.push(feat);
@@ -828,6 +857,7 @@ impl AstColdMeta {
         match query {
             CrateAttrQuery::NoStd => (self.crate_flags & CRATE_FLAG_NO_STD) != 0,
             CrateAttrQuery::NoMain => (self.crate_flags & CRATE_FLAG_NO_MAIN) != 0,
+            CrateAttrQuery::RlibCrate => (self.crate_flags & CRATE_FLAG_RLIB) != 0,
             CrateAttrQuery::Feature(feat) => self.features.iter().any(|f| f == feat),
             CrateAttrQuery::LangItemSymbol(sym) => self.lang_items.values().any(|&s| s == sym),
         }

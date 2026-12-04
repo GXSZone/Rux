@@ -499,6 +499,7 @@ pub fn encode_rmeta_artifact(input: &RmetaBuildInput<'_>) -> Vec<u8> {
         struct_field_borrows: ast.struct_field_borrows.clone(),
         ruxast_bytes: Vec::new(),
         cold_bytes: Vec::new(),
+        type_arena: crate::core::snapshot_type_arena(),
     };
 
     let exports_bytes = encode_exports_section(&blob);

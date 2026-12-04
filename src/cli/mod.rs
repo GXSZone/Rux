@@ -2,6 +2,7 @@
 
 mod bloat_bench;
 mod commands;
+mod proc_macro_support;
 mod project;
 mod rustc_args;
 mod rustc_compat;

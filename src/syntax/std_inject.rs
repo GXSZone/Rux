@@ -19,11 +19,14 @@ pub(in crate::syntax) const SHARD_SYNC_THREAD: &str =
     include_str!("../../assets/rux_std/sync_thread.rs");
 pub(in crate::syntax) const SHARD_NET_TIME: &str =
     include_str!("../../assets/rux_std/net_time.rs");
+pub(in crate::syntax) const SHARD_PROC_MACRO: &str =
+    include_str!("../../assets/rux_std/proc_macro.rs");
 
 /// Result of scanning crate tokens for `#![no_std]` and reachable `std` module requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::syntax) struct StdScanResult {
     pub has_no_std: bool,
+    pub has_proc_macro: bool,
     pub mask: StdModuleMask,
     pub inject_mask: StdModuleMask,
 }
@@ -68,12 +71,14 @@ pub(in crate::syntax) fn scan_std_requirements(
     if has_no_std_crate_attr(tokens, &lex_at) {
         return StdScanResult {
             has_no_std: true,
+            has_proc_macro: false,
             mask: StdModuleMask::NONE,
             inject_mask: StdModuleMask::NONE,
         };
     }
 
     let local_types = collect_local_type_decls(tokens, &lex_at);
+    let mut has_proc_macro = false;
     let mut mask = StdModuleMask::NONE;
     let mut inject_mask = StdModuleMask::NONE;
     let mut imported_fs = false;
@@ -92,6 +97,13 @@ pub(in crate::syntax) fn scan_std_requirements(
             }
             TokenKind::Ident => {
                 let lx = lex_at(i);
+                if lx == "proc_macro"
+                    && (tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::ColonColon)
+                        || (i > 0 && lex_at(i - 1) == "crate"))
+                {
+                    has_proc_macro = true;
+                    mask.insert(StdModuleMask::CORE_ALLOC);
+                }
                 if tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Bang) {
                     classify_macro_std_deps(lx, &mut mask, &mut inject_mask);
                 } else if lx == "std"
@@ -154,6 +166,7 @@ pub(in crate::syntax) fn scan_std_requirements(
 
     StdScanResult {
         has_no_std: false,
+        has_proc_macro,
         mask: resolve_transitive_std_mask(mask),
         inject_mask: resolve_transitive_std_mask(inject_mask),
     }
@@ -498,10 +511,12 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
             "SocketAddr",
             "Ipv4Addr",
             "ToSocketAddrs",
+            "Incoming",
         ],
         "std::time" => &["Duration", "Instant", "SystemTime", "UNIX_EPOCH"],
         "std::fmt" => &["Display", "Debug", "Formatter", "LowerHex", "UpperHex", "Error"],
         "std::panic" => &["PanicInfo", "Location", "catch_unwind", "resume_unwind"],
+        "proc_macro" => &["TokenStream"],
         _ => &[],
     }
 }
@@ -558,7 +573,7 @@ impl<'a> PodParser<'a> {
             ext.apply_config(ExtConfigOp::SetStdMode(Some(StdTierMode::StdTiered)));
             ext.apply_config(ExtConfigOp::SetStdMask(scan.mask));
         }
-        if scan.inject_mask.is_empty() {
+        if scan.inject_mask.is_empty() && !scan.has_proc_macro {
             return;
         }
 
@@ -574,6 +589,9 @@ impl<'a> PodParser<'a> {
             if scan.inject_mask.contains(bit) {
                 self.parse_embedded_std_shard(shard_src, parse_items);
             }
+        }
+        if scan.has_proc_macro {
+            self.parse_embedded_std_shard(SHARD_PROC_MACRO, parse_items);
         }
     }
 
