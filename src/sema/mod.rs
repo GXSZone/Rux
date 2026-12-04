@@ -4,28 +4,29 @@
 //! operating purely on immutable `&AstTable`).
 //! Submodule DAG: `diagnostic -> trait_sys -> types -> {borrow, view_mask} -> ownership -> call_check -> expr_check -> mod`.
 
-mod async_check;
 pub mod borrow;
 mod call_check;
 pub mod crate_resolve;
-pub mod diagnostic;
+pub mod diag;
+pub use diag as diagnostic;
+pub use diag::json_diag;
 mod expr_check;
 mod extern_check;
-pub mod json_diag;
 mod ownership;
-pub mod pattern;
+use ownership::async_check;
 pub mod trait_sys;
 mod types;
+pub use types::pattern;
 pub mod view_mask;
 
 #[cfg(test)]
 mod tests;
 
-pub use diagnostic::{
+pub use diag::{
     edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
     SemaReport,
 };
-pub use json_diag::{
+pub use diag::json_diag::{
     format_json_artifact_notice, format_json_diagnostic, format_json_message,
     format_json_syntax_diagnostic,
 };
@@ -39,17 +40,14 @@ use crate::core::pod_ast::{AstTable, ExprView, FunctionSignature, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, StmtId, SymbolId, TypeId, TypeKind};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use expr_check::{
-    array_elem_types_compatible, check_expr_ctx, check_expr_in, check_mut_receiver_path,
-    ExprCheckCtx,
-};
+use expr_check::{check_expr_ctx, check_expr_in, check_mut_receiver_path, ExprCheckCtx};
 use ownership::{
     apply_let_ownership, check_mut_origins, check_owned_rvalue_move, check_rvalue_index_move,
     detect_iter_borrowed_collection, infer_init_types, scan_last_uses, stmts_diverge, MutOriginOp,
 };
 use types::{
-    check_type_op, describe_type, set_ext_unsafe_hashes, validate_repr_and_unions, SemaBorrowEnv,
-    TypeCheckOp,
+    array_elem_types_compatible, check_type_op, describe_type, set_ext_unsafe_hashes,
+    validate_repr_and_unions, SemaBorrowEnv, TypeCheckOp,
 };
 use view_mask::{verify_trait_impls, ViewMaskIndex};
 

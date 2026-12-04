@@ -4,122 +4,27 @@
 //! Boundary invariant: strictly downward-only on `super::{borrow, diagnostic, types}`,
 //! and `crate::core` (never imports `super` analyzer entrypoints).
 
+pub(in crate::sema) mod async_check;
 mod closure;
 mod mut_origins;
 mod scan;
 
+pub(in crate::sema) use async_check::{ExprCheckCallbacks, StmtCheckerFn};
 pub(in crate::sema) use closure::{
     apply_callable_arg_move, check_callable_local_var_call, check_closure_captures,
     check_closure_trait_method_call, check_fn_ptr_call,
 };
 pub(in crate::sema) use mut_origins::{check_mut_origins, extract_store_root_sym, MutOriginOp};
 pub(in crate::sema) use scan::{
-    detect_iter_borrowed_collection, scan_last_uses, stmts_diverge,
+    detect_iter_borrowed_collection, is_builtin_callee, scan_last_uses, stmts_diverge,
 };
 use scan::{check_param_owned_non_copy, is_borrowed_or_copy_special};
 
 use super::borrow::{BorrowCheckOp, BorrowChecker, BorrowQuery, BorrowQueryResult};
 use super::diagnostic::{suggest_closest, CodeFix, DiagnosticLabel, SemaReport};
-use super::types::{
-    extract_field_path_shared, is_async_builtin_callee, is_atomic_builtin_callee, is_type_copy,
-};
+use super::types::{extract_field_path_shared, is_type_copy};
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-
-#[inline]
-pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
-    cname.starts_with("__rux_")
-        || cname.starts_with("intrinsic::")
-        || matches!(
-            cname,
-            "fs_write"
-                | "fs_size"
-                | "fs_read_byte"
-                | "os_alloc_page"
-                | "process_exit"
-                | "__elem_borrow"
-                | "to_string"
-                | "String::new"
-                | "String::from"
-                | "String::push_str"
-                | "String::push_byte"
-                | "String::push"
-                | "String::len" | "String::is_empty" | "String::capacity" | "String::clear"
-                | "String::as_bytes" | "String::as_str" | "String::as_ptr" | "String::byte_at"
-                | "Vec::new" | "Vec::with_capacity" | "Vec::push" | "Vec::pop"
-                | "Vec::len" | "Vec::is_empty" | "Vec::capacity" | "Vec::clear"
-                | "Vec::as_ptr" | "Vec::as_mut_ptr"
-                | "Array::as_ptr" | "Array::as_mut_ptr"
-                | "str::as_ptr" | "str::as_mut_ptr"
-                | "HashMap::new"
-                | "HashMap::with_capacity"
-                | "HashMap::insert"
-                | "HashMap::get"
-                | "HashMap::remove"
-                | "HashMap::contains_key"
-                | "HashMap::len"
-                | "HashMap::is_empty"
-                | "HashMap::clear"
-                | "HashMap::index"
-                | "Option::copied"
-                | "Option::cloned"
-                | "fs::write"
-                | "fs::read"
-                | "fs::read_to_string"
-                | "fs::metadata_len"
-                | "env::args"
-                | "process::exit"
-                | "f32::abs"
-                | "f32::sqrt"
-                | "f32::to_bits"
-                | "f32::from_bits"
-                | "f64::abs"
-                | "f64::sqrt"
-                | "f64::to_bits"
-                | "f64::from_bits"
-                | "ptr::null"
-                | "ptr::null_mut"
-                | "ptr::read"
-                | "ptr::write"
-                | "ptr::add"
-                | "ptr::sub"
-                | "ptr::offset"
-                | "ptr::byte_add"
-                | "ptr::byte_sub"
-                | "ptr::is_null"
-                | "ptr::cast"
-                | "core::ptr::null"
-                | "core::ptr::null_mut"
-                | "core::ptr::read"
-                | "core::ptr::write"
-                | "core::ptr::add"
-                | "core::ptr::sub"
-                | "core::ptr::offset"
-                | "core::ptr::byte_add"
-                | "core::ptr::byte_sub"
-                | "core::ptr::is_null"
-                | "std::ptr::null"
-                | "std::ptr::null_mut"
-                | "std::ptr::read"
-                | "std::ptr::write"
-                | "std::ptr::add"
-                | "std::ptr::sub"
-                | "std::ptr::offset"
-                | "std::ptr::byte_add"
-                | "std::ptr::byte_sub"
-                | "std::ptr::is_null"
-                | "size_of"
-                | "align_of"
-                | "mem::size_of"
-                | "mem::align_of"
-                | "core::mem::size_of"
-                | "core::mem::align_of"
-                | "std::mem::size_of"
-                | "std::mem::align_of"
-        )
-        || is_atomic_builtin_callee(cname)
-        || is_async_builtin_callee(cname)
-}
 
 enum CallArgOwnership {
     None,

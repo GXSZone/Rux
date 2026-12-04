@@ -730,6 +730,10 @@ impl SemaBorrowEnv for BorrowChecker {
         self.infer_expr_type(table, expr_id)
     }
 
+    fn expr_borrowed_kind(&self, table: &AstTable, expr_id: ExprId) -> Option<BorrowKind> {
+        self.expr_borrowed_kind(table, expr_id, 0)
+    }
+
     fn lookup_var_ty(&self, sym: SymbolId) -> Option<TypeId> {
         self.lookup_var_type(sym)
     }

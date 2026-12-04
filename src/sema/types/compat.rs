@@ -26,6 +26,7 @@ pub(in crate::sema) fn parse_tuple_field_index(field_name: &str) -> Option<usize
 /// strictly downward-only and acyclic relative to `sema::borrow`.
 pub(in crate::sema) trait SemaBorrowEnv {
     fn infer_expr_ty(&self, table: &AstTable, expr_id: ExprId) -> Option<TypeId>;
+    fn expr_borrowed_kind(&self, table: &AstTable, expr_id: ExprId) -> Option<BorrowKind>;
     fn lookup_var_ty(&self, sym: SymbolId) -> Option<TypeId>;
     fn is_in_unsafe(&self) -> bool;
     fn is_ref_var(&self, sym: SymbolId) -> bool;

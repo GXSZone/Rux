@@ -335,6 +335,16 @@ pub fn primitive_size_align(ty: TypeId) -> Option<(u32, u32)> {
     }
 }
 
+impl TypeId {
+    /// Returns default `(size_bytes, align_bytes)` for built-in/primitive/pointer `TypeId`s.
+    ///
+    /// Unnormalized `AssocProj`, `ImplTrait`, and `Self` safely return `None`.
+    #[inline]
+    pub fn default_size_align(self) -> Option<(u32, u32)> {
+        primitive_size_align(self)
+    }
+}
+
 /// Resolves any `TypeId` (including nested arrays and user composites) via `query`.
 pub fn resolve_type_size_align(ty: TypeId, query: &dyn TypeLayoutQuery) -> Option<(u32, u32)> {
     if let Some(inner) = ty.pin_inner_ty() {

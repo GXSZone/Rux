@@ -15,51 +15,15 @@ use super::ownership::{
     check_closure_trait_method_call, check_mut_origins, consume_collection_value_arg,
     extract_store_root_sym, is_builtin_callee, verify_call_target, MutOriginOp,
 };
-use super::trait_sys::verify_call_trait_bounds_with_mono_suffix;
+pub(super) use super::ownership::{ExprCheckCallbacks, StmtCheckerFn};
+use super::trait_sys::verify_callee_trait_bounds_with_tys;
 use super::types::{
-    check_type_op, is_atomic_builtin_callee, is_pin_loan_wrapper_callee, CallTypeCheckKind,
-    SemaBorrowEnv, TypeCheckOp,
+    check_type_op, effective_call_arg_ty, is_atomic_builtin_callee, is_mutating_collection_callee,
+    is_pin_loan_wrapper_callee, is_shared_borrow_returning_callee, CallTypeCheckKind, TypeCheckOp,
 };
 use super::view_mask::ViewMaskIndex;
 use crate::core::pod_ast::{AstTable, ExprView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
-
-pub(super) type StmtCheckerFn = fn(
-    &AstTable,
-    &ViewMaskIndex,
-    usize,
-    usize,
-    bool,
-    &mut BorrowChecker,
-    &mut SemaReport,
-);
-
-pub(super) type ExprCheckerFn = fn(
-    &AstTable,
-    &ViewMaskIndex,
-    ExprId,
-    Option<SymbolId>,
-    StmtCheckerFn,
-    &mut BorrowChecker,
-    &mut SemaReport,
-);
-
-pub(super) type ExprInLoopCheckerFn = fn(
-    &AstTable,
-    &ViewMaskIndex,
-    ExprId,
-    bool,
-    StmtCheckerFn,
-    &mut BorrowChecker,
-    &mut SemaReport,
-);
-
-#[derive(Clone, Copy)]
-pub(super) struct ExprCheckCallbacks {
-    pub(super) check_expr: ExprCheckerFn,
-    pub(super) check_expr_in: ExprInLoopCheckerFn,
-    pub(super) check_stmts: StmtCheckerFn,
-}
 
 fn check_elem_borrow_path_indices_and_fields(
     table: &AstTable,
@@ -99,27 +63,11 @@ fn check_elem_borrow_path_indices_and_fields(
                 cur = base;
             }
             ExprView::SliceIndex { base, index } => {
-                (cb.check_expr_in)(
-                    table,
-                    view_masks,
-                    index,
-                    in_loop,
-                    cb.check_stmts,
-                    checker,
-                    report,
-                );
+                (cb.check_expr_in)(table, view_masks, index, in_loop, cb.check_stmts, checker, report);
                 cur = base;
             }
             ExprView::ArrayIndex { index, .. } => {
-                (cb.check_expr_in)(
-                    table,
-                    view_masks,
-                    index,
-                    in_loop,
-                    cb.check_stmts,
-                    checker,
-                    report,
-                );
+                (cb.check_expr_in)(table, view_masks, index, in_loop, cb.check_stmts, checker, report);
                 break;
             }
             ExprView::Deref(inner) => {
@@ -208,59 +156,20 @@ pub(super) fn check_call_expr(
     if cname == "__elem_borrow" {
         if call_args.len() == 2 {
             check_elem_borrow_path_indices_and_fields(
-                table,
-                view_masks,
-                call_args[0],
-                call_args[1],
-                in_loop,
-                cb,
-                checker,
-                report,
+                table, view_masks, call_args[0], call_args[1], in_loop, cb, checker, report,
             );
-            (cb.check_expr)(
-                table,
-                view_masks,
-                call_args[0],
-                assigned_to,
-                cb.check_stmts,
-                checker,
-                report,
-            );
+            (cb.check_expr)(table, view_masks, call_args[0], assigned_to, cb.check_stmts, checker, report);
             return;
         }
         if call_args.len() == 1 {
-            (cb.check_expr)(
-                table,
-                view_masks,
-                call_args[0],
-                None,
-                cb.check_stmts,
-                checker,
-                report,
-            );
+            (cb.check_expr)(table, view_masks, call_args[0], None, cb.check_stmts, checker, report);
             return;
         }
     }
     if matches!(cname, "__rux_hashmap_slot_key" | "__rux_hashmap_slot_val") && call_args.len() >= 2
     {
-        (cb.check_expr)(
-            table,
-            view_masks,
-            call_args[0],
-            assigned_to,
-            cb.check_stmts,
-            checker,
-            report,
-        );
-        (cb.check_expr)(
-            table,
-            view_masks,
-            call_args[1],
-            None,
-            cb.check_stmts,
-            checker,
-            report,
-        );
+        (cb.check_expr)(table, view_masks, call_args[0], assigned_to, cb.check_stmts, checker, report);
+        (cb.check_expr)(table, view_masks, call_args[1], None, cb.check_stmts, checker, report);
         return;
     }
     if cname == "HashMap::get" {
@@ -307,28 +216,7 @@ pub(super) fn check_call_expr(
         check_type_op(table, checker, op, report);
         return;
     }
-    if matches!(
-        cname,
-        "Vec::push"
-            | "Vec::pop"
-            | "Vec::clear"
-            | "HashMap::insert"
-            | "HashMap::remove"
-            | "HashMap::clear"
-            | "String::push_str"
-            | "String::push_byte"
-            | "String::push"
-            | "String::clear"
-    ) || (matches!(
-        cname,
-        "Self::push_str"
-            | "Self::push"
-            | "Self::pop"
-            | "Self::clear"
-            | "Self::insert"
-            | "Self::remove"
-    ) && !table.functions.iter().any(|f| f.name == callee))
-    {
+    if is_mutating_collection_callee(table, callee, cname) {
         if let Some(&first_arg) = call_args.first() {
             for &item in &call_args[1..] {
                 (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
@@ -379,19 +267,8 @@ pub(super) fn check_call_expr(
             base_sidx,
             recv_extract.and_then(|(_, bk)| bk),
         ) {
-            if let Some((base_sym, call_borrow)) = recv_extract {
-                for (off, &item) in call_args[1..].iter().enumerate() {
-                    (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
-                    apply_call_arg_ownership(
-                        table,
-                        callee,
-                        off + 1,
-                        item,
-                        sp,
-                        checker,
-                        report,
-                    );
-                }
+            let handled_recv = if let Some((base_sym, call_borrow)) = recv_extract {
+                check_tail_call_args(table, view_masks, callee, &call_args[1..], sp, cb, checker, report);
                 if summary.receiver_borrow.is_some() {
                     checker.check(
                         table,
@@ -405,27 +282,18 @@ pub(super) fn check_call_expr(
                         report,
                     );
                 } else {
-                    (cb.check_expr)(
-                        table,
-                        view_masks,
-                        first_arg,
-                        None,
-                        cb.check_stmts,
-                        checker,
-                        report,
-                    );
+                    (cb.check_expr)(table, view_masks, first_arg, None, cb.check_stmts, checker, report);
                     apply_call_arg_ownership(table, callee, 0, first_arg, sp, checker, report);
                 }
-                let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
-                check_type_op(table, checker, op, report);
-                verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
-                return;
+                true
             } else if summary.receiver_borrow == Some(BorrowKind::Mutable) {
-                for (off, &item) in call_args[1..].iter().enumerate() {
-                    (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
-                    apply_call_arg_ownership(table, callee, off + 1, item, sp, checker, report);
-                }
+                check_tail_call_args(table, view_masks, callee, &call_args[1..], sp, cb, checker, report);
                 check_mut_receiver_path(table, view_masks, first_arg, cname, sp, in_loop, cb, checker, report, 0);
+                true
+            } else {
+                false
+            };
+            if handled_recv {
                 let op = TypeCheckOp::Call { callee, cname, args: call_args, span: sp, kind: CallTypeCheckKind::FloatAndUnsafe };
                 check_type_op(table, checker, op, report);
                 verify_callee_trait_bounds(table, callee, call_args, sp, checker, report);
@@ -489,6 +357,22 @@ pub(super) fn check_dyn_call_expr(
     }
 }
 
+fn report_shared_borrow_e0596(
+    table: &AstTable,
+    sym: SymbolId,
+    cname: &str,
+    sp: Span,
+    checker: &mut BorrowChecker,
+    report: &mut SemaReport,
+) {
+    let tname = table.symbols.resolve(sym);
+    let msg = format!(
+        "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
+        tname, cname
+    );
+    report_immutable_e0596(table, sym, msg, sp, checker, report);
+}
+
 fn report_immutable_e0596(
     table: &AstTable,
     sym: SymbolId,
@@ -512,6 +396,22 @@ fn report_immutable_e0596(
     );
 }
 
+fn check_tail_call_args(
+    table: &AstTable,
+    view_masks: &ViewMaskIndex,
+    callee: SymbolId,
+    tail_args: &[ExprId],
+    sp: Span,
+    cb: ExprCheckCallbacks,
+    checker: &mut BorrowChecker,
+    report: &mut SemaReport,
+) {
+    for (off, &item) in tail_args.iter().enumerate() {
+        (cb.check_expr)(table, view_masks, item, None, cb.check_stmts, checker, report);
+        apply_call_arg_ownership(table, callee, off + 1, item, sp, checker, report);
+    }
+}
+
 fn verify_callee_trait_bounds(
     table: &AstTable,
     callee: SymbolId,
@@ -520,63 +420,11 @@ fn verify_callee_trait_bounds(
     checker: &BorrowChecker,
     report: &mut SemaReport,
 ) {
-    let Some(fn_idx) = table.functions.iter().position(|f| f.name == callee) else {
-        return;
-    };
     let arg_tys: Vec<Option<TypeId>> = call_args
         .iter()
         .map(|&arg| effective_call_arg_ty(table, checker, arg))
         .collect();
-    if table.cold.fn_trait_bounds(fn_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()) {
-        verify_call_trait_bounds_with_mono_suffix(table, fn_idx, &arg_tys, None, sp, report);
-    }
-    let cname = table.symbols.resolve(callee);
-    if let Some((orig_name, mono_suffix)) = cname.split_once("__mono__") {
-        if let Some(orig_idx) = table
-            .functions
-            .iter()
-            .enumerate()
-            .position(|(i, f)| {
-                table.symbols.resolve(f.name) == orig_name && table.cold.fn_trait_bounds(i).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty())
-            })
-        {
-            if orig_idx != fn_idx && !table.cold.fn_trait_bounds(fn_idx).is_some_and(|m| !m.generic_params.is_empty() || !m.where_clauses.is_empty()) {
-                verify_call_trait_bounds_with_mono_suffix(
-                    table,
-                    orig_idx,
-                    &arg_tys,
-                    Some(mono_suffix),
-                    sp,
-                    report,
-                );
-            }
-        }
-    }
-}
-
-fn effective_call_arg_ty(
-    table: &AstTable,
-    env: &dyn SemaBorrowEnv,
-    expr_id: ExprId,
-) -> Option<TypeId> {
-    let base_ty = env.infer_expr_ty(table, expr_id)?;
-    if base_ty.is_raw_ptr() || base_ty.is_explicit_ref() {
-        return Some(base_ty);
-    }
-    match table.pod.expr_node(expr_id).map(|(v, _)| v) {
-        Some(ExprView::Borrow { kind, .. }) | Some(ExprView::BorrowField { kind, .. }) => {
-            Some(TypeId::ref_of_elem(base_ty, kind))
-        }
-        Some(ExprView::Var(sym)) => {
-            if env.is_ref_var(sym) {
-                if let Some(rk) = env.ref_kind(sym) {
-                    return Some(TypeId::ref_of_elem(base_ty, rk));
-                }
-            }
-            Some(base_ty)
-        }
-        _ => Some(base_ty),
-    }
+    verify_callee_trait_bounds_with_tys(table, callee, &arg_tys, sp, report);
 }
 
 pub(super) fn check_mut_receiver_path(
@@ -782,13 +630,13 @@ pub(super) fn check_mut_receiver_path(
         ExprView::Borrow {
             kind: BorrowKind::Shared,
             target,
+        }
+        | ExprView::BorrowField {
+            kind: BorrowKind::Shared,
+            base: target,
+            ..
         } => {
-            let tname = table.symbols.resolve(target);
-            let msg = format!(
-                "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
-                tname, cname
-            );
-            report_immutable_e0596(table, target, msg, sp, checker, report);
+            report_shared_borrow_e0596(table, target, cname, sp, checker, report);
         }
         ExprView::Borrow {
             kind: BorrowKind::Mutable,
@@ -803,18 +651,6 @@ pub(super) fn check_mut_receiver_path(
                 },
                 report,
             );
-        }
-        ExprView::BorrowField {
-            kind: BorrowKind::Shared,
-            base,
-            ..
-        } => {
-            let bname = table.symbols.resolve(base);
-            let msg = format!(
-                "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
-                bname, cname
-            );
-            report_immutable_e0596(table, base, msg, sp, checker, report);
         }
         ExprView::BorrowField {
             kind: BorrowKind::Mutable,
@@ -841,24 +677,19 @@ pub(super) fn check_mut_receiver_path(
             if sub_name == "__elem_borrow" {
                 let args = table.pod.expr_list(list_start, arg_count);
                 if let Some(&arg0) = args.first() {
-                    match table.pod.expr_node(arg0).map(|(v, _)| v) {
-                        Some(ExprView::Borrow {
+                    if let Some(
+                        ExprView::Borrow {
                             kind: BorrowKind::Shared,
                             target,
-                        })
-                        | Some(ExprView::BorrowField {
+                        }
+                        | ExprView::BorrowField {
                             kind: BorrowKind::Shared,
                             base: target,
                             ..
-                        }) => {
-                            let tname = table.symbols.resolve(target);
-                            let msg = format!(
-                                "Cannot borrow `{}` as mutable for `{}` behind `&` shared reference",
-                                tname, cname
-                            );
-                            report_immutable_e0596(table, target, msg, sp, checker, report);
-                        }
-                        _ => {}
+                        },
+                    ) = table.pod.expr_node(arg0).map(|(v, _)| v)
+                    {
+                        report_shared_borrow_e0596(table, target, cname, sp, checker, report);
                     }
                 }
                 if let Some(&last_arg) = args.last() {
@@ -883,20 +714,7 @@ pub(super) fn check_mut_receiver_path(
                     format!("Cannot borrow indexed `HashMap` entry as mutable for `{}`", cname),
                     sp,
                 );
-            } else if matches!(
-                sub_name,
-                "HashMap::get"
-                    | "__rux_hashmap_slot_key"
-                    | "__rux_hashmap_slot_val"
-                    | "String::as_str"
-                    | "String::as_bytes"
-            ) || table
-                .functions
-                .iter()
-                .position(|f| f.name == callee)
-                .and_then(|idx| table.ret_borrow(idx))
-                == Some(BorrowKind::Shared)
-            {
+            } else if is_shared_borrow_returning_callee(table, callee, sub_name) {
                 report.push_simple(
                     "E0596",
                     format!(
