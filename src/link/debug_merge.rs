@@ -337,7 +337,10 @@ mod tests {
             attach_debug_info(&mut image, &mir, &objects, DebugInfoLevel::Full);
             let dbg = image.debug_info.as_ref().expect("debug_info attached");
             assert_eq!(dbg.functions.len(), 2);
-            assert!(dbg.functions[0].end_offset() <= dbg.functions[1].code_offset);
+            assert!(
+                dbg.functions[0].code_offset + dbg.functions[0].code_size
+                    <= dbg.functions[1].code_offset
+            );
             let main_dbg = dbg.functions.iter().find(|f| f.symbol_name == "main").unwrap();
             assert!(!main_dbg.lines.is_empty());
             assert!(main_dbg.locals.iter().any(|l| l.name == "val"));

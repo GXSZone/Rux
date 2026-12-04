@@ -117,7 +117,7 @@ pub(super) fn emit_debug_with_dsym(
     let mut sorted_funcs = debug_info.functions.clone();
     sorted_funcs.sort_by_key(|f| (f.code_offset, f.code_size));
     for func in &mut sorted_funcs {
-        func.sort_lines();
+        func.lines.sort_by_key(|l| l.code_offset);
     }
     let emit_vars = debug_info.level.has_variables();
     let dwarf_version = if debug_info.dwarf_version == 0 { 4 } else { debug_info.dwarf_version as u16 };

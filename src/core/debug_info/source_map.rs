@@ -43,16 +43,6 @@ impl DebugInfoLevel {
     pub const fn has_variables(self) -> bool {
         matches!(self, Self::Limited | Self::Full)
     }
-
-    /// Returns the compact numeric tier (`0`, `1`, or `2`) for downstream emitters.
-    #[inline]
-    pub const fn as_numeric(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::LineTablesOnly | Self::Limited => 1,
-            Self::Full => 2,
-        }
-    }
 }
 
 /// Out-of-line file-qualified byte span referencing an entry in [`SourceFileTable`].
@@ -79,14 +69,6 @@ impl DebugSpanRef {
             file_id,
             start: span.start,
             end: span.end,
-        }
-    }
-
-    #[inline]
-    pub const fn to_span(self) -> Span {
-        Span {
-            start: self.start,
-            end: self.end,
         }
     }
 }
@@ -120,10 +102,7 @@ pub struct SourceFileEntry {
 }
 
 impl SourceFileEntry {
-    /// Builds a `SourceFileEntry` by scanning line breaks (`\n` and `\r\n`) once.
-    pub fn new(file_id: u16, path: impl Into<String>, source: &str) -> Self {
-        let path = path.into();
-        let bytes = source.as_bytes();
+    fn scan_line_starts(bytes: &[u8]) -> Vec<u32> {
         let mut line_starts = Vec::with_capacity(64);
         line_starts.push(0);
         for (idx, &b) in bytes.iter().enumerate() {
@@ -132,6 +111,14 @@ impl SourceFileEntry {
                 line_starts.push(next);
             }
         }
+        line_starts
+    }
+
+    /// Builds a `SourceFileEntry` by scanning line breaks (`\n` and `\r\n`) once.
+    pub(super) fn new(file_id: u16, path: impl Into<String>, source: &str) -> Self {
+        let path = path.into();
+        let bytes = source.as_bytes();
+        let line_starts = Self::scan_line_starts(bytes);
         let byte_len = bytes.len().min(u32::MAX as usize) as u32;
         let content_sha256 = sha256(bytes);
         let path_hash = fnv1a_64(path.as_bytes());
@@ -148,7 +135,7 @@ impl SourceFileEntry {
     /// Resolves a 0-based byte offset into a 1-based `(line, col)` using binary search.
     ///
     /// Offsets past `byte_len` are clamped to `byte_len`. Handles both LF and CRLF inputs.
-    pub fn resolve_line_col(&self, byte_offset: u32) -> LineCol {
+    fn resolve_line_col(&self, byte_offset: u32) -> LineCol {
         let clamped = byte_offset.min(self.byte_len);
         let idx = self
             .line_starts
@@ -158,12 +145,6 @@ impl SourceFileEntry {
         let line = (idx as u32).saturating_add(1);
         let col = clamped.saturating_sub(line_start).saturating_add(1);
         LineCol { line, col }
-    }
-
-    /// Returns the total number of indexed lines (at least 1).
-    #[inline]
-    pub fn line_count(&self) -> u32 {
-        self.line_starts.len().max(1) as u32
     }
 
     /// Splits `path` into `(directory, file_name)` recognizing both `/` and `\` separators.
@@ -240,7 +221,7 @@ impl SourceFileTable {
     }
 
     /// Resolves `(file_id, byte_offset)` to a 1-based [`LineCol`], defaulting to `(1, 1)` if unknown.
-    pub fn resolve_line_col(&self, file_id: u16, byte_offset: u32) -> LineCol {
+    fn resolve_line_col(&self, file_id: u16, byte_offset: u32) -> LineCol {
         self.get(file_id)
             .map(|entry| entry.resolve_line_col(byte_offset))
             .unwrap_or(LineCol::new(1, 1))
@@ -253,7 +234,7 @@ impl SourceFileTable {
     }
 
     /// Computes a deterministic SHA-256 fingerprint across all registered paths and file digests.
-    pub fn fingerprint_sha256(&self) -> [u8; 32] {
+    pub(super) fn fingerprint_sha256(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(self.files.len() * 44);
         for entry in &self.files {
             buf.extend_from_slice(&entry.file_id.to_le_bytes());
@@ -291,19 +272,15 @@ mod tests {
 
         assert!(!DebugInfoLevel::None.is_enabled());
         assert!(!DebugInfoLevel::None.has_variables());
-        assert_eq!(DebugInfoLevel::None.as_numeric(), 0);
 
         assert!(DebugInfoLevel::LineTablesOnly.is_enabled());
         assert!(!DebugInfoLevel::LineTablesOnly.has_variables());
-        assert_eq!(DebugInfoLevel::LineTablesOnly.as_numeric(), 1);
 
         assert!(DebugInfoLevel::Limited.is_enabled());
         assert!(DebugInfoLevel::Limited.has_variables());
-        assert_eq!(DebugInfoLevel::Limited.as_numeric(), 1);
 
         assert!(DebugInfoLevel::Full.is_enabled());
         assert!(DebugInfoLevel::Full.has_variables());
-        assert_eq!(DebugInfoLevel::Full.as_numeric(), 2);
     }
 
     #[test]

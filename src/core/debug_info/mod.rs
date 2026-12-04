@@ -7,7 +7,7 @@
 //! All debug metadata is carried out-of-line in `Option<...>` fields so default non-debug
 //! builds incur strictly zero binary-size delta and zero hot-path memory overhead.
 
-pub mod source_map;
+mod source_map;
 
 pub use source_map::{
     DebugInfoLevel, DebugSpanRef, LineCol, SourceFileEntry, SourceFileTable,
@@ -43,9 +43,8 @@ pub struct MirFnDebugMeta {
 }
 
 impl MirFnDebugMeta {
-    /// Records a sparse source location, collapsing consecutive identical spans.
-    pub fn record_loc(&mut self, inst_idx: u32, span: DebugSpanRef) {
-        if let Some(last) = self.locs.last_mut() {
+    fn push_loc_dedup(locs: &mut Vec<MirDebugLoc>, inst_idx: u32, span: DebugSpanRef) {
+        if let Some(last) = locs.last_mut() {
             if last.span == span {
                 return;
             }
@@ -54,7 +53,12 @@ impl MirFnDebugMeta {
                 return;
             }
         }
-        self.locs.push(MirDebugLoc { inst_idx, span });
+        locs.push(MirDebugLoc { inst_idx, span });
+    }
+
+    /// Records a sparse source location, collapsing consecutive identical spans.
+    pub fn record_loc(&mut self, inst_idx: u32, span: DebugSpanRef) {
+        Self::push_loc_dedup(&mut self.locs, inst_idx, span);
     }
 
     /// Resolves the active source span at `inst_idx` via binary search over sparse `locs`.
@@ -75,20 +79,7 @@ impl MirFnDebugMeta {
         let mut remapped = Vec::with_capacity(self.locs.len());
         for loc in &self.locs {
             if let Some(new_idx) = map_idx(loc.inst_idx) {
-                if let Some(last) = remapped.last_mut() {
-                    let prev: &mut MirDebugLoc = last;
-                    if prev.span == loc.span {
-                        continue;
-                    }
-                    if prev.inst_idx == new_idx {
-                        prev.span = loc.span;
-                        continue;
-                    }
-                }
-                remapped.push(MirDebugLoc {
-                    inst_idx: new_idx,
-                    span: loc.span,
-                });
+                Self::push_loc_dedup(&mut remapped, new_idx, loc.span);
             }
         }
         remapped.sort_by_key(|loc| loc.inst_idx);
@@ -160,24 +151,18 @@ pub struct DebugFunctionInfo {
 impl DebugFunctionInfo {
     /// Returns the exclusive end offset within `LinkedImage::code`.
     #[inline]
-    pub const fn end_offset(&self) -> u32 {
+    const fn end_offset(&self) -> u32 {
         self.code_offset.saturating_add(self.code_size)
     }
 
     /// Sorts line-table entries monotonically by function-relative `code_offset`.
     #[inline]
-    pub fn sort_lines(&mut self) {
+    fn sort_lines(&mut self) {
         self.lines.sort_by_key(|l| l.code_offset);
     }
 
-    /// Returns the number of line-table entries recorded for this function.
-    #[inline]
-    pub fn line_count(&self) -> usize {
-        self.lines.len()
-    }
-
     /// Resolves a function-relative or image-relative code offset to the active line entry.
-    pub fn lookup_line_at_image_offset(&self, image_code_offset: u32) -> Option<IsaDebugLine> {
+    fn lookup_line_at_image_offset(&self, image_code_offset: u32) -> Option<IsaDebugLine> {
         if image_code_offset < self.code_offset || image_code_offset >= self.end_offset() {
             return None;
         }
@@ -208,20 +193,28 @@ pub struct DebugImageInfo {
 }
 
 impl DebugImageInfo {
-    /// Derives a deterministic 16-byte GUID/UUID from linked code bytes and source file digests.
-    pub fn derive_guid(code_bytes: &[u8], source_files: &SourceFileTable) -> [u8; 16] {
+    fn mix_guid_seed(code_bytes: &[u8], source_files: &SourceFileTable) -> [u8; 64] {
         let code_hash = sha256(code_bytes);
         let src_hash = source_files.fingerprint_sha256();
         let mut seed = [0u8; 64];
         seed[..32].copy_from_slice(&code_hash);
         seed[32..].copy_from_slice(&src_hash);
-        let combined = sha256(&seed);
+        seed
+    }
+
+    fn apply_rfc4122_v4_bits(digest: &[u8; 32]) -> [u8; 16] {
         let mut guid = [0u8; 16];
-        guid.copy_from_slice(&combined[..16]);
-        // Set RFC 4122 version (4) and variant (10xx) bits for standard debugger compatibility.
+        guid.copy_from_slice(&digest[..16]);
         guid[6] = (guid[6] & 0x0F) | 0x40;
         guid[8] = (guid[8] & 0x3F) | 0x80;
         guid
+    }
+
+    /// Derives a deterministic 16-byte GUID/UUID from linked code bytes and source file digests.
+    pub fn derive_guid(code_bytes: &[u8], source_files: &SourceFileTable) -> [u8; 16] {
+        let seed = Self::mix_guid_seed(code_bytes, source_files);
+        let combined = sha256(&seed);
+        Self::apply_rfc4122_v4_bits(&combined)
     }
 
     /// Sorts `functions` monotonically by `code_offset` and each function's line entries.
@@ -233,7 +226,7 @@ impl DebugImageInfo {
     }
 
     /// Binary-searches the function covering `image_code_offset` (assuming sorted `functions`).
-    pub fn find_function_at(&self, image_code_offset: u32) -> Option<&DebugFunctionInfo> {
+    fn find_function_at(&self, image_code_offset: u32) -> Option<&DebugFunctionInfo> {
         let pos = self
             .functions
             .partition_point(|f| f.code_offset <= image_code_offset);
@@ -260,6 +253,6 @@ impl DebugImageInfo {
 
     /// Counts total line-table records across all linked functions.
     pub fn total_line_entries(&self) -> usize {
-        self.functions.iter().map(DebugFunctionInfo::line_count).sum()
+        self.functions.iter().map(|f| f.lines.len()).sum()
     }
 }

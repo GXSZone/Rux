@@ -77,6 +77,23 @@ pub fn emit_binary(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedB
     }
 }
 
+/// Diagonal dispatcher packaging a relocated `LinkedImage` into the target OS executable container
+/// alongside an optional standalone debug sidecar (`.pdb` on Windows, `MH_DSYM` payload on macOS).
+pub fn emit_binary_with_debug_sidecar(
+    image: &LinkedImage,
+    arg0: i32,
+    arg1: i32,
+    pdb_name: &str,
+) -> Result<(EmittedBinary, Option<Vec<u8>>), String> {
+    match image.target {
+        TargetTriple::X86_64Windows => PeEmitter::emit_pe_with_pdb(image, arg0, arg1, pdb_name),
+        TargetTriple::X86_64Linux | TargetTriple::AArch64Linux => {
+            Ok((ElfEmitter::emit(image, arg0, arg1)?, None))
+        }
+        TargetTriple::AArch64MacOS => MachOEmitter::emit_with_dsym(image, arg0, arg1),
+    }
+}
+
 /// Diagonal dispatcher packaging a relocated `LinkedImage` into a native shared library
 /// (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS).
 pub fn emit_shared_library(

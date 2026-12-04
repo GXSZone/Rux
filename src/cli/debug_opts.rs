@@ -4,12 +4,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::project::LoadedProject;
 use super::rustc_args::{CodegenOptions, RustcInvocation};
-pub use rux::core::debug_info::{DebugInfoLevel, SourceFileTable};
-use rux::core::TargetTriple;
-use rux::emit::{emit_binary, write_binary_to_file, EmittedBinary};
+pub use rux::core::debug_info::DebugInfoLevel;
+use rux::core::pod_ast::AstTable;
+use rux::core::{OptLevel, TargetTriple};
+use rux::emit::{
+    emit_binary, emit_binary_with_debug_sidecar, write_binary_to_file, EmittedBinary,
+};
 use rux::link::LinkedImage;
-use rux::mir::MirModule;
+use rux::mir::{MirLowerer, MirModule};
 
 /// Parses a `-C debuginfo=<value>` or `--debuginfo=<value>` specification into `DebugInfoLevel`.
 pub fn parse_debuginfo_level(raw: Option<&str>) -> Result<DebugInfoLevel, String> {
@@ -214,6 +218,24 @@ impl DebugOptions {
         self.level.is_enabled()
             && matches!(target, TargetTriple::X86_64Linux | TargetTriple::AArch64Linux)
     }
+
+    /// Synchronizes CLI [`DebugOptions`] (`level`, `strip`, `dwarf_version`) onto a linked image.
+    pub fn apply_to_image(self, image: &mut LinkedImage) {
+        if !self.is_enabled() {
+            image.debug_info = None;
+            return;
+        }
+        if let Some(dbg) = image.debug_info.as_mut() {
+            dbg.level = self.level;
+            // Emitters encode DWARF v4 line-program headers; keep the wire version matching the layout.
+            dbg.dwarf_version = self.dwarf_version.min(4);
+            if !self.level.has_variables() {
+                for func in &mut dbg.functions {
+                    func.locals.clear();
+                }
+            }
+        }
+    }
 }
 
 fn apply_debug_codegen_spec(cg: &mut CodegenOptions, spec: &str) -> Result<(), String> {
@@ -245,25 +267,88 @@ pub fn format_split_debuginfo_for_print(
     Ok(mode.as_str().to_string())
 }
 
-/// Populates `MirModule::source_files` when debug info is enabled without allocating on non-debug builds.
-pub fn attach_source_table_if_debug(
-    mir_mod: &mut MirModule,
+/// Lowers a loaded CLI project to MIR, attaching source maps and line/variable metadata when enabled.
+pub fn lower_project_mir_with_debug(
+    proj: &LoadedProject,
+    opt: OptLevel,
+    target: TargetTriple,
     level: DebugInfoLevel,
-    source_paths: &[PathBuf],
-) {
-    if !level.is_enabled() || mir_mod.source_files.is_some() {
-        return;
+) -> MirModule {
+    if !level.is_enabled() {
+        return proj.lower_mir(opt);
     }
-    let mut table = SourceFileTable::new();
-    for path in source_paths {
-        if let Ok(src) = fs::read_to_string(path) {
-            let norm = path.to_string_lossy().replace('\\', "/");
-            table.register_file(norm, &src);
-        }
+    let entry_src = fs::read_to_string(&proj.resolved_entry).unwrap_or_default();
+    let entry_path = proj.entry_rel_path.replace('\\', "/");
+    if proj.extra_modules.is_empty() {
+        return MirLowerer::lower_module_with_debug_for_target(
+            &proj.entry_table,
+            &entry_path,
+            &entry_src,
+            opt,
+            target,
+            level,
+        );
     }
-    if !table.is_empty() {
-        mir_mod.source_files = Some(table);
+    let mut sub_sources: Vec<(String, String, String, &AstTable)> =
+        Vec::with_capacity(proj.extra_modules.len());
+    for unit in &proj.extra_modules {
+        let abs = proj.project_root.join(&unit.rel_path);
+        let src = fs::read_to_string(&abs).unwrap_or_default();
+        sub_sources.push((
+            unit.name.clone(),
+            unit.rel_path.replace('\\', "/"),
+            src,
+            &unit.table,
+        ));
     }
+    let mut modules: Vec<(&str, &str, &str, &AstTable)> =
+        Vec::with_capacity(1 + sub_sources.len());
+    modules.push(("__entry__", &entry_path, &entry_src, &proj.entry_table));
+    for (name, rel, src, tbl) in &sub_sources {
+        modules.push((name.as_str(), rel.as_str(), src.as_str(), *tbl));
+    }
+    MirLowerer::lower_program_with_debug("__entry__", &modules, opt, target, level)
+}
+
+/// Lowers `rustc`-compat parsed AST modules to MIR with source-level debug metadata when enabled.
+pub fn lower_rustc_mir_with_debug(
+    entry_table: &AstTable,
+    entry_path: &Path,
+    entry_src: &str,
+    extra_modules: &[(String, PathBuf, String, AstTable)],
+    opt: OptLevel,
+    target: TargetTriple,
+    level: DebugInfoLevel,
+) -> MirModule {
+    let entry_norm = entry_path.to_string_lossy().replace('\\', "/");
+    if extra_modules.is_empty() {
+        return MirLowerer::lower_module_with_debug_for_target(
+            entry_table,
+            &entry_norm,
+            entry_src,
+            opt,
+            target,
+            level,
+        );
+    }
+    let sub_norms: Vec<(String, String, &str, &AstTable)> = extra_modules
+        .iter()
+        .map(|(name, path, src, tbl)| {
+            (
+                name.clone(),
+                path.to_string_lossy().replace('\\', "/"),
+                src.as_str(),
+                tbl,
+            )
+        })
+        .collect();
+    let mut modules: Vec<(&str, &str, &str, &AstTable)> =
+        Vec::with_capacity(1 + sub_norms.len());
+    modules.push(("__entry__", &entry_norm, entry_src, entry_table));
+    for (name, p, src, tbl) in &sub_norms {
+        modules.push((name.as_str(), p.as_str(), *src, *tbl));
+    }
+    MirLowerer::lower_program_with_debug("__entry__", &modules, opt, target, level)
 }
 
 /// Computes the companion `.pdb` path alongside an emitted PE32+ executable or DLL.
@@ -373,20 +458,26 @@ pub fn emit_binary_with_debug_sidecars(
     opts: DebugOptions,
     bundle_name: &str,
 ) -> Result<(EmittedBinary, Option<PathBuf>), String> {
-    let bin = emit_binary(image, arg0, arg1)?;
+    if !opts.is_enabled() || image.debug_info.is_none() {
+        let bin = emit_binary(image, arg0, arg1)?;
+        write_binary_to_file(&bin, out_path)?;
+        return Ok((bin, None));
+    }
+    let pdb_path = pdb_sidecar_path(out_path);
+    let pdb_name = pdb_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rux_module.pdb");
+    let (bin, sidecar_bytes) = emit_binary_with_debug_sidecar(image, arg0, arg1, pdb_name)?;
     write_binary_to_file(&bin, out_path)?;
-    let sidecar_bytes: Option<Vec<u8>> = None;
-    let sidecar_path = if opts.is_enabled() && image.debug_info.is_some() {
-        write_debug_sidecar_artifacts(
-            opts,
-            image.target,
-            out_path,
-            sidecar_bytes.as_deref(),
-            bundle_name,
-        )?
-    } else {
-        None
-    };
+    let sidecar_path = write_debug_sidecar_artifacts(
+        opts,
+        image.target,
+        out_path,
+        sidecar_bytes.as_deref(),
+        bundle_name,
+    )?;
     Ok((bin, sidecar_path))
 }
 
@@ -408,8 +499,8 @@ mod tests {
         );
         assert_eq!(parse_debuginfo_level(Some("2")).unwrap(), DebugInfoLevel::Full);
         assert_eq!(
-            parse_debuginfo_level(Some("full")).unwrap().as_numeric(),
-            2
+            parse_debuginfo_level(Some("full")).unwrap(),
+            DebugInfoLevel::Full
         );
         assert!(parse_debuginfo_level(Some("bogus")).is_err());
 

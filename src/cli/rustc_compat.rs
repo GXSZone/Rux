@@ -679,7 +679,6 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
 
     let cfg_env = build_cfg_env(inv, target, opt);
     let mut dep_paths = Vec::new();
-    let mut source_paths = Vec::new();
     let mut link_inputs = Vec::new();
     let resolved_ext = resolve_all_externs(inv, &mut dep_paths, &mut link_inputs)?;
     let externs = &resolved_ext.table;
@@ -688,7 +687,6 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let raw_entry_src = fs::read_to_string(input_path)
         .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", entry_disp, e)))?;
     dep_paths.push(input_path.clone());
-    source_paths.push(input_path.clone());
     let entry_src = if primary_ct == CrateType::ProcMacro { augment_proc_macro_source(&raw_entry_src) } else { raw_entry_src };
     let macro_rules = extract_exported_macro_rules(&entry_src);
     let is_linkable_lib = inv.crate_types.iter().any(|ct| {
@@ -704,7 +702,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
         visited.insert(stem.to_string());
     }
     let mut queue: Vec<String> = entry_table.imports.iter().map(|imp| entry_table.symbols.resolve(imp.module_name).to_string()).collect();
-    let mut extra_modules: Vec<(String, AstTable)> = Vec::new();
+    let mut extra_modules: Vec<(String, PathBuf, String, AstTable)> = Vec::new();
     while let Some(mod_name) = queue.pop() {
         if externs.get(&mod_name).is_some() || resolved_ext.pm_crates.contains(&mod_name) || !visited.insert(mod_name.clone()) {
             continue;
@@ -713,7 +711,6 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             let sub_src = fs::read_to_string(&sub_path)
                 .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_path.display(), e)))?;
             dep_paths.push(sub_path.clone());
-            source_paths.push(sub_path.clone());
             let sub_table = load_and_check_module(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, is_linkable_lib, &mut dep_paths)?;
             for imp in &sub_table.imports {
                 let dep = sub_table.symbols.resolve(imp.module_name).to_string();
@@ -721,7 +718,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
                     queue.push(dep);
                 }
             }
-            extra_modules.push((mod_name, sub_table));
+            extra_modules.push((mod_name, sub_path, sub_src, sub_table));
         }
     }
 
@@ -742,12 +739,21 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
 
     let mut table_refs = Vec::with_capacity(1 + extra_modules.len());
     table_refs.push(&entry_table);
-    for (_, t) in &extra_modules {
+    for (_, _, _, t) in &extra_modules {
         table_refs.push(t);
     }
     let ext_opts = build_ext_link_options(inv, &table_refs, externs, link_inputs);
 
-    let mut mir_mod = if extra_modules.is_empty() {
+    let mir_mod = if debug_opts.is_enabled() {
+        let prepared_entry = if externs.is_empty() {
+            None
+        } else {
+            let reg = ExternCrateRegistry::from_blobs(&externs.blobs()).map_err(|e| CompileFailure::single(inv, None, &e))?;
+            Some(prepare_extern_mono_ast(&entry_table, &reg, &[]))
+        };
+        let eff_entry = prepared_entry.as_ref().unwrap_or(&entry_table);
+        super::debug_opts::lower_rustc_mir_with_debug(eff_entry, input_path, &entry_src, &extra_modules, opt, target, debug_opts.level)
+    } else if extra_modules.is_empty() {
         if externs.is_empty() {
             MirLowerer::lower_module_for_target(&entry_table, opt, target)
         } else {
@@ -762,10 +768,9 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             let reg = ExternCrateRegistry::from_blobs(&externs.blobs()).map_err(|e| CompileFailure::single(inv, None, &e))?;
             all_mods.push(("__entry__".to_string(), prepare_extern_mono_ast(&entry_table, &reg, &[])));
         }
-        all_mods.extend(extra_modules);
+        all_mods.extend(extra_modules.into_iter().map(|(n, _, _, t)| (n, t)));
         MirLowerer::lower_program_for_target("__entry__", &all_mods, opt, target)
     };
-    super::debug_opts::attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &source_paths);
 
     let emits = if inv.emits.is_empty() { vec![(EmitKind::Link, None)] } else { inv.emits.clone() };
     let spec = ArtifactNameSpec::new(&crate_name, primary_ct, extra, target);
@@ -839,7 +844,8 @@ fn emit_link_artifact(
             write_bytes_creating_parents(out_path, &archive)
         }
         CrateType::Bin => {
-            let img = StaticLinker::link_standalone_with_ext(mir_mod, target, opt, ext_opts)?;
+            let mut img = StaticLinker::link_standalone_with_ext(mir_mod, target, opt, ext_opts)?;
+            debug_opts.apply_to_image(&mut img);
             let _ = super::debug_opts::emit_binary_with_debug_sidecars(
                 &img, 0, 0, out_path, debug_opts, crate_name,
             )?;

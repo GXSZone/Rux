@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::debug_opts::{
-    attach_source_table_if_debug, emit_binary_with_debug_sidecars, DebugOptions,
+    emit_binary_with_debug_sidecars, lower_project_mir_with_debug, DebugOptions,
 };
 use super::project::{
     die, load_project, load_project_for_target, relative_display_path, resolve_project_root,
@@ -61,15 +61,6 @@ pub fn cmd_check(path: &str, no_cache: bool) {
     );
 }
 
-fn collect_project_source_paths(proj: &LoadedProject) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(1 + proj.extra_modules.len());
-    paths.push(proj.resolved_entry.clone());
-    for unit in &proj.extra_modules {
-        paths.push(proj.project_root.join(&unit.rel_path));
-    }
-    paths
-}
-
 pub fn cmd_run(path: &str, opt: OptLevel, explicit_ab: Option<(i32, i32)>, no_cache: bool) {
     let debug_opts = DebugOptions::from_env_subcommand("run", TargetTriple::host())
         .unwrap_or_else(|e| die(&e));
@@ -87,11 +78,11 @@ pub fn cmd_run_with_debug(
     let proj = load_project(path);
     let _ro_cache = try_readonly_cache(&proj.cache_path(), no_cache);
     let (arg0, arg1) = proj.default_entry_ab(explicit_ab);
-    let mut mir_mod = proj.lower_mir(opt);
-    if debug_opts.is_enabled() {
-        let paths = collect_project_source_paths(&proj);
-        attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &paths);
-    }
+    let mir_mod = if debug_opts.is_enabled() {
+        lower_project_mir_with_debug(&proj, opt, TargetTriple::host(), debug_opts.level)
+    } else {
+        proj.lower_mir(opt)
+    };
     let ext_opts = proj.ext_link_options();
     let compile_time = t0.elapsed();
 
@@ -212,13 +203,14 @@ fn build_with_cache(
                 .unwrap_or_else(|e| die(&e));
             (img, total_units, 0usize, objs, entry_off)
         } else {
-            let mut mir_mod = proj.lower_mir(opt);
-            if debug_opts.is_enabled() {
-                let paths = collect_project_source_paths(proj);
-                attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &paths);
-            }
-            let img = StaticLinker::link_standalone_with_ext(&mir_mod, target, opt, &ext_opts)
+            let mir_mod = if debug_opts.is_enabled() {
+                lower_project_mir_with_debug(proj, opt, target, debug_opts.level)
+            } else {
+                proj.lower_mir(opt)
+            };
+            let mut img = StaticLinker::link_standalone_with_ext(&mir_mod, target, opt, &ext_opts)
                 .unwrap_or_else(|e| die(&e));
+            debug_opts.apply_to_image(&mut img);
             let objs = if no_cache || debug_opts.is_enabled() {
                 Vec::new()
             } else {
