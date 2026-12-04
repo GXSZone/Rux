@@ -848,18 +848,29 @@ impl<'a> FnLowerer<'a> {
                         target_label: if else_len > 0 { le } else { ld },
                     });
                     let snap_before = self.drop_tracker.clone();
-                    last = self.lower_stmts(then_start as usize, then_len as usize);
+                    let then_r = self.lower_stmts(then_start as usize, then_len as usize);
                     let snap_after_then = self.drop_tracker.clone();
                     let snap_after_else = if else_len > 0 {
+                        let merge_r = self.alloc_reg();
+                        self.insts.push(MirInst::MoveReg {
+                            dst: merge_r,
+                            src: then_r,
+                        });
                         self.insts.push(MirInst::Jump(ld));
                         self.insts.push(MirInst::Label(le));
                         self.drop_tracker = snap_before.clone();
-                        last = self.lower_stmts(
+                        let else_r = self.lower_stmts(
                             then_start as usize + then_len as usize,
                             else_len as usize,
                         );
+                        self.insts.push(MirInst::MoveReg {
+                            dst: merge_r,
+                            src: else_r,
+                        });
+                        last = merge_r;
                         self.drop_tracker.clone()
                     } else {
+                        last = then_r;
                         snap_before.clone()
                     };
                     self.drop_tracker = DropScopeTracker::reconcile_branch(

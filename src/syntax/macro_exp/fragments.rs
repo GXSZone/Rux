@@ -963,12 +963,17 @@ fn is_binary_op_kind(kind: Option<TokenKind>) -> bool {
                 | TokenKind::Percent
                 | TokenKind::PercentEq
                 | TokenKind::Amp
+                | TokenKind::AmpEq
                 | TokenKind::AmpAmp
                 | TokenKind::Pipe
+                | TokenKind::PipeEq
                 | TokenKind::PipePipe
                 | TokenKind::Caret
+                | TokenKind::CaretEq
                 | TokenKind::Shl
+                | TokenKind::ShlEq
                 | TokenKind::Shr
+                | TokenKind::ShrEq
                 | TokenKind::Eq
                 | TokenKind::EqEq
                 | TokenKind::BangEq

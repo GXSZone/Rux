@@ -597,6 +597,9 @@ impl<'a> PodParser<'a> {
             || self.in_expr_block
             || self.peek().kind != TokenKind::RBrace
         {
+            if self.peek().kind == TokenKind::RBrace {
+                self.last_stmt_is_unsemi_expr = true;
+            }
             out.push((StmtView::Expr(expr), sp));
         } else {
             let ret_expr = if self.current_return_ty != TypeId::UNKNOWN {

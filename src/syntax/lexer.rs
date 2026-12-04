@@ -76,12 +76,17 @@ pub enum TokenKind {
     Percent,
     PercentEq,
     Amp,
+    AmpEq,
     AmpAmp,
     Pipe,
+    PipeEq,
     PipePipe,
     Caret,
+    CaretEq,
     Shl,
+    ShlEq,
     Shr,
+    ShrEq,
     Eq,
     EqEq,
     BangEq,
@@ -459,6 +464,9 @@ impl<'a> SwarLexer<'a> {
                 if self.pos < self.src.len() && self.src[self.pos] == b'&' {
                     self.pos += 1;
                     TokenKind::AmpAmp
+                } else if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                    self.pos += 1;
+                    TokenKind::AmpEq
                 } else {
                     TokenKind::Amp
                 }
@@ -467,11 +475,21 @@ impl<'a> SwarLexer<'a> {
                 if self.pos < self.src.len() && self.src[self.pos] == b'|' {
                     self.pos += 1;
                     TokenKind::PipePipe
+                } else if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                    self.pos += 1;
+                    TokenKind::PipeEq
                 } else {
                     TokenKind::Pipe
                 }
             }
-            b'^' => TokenKind::Caret,
+            b'^' => {
+                if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                    self.pos += 1;
+                    TokenKind::CaretEq
+                } else {
+                    TokenKind::Caret
+                }
+            }
             b'?' => TokenKind::Question,
             b'#' => TokenKind::Hash,
             b'"' => {
@@ -488,7 +506,12 @@ impl<'a> SwarLexer<'a> {
                     TokenKind::LtEq
                 } else if self.pos < self.src.len() && self.src[self.pos] == b'<' {
                     self.pos += 1;
-                    TokenKind::Shl
+                    if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                        self.pos += 1;
+                        TokenKind::ShlEq
+                    } else {
+                        TokenKind::Shl
+                    }
                 } else {
                     TokenKind::Lt
                 }
@@ -499,7 +522,12 @@ impl<'a> SwarLexer<'a> {
                     TokenKind::GtEq
                 } else if self.pos < self.src.len() && self.src[self.pos] == b'>' {
                     self.pos += 1;
-                    TokenKind::Shr
+                    if self.pos < self.src.len() && self.src[self.pos] == b'=' {
+                        self.pos += 1;
+                        TokenKind::ShrEq
+                    } else {
+                        TokenKind::Shr
+                    }
                 } else {
                     TokenKind::Gt
                 }

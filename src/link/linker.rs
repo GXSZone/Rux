@@ -435,11 +435,12 @@ impl StaticLinker {
 
                     RelocTarget::ByteSliceHandle { str_idx } => {
                         let entry = Self::lookup_str(&fn_strings, fn_idx, *str_idx, &obj.symbol_name)?;
+                        let rel_off = entry.raw_off.saturating_sub(rodata_start);
                         patch_byte_slice_handle(
                             &mut code,
                             isa,
                             fn_base + reloc.call_offset,
-                            entry.raw_off,
+                            rel_off,
                             entry.raw_len,
                         )?;
                     }
@@ -466,7 +467,7 @@ impl StaticLinker {
 
                     RelocTarget::ImageBaseAddr => {
                         let rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                        patch_pc_rel_addr(&mut code, isa, fn_base + rel, 0)?;
+                        patch_pc_rel_addr(&mut code, isa, fn_base + rel, rodata_start)?;
                     }
 
                     RelocTarget::RuntimeFsWrite {

@@ -102,6 +102,8 @@ pub(in crate::sema) fn classify_std_type_name(raw_name: &str) -> Option<StdTypeK
     let short = raw_name.rsplit("::").next().unwrap_or(raw_name);
     let base = if let Some(rest) = short.strip_prefix("__") {
         rest.split('_').next().unwrap_or(short)
+    } else if let Some((prefix, _)) = short.split_once("__") {
+        prefix
     } else {
         short
     };
@@ -804,6 +806,8 @@ pub(in crate::sema) fn is_std_builtin_callee(cname: &str) -> bool {
             | "String::is_empty"
             | "String::with_capacity"
             | "String::as_ptr"
+            | "str::as_ptr"
+            | "str::as_mut_ptr"
     ) {
         return true;
     }
@@ -926,7 +930,10 @@ pub(in crate::sema) fn infer_std_call_ty(
         | "alloc::alloc_zeroed"
         | "alloc::realloc"
         | "Box::as_mut_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, true)),
-        "Box::as_ptr" | "String::as_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, false)),
+        "Box::as_ptr" | "String::as_ptr" | "str::as_ptr" => {
+            Some(TypeId::raw_ptr_of(TypeId::U8, false))
+        }
+        "str::as_mut_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, true)),
         "Vec::as_ptr" | "Vec::as_mut_ptr" | "Array::as_ptr" | "Array::as_mut_ptr" => {
             let is_mut = canon.ends_with("as_mut_ptr");
             let elem = args
@@ -1006,7 +1013,32 @@ pub(in crate::sema) fn infer_std_call_ty(
         | "Command::stdout"
         | "Command::stderr"
         | "Command::stdin" => find_struct_ty(table, "Command"),
-        "thread::spawn" => find_struct_ty(table, "JoinHandle"),
+        "thread::spawn" => {
+            let ret_ty = args.first().and_then(|&a| infer_arg(a)).and_then(|t| {
+                if let Some(cidx) = t.closure_idx() {
+                    table.cold.closure_meta(cidx).map(|m| m.return_ty)
+                } else if let Some(sidx) = t.fn_ptr_idx() {
+                    table.cold.fn_ptr_sig(sidx).map(|s| s.return_ty)
+                } else {
+                    None
+                }
+            });
+            ret_ty
+                .and_then(|rt| {
+                    table
+                        .structs
+                        .iter()
+                        .position(|s| {
+                            table.symbols.resolve(s.name).starts_with("JoinHandle__")
+                                && s.fields
+                                    .get(1)
+                                    .and_then(|f| f.ty.strip_one_raw_ptr())
+                                    .is_some_and(|(inner, _)| inner == rt)
+                        })
+                        .map(|i| TypeId::struct_type(i as u32))
+                })
+                .or_else(|| find_struct_ty(table, "JoinHandle"))
+        }
         "JoinHandle::thread" => find_struct_ty(table, "Thread"),
         "Duration::from_secs"
         | "Duration::from_millis"

@@ -178,6 +178,7 @@ pub(in crate::link) fn patch_all_ext_relocs(
     dylib_hints: &[String],
     rt: &SynthesizedRuntime,
     fn_strings: &[Vec<PoolStrEntry>],
+    rodata_start: usize,
     float_pool: &HashMap<(u64, bool), usize>,
     vtable_offsets: &[Option<usize>],
     rux_data_placed: &[Vec<PlacedSection>],
@@ -300,11 +301,12 @@ pub(in crate::link) fn patch_all_ext_relocs(
                     let entry = fn_strings[fn_idx].get(*str_idx as usize).copied().ok_or_else(|| {
                         format!("String pool index {} out of bounds in `{}`", str_idx, obj.symbol_name)
                     })?;
+                    let rel_off = entry.raw_off.saturating_sub(rodata_start);
                     patch_byte_slice_handle(
                         code,
                         isa,
                         fn_base + reloc.call_offset,
-                        entry.raw_off,
+                        rel_off,
                         entry.raw_len,
                     )?;
                 }
@@ -326,7 +328,7 @@ pub(in crate::link) fn patch_all_ext_relocs(
                 }
                 RelocTarget::ImageBaseAddr => {
                     let rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
-                    patch_pc_rel_addr(code, isa, fn_base + rel, 0)?;
+                    patch_pc_rel_addr(code, isa, fn_base + rel, rodata_start)?;
                 }
                 RelocTarget::RuntimeFsWrite { path_str, content_str } => {
                     let p = fn_strings[fn_idx][*path_str as usize];

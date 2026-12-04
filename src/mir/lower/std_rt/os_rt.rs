@@ -63,6 +63,9 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(0)
             }
+            "thread::spawn" | "spawn" if args.len() == 1 => {
+                Some(self.lower_thread_spawn_callable(args[0], dest_base))
+            }
             "__rux_panic_msg" | "panic::panic_any" | "panic_any" => {
                 Some(self.lower_panic_msg(args.first().copied()))
             }
@@ -289,14 +292,13 @@ impl<'a> FnLowerer<'a> {
             .map(|f| self.resolve_mir_ty(f.return_ty))?;
         let box_fn_name = self.ensure_tls_box_init_fn(&init_fn_name)?;
 
-        let key_slot = self.alloc_agg(2);
-        let zr = self.emit_imm64(0);
-        self.insts.push(MirInst::StackStore64 {
-            base_slot: key_slot,
-            index_reg: 0,
-            has_index: false,
-            src: zr,
-        });
+        let key_slot = if let Some(&existing) = self.tls_key_slots.get(struct_part) {
+            existing
+        } else {
+            let s = self.alloc_agg(2);
+            self.tls_key_slots.insert(struct_part.to_string(), s);
+            s
+        };
         let key_ptr_slot = self.alloc_agg(2);
         self.emit_addr_of_slot(key_ptr_slot, key_slot);
         let key_ptr_reg = self.alloc_reg();
@@ -460,43 +462,41 @@ impl<'a> FnLowerer<'a> {
         self.store_catch_unwind_result(pay_r, None, TypeId::I32, dest_base)
     }
 
-    fn lower_catch_unwind_callable(&mut self, arg: ExprId, dest_base: Option<u16>) -> u16 {
-        let Some((view, _)) = self.table.pod.expr_node(arg) else {
-            return self.lower_catch_unwind_raw(arg, ExprId::NONE, dest_base);
-        };
-
-        let mut env_slot_opt: Option<u16> = None;
-        let mut ret_ty = TypeId::UNIT;
-        let target_fn_name: Option<String> = match view {
+    fn extract_callable_target(
+        &mut self,
+        arg: ExprId,
+    ) -> Option<(String, Option<(u16, u16)>, TypeId)> {
+        let (view, _) = self.table.pod.expr_node(arg)?;
+        match view {
             ExprView::Closure {
                 closure_idx,
                 env_init,
                 ..
             } => {
-                let (ct, meta) = match find_closure_meta(self.table, self.all_modules, closure_idx) {
-                    Some(pair) => pair,
-                    None => return 0,
-                };
-                ret_ty = self.resolve_mir_ty(meta.return_ty);
+                let (ct, meta) = find_closure_meta(self.table, self.all_modules, closure_idx)?;
+                let ret_ty = self.resolve_mir_ty(meta.return_ty);
                 let has_caps = closure_has_captures(ct, closure_idx);
-                if has_caps {
-                    let eslot = resolve_closure_env_struct(self.table, self.all_modules, closure_idx)
-                        .map(|(_, sidx, sdef)| {
-                            let s = (sdef.total_slots as u16).max(1);
-                            let slot = self.alloc_agg(s);
-                            if env_init != ExprId::NONE {
-                                let _ = (self.eval_agg_cb)(
-                                    self,
-                                    env_init,
-                                    slot,
-                                    TypeId::struct_type(sidx as u32),
-                                );
-                            }
-                            slot
-                        })
-                        .unwrap_or_else(|| self.alloc_agg(2));
-                    env_slot_opt = Some(eslot);
-                }
+                let env_info = if has_caps {
+                    let (eslot, s) =
+                        resolve_closure_env_struct(self.table, self.all_modules, closure_idx)
+                            .map(|(_, sidx, sdef)| {
+                                let s = (sdef.total_slots as u16).max(1);
+                                let slot = self.alloc_agg(s);
+                                if env_init != ExprId::NONE {
+                                    let _ = (self.eval_agg_cb)(
+                                        self,
+                                        env_init,
+                                        slot,
+                                        TypeId::struct_type(sidx as u32),
+                                    );
+                                }
+                                (slot, s)
+                            })
+                            .unwrap_or_else(|| (self.alloc_agg(2), 2));
+                    Some((eslot, s))
+                } else {
+                    None
+                };
                 let sym = if !has_caps && meta.fn_ptr_adapter_name != SymbolId::NONE {
                     meta.fn_ptr_adapter_name
                 } else if meta.call_once_fn_name != SymbolId::NONE {
@@ -506,24 +506,26 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     meta.call_fn_name
                 };
-                (sym != SymbolId::NONE).then(|| ct.symbols.resolve(sym).to_string())
+                (sym != SymbolId::NONE).then(|| {
+                    (ct.symbols.resolve(sym).to_string(), env_info, ret_ty)
+                })
             }
             ExprView::Var(sym) => {
-                if let Some((ct, cprefix, f)) = self.resolve_ast_callee(sym) {
-                    ret_ty = self.resolve_mir_ty(f.return_ty);
-                    let raw = ct.symbols.resolve(f.name);
-                    Some(match cprefix {
-                        Some(p) if !p.is_empty() && !raw.contains("::") => format!("{p}::{raw}"),
-                        _ => raw.to_string(),
-                    })
-                } else {
-                    None
-                }
+                let (ct, cprefix, f) = self.resolve_ast_callee(sym)?;
+                let ret_ty = self.resolve_mir_ty(f.return_ty);
+                let raw = ct.symbols.resolve(f.name);
+                let q = match cprefix {
+                    Some(p) if !p.is_empty() && !raw.contains("::") => format!("{p}::{raw}"),
+                    _ => raw.to_string(),
+                };
+                Some((q, None, ret_ty))
             }
             _ => None,
-        };
+        }
+    }
 
-        let Some(callee_name) = target_fn_name else {
+    fn lower_catch_unwind_callable(&mut self, arg: ExprId, dest_base: Option<u16>) -> u16 {
+        let Some((callee_name, env_info, ret_ty)) = self.extract_callable_target(arg) else {
             return self.lower_catch_unwind_raw(arg, ExprId::NONE, dest_base);
         };
 
@@ -536,7 +538,7 @@ impl<'a> FnLowerer<'a> {
             self.scalar_slot_count(ret_ty).max(1)
         };
         let wrap_buf = self.alloc_agg(2 + ret_slots);
-        if let Some(eslot) = env_slot_opt {
+        if let Some((eslot, _)) = env_info {
             self.emit_addr_of_slot(wrap_buf, eslot);
         } else {
             let zr = self.emit_imm64(0);
@@ -547,7 +549,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         let wrap_fn_name =
-            self.synthesize_catch_wrap_fn(&callee_name, env_slot_opt.is_some(), ret_ty, ret_slots);
+            self.synthesize_catch_wrap_fn(&callee_name, env_info.is_some(), ret_ty, ret_slots);
         let fn_idx = self.intern_callee(&wrap_fn_name) as u32;
         let fn_slot = self.alloc_agg(2);
         self.insts.push(MirInst::FnAddr {
@@ -577,6 +579,290 @@ impl<'a> FnLowerer<'a> {
             c: u16::MAX,
         });
         self.store_catch_unwind_result(pay_r, Some(wrap_buf + 2), ret_ty, dest_base)
+    }
+
+    fn lower_thread_spawn_callable(&mut self, arg: ExprId, dest_base: Option<u16>) -> u16 {
+        let Some((callee_name, env_info, ret_ty)) = self.extract_callable_target(arg) else {
+            return 0;
+        };
+        let (ret_sz, ret_al) = self.resolve_type_layout(ret_ty);
+        let eff_sz = (ret_sz.max(1)) as u64;
+        let eff_al = (ret_al.max(1)) as u64;
+        let res_sz_r = self.emit_imm64(eff_sz);
+        let res_al_r = self.emit_imm64(eff_al);
+        let res_ptr_reg = self.alloc_reg();
+        self.insts.push(MirInst::StdRt {
+            op: StdRtOp::AllocZeroed,
+            dst: res_ptr_reg,
+            a: res_sz_r,
+            b: res_al_r,
+            c: u16::MAX,
+        });
+
+        let (env_heap_reg, env_bytes) = if let Some((eslot, eslots)) = env_info {
+            let ebytes = ((eslots as u64) * 4).max(8);
+            let esz_r = self.emit_imm64(ebytes);
+            let eal_r = self.emit_imm64(8);
+            let e_reg = self.alloc_reg();
+            self.insts.push(MirInst::StdRt {
+                op: StdRtOp::Alloc,
+                dst: e_reg,
+                a: esz_r,
+                b: eal_r,
+                c: u16::MAX,
+            });
+            let e_slot = self.alloc_agg(2);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                dst_ptr_slot: e_slot,
+                addr_reg: e_reg,
+            }));
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: e_slot,
+                src_slot: eslot,
+                slot_count: eslots,
+            }));
+            (e_reg, ebytes)
+        } else {
+            (self.emit_imm64(0), 0)
+        };
+
+        let pkt_sz_r = self.emit_imm64(16);
+        let pkt_al_r = self.emit_imm64(8);
+        let pkt_reg = self.alloc_reg();
+        self.insts.push(MirInst::StdRt {
+            op: StdRtOp::Alloc,
+            dst: pkt_reg,
+            a: pkt_sz_r,
+            b: pkt_al_r,
+            c: u16::MAX,
+        });
+        let pkt_slot = self.alloc_agg(2);
+        self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+            dst_ptr_slot: pkt_slot,
+            addr_reg: pkt_reg,
+        }));
+        self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+            ptr_slot: pkt_slot,
+            byte_offset: 0,
+            src: env_heap_reg,
+            width_bytes: 8,
+        }));
+        self.insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+            ptr_slot: pkt_slot,
+            byte_offset: 8,
+            src: res_ptr_reg,
+            width_bytes: 8,
+        }));
+
+        let ret_slots = if ret_ty == TypeId::UNIT || ret_ty == TypeId::NEVER {
+            1u16
+        } else if self.is_agg_ty(ret_ty) {
+            self.agg_type_slots(ret_ty).max(1)
+        } else {
+            self.scalar_slot_count(ret_ty).max(1)
+        };
+        let wrap_fn_name =
+            self.synthesize_thread_wrap_fn(&callee_name, env_bytes, ret_ty, ret_slots);
+        let fn_idx = self.intern_callee(&wrap_fn_name) as u32;
+        let fn_slot = self.alloc_agg(2);
+        self.insts.push(MirInst::FnAddr {
+            dst_slot: fn_slot,
+            fn_idx,
+        });
+        let fn_reg = self.alloc_reg();
+        self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+            dst: fn_reg,
+            ptr_slot: fn_slot,
+        }));
+
+        let spawn_idx = self.intern_callee("std::thread::spawn_raw");
+        let handle_reg = self.alloc_reg();
+        self.emit_call_with_entries(
+            handle_reg,
+            spawn_idx,
+            &[
+                CallArgEntry::new(fn_reg, CallArgEntry::IS_WIDE64, CallArgEntry::KIND_GP64),
+                CallArgEntry::new(
+                    pkt_slot,
+                    CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+                    CallArgEntry::KIND_PTR,
+                ),
+            ],
+            CallArgEntry::IS_WIDE64,
+        );
+
+        if let Some(db) = dest_base {
+            self.insts.push(MirInst::StackStore64 {
+                base_slot: db,
+                index_reg: 0,
+                has_index: false,
+                src: handle_reg,
+            });
+            self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                dst_ptr_slot: db + 2,
+                addr_reg: res_ptr_reg,
+            }));
+            let zr = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+            self.insts.push(MirInst::StackStore {
+                base_slot: db + 4,
+                index_reg: 0,
+                has_index: false,
+                src: zr,
+            });
+        }
+        0
+    }
+
+    fn synthesize_thread_wrap_fn(
+        &mut self,
+        target_name: &str,
+        env_bytes: u64,
+        ret_ty: TypeId,
+        ret_slots: u16,
+    ) -> String {
+        let idx = self.extra_fns.len();
+        let wrap_name = format!("__rux_thread_wrap_{idx}");
+        let mut call_args_pool = Vec::new();
+        if env_bytes > 0 {
+            call_args_pool.push(CallArgEntry::new(
+                2,
+                CallArgEntry::IS_PTR | CallArgEntry::IS_DEREF,
+                CallArgEntry::KIND_PTR,
+            ));
+        }
+        let rflags = compute_scalar_ret_flags(ret_ty);
+        if self.is_agg_ty(ret_ty) {
+            call_args_pool.push(CallArgEntry::new(
+                8,
+                CallArgEntry::IS_PTR,
+                CallArgEntry::KIND_PTR,
+            ));
+        }
+        let mut insts = vec![
+            MirInst::PtrOp(MirPtrOp::LoadParamPtr {
+                ptr_slot: 0,
+                param_idx: 0,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 2,
+                ptr_slot: 0,
+                slot_count: 2,
+            }),
+            MirInst::PtrOp(MirPtrOp::OffsetBytes {
+                spec_idx: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: 4,
+                ptr_slot: 6,
+                slot_count: 2,
+            }),
+            MirInst::Call {
+                dst: 0,
+                callee_idx: 0,
+                arg_start: 0,
+                arg_count: call_args_pool.len() as u16,
+                ret_flags: rflags,
+            },
+        ];
+        if self.is_agg_ty(ret_ty) {
+            insts.push(MirInst::PtrOp(MirPtrOp::CopyToPtr {
+                ptr_slot: 4,
+                src_slot: 8,
+                slot_count: ret_slots,
+            }));
+        } else if ret_ty != TypeId::UNIT && ret_ty != TypeId::NEVER {
+            if ret_ty.is_float() {
+                insts.push(MirInst::PtrOp(MirPtrOp::StoreFloatToPtr {
+                    ptr_slot: 4,
+                    byte_offset: 0,
+                    src: 0,
+                    is_f64: ret_ty == TypeId::F64,
+                }));
+            } else {
+                let w = self.resolve_type_layout(ret_ty).0.clamp(1, 8) as u8;
+                insts.push(MirInst::PtrOp(MirPtrOp::StoreToPtrBytes {
+                    ptr_slot: 4,
+                    byte_offset: 0,
+                    src: 0,
+                    width_bytes: w,
+                }));
+            }
+        }
+        insts.extend([
+            MirInst::PtrOp(MirPtrOp::PtrToInt {
+                dst: 1,
+                ptr_slot: 0,
+            }),
+            MirInst::LoadImm64 {
+                dst: 2,
+                lo: 16,
+                hi: 0,
+            },
+            MirInst::LoadImm64 {
+                dst: 3,
+                lo: 8,
+                hi: 0,
+            },
+            MirInst::StdRt {
+                op: StdRtOp::Dealloc,
+                dst: u16::MAX,
+                a: 1,
+                b: 2,
+                c: 3,
+            },
+        ]);
+        if env_bytes > 0 {
+            insts.extend([
+                MirInst::PtrOp(MirPtrOp::PtrToInt {
+                    dst: 4,
+                    ptr_slot: 2,
+                }),
+                MirInst::LoadImm64 {
+                    dst: 5,
+                    lo: env_bytes as u32,
+                    hi: (env_bytes >> 32) as u32,
+                },
+                MirInst::StdRt {
+                    op: StdRtOp::Dealloc,
+                    dst: u16::MAX,
+                    a: 4,
+                    b: 5,
+                    c: 3,
+                },
+            ]);
+        }
+        insts.extend([
+            MirInst::LoadImm { dst: 6, imm: 0 },
+            MirInst::Ret { src: 6 },
+        ]);
+        let ptr_offsets = vec![crate::mir::ir::MirPtrOffsetSpec {
+            dst_ptr_slot: 6,
+            src_ptr_slot: 0,
+            static_bytes: 8,
+            elem_bytes: 1,
+        }];
+        self.extra_fns.push(MirFunction {
+            name_sym: SymbolId::NONE,
+            symbol_name: wrap_name.clone(),
+            agg_slots: 8 + ret_slots as usize,
+            strings: Vec::new(),
+            callees: vec![target_name.to_string()],
+            float_consts: Vec::new(),
+            inline_asms: Vec::new(),
+            call_args_pool,
+            ptr_offsets,
+            insts,
+            opt_stats: MirOptStats::default(),
+            inline_hint: Default::default(),
+            is_cold: false,
+            c_abi_sig_idx: None,
+            export_symbol: None,
+            c_call_metas: Vec::new(),
+        });
+        wrap_name
     }
 
     fn synthesize_catch_wrap_fn(

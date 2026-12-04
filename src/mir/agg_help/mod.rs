@@ -42,7 +42,14 @@ pub(in crate::mir) fn resolve_nested_agg_slot(
             let (fslot, fty) = resolve_struct_field_layout(table, all_modules, sty, field);
             Some((bslot + fslot, fty))
         }
-        ExprView::Deref(inner) | ExprView::UnsafeBlock(inner) => {
+        ExprView::Deref(inner) => {
+            let (slot, ty) = resolve_nested_agg_slot(table, all_modules, agg_vars, inner)?;
+            if resolve_mir_type(table, ty).is_raw_ptr() {
+                return None;
+            }
+            Some((slot, ty))
+        }
+        ExprView::UnsafeBlock(inner) => {
             resolve_nested_agg_slot(table, all_modules, agg_vars, inner)
         }
         ExprView::FieldAccess { base, field } => {
@@ -625,5 +632,50 @@ pub(in crate::mir) fn resolve_vec_slot_and_elem(
             resolve_vec_slot_and_elem(table, all_modules, agg_vars, inner)
         }
         _ => (0, TypeId::I32),
+    }
+}
+
+/// Returns true when `&T` / `&mut T` parameters must preserve the caller's address
+/// rather than copying the struct into callee locals (atomics, OS locks, once/barrier/channel state).
+pub(in crate::mir) fn ty_needs_ref_identity(
+    table: &AstTable,
+    ty: TypeId,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let res = resolve_mir_type(table, ty).strip_ref();
+    if res.is_atomic() {
+        return true;
+    }
+    match res.classify() {
+        TypeKind::Struct(sidx) => {
+            let Some(sd) = table.structs.get(sidx) else {
+                return false;
+            };
+            let raw_name = table.symbols.resolve(sd.name);
+            let short = raw_name.rsplit("::").next().unwrap_or(raw_name);
+            let trimmed = short.strip_prefix("__").unwrap_or(short);
+            if matches!(
+                trimmed,
+                "Mutex" | "RwLock" | "Condvar" | "OnceLock" | "Barrier" | "ChannelState" | "UnsafeCell"
+            ) || trimmed.starts_with("Mutex_")
+                || trimmed.starts_with("RwLock_")
+                || trimmed.starts_with("OnceLock_")
+                || trimmed.starts_with("ChannelState_")
+                || trimmed.starts_with("UnsafeCell_")
+            {
+                return true;
+            }
+            sd.fields.iter().any(|f| {
+                let fname = table.symbols.resolve(f.name);
+                fname == "lock_bytes"
+                    || fname == "cond_bytes"
+                    || ty_needs_ref_identity(table, f.ty, depth + 1)
+            })
+        }
+        TypeKind::Array(elem, _) => ty_needs_ref_identity(table, elem, depth + 1),
+        _ => false,
     }
 }

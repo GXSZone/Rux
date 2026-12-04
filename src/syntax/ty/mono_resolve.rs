@@ -7,7 +7,8 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, TypeId, TypeKind};
 use crate::syntax::generics::{
     build_monomorphized_fn_source, build_monomorphized_source, build_trait_default_method_source,
-    canonicalize_type_str, mangle_generic_name, unify_generic_type_args,
+    canonicalize_type_str, infer_struct_type_args_from_method, mangle_generic_name,
+    unify_generic_type_args,
 };
 use crate::syntax::state::{ImplTargetContext, PodParser};
 use std::collections::HashMap;
@@ -888,11 +889,12 @@ impl<'a> PodParser<'a> {
     }
 
     /// Resolves qualified generic `std` type method calls such as `std::boxed::Box::<i32>::new`
-    /// or `std::boxed::Box::new` (guided by `expected_struct_name`) into monomorphized callees.
+    /// or `std::io::BufWriter::new(file)` into monomorphized callees.
     pub(in crate::syntax) fn resolve_qualified_std_generic_call(
         &mut self,
         joined: &str,
         explicit_targs: &[String],
+        args: &[ExprId],
     ) -> Option<String> {
         if !(joined.starts_with("std::") || joined.starts_with("core::")) {
             return None;
@@ -909,7 +911,25 @@ impl<'a> PodParser<'a> {
                 return Some(format!("{}::{}", exp, method));
             }
         }
+        if !args.is_empty() {
+            let tmpl_def = self.generic_templates.get(&tmpl)?.clone();
+            let arg_srcs: Vec<String> = args.iter().map(|&a| self.infer_expr_type_src(a)).collect();
+            if let Some(inferred_targs) = infer_struct_type_args_from_method(&tmpl_def, method, &arg_srcs) {
+                let mangled = self.ensure_monomorphized(&tmpl, &inferred_targs)?;
+                return Some(format!("{}::{}", mangled, method));
+            }
+        }
         None
+    }
+
+    pub(in crate::syntax) fn ensure_thread_spawn_join_handle(&mut self, arg0: ExprId) {
+        let ret_ty = self.resolve_thread_spawn_ret_ty(arg0);
+        let ret_src = self.type_id_to_rust_src(ret_ty);
+        let tmpl = resolve_std_generic_template_name("std::thread::JoinHandle", &self.generic_templates)
+            .map(|s| s.to_string());
+        if let Some(tname) = tmpl {
+            let _ = self.ensure_monomorphized(&tname, &[ret_src]);
+        }
     }
 }
 

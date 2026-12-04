@@ -13,6 +13,7 @@ extern "system" {
         lp_thread_id: *mut u32,
     ) -> usize;
     fn WaitForSingleObject(h_handle: usize, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: usize) -> i32;
     fn Sleep(dw_milliseconds: u32);
     fn SwitchToThread() -> i32;
     fn GetCurrentThreadId() -> u32;
@@ -72,6 +73,7 @@ pub mod std {
             }
         }
 
+        #[repr(C)]
         pub struct JoinHandle<T> {
             pub handle: usize,
             pub result_ptr: *mut T,
@@ -80,52 +82,55 @@ pub mod std {
 
         impl<T> JoinHandle<T> {
             #[inline]
-            pub fn thread(&self) -> Thread {
-                Thread {
+            pub fn thread(&self) -> std::thread::Thread {
+                std::thread::Thread {
                     id: self.handle as u64,
                 }
             }
 
             #[cfg(windows)]
             pub fn join(self) -> Result<T, usize> {
+                let sz: usize = core::mem::size_of::<T>();
+                let al: usize = core::mem::align_of::<T>();
+                let eff_sz: usize = if sz == 0usize { 1usize } else { sz };
+                let eff_al: usize = if al == 0usize { 1usize } else { al };
                 unsafe {
                     WaitForSingleObject(self.handle, 0xFFFFFFFFu32);
+                    CloseHandle(self.handle);
                     if self.panicked {
+                        __rux_rt_dealloc(self.result_ptr as *mut u8, eff_sz, eff_al);
                         return Err(1usize);
                     }
                     let val: T = core::ptr::read(self.result_ptr);
-                    __rux_rt_dealloc(
-                        self.result_ptr as *mut u8,
-                        core::mem::size_of::<T>(),
-                        core::mem::align_of::<T>(),
-                    );
+                    __rux_rt_dealloc(self.result_ptr as *mut u8, eff_sz, eff_al);
                     Ok(val)
                 }
             }
 
             #[cfg(unix)]
             pub fn join(self) -> Result<T, usize> {
+                let sz: usize = core::mem::size_of::<T>();
+                let al: usize = core::mem::align_of::<T>();
+                let eff_sz: usize = if sz == 0usize { 1usize } else { sz };
+                let eff_al: usize = if al == 0usize { 1usize } else { al };
                 let mut ret: *mut u8 = core::ptr::null_mut();
                 unsafe {
                     pthread_join(self.handle, &mut ret as *mut *mut u8);
                     if self.panicked {
+                        __rux_rt_dealloc(self.result_ptr as *mut u8, eff_sz, eff_al);
                         return Err(1usize);
                     }
                     let val: T = core::ptr::read(self.result_ptr);
-                    __rux_rt_dealloc(
-                        self.result_ptr as *mut u8,
-                        core::mem::size_of::<T>(),
-                        core::mem::align_of::<T>(),
-                    );
+                    __rux_rt_dealloc(self.result_ptr as *mut u8, eff_sz, eff_al);
                     Ok(val)
                 }
             }
         }
 
         #[cfg(windows)]
-        pub fn spawn<T>(start_fn: usize, arg: *mut u8) -> JoinHandle<T> {
+        pub fn spawn_raw(start_fn: usize, arg: *mut u8) -> usize {
             let mut tid: u32 = 0u32;
-            let h: usize = unsafe {
+            unsafe {
                 CreateThread(
                     core::ptr::null_mut(),
                     0usize,
@@ -134,22 +139,22 @@ pub mod std {
                     0u32,
                     &mut tid as *mut u32,
                 )
-            };
-            JoinHandle {
-                handle: h,
-                result_ptr: arg as *mut T,
-                panicked: false,
             }
         }
 
         #[cfg(unix)]
-        pub fn spawn<T>(start_fn: usize, arg: *mut u8) -> JoinHandle<T> {
+        pub fn spawn_raw(start_fn: usize, arg: *mut u8) -> usize {
             let mut tid: usize = 0usize;
             unsafe {
                 pthread_create(&mut tid as *mut usize, core::ptr::null(), start_fn, arg);
             }
+            tid
+        }
+
+        pub fn spawn<T>(start_fn: usize, arg: *mut u8) -> JoinHandle<T> {
+            let h: usize = spawn_raw(start_fn, arg);
             JoinHandle {
-                handle: tid,
+                handle: h,
                 result_ptr: arg as *mut T,
                 panicked: false,
             }
@@ -264,6 +269,16 @@ pub mod std {
                         .load(core::sync::atomic::Ordering::SeqCst)
                 }
             }
+
+            #[inline]
+            pub fn as_ptr(&self) -> *const T {
+                let header: usize = 2usize * core::mem::size_of::<usize>();
+                let al: usize = core::mem::align_of::<T>();
+                let eff_al: usize = if al > 1usize { al } else { 1usize };
+                let rem: usize = header % eff_al;
+                let off: usize = if rem == 0usize { header } else { header + eff_al - rem };
+                unsafe { (self.ptr as *const u8).byte_add(off) as *const T }
+            }
         }
 
         impl<T> Drop for Arc<T> {
@@ -349,27 +364,51 @@ pub mod std {
             }
 
             #[cfg(windows)]
-            pub fn lock(&mut self) -> Result<MutexGuard<T>, i32> {
-                let lp: *mut u8 = self.lock_bytes.as_mut_ptr() as *mut u8;
+            pub fn lock(&self) -> Result<MutexGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
                 unsafe {
                     AcquireSRWLockExclusive(lp);
                 }
                 Ok(MutexGuard::<T> {
                     lock_ptr: lp,
-                    data_ptr: &mut self.data as *mut T,
+                    data_ptr: &self.data as *const T as *mut T,
                 })
             }
 
             #[cfg(unix)]
-            pub fn lock(&mut self) -> Result<MutexGuard<T>, i32> {
-                let lp: *mut u8 = self.lock_bytes.as_mut_ptr() as *mut u8;
+            pub fn lock(&self) -> Result<MutexGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
                 unsafe {
                     pthread_mutex_lock(lp);
                 }
                 Ok(MutexGuard::<T> {
                     lock_ptr: lp,
-                    data_ptr: &mut self.data as *mut T,
+                    data_ptr: &self.data as *const T as *mut T,
                 })
+            }
+        }
+
+        impl<T> MutexGuard<T> {
+            #[inline]
+            pub fn as_ptr(&self) -> *const T {
+                self.data_ptr as *const T
+            }
+
+            #[inline]
+            pub fn as_mut_ptr(&mut self) -> *mut T {
+                self.data_ptr
+            }
+
+            #[inline]
+            pub fn get(&self) -> T {
+                unsafe { core::ptr::read(self.data_ptr) }
+            }
+
+            #[inline]
+            pub fn set(&mut self, val: T) {
+                unsafe {
+                    core::ptr::write(self.data_ptr, val);
+                }
             }
         }
 
@@ -428,6 +467,107 @@ pub mod std {
                 }
                 rw
             }
+
+            #[cfg(windows)]
+            pub fn read(&self) -> Result<RwLockReadGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
+                unsafe {
+                    AcquireSRWLockShared(lp);
+                }
+                Ok(RwLockReadGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: &self.data as *const T,
+                })
+            }
+
+            #[cfg(unix)]
+            pub fn read(&self) -> Result<RwLockReadGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
+                unsafe {
+                    pthread_rwlock_rdlock(lp);
+                }
+                Ok(RwLockReadGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: &self.data as *const T,
+                })
+            }
+
+            #[cfg(windows)]
+            pub fn write(&self) -> Result<RwLockWriteGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
+                unsafe {
+                    AcquireSRWLockExclusive(lp);
+                }
+                Ok(RwLockWriteGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: &self.data as *const T as *mut T,
+                })
+            }
+
+            #[cfg(unix)]
+            pub fn write(&self) -> Result<RwLockWriteGuard<T>, i32> {
+                let lp: *mut u8 = self.lock_bytes.as_ptr() as *mut u8;
+                unsafe {
+                    pthread_rwlock_wrlock(lp);
+                }
+                Ok(RwLockWriteGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: &self.data as *const T as *mut T,
+                })
+            }
+        }
+
+        impl<T> RwLockReadGuard<T> {
+            #[inline]
+            pub fn get(&self) -> T {
+                unsafe { core::ptr::read(self.data_ptr) }
+            }
+        }
+
+        impl<T> RwLockWriteGuard<T> {
+            #[inline]
+            pub fn get(&self) -> T {
+                unsafe { core::ptr::read(self.data_ptr) }
+            }
+
+            #[inline]
+            pub fn set(&mut self, val: T) {
+                unsafe {
+                    core::ptr::write(self.data_ptr, val);
+                }
+            }
+        }
+
+        impl<T> Drop for RwLockReadGuard<T> {
+            #[cfg(windows)]
+            fn drop(&mut self) {
+                unsafe {
+                    ReleaseSRWLockShared(self.lock_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn drop(&mut self) {
+                unsafe {
+                    pthread_rwlock_unlock(self.lock_ptr);
+                }
+            }
+        }
+
+        impl<T> Drop for RwLockWriteGuard<T> {
+            #[cfg(windows)]
+            fn drop(&mut self) {
+                unsafe {
+                    ReleaseSRWLockExclusive(self.lock_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn drop(&mut self) {
+                unsafe {
+                    pthread_rwlock_unlock(self.lock_ptr);
+                }
+            }
         }
 
         pub struct Condvar {
@@ -484,6 +624,37 @@ pub mod std {
                     pthread_cond_broadcast(self.cond_bytes.as_mut_ptr() as *mut u8);
                 }
             }
+
+            #[cfg(windows)]
+            pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
+                let lp: *mut u8 = guard.lock_ptr;
+                let dp: *mut T = guard.data_ptr;
+                unsafe {
+                    SleepConditionVariableSRW(
+                        self.cond_bytes.as_ptr() as *mut u8,
+                        lp,
+                        0xFFFFFFFFu32,
+                        0u32,
+                    );
+                }
+                Ok(MutexGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: dp,
+                })
+            }
+
+            #[cfg(unix)]
+            pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, i32> {
+                let lp: *mut u8 = guard.lock_ptr;
+                let dp: *mut T = guard.data_ptr;
+                unsafe {
+                    pthread_cond_wait(self.cond_bytes.as_ptr() as *mut u8, lp);
+                }
+                Ok(MutexGuard::<T> {
+                    lock_ptr: lp,
+                    data_ptr: dp,
+                })
+            }
         }
 
         pub struct OnceLock<T> {
@@ -517,6 +688,32 @@ pub mod std {
                 self.state.store(2usize, core::sync::atomic::Ordering::Release);
                 Ok(0)
             }
+
+            #[inline]
+            pub fn get(&self) -> Option<T> {
+                if self.state.load(core::sync::atomic::Ordering::Acquire) != 2usize {
+                    return None;
+                }
+                unsafe { Some(core::ptr::read(self.ptr)) }
+            }
+        }
+
+        impl<T> Drop for OnceLock<T> {
+            fn drop(&mut self) {
+                if self.state.load(core::sync::atomic::Ordering::Acquire) == 2usize
+                    && !core::ptr::is_null(self.ptr)
+                {
+                    let sz: usize = core::mem::size_of::<T>();
+                    let al: usize = core::mem::align_of::<T>();
+                    let eff_sz: usize = if sz == 0usize { 1usize } else { sz };
+                    let eff_al: usize = if al == 0usize { 1usize } else { al };
+                    unsafe {
+                        let _val: T = core::ptr::read(self.ptr);
+                        __rux_rt_dealloc(self.ptr as *mut u8, eff_sz, eff_al);
+                    }
+                    self.ptr = core::ptr::null_mut();
+                }
+            }
         }
 
         pub struct BarrierWaitResult {
@@ -546,8 +743,90 @@ pub mod std {
         }
 
         pub mod mpsc {
+            #[cfg(windows)]
+            fn init_chan_sync(lock_ptr: *mut u8, cond_ptr: *mut u8) {
+                unsafe {
+                    InitializeSRWLock(lock_ptr);
+                    InitializeConditionVariable(cond_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn init_chan_sync(lock_ptr: *mut u8, cond_ptr: *mut u8) {
+                unsafe {
+                    pthread_mutex_init(lock_ptr, core::ptr::null());
+                    pthread_cond_init(cond_ptr, core::ptr::null());
+                }
+            }
+
+            #[cfg(windows)]
+            fn lock_chan(lock_ptr: *mut u8) {
+                unsafe {
+                    AcquireSRWLockExclusive(lock_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn lock_chan(lock_ptr: *mut u8) {
+                unsafe {
+                    pthread_mutex_lock(lock_ptr);
+                }
+            }
+
+            #[cfg(windows)]
+            fn unlock_chan(lock_ptr: *mut u8) {
+                unsafe {
+                    ReleaseSRWLockExclusive(lock_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn unlock_chan(lock_ptr: *mut u8) {
+                unsafe {
+                    pthread_mutex_unlock(lock_ptr);
+                }
+            }
+
+            #[cfg(windows)]
+            fn wait_chan(cond_ptr: *mut u8, lock_ptr: *mut u8) {
+                unsafe {
+                    SleepConditionVariableSRW(
+                        cond_ptr,
+                        lock_ptr,
+                        0xFFFFFFFFu32,
+                        0u32,
+                    );
+                }
+            }
+
+            #[cfg(unix)]
+            fn wait_chan(cond_ptr: *mut u8, lock_ptr: *mut u8) {
+                unsafe {
+                    pthread_cond_wait(cond_ptr, lock_ptr);
+                }
+            }
+
+            #[cfg(windows)]
+            fn wake_chan(cond_ptr: *mut u8) {
+                unsafe {
+                    WakeAllConditionVariable(cond_ptr);
+                }
+            }
+
+            #[cfg(unix)]
+            fn wake_chan(cond_ptr: *mut u8) {
+                unsafe {
+                    pthread_cond_broadcast(cond_ptr);
+                }
+            }
+
             pub struct ChannelState<T> {
+                pub lock_bytes: [u64; 8],
+                pub cond_bytes: [u64; 8],
+                pub senders: core::sync::atomic::AtomicUsize,
+                pub has_rx: core::sync::atomic::AtomicUsize,
                 pub queue: Vec<T>,
+                pub head: usize,
                 pub closed: bool,
             }
 
@@ -567,18 +846,26 @@ pub mod std {
             pub fn channel<T>() -> ChannelPair<T> {
                 let sz: usize = core::mem::size_of::<ChannelState<T>>();
                 let al: usize = core::mem::align_of::<ChannelState<T>>();
+                let eff_sz: usize = if sz == 0usize { 160usize } else { sz };
+                let eff_al: usize = if al < 8usize { 8usize } else { al };
                 unsafe {
-                    let raw: *mut u8 = __rux_rt_alloc(
-                        if sz == 0usize { 24usize } else { sz },
-                        if al == 0usize { 8usize } else { al },
-                    );
+                    let raw: *mut u8 = __rux_rt_alloc_zeroed(eff_sz, eff_al);
                     let st: *mut ChannelState<T> = raw as *mut ChannelState<T>;
                     core::ptr::write(
                         st,
                         ChannelState::<T> {
+                            lock_bytes: [0u64; 8],
+                            cond_bytes: [0u64; 8],
+                            senders: core::sync::atomic::AtomicUsize::new(1usize),
+                            has_rx: core::sync::atomic::AtomicUsize::new(1usize),
                             queue: Vec::new(),
+                            head: 0usize,
                             closed: false,
                         },
+                    );
+                    init_chan_sync(
+                        (*st).lock_bytes.as_mut_ptr() as *mut u8,
+                        (*st).cond_bytes.as_mut_ptr() as *mut u8,
                     );
                     ChannelPair::<T> {
                         tx: Sender::<T> { state: st },
@@ -589,25 +876,145 @@ pub mod std {
 
             impl<T> Sender<T> {
                 pub fn send(&self, val: T) -> Result<i32, i32> {
+                    let mut st: *mut ChannelState<T> = self.state;
+                    if core::ptr::is_null(st) {
+                        return Err(-1);
+                    }
                     unsafe {
-                        if core::ptr::is_null(self.state) || (*self.state).closed {
+                        let lp: *mut u8 = (*st).lock_bytes.as_ptr() as *mut u8;
+                        let cp: *mut u8 = (*st).cond_bytes.as_ptr() as *mut u8;
+                        lock_chan(lp);
+                        if (*st).closed
+                            || (*st)
+                                .has_rx
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                == 0usize
+                        {
+                            unlock_chan(lp);
                             return Err(-1);
                         }
-                        (*self.state).queue.push(val);
+                        (*st).queue.push(val);
+                        wake_chan(cp);
+                        unlock_chan(lp);
                         Ok(0)
+                    }
+                }
+
+                pub fn clone(&self) -> Sender<T> {
+                    let st: *mut ChannelState<T> = self.state;
+                    if !core::ptr::is_null(st) {
+                        unsafe {
+                            (*st)
+                                .senders
+                                .fetch_add(1usize, core::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Sender::<T> { state: st }
+                }
+            }
+
+            impl<T> Drop for Sender<T> {
+                fn drop(&mut self) {
+                    let st: *mut ChannelState<T> = self.state;
+                    if core::ptr::is_null(st) {
+                        return;
+                    }
+                    unsafe {
+                        let prev: usize = (*st)
+                            .senders
+                            .fetch_sub(1usize, core::sync::atomic::Ordering::AcqRel);
+                        if prev == 1usize {
+                            let lp: *mut u8 = (*st).lock_bytes.as_ptr() as *mut u8;
+                            let cp: *mut u8 = (*st).cond_bytes.as_ptr() as *mut u8;
+                            lock_chan(lp);
+                            (*st).closed = true;
+                            wake_chan(cp);
+                            let rx_alive: usize = (*st)
+                                .has_rx
+                                .load(core::sync::atomic::Ordering::Acquire);
+                            unlock_chan(lp);
+                            if rx_alive == 0usize {
+                                let _owned: ChannelState<T> = core::ptr::read(st);
+                                let sz: usize = core::mem::size_of::<ChannelState<T>>();
+                                let al: usize = core::mem::align_of::<ChannelState<T>>();
+                                __rux_rt_dealloc(
+                                    st as *mut u8,
+                                    if sz == 0usize { 160usize } else { sz },
+                                    if al < 8usize { 8usize } else { al },
+                                );
+                            }
+                        }
                     }
                 }
             }
 
             impl<T> Receiver<T> {
-                pub fn try_recv(&self) -> Result<T, i32> {
+                fn pop_impl(&self, blocking: bool) -> Result<T, i32> {
+                    let mut st: *mut ChannelState<T> = self.state;
+                    if core::ptr::is_null(st) {
+                        return Err(-1);
+                    }
                     unsafe {
-                        if core::ptr::is_null(self.state) || (*self.state).queue.is_empty() {
+                        let lp: *mut u8 = (*st).lock_bytes.as_ptr() as *mut u8;
+                        let cp: *mut u8 = (*st).cond_bytes.as_ptr() as *mut u8;
+                        lock_chan(lp);
+                        if blocking {
+                            while (*st).head >= (*st).queue.len() && !(*st).closed {
+                                wait_chan(cp, lp);
+                            }
+                        }
+                        let h: usize = (*st).head;
+                        let len: usize = (*st).queue.len();
+                        if h >= len {
+                            unlock_chan(lp);
                             return Err(-1);
                         }
-                        match (*self.state).queue.pop() {
-                            Some(v) => Ok(v),
-                            None => Err(-1),
+                        let qptr: *const T = (*st).queue.as_ptr();
+                        let val: T = core::ptr::read(qptr.add(h));
+                        (*st).head = h + 1usize;
+                        if (*st).head >= len {
+                            (*st).queue.clear();
+                            (*st).head = 0usize;
+                        }
+                        unlock_chan(lp);
+                        Ok(val)
+                    }
+                }
+
+                pub fn try_recv(&self) -> Result<T, i32> {
+                    self.pop_impl(false)
+                }
+
+                pub fn recv(&self) -> Result<T, i32> {
+                    self.pop_impl(true)
+                }
+            }
+
+            impl<T> Drop for Receiver<T> {
+                fn drop(&mut self) {
+                    if core::ptr::is_null(self.state) {
+                        return;
+                    }
+                    unsafe {
+                        let lp: *mut u8 = (*self.state).lock_bytes.as_ptr() as *mut u8;
+                        lock_chan(lp);
+                        (*self.state)
+                            .has_rx
+                            .store(0usize, core::sync::atomic::Ordering::Release);
+                        let no_senders: bool = (*self.state)
+                            .senders
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            == 0usize;
+                        unlock_chan(lp);
+                        if no_senders {
+                            let _owned: ChannelState<T> = core::ptr::read(self.state);
+                            let sz: usize = core::mem::size_of::<ChannelState<T>>();
+                            let al: usize = core::mem::align_of::<ChannelState<T>>();
+                            __rux_rt_dealloc(
+                                self.state as *mut u8,
+                                if sz == 0usize { 160usize } else { sz },
+                                if al < 8usize { 8usize } else { al },
+                            );
                         }
                     }
                 }

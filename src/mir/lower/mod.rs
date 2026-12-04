@@ -209,6 +209,7 @@ impl<'a> FnLowerer<'a> {
             inline_ret_stack: Vec::new(),
             async_ctx: None,
             catch_unwind_reachable,
+            tls_key_slots: HashMap::new(),
             extra_fns: Vec::new(),
             vtable_base_offset,
             c_abi_target,
@@ -277,6 +278,25 @@ impl<'a> FnLowerer<'a> {
                     low.insts.push(MirInst::Ret { src: ret_reg });
                 }
             }
+        }
+
+        if !low.tls_key_slots.is_empty() {
+            let mut init_insts = Vec::with_capacity(low.tls_key_slots.len() * 2);
+            let zr = low.alloc_reg();
+            init_insts.push(MirInst::LoadImm64 {
+                dst: zr,
+                lo: 0,
+                hi: 0,
+            });
+            for &kslot in low.tls_key_slots.values() {
+                init_insts.push(MirInst::StackStore64 {
+                    base_slot: kslot,
+                    index_reg: 0,
+                    has_index: false,
+                    src: zr,
+                });
+            }
+            low.insts.splice(0..0, init_insts);
         }
 
         let raw_len = low.insts.len();

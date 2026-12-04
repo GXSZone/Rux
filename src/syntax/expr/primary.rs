@@ -651,10 +651,14 @@ impl<'a> PodParser<'a> {
                 if let Some((prefix, method)) = joined.rsplit_once("::") {
                     let _ = self.ensure_trait_default_method_monomorphized(prefix, method);
                 }
-                let final_name = self
-                    .resolve_qualified_std_generic_call(&joined, &explicit_targs)
-                    .or_else(|| self.try_monomorphize_fn_call(&joined, &explicit_targs, &args))
-                    .unwrap_or(joined);
+                let final_name = if joined == "std::thread::spawn" && args.len() == 1 {
+                    self.ensure_thread_spawn_join_handle(args[0]);
+                    joined
+                } else {
+                    self.resolve_qualified_std_generic_call(&joined, &explicit_targs, &args)
+                        .or_else(|| self.try_monomorphize_fn_call(&joined, &explicit_targs, &args))
+                        .unwrap_or(joined)
+                };
                 let qual_sym = self.table.symbols.intern(&final_name);
                 let (list_start, arg_count) = self.table.pod.push_expr_list(&args);
                 return self.table.pod.push_expr(
@@ -771,10 +775,16 @@ impl<'a> PodParser<'a> {
                 }
             } else {
                 let target_name = self.resolve_unqualified_call_name(&resolved_ident);
-                let mono_name = self
-                    .try_monomorphize_fn_call(&target_name, &explicit_targs, &args)
-                    .unwrap_or(target_name);
-                let norm_callee = normalize_std_path(&mono_name, &self.std_fn_aliases);
+                let norm_target = normalize_std_path(&target_name, &self.std_fn_aliases);
+                let norm_callee = if norm_target == "std::thread::spawn" && args.len() == 1 {
+                    self.ensure_thread_spawn_join_handle(args[0]);
+                    norm_target
+                } else {
+                    let mono_name = self
+                        .try_monomorphize_fn_call(&target_name, &explicit_targs, &args)
+                        .unwrap_or(target_name);
+                    normalize_std_path(&mono_name, &self.std_fn_aliases)
+                };
                 self.ensure_builtin_call_result_enums(&norm_callee);
                 self.table.symbols.intern(&norm_callee)
             };

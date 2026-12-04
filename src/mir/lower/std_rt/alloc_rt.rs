@@ -171,11 +171,18 @@ impl<'a> FnLowerer<'a> {
             "Box::as_ptr" | "Box::as_mut_ptr" | "boxed::Box::as_ptr" | "boxed::Box::as_mut_ptr"
                 if !args.is_empty() =>
             {
-                let ptr_r = self.lower_ptr_or_usize_vreg(args[0]);
+                let (src_slot, _) = self
+                    .resolve_smart_ptr_slot(args[0])
+                    .unwrap_or((0, TypeId::UNKNOWN));
+                let ptr_r = self.alloc_reg();
+                self.insts.push(MirInst::PtrOp(MirPtrOp::PtrToInt {
+                    dst: ptr_r,
+                    ptr_slot: src_slot,
+                }));
                 if let Some(db) = dest_base {
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::PtrFromInt {
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyPtrSlot {
                         dst_ptr_slot: db,
-                        addr_reg: ptr_r,
+                        src_ptr_slot: src_slot,
                     }));
                 }
                 Some(ptr_r)
@@ -223,6 +230,8 @@ impl<'a> FnLowerer<'a> {
             | "Array::as_mut_ptr"
             | "String::as_ptr"
             | "string::String::as_ptr"
+            | "str::as_ptr"
+            | "str::as_mut_ptr"
                 if !args.is_empty() =>
             {
                 Some(self.lower_vec_or_array_as_ptr(args[0], dest_base))

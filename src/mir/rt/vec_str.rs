@@ -17,6 +17,7 @@ pub(in crate::mir) enum RtEmitOp {
     StrTrimToDyn { src: StrSource, dest_slot: u16 },
     CopyStrRangeToDyn { src: StrSource, start_reg: u16, end_reg: u16, dest_slot: u16 },
     StrStartsWith { src: StrSource, prefix: StrSource },
+    StrEq { lhs: StrSource, rhs: StrSource, is_ne: bool },
     StrParseI32 { src: StrSource, dst_res_slot: u16 },
     SubslicePack { br: u16, sr: u16, er: u16 },
     StringAppend { dest_slot: u16, is_lit: bool, src_id: u16, len_reg: u16 },
@@ -59,7 +60,8 @@ impl<'a> MirEmitView<'a> {
                 self.emit_copy_str_range_to_dyn(src, start_reg, end_reg, dest_slot);
                 0
             }
-            RtEmitOp::StrStartsWith { src, prefix } => self.emit_str_starts_with(src, prefix),
+            RtEmitOp::StrStartsWith { src, prefix } => self.emit_str_cmp(src, prefix, false, false),
+            RtEmitOp::StrEq { lhs, rhs, is_ne } => self.emit_str_cmp(lhs, rhs, true, is_ne),
             RtEmitOp::StrParseI32 { src, dst_res_slot } => self.emit_str_parse_i32(src, dst_res_slot),
             RtEmitOp::SubslicePack { br, sr, er } => self.emit_subslice_pack(br, sr, er),
             RtEmitOp::StringAppend { dest_slot, is_lit, src_id, len_reg } => {
@@ -423,18 +425,28 @@ impl<'a> MirEmitView<'a> {
         self.emit_copy_str_range_to_dyn(src, start, end, dest_slot);
     }
 
-    fn emit_str_starts_with(&mut self, src: StrSource, prefix: StrSource) -> u16 {
+    fn emit_str_cmp(
+        &mut self,
+        src: StrSource,
+        prefix: StrSource,
+        exact_len: bool,
+        invert: bool,
+    ) -> u16 {
         let s_len = self.emit_str_len(src);
         let p_len = self.emit_str_len(prefix);
-        let res = self.imm(0);
+        let init_val = if invert { 1 } else { 0 };
+        let match_val = if invert { 0 } else { 1 };
+        let res = self.imm(init_val);
         let idx = self.imm(0);
         let one = self.imm(1);
+        let m_const = self.imm(match_val);
 
         let l_loop = self.lbl();
         let l_match = self.lbl();
         let l_done = self.lbl();
 
-        let len_ok = self.bin(BinaryOp::Ge, s_len, p_len);
+        let len_op = if exact_len { BinaryOp::Eq } else { BinaryOp::Ge };
+        let len_ok = self.bin(len_op, s_len, p_len);
         self.insts.push(MirInst::JumpIfZero {
             cond_reg: len_ok,
             target_label: l_done,
@@ -460,7 +472,7 @@ impl<'a> MirEmitView<'a> {
         self.insts.push(MirInst::Label(l_match));
         self.insts.push(MirInst::MoveReg {
             dst: res,
-            src: one,
+            src: m_const,
         });
         self.insts.push(MirInst::Label(l_done));
         res

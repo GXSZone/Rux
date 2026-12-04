@@ -482,6 +482,9 @@ impl<'a> FnLowerer<'a> {
                 self.lower_transmute_scalar(expr, target_ty)
             }
             ExprView::Binary { op, lhs, rhs } => {
+                if let Some(res) = self.try_lower_str_eq_binary(op, lhs, rhs) {
+                    return res;
+                }
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && (self
                         .infer_expr_agg_info(lhs)

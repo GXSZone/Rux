@@ -96,6 +96,12 @@ impl PodPool {
         (start, len)
     }
 
+    pub fn replace_stmt(&mut self, id: StmtId, view: StmtView) {
+        if let Some(slot) = self.stmts.get_mut(id.0 as usize) {
+            *slot = PodStmt::encode(view);
+        }
+    }
+
     #[inline(always)]
     pub fn expr_node(&self, id: ExprId) -> Option<(ExprView, Span)> {
         let idx = id.0 as usize;

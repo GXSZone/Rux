@@ -815,7 +815,7 @@ pub(super) fn infer_builtin_call_ty(
             if let Some(async_res) = infer_async_builtin_call_ty(table, cname, args, infer_arg) {
                 return Some(async_res);
             }
-            return super::super::trait_sys::infer_std_call_ty(table, cname, args, infer_arg);
+            return None;
         }
     };
     Some(res)

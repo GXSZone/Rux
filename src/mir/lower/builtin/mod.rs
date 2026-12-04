@@ -6,7 +6,7 @@ mod sys_bridge;
 
 use crate::core::cold_meta::LangItem;
 use crate::core::pod_ast::ExprView;
-use crate::core::{ExprId, TypeId, TypeKind};
+use crate::core::{BinaryOp, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     is_str_like_ty, resolve_nested_agg_slot, resolve_type_layout_mir,
 };
@@ -57,6 +57,38 @@ impl<'a> FnLowerer<'a> {
         let dst = self.alloc_reg();
         self.insts.push(MirInst::SysCall { dst, op });
         Some(dst)
+    }
+
+    pub(in crate::mir::lower) fn try_lower_str_eq_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Option<u16> {
+        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            return None;
+        }
+        let lhs_is_str = self
+            .infer_expr_agg_info(lhs)
+            .is_some_and(|(t, _)| is_str_like_ty(t.strip_ref()))
+            || self.is_slice_handle_expr(lhs);
+        let rhs_is_str = self
+            .infer_expr_agg_info(rhs)
+            .is_some_and(|(t, _)| is_str_like_ty(t.strip_ref()))
+            || self.is_slice_handle_expr(rhs);
+        if !(lhs_is_str && rhs_is_str) {
+            return None;
+        }
+        let (l_src, l_tmp) = self.prepare_str_input(lhs);
+        let (r_src, r_tmp) = self.prepare_str_input(rhs);
+        let res = self.emit_rt(RtEmitOp::StrEq {
+            lhs: l_src,
+            rhs: r_src,
+            is_ne: op == BinaryOp::Ne,
+        });
+        self.free_temp_str(r_tmp);
+        self.free_temp_str(l_tmp);
+        Some(res)
     }
 
     pub(in crate::mir::lower) fn prepare_str_input(&mut self, eid: ExprId) -> (StrSource, Option<u16>) {

@@ -837,6 +837,7 @@ pub(in crate::link) fn link_objects_with_ext(
         &dylib_hints,
         &rt,
         &fn_strings,
+        rodata_start,
         &float_pool,
         &vtable_offsets,
         &rux_data_placed,

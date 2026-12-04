@@ -79,13 +79,25 @@ impl<'a> FnLowerer<'a> {
                     || (i == 0
                         && func.receiver_struct.is_some()
                         && (func.receiver_borrow.is_some() || is_drop_fn)));
-            if param_is_mut_borrow
+            let callee_bare_ty = if i == 0 {
+                func.receiver_struct
+                    .map(|sidx| TypeId::struct_type(sidx as u32))
+                    .unwrap_or_else(|| strip_mut_ref_target(pty))
+            } else {
+                strip_mut_ref_target(pty)
+            };
+            let needs_ref_id = param_is_borrowed
+                && crate::mir::agg_help::ty_needs_ref_identity(callee_table, callee_bare_ty, 0);
+            if (param_is_mut_borrow
                 && (callee_escaping_muts.contains(&psym)
-                    || self.resolve_indirect_target(arg_eid).is_some())
+                    || self.resolve_indirect_target(arg_eid).is_some()))
+                || needs_ref_id
             {
                 let ptr_slot = self.alloc_agg(2);
                 self.emit_store_mut_ptr(arg_eid, ptr_slot);
-                let bare_ty = if pty.borrow_kind() == Some(BorrowKind::Mutable) {
+                let bare_ty = if needs_ref_id {
+                    callee_bare_ty
+                } else if pty.borrow_kind() == Some(BorrowKind::Mutable) {
                     strip_mut_ref_target(pty)
                 } else {
                     pty

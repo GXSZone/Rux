@@ -293,20 +293,96 @@ pub mod std {
                 }
                 Ok(n as usize)
             }
+
+            pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+                self.read_raw(buf.as_ptr() as *mut u8, buf.len())
+            }
+
+            pub fn write(&mut self, buf: &[u8]) -> Result<usize, i32> {
+                self.write_raw(buf.as_ptr(), buf.len())
+            }
+
+            pub fn write_all(&mut self, buf: &[u8]) -> Result<i32, i32> {
+                let len: usize = buf.len();
+                let mut sent: usize = 0usize;
+                let ptr: *const u8 = buf.as_ptr();
+                while sent < len {
+                    let n: usize = unsafe { self.write_raw(ptr.byte_add(sent), len - sent)? };
+                    if n == 0usize {
+                        return Err(-1);
+                    }
+                    sent += n;
+                }
+                Ok(0)
+            }
+
+            pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<i32, i32> {
+                let len: usize = buf.len();
+                let mut got: usize = 0usize;
+                let ptr: *mut u8 = buf.as_ptr() as *mut u8;
+                while got < len {
+                    let n: usize = unsafe { self.read_raw(ptr.byte_add(got), len - got)? };
+                    if n == 0usize {
+                        return Err(-1);
+                    }
+                    got += n;
+                }
+                Ok(0)
+            }
+
+            #[cfg(windows)]
+            pub fn shutdown(&self, how: i32) -> Result<i32, i32> {
+                if unsafe { shutdown(self.fd, how) } != 0 {
+                    return Err(-1);
+                }
+                Ok(0)
+            }
+
+            #[cfg(unix)]
+            pub fn shutdown(&self, how: i32) -> Result<i32, i32> {
+                if unsafe { shutdown(self.fd as i32, how) } != 0 {
+                    return Err(-1);
+                }
+                Ok(0)
+            }
+
+            #[cfg(windows)]
+            pub fn local_addr(&self) -> Result<SocketAddr, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: i32 = 16;
+                if unsafe { getsockname(self.fd, sa.as_mut_ptr(), &mut slen as *mut i32) } != 0 {
+                    return Err(-1);
+                }
+                Ok(decode_sockaddr_in(&sa))
+            }
+
+            #[cfg(unix)]
+            pub fn local_addr(&self) -> Result<SocketAddr, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: u32 = 16u32;
+                if unsafe { getsockname(self.fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) } != 0 {
+                    return Err(-1);
+                }
+                Ok(decode_sockaddr_in(&sa))
+            }
         }
 
         impl Drop for TcpStream {
             #[cfg(windows)]
             fn drop(&mut self) {
-                unsafe {
-                    closesocket(self.fd);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        closesocket(self.fd);
+                    }
                 }
             }
 
             #[cfg(unix)]
             fn drop(&mut self) {
-                unsafe {
-                    close(self.fd as i32);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        close(self.fd as i32);
+                    }
                 }
             }
         }
@@ -412,15 +488,19 @@ pub mod std {
         impl Drop for TcpListener {
             #[cfg(windows)]
             fn drop(&mut self) {
-                unsafe {
-                    closesocket(self.fd);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        closesocket(self.fd);
+                    }
                 }
             }
 
             #[cfg(unix)]
             fn drop(&mut self) {
-                unsafe {
-                    close(self.fd as i32);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        close(self.fd as i32);
+                    }
                 }
             }
         }
@@ -461,20 +541,110 @@ pub mod std {
                 }
                 Ok(UdpSocket { fd: s as usize })
             }
+
+            #[cfg(windows)]
+            pub fn local_addr(&self) -> Result<SocketAddr, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: i32 = 16;
+                if unsafe { getsockname(self.fd, sa.as_mut_ptr(), &mut slen as *mut i32) } != 0 {
+                    return Err(-1);
+                }
+                Ok(decode_sockaddr_in(&sa))
+            }
+
+            #[cfg(unix)]
+            pub fn local_addr(&self) -> Result<SocketAddr, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: u32 = 16u32;
+                if unsafe { getsockname(self.fd as i32, sa.as_mut_ptr(), &mut slen as *mut u32) } != 0 {
+                    return Err(-1);
+                }
+                Ok(decode_sockaddr_in(&sa))
+            }
+
+            #[cfg(windows)]
+            pub fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                encode_sockaddr_in(addr, &mut sa);
+                let n: i32 = unsafe {
+                    sendto(self.fd, buf.as_ptr(), buf.len() as i32, 0, sa.as_ptr(), 16)
+                };
+                if n < 0 {
+                    return Err(-1);
+                }
+                Ok(n as usize)
+            }
+
+            #[cfg(unix)]
+            pub fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                encode_sockaddr_in(addr, &mut sa);
+                let n: isize = unsafe {
+                    sendto(self.fd as i32, buf.as_ptr(), buf.len(), 0, sa.as_ptr(), 16u32)
+                };
+                if n < 0isize {
+                    return Err(-1);
+                }
+                Ok(n as usize)
+            }
+
+            #[cfg(windows)]
+            pub fn recv_from(&self, buf: &mut [u8]) -> Result<usize, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: i32 = 16;
+                let n: i32 = unsafe {
+                    recvfrom(
+                        self.fd,
+                        buf.as_ptr() as *mut u8,
+                        buf.len() as i32,
+                        0,
+                        sa.as_mut_ptr(),
+                        &mut slen as *mut i32,
+                    )
+                };
+                if n < 0 {
+                    return Err(-1);
+                }
+                Ok(n as usize)
+            }
+
+            #[cfg(unix)]
+            pub fn recv_from(&self, buf: &mut [u8]) -> Result<usize, i32> {
+                let mut sa: [u8; 16] = [0u8; 16];
+                let mut slen: u32 = 16u32;
+                let n: isize = unsafe {
+                    recvfrom(
+                        self.fd as i32,
+                        buf.as_ptr() as *mut u8,
+                        buf.len(),
+                        0,
+                        sa.as_mut_ptr(),
+                        &mut slen as *mut u32,
+                    )
+                };
+                if n < 0isize {
+                    return Err(-1);
+                }
+                Ok(n as usize)
+            }
         }
 
         impl Drop for UdpSocket {
             #[cfg(windows)]
             fn drop(&mut self) {
-                unsafe {
-                    closesocket(self.fd);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        closesocket(self.fd);
+                    }
                 }
             }
 
             #[cfg(unix)]
             fn drop(&mut self) {
-                unsafe {
-                    close(self.fd as i32);
+                if self.fd != 0xFFFFFFFFFFFFFFFFusize {
+                    unsafe {
+                        close(self.fd as i32);
+                    }
                 }
             }
         }

@@ -3,17 +3,33 @@
 use super::platform;
 use crate::link::{HostRuntimeCallbacks, StdHostCallbacks};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::fmt::{Display, Write as _};
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::slice;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+struct JitVecEntry {
+    _buf: Box<[u8]>,
+    counter: Arc<AtomicIsize>,
+}
+
+static JIT_VEC_ARENA: LazyLock<Mutex<HashMap<usize, JitVecEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 thread_local! {
     static JIT_STDOUT_BUFFER: RefCell<String> = const { RefCell::new(String::new()) };
-    static JIT_VEC_ARENA: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
+    static JIT_VEC_COUNTER: RefCell<Arc<AtomicIsize>> =
+        RefCell::new(Arc::new(AtomicIsize::new(0)));
     static JIT_ASSERT_FAILED: Cell<Option<u32>> = const { Cell::new(None) };
     static JIT_CLI_ARGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_vec_counter() -> Arc<AtomicIsize> {
+    JIT_VEC_COUNTER.with(|c| Arc::clone(&c.borrow()))
 }
 
 #[inline]
@@ -30,7 +46,7 @@ fn write_stdout_display<T: Display>(val: T, newline: i32) {
 /// Clears thread-local JIT buffers and populates CLI arguments before executing a JIT image.
 pub(super) fn prepare_tls_for_run(cli_args: &[String]) {
     JIT_STDOUT_BUFFER.with(|buf| buf.borrow_mut().clear());
-    JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
+    JIT_VEC_COUNTER.with(|c| *c.borrow_mut() = Arc::new(AtomicIsize::new(0)));
     JIT_ASSERT_FAILED.with(|flag| flag.set(None));
     JIT_CLI_ARGS.with(|args| {
         let mut v = args.borrow_mut();
@@ -41,9 +57,14 @@ pub(super) fn prepare_tls_for_run(cli_args: &[String]) {
 
 /// Samples live heap allocations and assertion failures, clears arenas, and drains captured stdout.
 pub(super) fn drain_tls_after_run() -> (usize, Option<u32>, String) {
-    let live_allocs = JIT_VEC_ARENA.with(|arena| arena.borrow().len());
+    let counter = JIT_VEC_COUNTER.with(|c| {
+        std::mem::replace(&mut *c.borrow_mut(), Arc::new(AtomicIsize::new(0)))
+    });
+    let live_allocs = counter.load(Ordering::SeqCst).max(0) as usize;
+    if let Ok(mut arena) = JIT_VEC_ARENA.lock() {
+        arena.retain(|_, entry| !Arc::ptr_eq(&entry.counter, &counter));
+    }
     let assertion_failed = JIT_ASSERT_FAILED.with(|flag| flag.replace(None));
-    JIT_VEC_ARENA.with(|arena| arena.borrow_mut().clear());
     JIT_CLI_ARGS.with(|args| args.borrow_mut().clear());
     let captured = JIT_STDOUT_BUFFER.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
     (live_allocs, assertion_failed, captured)
@@ -196,17 +217,25 @@ pub extern "C" fn host_jit_vec_grow(desc_ptr: *mut u32, elem_bytes: usize) {
             let src = slice::from_raw_parts(old_ptr, copy_bytes);
             buf[..copy_bytes].copy_from_slice(src);
         }
-        let new_addr = buf.as_mut_ptr() as usize as u64;
-        JIT_VEC_ARENA.with(|arena| {
-            let mut list = arena.borrow_mut();
-            if !old_ptr.is_null() {
+        let new_addr = buf.as_mut_ptr() as usize;
+        if let Ok(mut arena) = JIT_VEC_ARENA.lock() {
+            let counter = if !old_ptr.is_null() {
                 let old_addr = old_ptr as usize;
-                list.retain(|b| b.as_ptr() as usize != old_addr);
-            }
-            list.push(buf);
-        });
-        *desc_ptr = (new_addr & 0xFFFF_FFFF) as u32;
-        *desc_ptr.add(1) = (new_addr >> 32) as u32;
+                if let Some(prev) = arena.remove(&old_addr) {
+                    prev.counter.fetch_sub(1, Ordering::SeqCst);
+                    prev.counter
+                } else {
+                    current_vec_counter()
+                }
+            } else {
+                current_vec_counter()
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            arena.insert(new_addr, JitVecEntry { _buf: buf, counter });
+        }
+        let new_addr_u64 = new_addr as u64;
+        *desc_ptr = (new_addr_u64 & 0xFFFF_FFFF) as u32;
+        *desc_ptr.add(1) = (new_addr_u64 >> 32) as u32;
         *desc_ptr.add(3) = new_cap as u32;
     }
 }
@@ -227,9 +256,11 @@ pub extern "C" fn host_jit_vec_free(desc_ptr: *mut u32, _elem_bytes: usize) {
         *desc_ptr.add(2) = 0;
         *desc_ptr.add(3) = 0;
         if old_addr != 0 && cap != 0 {
-            JIT_VEC_ARENA.with(|arena| {
-                arena.borrow_mut().retain(|b| b.as_ptr() as usize != old_addr);
-            });
+            if let Ok(mut arena) = JIT_VEC_ARENA.lock() {
+                if let Some(entry) = arena.remove(&old_addr) {
+                    entry.counter.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
         }
     }
 }
@@ -248,7 +279,11 @@ unsafe fn write_bytes_to_jit_desc(desc_ptr: *mut u32, bytes: Vec<u8>) {
     }
     let boxed = bytes.into_boxed_slice();
     let addr = boxed.as_ptr() as usize;
-    JIT_VEC_ARENA.with(|arena| arena.borrow_mut().push(boxed));
+    let counter = current_vec_counter();
+    counter.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut arena) = JIT_VEC_ARENA.lock() {
+        arena.insert(addr, JitVecEntry { _buf: boxed, counter });
+    }
     unsafe {
         *desc_ptr = (addr & 0xFFFF_FFFF) as u32;
         *desc_ptr.add(1) = (addr >> 32) as u32;
@@ -349,7 +384,7 @@ pub extern "C" fn host_jit_test_fail(line: u32) {
 
 /// Returns the number of live heap allocations currently retained in the host JIT arena (for RAII leak verification).
 pub fn host_jit_live_alloc_count() -> usize {
-    JIT_VEC_ARENA.with(|arena| arena.borrow().len())
+    JIT_VEC_COUNTER.with(|c| c.borrow().load(Ordering::SeqCst).max(0) as usize)
 }
 
 /// Decodes a NUL-terminated UTF-8 file path pointer from the linked image pool.
@@ -437,11 +472,7 @@ mod tests {
         fs::write(&tmp_path, b"jit_file_data").unwrap();
         let path_bytes = tmp_path.to_string_lossy().into_owned().into_bytes();
 
-        JIT_VEC_ARENA.with(|a| a.borrow_mut().clear());
-        JIT_ASSERT_FAILED.with(|f| f.set(None));
-        JIT_CLI_ARGS.with(|a| {
-            *a.borrow_mut() = vec!["jit_prog".to_string(), "alpha".to_string()];
-        });
+        prepare_tls_for_run(&["jit_prog".to_string(), "alpha".to_string()]);
 
         let addr = path_bytes.as_ptr() as usize;
         let path_desc: [u32; 4] = [

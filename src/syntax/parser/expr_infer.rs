@@ -315,6 +315,23 @@ impl<'a> PodParser<'a> {
                     }
                     "f32::to_bits" => Some(TypeId::U32),
                     "f64::to_bits" => Some(TypeId::U64),
+                    "String::as_ptr" | "str::as_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, false)),
+                    "str::as_mut_ptr" => Some(TypeId::raw_ptr_of(TypeId::U8, true)),
+                    "Vec::as_ptr" | "Vec::as_mut_ptr" | "Array::as_ptr" | "Array::as_mut_ptr"
+                        if arg_count >= 1 =>
+                    {
+                        let is_mut = cname.ends_with("as_mut_ptr");
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        let elem = self
+                            .resolve_expr_type_inner(recv, overrides, depth + 1)
+                            .map(|t| match t.strip_ref().classify() {
+                                TypeKind::Vec(e) | TypeKind::Array(e, _) => e,
+                                TypeKind::ArrayI32(_) => TypeId::I32,
+                                _ => TypeId::U8,
+                            })
+                            .unwrap_or(TypeId::U8);
+                        Some(TypeId::raw_ptr_of(elem, is_mut))
+                    }
                     "ptr::add" | "ptr::sub" | "ptr::offset" | "ptr::byte_add"
                     | "ptr::byte_sub"
                         if arg_count >= 1 =>
@@ -506,6 +523,9 @@ impl<'a> PodParser<'a> {
                             }
                         }
                         None
+                    }
+                    "std::thread::spawn" | "thread::spawn" if arg_count == 1 => {
+                        self.infer_thread_spawn_join_handle_ty(list_start, arg_count)
                     }
                     _ => {
                         if self.current_fn_name == Some(callee)
@@ -1063,31 +1083,6 @@ impl<'a> PodParser<'a> {
                 )
             }
             _ => false,
-        }
-    }
-
-    pub(in crate::syntax) fn resolve_unsigned_binop(
-        &self,
-        op: BinaryOp,
-        lhs: ExprId,
-        rhs: ExprId,
-    ) -> BinaryOp {
-        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
-        if op == BinaryOp::Shr {
-            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
-        }
-        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
-        if !(lhs_u || rhs_u) {
-            return op;
-        }
-        match op {
-            BinaryOp::Div => BinaryOp::UDiv,
-            BinaryOp::Rem => BinaryOp::URem,
-            BinaryOp::Lt => BinaryOp::ULt,
-            BinaryOp::Le => BinaryOp::ULe,
-            BinaryOp::Gt => BinaryOp::UGt,
-            BinaryOp::Ge => BinaryOp::UGe,
-            _ => op,
         }
     }
 }

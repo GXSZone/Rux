@@ -253,6 +253,11 @@ impl<'a> PodParser<'a> {
             TokenKind::StarEq => Some(BinaryOp::Mul),
             TokenKind::SlashEq => Some(BinaryOp::Div),
             TokenKind::PercentEq => Some(BinaryOp::Rem),
+            TokenKind::AmpEq => Some(BinaryOp::BitAnd),
+            TokenKind::PipeEq => Some(BinaryOp::BitOr),
+            TokenKind::CaretEq => Some(BinaryOp::BitXor),
+            TokenKind::ShlEq => Some(BinaryOp::Shl),
+            TokenKind::ShrEq => Some(BinaryOp::Shr),
             _ => None,
         }
     }
@@ -1059,6 +1064,31 @@ impl<'a> PodParser<'a> {
                 .table
                 .pod
                 .push_expr(ExprView::SliceIndex { base: expr, index }, sp),
+        }
+    }
+
+    pub(in crate::syntax) fn resolve_unsigned_binop(
+        &self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> BinaryOp {
+        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
+        if op == BinaryOp::Shr {
+            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
+        }
+        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
+        if !(lhs_u || rhs_u) {
+            return op;
+        }
+        match op {
+            BinaryOp::Div => BinaryOp::UDiv,
+            BinaryOp::Rem => BinaryOp::URem,
+            BinaryOp::Lt => BinaryOp::ULt,
+            BinaryOp::Le => BinaryOp::ULe,
+            BinaryOp::Gt => BinaryOp::UGt,
+            BinaryOp::Ge => BinaryOp::UGe,
+            _ => op,
         }
     }
 }

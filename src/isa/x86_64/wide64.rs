@@ -13,12 +13,12 @@ use super::fp::{
 use crate::core::cold_meta::AsmDir;
 use crate::core::{AbiKind, BinaryOp};
 use crate::isa::{CodeReloc, RelocTarget};
-use crate::mir::regalloc::{RegAllocPlan, RegLocation};
+use crate::mir::regalloc::{LinearScanRegAlloc, RegAllocPlan, RegLocation};
 use crate::mir::{
-    call_args_slice, BitIntrinsicKind, CallArgEntry, MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst,
-    MirIntrinsicOp, MirPtrOp, MirVecOp, SysIntrinsic,
+    call_args_slice, CallArgEntry, MirAsmSpec, MirAtomicOp, MirFloatOp, MirInst,
+    MirPtrOp, MirVecOp, SysIntrinsic,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Visits all GP virtual register reads and definitions of a single MIR instruction.
 pub(super) fn visit_inst_vregs(
@@ -361,7 +361,7 @@ pub(super) fn build_spill_only_plan(
     });
 
     let fp_vregs = fp::collect_fp_vregs(mir, call_args_pool);
-    let wide_vregs = collect_wide_vregs(mir, call_args_pool);
+    let wide_vregs = LinearScanRegAlloc::collect_wide_vregs_set(mir, inline_asms, call_args_pool);
     let has_64bit_vreg = !wide_vregs.is_empty();
     let mut fp_keys: Vec<u16> = fp_vregs.keys().copied().collect();
     fp_keys.sort_unstable();
@@ -458,7 +458,7 @@ pub(super) fn ensure_o2_ptr_vregs(
         }
     }
     if plan.has_64bit_vreg || plan.spill_slots == 0 {
-        for v in collect_wide_vregs(mir, call_args_pool) {
+        for v in LinearScanRegAlloc::collect_wide_vregs_set(mir, inline_asms, call_args_pool) {
             if !plan.fp_vregs.contains_key(&v) && plan.wide_vregs.insert(v) {
                 plan.has_64bit_vreg = true;
             }
@@ -517,183 +517,6 @@ pub(super) fn ensure_o2_ptr_vregs(
             }
         }
     }
-}
-
-/// Scans `mir` to identify all 64-bit GP virtual registers (matching `LinearScanRegAlloc::collect_wide_vregs`).
-pub(super) fn collect_wide_vregs(mir: &[MirInst], call_args_pool: &[CallArgEntry]) -> HashSet<u16> {
-    let mut wide = HashSet::new();
-    for &inst in mir {
-        match inst {
-            MirInst::LoadImm64 { dst, .. }
-            | MirInst::LoadParam64 { dst, .. }
-            | MirInst::StackLoad64 { dst, .. } => {
-                wide.insert(dst);
-            }
-            MirInst::StackStore64 { src, .. } | MirInst::PrintInt64 { src, .. } => {
-                wide.insert(src);
-            }
-            MirInst::Call {
-                dst,
-                arg_start,
-                arg_count,
-                ret_flags,
-                ..
-            }
-            | MirInst::CallIndirect {
-                dst,
-                arg_start,
-                arg_count,
-                ret_flags,
-                ..
-            }
-            | MirInst::CallExtern {
-                dst,
-                arg_start,
-                arg_count,
-                ret_flags,
-                ..
-            } => {
-                if (ret_flags & (CallArgEntry::IS_FP | CallArgEntry::IS_PTR)) == 0
-                    && (ret_flags & CallArgEntry::IS_WIDE64) != 0
-                {
-                    wide.insert(dst);
-                }
-                for entry in call_args_slice(call_args_pool, arg_start, arg_count) {
-                    if entry.kind != CallArgEntry::KIND_C_ABI_SIG
-                        && !entry.is_ptr()
-                        && !entry.is_fp()
-                        && entry.is_wide64()
-                    {
-                        wide.insert(entry.reg_or_slot);
-                    }
-                }
-            }
-            MirInst::BinOp64 { op, dst, lhs, rhs } => {
-                wide.insert(lhs);
-                wide.insert(rhs);
-                if !matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::ULt
-                        | BinaryOp::ULe
-                        | BinaryOp::UGt
-                        | BinaryOp::UGe
-                ) {
-                    wide.insert(dst);
-                }
-            }
-            MirInst::IntCvt {
-                dst,
-                src,
-                src_bits,
-                dst_bits,
-                ..
-            } => {
-                if src_bits == 64 {
-                    wide.insert(src);
-                }
-                if dst_bits == 64 {
-                    wide.insert(dst);
-                }
-            }
-            MirInst::AtomicOp(aop) => match aop {
-                MirAtomicOp::Load {
-                    dst,
-                    width_bytes: 8,
-                    ..
-                } => {
-                    wide.insert(dst);
-                }
-                MirAtomicOp::Store {
-                    val_reg,
-                    width_bytes: 8,
-                    ..
-                } => {
-                    wide.insert(val_reg);
-                }
-                MirAtomicOp::Swap {
-                    dst,
-                    val_reg,
-                    width_bytes: 8,
-                    ..
-                }
-                | MirAtomicOp::Rmw {
-                    dst_old: dst,
-                    val_reg,
-                    width_bytes: 8,
-                    ..
-                } => {
-                    wide.insert(dst);
-                    wide.insert(val_reg);
-                }
-                MirAtomicOp::Cas {
-                    dst_old,
-                    dst_ok,
-                    expected_reg,
-                    new_reg,
-                    width_bytes: 8,
-                    ..
-                } => {
-                    wide.insert(dst_old);
-                    wide.insert(dst_ok);
-                    wide.insert(expected_reg);
-                    wide.insert(new_reg);
-                }
-                _ => {}
-            },
-            MirInst::Intrinsic(iop) => match iop {
-                MirIntrinsicOp::BitOp {
-                    op,
-                    is_64: true,
-                    dst,
-                    src,
-                    ..
-                } => {
-                    wide.insert(src);
-                    if matches!(
-                        op,
-                        BitIntrinsicKind::Bswap | BitIntrinsicKind::Rol | BitIntrinsicKind::Ror
-                    ) {
-                        wide.insert(dst);
-                    }
-                }
-                MirIntrinsicOp::BlackBox {
-                    dst,
-                    src,
-                    is_64: true,
-                } => {
-                    wide.insert(src);
-                    wide.insert(dst);
-                }
-                _ => {}
-            },
-            MirInst::StdRt { op, dst, a, b, c } => {
-                op.visit_vregs(dst, a, b, c, |r, _| { wide.insert(r); });
-            }
-            _ => {}
-        }
-    }
-    if !wide.is_empty() {
-        loop {
-            let mut changed = false;
-            for &inst in mir {
-                if let MirInst::MoveReg { dst, src } = inst {
-                    if wide.contains(&src) && wide.insert(dst) {
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-    wide
 }
 
 pub(super) fn emit_wide_move_reg(

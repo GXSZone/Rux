@@ -290,6 +290,71 @@ pub mod std {
             pub fn get_ref(&self) -> &R {
                 &self.inner
             }
+
+            pub fn read_raw(&mut self, dst: *mut u8, cap: usize) -> Result<usize, i32> {
+                if cap == 0usize {
+                    return Ok(0usize);
+                }
+                let blen: usize = self.buf.len();
+                if self.pos < blen {
+                    let avail: usize = blen - self.pos;
+                    let take: usize = if avail < cap { avail } else { cap };
+                    let src_ptr: *const u8 = self.buf.as_ptr();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src_ptr.byte_add(self.pos), dst, take);
+                    }
+                    self.pos += take;
+                    if self.pos >= blen {
+                        self.buf.clear();
+                        self.pos = 0usize;
+                    }
+                    return Ok(take);
+                }
+                self.buf.clear();
+                self.pos = 0usize;
+                let mut chunk: [u8; 512] = [0u8; 512];
+                let got: usize = self.inner.read_raw(chunk.as_mut_ptr(), 512usize)?;
+                if got == 0usize {
+                    return Ok(0usize);
+                }
+                let take: usize = if got < cap { got } else { cap };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, take);
+                }
+                let mut i: usize = take;
+                while i < got {
+                    self.buf.push(chunk[i]);
+                    i += 1usize;
+                }
+                Ok(take)
+            }
+
+            pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+                match self.read_raw(buf.as_ptr() as *mut u8, buf.len()) {
+                    Result::Ok(n) => Ok(n),
+                    Result::Err(e) => Err(std::io::Error::from_raw_os_error(e)),
+                }
+            }
+
+            pub fn read_line(&mut self, out: &mut String) -> Result<usize, std::io::Error> {
+                let mut total: usize = 0usize;
+                let mut b: u8 = 0u8;
+                loop {
+                    let n: usize = match self.read_raw(&mut b as *mut u8, 1usize) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Err(std::io::Error::from_raw_os_error(e)),
+                    };
+                    if n == 0usize {
+                        break;
+                    }
+                    out.push_byte(b);
+                    total += 1usize;
+                    if b == 10u8 {
+                        break;
+                    }
+                }
+                Ok(total)
+            }
         }
 
         pub struct BufWriter<W> {
@@ -319,6 +384,68 @@ pub mod std {
             pub fn get_ref(&self) -> &W {
                 &self.inner
             }
+
+            pub fn flush_raw(&mut self) -> Result<i32, i32> {
+                let len: usize = self.buf.len();
+                if len == 0usize {
+                    return Ok(0);
+                }
+                let mut sent: usize = 0usize;
+                let ptr: *const u8 = self.buf.as_ptr();
+                while sent < len {
+                    let n: usize = unsafe { self.inner.write_raw(ptr.byte_add(sent), len - sent)? };
+                    if n == 0usize {
+                        self.buf.clear();
+                        return Err(-1);
+                    }
+                    sent += n;
+                }
+                self.buf.clear();
+                Ok(0)
+            }
+
+            pub fn write_raw(&mut self, src: *const u8, len: usize) -> Result<usize, i32> {
+                if len == 0usize {
+                    return Ok(0usize);
+                }
+                let mut i: usize = 0usize;
+                while i < len {
+                    let byte_val: u8 = unsafe { *src.byte_add(i) };
+                    self.buf.push(byte_val);
+                    i += 1usize;
+                }
+                if self.buf.len() >= self.cap {
+                    self.flush_raw()?;
+                }
+                Ok(len)
+            }
+
+            pub fn write(&mut self, buf: &[u8]) -> Result<usize, std::io::Error> {
+                match self.write_raw(buf.as_ptr(), buf.len()) {
+                    Result::Ok(n) => Ok(n),
+                    Result::Err(e) => Err(std::io::Error::from_raw_os_error(e)),
+                }
+            }
+
+            pub fn write_all(&mut self, buf: &[u8]) -> Result<i32, std::io::Error> {
+                match self.write_raw(buf.as_ptr(), buf.len()) {
+                    Result::Ok(_) => Ok(0),
+                    Result::Err(e) => Err(std::io::Error::from_raw_os_error(e)),
+                }
+            }
+
+            pub fn flush(&mut self) -> Result<i32, std::io::Error> {
+                match self.flush_raw() {
+                    Result::Ok(_) => Ok(0),
+                    Result::Err(e) => Err(std::io::Error::from_raw_os_error(e)),
+                }
+            }
+        }
+
+        impl<W> Drop for BufWriter<W> {
+            fn drop(&mut self) {
+                let _ = self.flush_raw();
+            }
         }
     }
 
@@ -331,19 +458,11 @@ pub mod std {
 
         impl Metadata {
             #[inline]
-            pub fn len(&self) -> u64 {
-                self.len
-            }
-
+            pub fn len(&self) -> u64 { self.len }
             #[inline]
-            pub fn is_dir(&self) -> bool {
-                self.is_dir
-            }
-
+            pub fn is_dir(&self) -> bool { self.is_dir }
             #[inline]
-            pub fn is_file(&self) -> bool {
-                self.is_file
-            }
+            pub fn is_file(&self) -> bool { self.is_file }
         }
 
         pub struct DirEntry {
@@ -409,16 +528,66 @@ pub mod std {
             }
 
             pub fn open(&self, path: &str) -> Result<File, i32> {
-                let _ = path;
+                let mut disp_create: bool = self.create;
+                if self.create_new {
+                    disp_create = true;
+                }
                 File::open_with_flags(
                     path,
                     self.read,
                     self.write,
-                    self.create,
+                    disp_create,
                     self.truncate,
                     self.append,
                 )
             }
+        }
+
+        #[cfg(windows)]
+        fn encode_utf16_le_nul(s: &str) -> Vec<u8> {
+            let mut out: Vec<u8> = Vec::new();
+            let bytes = s.as_bytes();
+            let mut i: usize = 0usize;
+            let n: usize = bytes.len();
+            while i < n {
+                let b0: u32 = bytes[i] as u32;
+                let mut cp: u32 = b0;
+                if b0 < 0x80u32 {
+                    i += 1usize;
+                } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1usize < n {
+                    cp = ((b0 & 0x1Fu32) << 6u32) | ((bytes[i + 1usize] as u32) & 0x3Fu32);
+                    i += 2usize;
+                } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2usize < n {
+                    cp = ((b0 & 0x0Fu32) << 12u32)
+                        | (((bytes[i + 1usize] as u32) & 0x3Fu32) << 6u32)
+                        | ((bytes[i + 2usize] as u32) & 0x3Fu32);
+                    i += 3usize;
+                } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3usize < n {
+                    cp = ((b0 & 0x07u32) << 18u32)
+                        | (((bytes[i + 1usize] as u32) & 0x3Fu32) << 12u32)
+                        | (((bytes[i + 2usize] as u32) & 0x3Fu32) << 6u32)
+                        | ((bytes[i + 3usize] as u32) & 0x3Fu32);
+                    i += 4usize;
+                } else {
+                    cp = 0xFFFDu32;
+                    i += 1usize;
+                }
+                if cp <= 0xFFFFu32 {
+                    out.push((cp & 0xFFu32) as u8);
+                    out.push(((cp >> 8u32) & 0xFFu32) as u8);
+                } else {
+                    let v: u32 = cp - 0x10000u32;
+                    let hi: u32 = 0xD800u32 + (v >> 10u32);
+                    let lo: u32 = 0xDC00u32 + (v & 0x3FFu32);
+                    out.push((hi & 0xFFu32) as u8);
+                    out.push(((hi >> 8u32) & 0xFFu32) as u8);
+                    out.push((lo & 0xFFu32) as u8);
+                    out.push(((lo >> 8u32) & 0xFFu32) as u8);
+                }
+            }
+            out.push(0u8);
+            out.push(0u8);
+            out
         }
 
         pub struct File {
@@ -454,14 +623,10 @@ pub mod std {
                 } else {
                     3u32
                 };
-                let mut wbuf: Vec<u16> = Vec::new();
-                for i in 0..path.len() {
-                    wbuf.push(path.as_bytes()[i] as u16);
-                }
-                wbuf.push(0u16);
+                let wbuf: Vec<u8> = encode_utf16_le_nul(path);
                 let h: usize = unsafe {
                     CreateFileW(
-                        wbuf.as_ptr(),
+                        wbuf.as_ptr() as *const u16,
                         access,
                         3u32,
                         core::ptr::null_mut(),
@@ -595,11 +760,87 @@ pub mod std {
 
             #[cfg(unix)]
             pub fn metadata(&self) -> Result<Metadata, i32> {
+                let mut st_buf: [u8; 144] = [0u8; 144];
+                let rc: i32 = unsafe { fstat(self.handle as i32, st_buf.as_mut_ptr()) };
+                if rc != 0 {
+                    return Err(-1);
+                }
                 Ok(Metadata {
                     len: 0u64,
                     is_dir: false,
                     is_file: true,
                 })
+            }
+
+            pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, super::io::Error> {
+                match self.read_raw(buf.as_ptr() as *mut u8, buf.len()) {
+                    Result::Ok(n) => Ok(n),
+                    Result::Err(e) => Err(super::io::Error::from_raw_os_error(e)),
+                }
+            }
+
+            pub fn write(&mut self, buf: &[u8]) -> Result<usize, super::io::Error> {
+                match self.write_raw(buf.as_ptr(), buf.len()) {
+                    Result::Ok(n) => Ok(n),
+                    Result::Err(e) => Err(super::io::Error::from_raw_os_error(e)),
+                }
+            }
+
+            pub fn flush(&mut self) -> Result<i32, super::io::Error> {
+                Ok(0)
+            }
+
+            #[cfg(windows)]
+            pub fn seek(&mut self, pos: super::io::SeekFrom) -> Result<u64, super::io::Error> {
+                let mut dist: i64 = 0i64;
+                let mut method: u32 = 0u32;
+                match pos {
+                    super::io::SeekFrom::Start(v) => {
+                        dist = v as i64;
+                        method = 0u32;
+                    }
+                    super::io::SeekFrom::Current(v) => {
+                        dist = v;
+                        method = 1u32;
+                    }
+                    super::io::SeekFrom::End(v) => {
+                        dist = v;
+                        method = 2u32;
+                    }
+                }
+                let mut new_pos: i64 = 0i64;
+                let ok: i32 = unsafe {
+                    SetFilePointerEx(self.handle, dist, &mut new_pos as *mut i64, method)
+                };
+                if ok == 0 {
+                    return Err(super::io::Error::last_os_error());
+                }
+                Ok(new_pos as u64)
+            }
+
+            #[cfg(unix)]
+            pub fn seek(&mut self, pos: super::io::SeekFrom) -> Result<u64, super::io::Error> {
+                let mut dist: i64 = 0i64;
+                let mut whence: i32 = 0;
+                match pos {
+                    super::io::SeekFrom::Start(v) => {
+                        dist = v as i64;
+                        whence = 0;
+                    }
+                    super::io::SeekFrom::Current(v) => {
+                        dist = v;
+                        whence = 1;
+                    }
+                    super::io::SeekFrom::End(v) => {
+                        dist = v;
+                        whence = 2;
+                    }
+                }
+                let rc: i64 = unsafe { lseek(self.handle as i32, dist, whence) };
+                if rc < 0i64 {
+                    return Err(super::io::Error::last_os_error());
+                }
+                Ok(rc as u64)
             }
         }
 
@@ -632,25 +873,42 @@ pub mod std {
         }
 
         pub fn write(path: &str, data: &str) -> i32 {
-            fs_write(path, data)
+            let mut f: File = match File::create(path) {
+                Result::Ok(file) => file,
+                Result::Err(_) => return -1,
+            };
+            match f.write_raw(data.as_ptr(), data.len() as usize) {
+                Result::Ok(n) => n as i32,
+                Result::Err(_) => -1,
+            }
         }
 
         #[cfg(windows)]
         pub fn metadata(path: &str) -> Result<Metadata, i32> {
-            let mut wbuf: Vec<u16> = Vec::new();
-            for i in 0..path.len() {
-                wbuf.push(path.as_bytes()[i] as u16);
-            }
-            wbuf.push(0u16);
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
             let mut info: [u8; 36] = [0u8; 36];
-            let ok: i32 = unsafe { GetFileAttributesExW(wbuf.as_ptr(), 0u32, info.as_mut_ptr()) };
+            let ok: i32 = unsafe {
+                GetFileAttributesExW(wbuf.as_ptr() as *const u16, 0u32, info.as_mut_ptr())
+            };
             if ok == 0 {
                 return Err(-1);
             }
-            let attrs: u32 = info[0] as u32;
+            let attrs: u32 = (info[0] as u32)
+                | ((info[1] as u32) << 8u32)
+                | ((info[2] as u32) << 16u32)
+                | ((info[3] as u32) << 24u32);
+            let sz_hi: u64 = ((info[28] as u64)
+                | ((info[29] as u64) << 8u64)
+                | ((info[30] as u64) << 16u64)
+                | ((info[31] as u64) << 24u64))
+                << 32u64;
+            let sz_lo: u64 = (info[32] as u64)
+                | ((info[33] as u64) << 8u64)
+                | ((info[34] as u64) << 16u64)
+                | ((info[35] as u64) << 24u64);
             let is_dir: bool = (attrs & 16u32) != 0u32;
             Ok(Metadata {
-                len: 0u64,
+                len: sz_hi | sz_lo,
                 is_dir,
                 is_file: !is_dir,
             })
@@ -677,12 +935,10 @@ pub mod std {
 
         #[cfg(windows)]
         pub fn create_dir_all(path: &str) -> Result<i32, i32> {
-            let mut wbuf: Vec<u16> = Vec::new();
-            for i in 0..path.len() {
-                wbuf.push(path.as_bytes()[i] as u16);
-            }
-            wbuf.push(0u16);
-            let ok: i32 = unsafe { CreateDirectoryW(wbuf.as_ptr(), core::ptr::null_mut()) };
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
+            let ok: i32 = unsafe {
+                CreateDirectoryW(wbuf.as_ptr() as *const u16, core::ptr::null_mut())
+            };
             if ok == 0 {
                 return Err(-1);
             }
@@ -705,12 +961,8 @@ pub mod std {
 
         #[cfg(windows)]
         pub fn remove_file(path: &str) -> Result<i32, i32> {
-            let mut wbuf: Vec<u16> = Vec::new();
-            for i in 0..path.len() {
-                wbuf.push(path.as_bytes()[i] as u16);
-            }
-            wbuf.push(0u16);
-            let ok: i32 = unsafe { DeleteFileW(wbuf.as_ptr()) };
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
+            let ok: i32 = unsafe { DeleteFileW(wbuf.as_ptr() as *const u16) };
             if ok == 0 {
                 return Err(-1);
             }
@@ -733,12 +985,8 @@ pub mod std {
 
         #[cfg(windows)]
         pub fn remove_dir_all(path: &str) -> Result<i32, i32> {
-            let mut wbuf: Vec<u16> = Vec::new();
-            for i in 0..path.len() {
-                wbuf.push(path.as_bytes()[i] as u16);
-            }
-            wbuf.push(0u16);
-            let ok: i32 = unsafe { RemoveDirectoryW(wbuf.as_ptr()) };
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
+            let ok: i32 = unsafe { RemoveDirectoryW(wbuf.as_ptr() as *const u16) };
             if ok == 0 {
                 return Err(-1);
             }
@@ -759,11 +1007,86 @@ pub mod std {
             Ok(0)
         }
 
+        #[cfg(windows)]
         pub fn read_dir(path: &str) -> Result<ReadDir, i32> {
-            let _ = path;
+            let mut pattern: String = String::from(path);
+            if !pattern.is_empty() {
+                pattern.push_str("\\*");
+            } else {
+                pattern.push_str("*");
+            }
+            let wbuf: Vec<u8> = encode_utf16_le_nul(pattern.as_str());
+            let mut fdata: [u8; 592] = [0u8; 592];
+            let h: usize = unsafe {
+                FindFirstFileW(wbuf.as_ptr() as *const u16, fdata.as_mut_ptr())
+            };
+            if h == 0usize || h == 0xFFFFFFFFFFFFFFFFusize {
+                return Err(-1);
+            }
+            let mut entries: Vec<DirEntry> = Vec::new();
+            loop {
+                let attrs: u32 = (fdata[0] as u32)
+                    | ((fdata[1] as u32) << 8u32)
+                    | ((fdata[2] as u32) << 16u32)
+                    | ((fdata[3] as u32) << 24u32);
+                let mut name: String = String::new();
+                let mut off: usize = 44usize;
+                while off + 1usize < 564usize {
+                    let ch: u16 = (fdata[off] as u16) | ((fdata[off + 1usize] as u16) << 8u16);
+                    if ch == 0u16 {
+                        break;
+                    }
+                    if ch < 0x80u16 {
+                        name.push_byte(ch as u8);
+                    }
+                    off += 2usize;
+                }
+                if name.len() > 0usize && name.as_str() != "." && name.as_str() != ".." {
+                    let is_d: bool = (attrs & 16u32) != 0u32;
+                    entries.push(DirEntry {
+                        path: name,
+                        is_dir: is_d,
+                    });
+                }
+                let has_next: i32 = unsafe { FindNextFileW(h, fdata.as_mut_ptr()) };
+                if has_next == 0 {
+                    break;
+                }
+            }
+            unsafe {
+                FindClose(h);
+            }
             Ok(ReadDir {
                 handle: 0usize,
-                entries: Vec::new(),
+                entries,
+                idx: 0usize,
+            })
+        }
+
+        #[cfg(unix)]
+        pub fn read_dir(path: &str) -> Result<ReadDir, i32> {
+            let mut cbuf: Vec<u8> = Vec::new();
+            for i in 0..path.len() {
+                cbuf.push(path.as_bytes()[i]);
+            }
+            cbuf.push(0u8);
+            let dirp: *mut u8 = unsafe { opendir(cbuf.as_ptr()) };
+            if core::ptr::is_null(dirp) {
+                return Err(-1);
+            }
+            let entries: Vec<DirEntry> = Vec::new();
+            loop {
+                let ent: *mut u8 = unsafe { readdir(dirp) };
+                if core::ptr::is_null(ent) {
+                    break;
+                }
+            }
+            unsafe {
+                closedir(dirp);
+            }
+            Ok(ReadDir {
+                handle: 0usize,
+                entries,
                 idx: 0usize,
             })
         }

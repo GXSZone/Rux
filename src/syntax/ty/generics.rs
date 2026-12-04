@@ -478,6 +478,117 @@ pub(in crate::syntax) fn unify_generic_type_args(
         .collect()
 }
 
+fn extract_impl_method_param_tokens(
+    tokens: &[(bool, String)],
+    method_name: &str,
+) -> Option<Vec<Vec<(bool, String)>>> {
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let lx = tokens[i].1.as_str();
+        if lx == "{" {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if lx == "}" {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 1 && lx == "fn" && i + 2 < tokens.len() && tokens[i + 1].1 == method_name {
+            let mut cur = i + 2;
+            if cur < tokens.len() && tokens[cur].1 == "<" {
+                cur = skip_balanced_angles_lexeme(tokens, cur);
+            }
+            if cur >= tokens.len() || tokens[cur].1 != "(" {
+                i += 1;
+                continue;
+            }
+            cur += 1;
+            let mut params = Vec::new();
+            let mut cur_toks: Vec<(bool, String)> = Vec::new();
+            let mut angle = 0usize;
+            let mut paren = 0usize;
+            let mut brack = 0usize;
+            let mut has_self = false;
+            while cur < tokens.len() {
+                let (is_id, ref plx) = tokens[cur];
+                if angle == 0 && paren == 0 && brack == 0 && (plx == ")" || plx == ",") {
+                    if !cur_toks.is_empty() {
+                        if let Some(ci) = cur_toks.iter().position(|(_, s)| s == ":") {
+                            params.push(cur_toks[(ci + 1)..].to_vec());
+                        } else if cur_toks.iter().any(|(_, s)| s == "self") {
+                            has_self = true;
+                        }
+                        cur_toks.clear();
+                    }
+                    if plx == ")" {
+                        break;
+                    }
+                    cur += 1;
+                    continue;
+                }
+                match plx.as_str() {
+                    "<" => angle += 1,
+                    ">" => angle = angle.saturating_sub(1),
+                    ">>" => angle = angle.saturating_sub(2),
+                    "(" => paren += 1,
+                    ")" => paren = paren.saturating_sub(1),
+                    "[" => brack += 1,
+                    "]" => brack = brack.saturating_sub(1),
+                    _ => {}
+                }
+                cur_toks.push((is_id, plx.clone()));
+                cur += 1;
+            }
+            if !has_self {
+                return Some(params);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Infers struct generic type arguments from an associated constructor/function call like `BufWriter::new(wf)`.
+pub(in crate::syntax) fn infer_struct_type_args_from_method(
+    tmpl: &GenericTemplate,
+    method_name: &str,
+    arg_type_srcs: &[String],
+) -> Option<Vec<String>> {
+    if tmpl.type_params.is_empty() || arg_type_srcs.is_empty() {
+        return None;
+    }
+    let tp_set: HashSet<String> = tmpl.type_params.iter().cloned().collect();
+    for imp in &tmpl.impl_blocks {
+        if imp.trait_prefix.is_some() {
+            continue;
+        }
+        let Some(param_toks) = extract_impl_method_param_tokens(&imp.body_tokens, method_name) else {
+            continue;
+        };
+        if param_toks.len() != arg_type_srcs.len() {
+            continue;
+        }
+        let mut bindings: HashMap<String, String> = HashMap::new();
+        for (pat_raw, arg_src) in param_toks.iter().zip(arg_type_srcs.iter()) {
+            let pat = split_shr_pats(pat_raw);
+            let arg_toks = tokenize_type_str_split(arg_src);
+            unify_pattern(&pat, &arg_toks, &tp_set, &mut bindings);
+        }
+        if tmpl.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+            return Some(
+                tmpl.type_params
+                    .iter()
+                    .map(|tp| bindings[tp].clone())
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
 pub(in crate::syntax) fn build_monomorphized_fn_source(
     tmpl: &GenericFnTemplate,
     type_args: &[String],

@@ -246,22 +246,25 @@ impl<'a> FnLowerer<'a> {
                     || (i == 0
                         && func.receiver_struct.is_some()
                         && (func.receiver_borrow.is_some() || is_drop_fn)));
-            if is_mut_borrow
-                && i < 255
-                && (self.escaping_mut_params.contains(&psym) || raw_pty.is_pin())
+            let bare_ty = if i == 0 {
+                func.receiver_struct
+                    .map(|sidx| TypeId::struct_type(sidx as u32))
+                    .unwrap_or_else(|| strip_mut_ref_target(pty))
+            } else {
+                strip_mut_ref_target(pty)
+            };
+            let needs_ref_id = is_borrowed
+                && crate::mir::agg_help::ty_needs_ref_identity(self.table, bare_ty, 0);
+            if i < 255
+                && ((is_mut_borrow
+                    && (self.escaping_mut_params.contains(&psym) || raw_pty.is_pin()))
+                    || needs_ref_id)
             {
                 let ptr_slot = self.alloc_agg(2);
                 self.insts.push(MirInst::PtrOp(MirPtrOp::LoadParamPtr {
                     ptr_slot,
                     param_idx: i as u8,
                 }));
-                let bare_ty = if i == 0 {
-                    func.receiver_struct
-                        .map(|sidx| TypeId::struct_type(sidx as u32))
-                        .unwrap_or_else(|| strip_mut_ref_target(pty))
-                } else {
-                    strip_mut_ref_target(pty)
-                };
                 self.mut_ptr_vars.insert(psym, (ptr_slot, bare_ty));
                 continue;
             }
@@ -763,7 +766,7 @@ impl<'a> FnLowerer<'a> {
             let param_is_borrowed = sp.param_is_borrowed;
             let param_is_agg = sp.param_is_agg;
 
-            if param_is_mut_borrow {
+            if param_is_mut_borrow || (param_is_borrowed && param_is_agg) {
                 if let Some((ptr_slot, _)) = self.resolve_indirect_target(arg_eid) {
                     return CallArgEntry::new(
                         ptr_slot,

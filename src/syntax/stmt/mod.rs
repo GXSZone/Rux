@@ -58,6 +58,7 @@ impl<'a> PodParser<'a> {
     }
 
     pub(in crate::syntax) fn parse_stmt_into(&mut self, out: &mut Vec<(StmtView, Span)>) {
+        self.last_stmt_is_unsemi_expr = false;
         match self.peek().kind {
             TokenKind::Semi => {
                 self.advance();
@@ -751,20 +752,37 @@ impl<'a> PodParser<'a> {
 
 
     pub(super) fn parse_non_tail_stmt_vec(&mut self) -> (Vec<(StmtView, Span)>, Span) {
+        let (items, sp, _) = self.parse_non_tail_stmt_vec_tail();
+        (items, sp)
+    }
+
+    pub(super) fn parse_non_tail_stmt_vec_tail(
+        &mut self,
+    ) -> (Vec<(StmtView, Span)>, Span, bool) {
         let prev = self.in_expr_block;
         self.in_expr_block = true;
-        let res = self.parse_stmt_vec();
+        let res = self.parse_stmt_vec_tail();
         self.in_expr_block = prev;
         res
     }
 
     pub(in crate::syntax) fn parse_stmt_vec(&mut self) -> (Vec<(StmtView, Span)>, Span) {
+        let (items, sp, _) = self.parse_stmt_vec_tail();
+        if !self.in_expr_block {
+            self.tail_if_meta.clear();
+        }
+        (items, sp)
+    }
+
+    pub(super) fn parse_stmt_vec_tail(&mut self) -> (Vec<(StmtView, Span)>, Span, bool) {
         let lb = self.expect(TokenKind::LBrace, "`{`");
         let saved_pending = std::mem::take(&mut self.pending_stmts);
         let mut items = Vec::new();
+        self.last_stmt_is_unsemi_expr = false;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             self.parse_stmt_into(&mut items);
         }
+        let has_tail = !items.is_empty() && self.last_stmt_is_unsemi_expr;
         let rb = self.expect(TokenKind::RBrace, "`}`");
         let mut seen_shadow = std::collections::HashSet::new();
         for (st, _) in items.iter_mut().rev() {
@@ -804,6 +822,6 @@ impl<'a> PodParser<'a> {
             }
         }
         self.pending_stmts = saved_pending;
-        (items, Span::new(lb.span.start, rb.span.end))
+        (items, Span::new(lb.span.start, rb.span.end), has_tail)
     }
 }

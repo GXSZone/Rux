@@ -150,11 +150,37 @@ pub(super) fn emit_sub_rsp(code: &mut Vec<u8>, bytes: usize) {
     if bytes == 0 {
         return;
     }
-    if bytes <= 127 {
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, bytes as u8]);
+    // Probe each 4KB guard page sequentially so >4KB stack frames never fault on Windows.
+    const PAGE_SIZE: usize = 4096;
+    let mut rem = bytes;
+    let pages = rem / PAGE_SIZE;
+    if pages > 0 {
+        if pages <= 8 {
+            for _ in 0..pages {
+                code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00]); // sub rsp, 4096
+                code.extend_from_slice(&[0x85, 0x04, 0x24]); // test [rsp], eax
+                rem -= PAGE_SIZE;
+            }
+        } else {
+            code.push(0xB8); // mov eax, pages
+            code.extend_from_slice(&(pages as u32).to_le_bytes());
+            let loop_pos = code.len();
+            code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00]); // sub rsp, 4096
+            code.extend_from_slice(&[0x85, 0x04, 0x24]); // test [rsp], eax
+            code.extend_from_slice(&[0xFF, 0xC8]); // dec eax
+            let rel = (loop_pos as isize) - ((code.len() + 2) as isize);
+            code.extend_from_slice(&[0x75, rel as i8 as u8]); // jnz loop_pos
+            rem %= PAGE_SIZE;
+        }
+    }
+    if rem == 0 {
+        return;
+    }
+    if rem <= 127 {
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, rem as u8]);
     } else {
         code.extend_from_slice(&[0x48, 0x81, 0xEC]);
-        code.extend_from_slice(&(bytes as i32).to_le_bytes());
+        code.extend_from_slice(&(rem as i32).to_le_bytes());
     }
 }
 

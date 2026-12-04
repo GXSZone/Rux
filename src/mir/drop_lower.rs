@@ -750,6 +750,23 @@ fn scan_expr_mut_capture(
                 }
             }
         }
+        ExprView::Binary { lhs, rhs, .. } | ExprView::SliceIndex { base: lhs, index: rhs } => {
+            for e in [lhs, rhs] {
+                scan_expr_mut_capture(table, e, false, include_bare_var, reassigned, captured, depth + 1);
+            }
+        }
+        ExprView::SubSlice { base, start, end } => {
+            for e in [base, start, end] {
+                scan_expr_mut_capture(table, e, false, include_bare_var, reassigned, captured, depth + 1);
+            }
+        }
+        ExprView::UnaryNeg(e)
+        | ExprView::Try(e)
+        | ExprView::SliceLen(e)
+        | ExprView::FieldAccess { base: e, .. }
+        | ExprView::ArrayIndex { index: e, .. } => {
+            scan_expr_mut_capture(table, e, false, include_bare_var, reassigned, captured, depth + 1);
+        }
         _ => {}
     }
 }

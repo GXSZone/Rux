@@ -535,6 +535,11 @@ fn infer_expr_type_depth(
                     return table.cold.closure_meta(cidx).map(|m| m.return_ty);
                 }
             }
+            if let Some(std_res) = super::trait_sys::infer_std_call_ty(table, cname, args, &mut |eid| {
+                infer_expr_type_depth(table, var_types, var_structs, var_enums, eid, depth + 1)
+            }) {
+                return std_res;
+            }
             None
         }
         ExprView::If {

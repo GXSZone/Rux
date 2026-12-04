@@ -51,6 +51,17 @@ pub mod std {
                     Option::None => default,
                 }
             }
+
+            #[inline]
+            pub fn unwrap(self) -> T {
+                match self {
+                    Option::Some(v) => v,
+                    Option::None => {
+                        __rux_rt_panic_abort("called Option::unwrap() on None".as_ptr(), 31usize);
+                        loop {}
+                    }
+                }
+            }
         }
     }
 
@@ -79,6 +90,17 @@ pub mod std {
                 match self {
                     Result::Ok(v) => v,
                     Result::Err(_) => default,
+                }
+            }
+
+            #[inline]
+            pub fn unwrap(self) -> T {
+                match self {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => {
+                        __rux_rt_panic_abort("called Result::unwrap() on Err".as_ptr(), 30usize);
+                        loop {}
+                    }
                 }
             }
         }

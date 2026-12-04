@@ -490,12 +490,17 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Percent => Some("%"),
         TokenKind::PercentEq => Some("%="),
         TokenKind::Amp => Some("&"),
+        TokenKind::AmpEq => Some("&="),
         TokenKind::AmpAmp => Some("&&"),
         TokenKind::Pipe => Some("|"),
+        TokenKind::PipeEq => Some("|="),
         TokenKind::PipePipe => Some("||"),
         TokenKind::Caret => Some("^"),
+        TokenKind::CaretEq => Some("^="),
         TokenKind::Shl => Some("<<"),
+        TokenKind::ShlEq => Some("<<="),
         TokenKind::Shr => Some(">>"),
+        TokenKind::ShrEq => Some(">>="),
         TokenKind::Eq => Some("="),
         TokenKind::EqEq => Some("=="),
         TokenKind::BangEq => Some("!="),
@@ -746,12 +751,17 @@ fn is_spaced_operator(kind: TokenKind) -> bool {
             | TokenKind::PercentEq
             | TokenKind::LtEq
             | TokenKind::GtEq
+            | TokenKind::AmpEq
             | TokenKind::AmpAmp
             | TokenKind::Pipe
+            | TokenKind::PipeEq
             | TokenKind::PipePipe
             | TokenKind::Shl
+            | TokenKind::ShlEq
             | TokenKind::Shr
+            | TokenKind::ShrEq
             | TokenKind::Caret
+            | TokenKind::CaretEq
     )
 }
 

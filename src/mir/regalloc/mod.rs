@@ -510,6 +510,23 @@ impl LinearScanRegAlloc {
         fp_vregs
     }
 
+    /// Collects all 64-bit GP virtual register indices referenced in `mir`.
+    pub fn collect_wide_vregs_set(
+        mir: &[MirInst],
+        inline_asms: &[MirAsmSpec],
+        call_args_pool: &[CallArgEntry],
+    ) -> HashSet<u16> {
+        let (max_vreg, _) = Self::scan_bounds(mir, inline_asms, call_args_pool);
+        let wide_vec = Self::collect_wide_vregs_flat(mir, call_args_pool, (max_vreg as usize) + 1);
+        let mut out = HashSet::new();
+        for (r, &is_w) in wide_vec.iter().enumerate() {
+            if is_w {
+                out.insert(r as u16);
+            }
+        }
+        out
+    }
+
     fn collect_wide_vregs_flat(
         mir: &[MirInst],
         call_args_pool: &[CallArgEntry],

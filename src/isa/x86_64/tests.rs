@@ -930,8 +930,8 @@ fn test_x86_64_byte_ptr_ops_o0_o2_and_stack_direction() {
             // `mov byte ptr [rbp + disp], al` (88 45 / 88 85) avoids ah/ch/dh/bh encoding.
             assert!(obj
                 .code
-                .windows(3)
-                .any(|w| w == [0x88, 0x45] || w == [0x88, 0x85] || w[..2] == [0x88, 0x45]));
+                .windows(2)
+                .any(|w| w == [0x88, 0x45] || w == [0x88, 0x85]));
             // `movsd [rdx + 4], xmm*` (F2 ... 0F 11) from StoreFloatToPtr f64.
             assert!(obj.code.windows(3).any(|w| w == [0xF2, 0x0F, 0x11] || w == [0xF2, 0x44, 0x0F]));
         }

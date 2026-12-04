@@ -8,7 +8,7 @@ mod raw_ptr;
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    resolve_nested_agg_slot, resolve_struct_field_layout, strip_mut_ref_target,
+    resolve_mir_type, resolve_nested_agg_slot, resolve_struct_field_layout, strip_mut_ref_target,
 };
 use crate::mir::sret_scan::fn_effective_return_ty;
 use crate::mir::fn_ctx::{ElemBorrowHop, ElemBorrowOrigin, FnLowerer, PtrOrigin};
@@ -290,6 +290,10 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Deref(inner) => {
                 let (ty, touches) = self.place_ty_only(inner, depth + 1)?;
+                let clean = resolve_mir_type(self.table, ty);
+                if let Some((pointee, _)) = clean.strip_one_raw_ptr() {
+                    return Some((pointee, true));
+                }
                 let inner_is_deref = matches!(
                     self.table.pod.expr_node(inner).map(|(v, _)| v),
                     Some(ExprView::Deref(_))
@@ -613,6 +617,23 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Deref(inner) => {
                 let loc = self.resolve_place_loc(inner)?;
+                let loc_ty = match loc {
+                    PlaceLoc::StackSlot(_, t) | PlaceLoc::IndirectPtr(_, t) => t,
+                };
+                if let Some((pointee, _)) = resolve_mir_type(self.table, loc_ty).strip_one_raw_ptr() {
+                    return match loc {
+                        PlaceLoc::StackSlot(slot, _) => Some(PlaceLoc::IndirectPtr(slot, pointee)),
+                        PlaceLoc::IndirectPtr(pslot, _) => {
+                            let deref_p = self.alloc_agg(2);
+                            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                                dst_slot: deref_p,
+                                ptr_slot: pslot,
+                                slot_count: 2,
+                            }));
+                            Some(PlaceLoc::IndirectPtr(deref_p, pointee))
+                        }
+                    };
+                }
                 let inner_is_deref = matches!(
                     self.table.pod.expr_node(inner).map(|(v, _)| v),
                     Some(ExprView::Deref(_))
@@ -838,6 +859,13 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn mut_ptr_eval_dest_ty(&self, expr_id: ExprId) -> TypeId {
+        self.infer_expr_agg_info(expr_id)
+            .map(|(ty, _)| ty)
+            .filter(|t| t.is_raw_ptr() && !t.is_dyn_fat_ptr())
+            .unwrap_or_else(|| TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Mutable))
+    }
+
     pub(super) fn emit_store_mut_ptr(&mut self, expr_id: ExprId, dst_ptr_slot: u16) {
         let expr_id = self.unwrap_pin_expr(expr_id);
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
@@ -848,8 +876,8 @@ impl<'a> FnLowerer<'a> {
                 self.emit_store_mut_ptr(inner, dst_ptr_slot);
             }
             ExprView::If { .. } | ExprView::Match { .. } | ExprView::Block { .. } => {
-                let sent = TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Mutable);
-                let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, sent);
+                let dest_ty = self.mut_ptr_eval_dest_ty(expr_id);
+                let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, dest_ty);
             }
             ExprView::Call {
                 callee,
@@ -861,19 +889,28 @@ impl<'a> FnLowerer<'a> {
                     let last = *self.table.pod.expr_list(list_start, arg_count).last().unwrap();
                     self.emit_store_mut_ptr(last, dst_ptr_slot);
                 } else {
-                    let sent = TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Mutable);
-                    let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, sent);
+                    let dest_ty = self.mut_ptr_eval_dest_ty(expr_id);
+                    let _ = (self.eval_agg_cb)(self, expr_id, dst_ptr_slot, dest_ty);
                 }
             }
             ExprView::Deref(inner) => {
                 if let Some(loc) = self.resolve_place_loc(expr_id) {
+                    let inner_is_raw_ptr = self
+                        .place_ty_only(inner, 0)
+                        .is_some_and(|(t, _)| resolve_mir_type(self.table, t).is_raw_ptr());
                     match loc {
-                        PlaceLoc::IndirectPtr(pslot, _) => {
-                            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
-                                dst_slot: dst_ptr_slot,
-                                ptr_slot: pslot,
-                                slot_count: 2,
-                            }));
+                        PlaceLoc::IndirectPtr(pslot, pointee_ty) => {
+                            // `resolve_place_loc` already dereferences raw pointers and chained derefs.
+                            // Only dereference once more when `pslot` still holds an un-dereferenced `&mut T`.
+                            if !inner_is_raw_ptr && pointee_ty.is_explicit_ref() {
+                                self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                                    dst_slot: dst_ptr_slot,
+                                    ptr_slot: pslot,
+                                    slot_count: 2,
+                                }));
+                            } else {
+                                let _ = self.copy_agg_slots(pslot, dst_ptr_slot, 2);
+                            }
                         }
                         PlaceLoc::StackSlot(bslot, _) => {
                             let _ = self.copy_agg_slots(bslot, dst_ptr_slot, 2);

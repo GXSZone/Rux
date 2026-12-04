@@ -395,7 +395,12 @@ impl<'a> PodParser<'a> {
         ));
     }
 
-    fn stmts_to_block_expr(&mut self, stmts: Vec<(StmtView, Span)>, sp: Span) -> ExprId {
+    fn stmts_to_block_expr(
+        &mut self,
+        mut stmts: Vec<(StmtView, Span)>,
+        sp: Span,
+        has_tail: bool,
+    ) -> ExprId {
         if stmts.is_empty() {
             return self.table.pod.push_expr(ExprView::IntLit(0), sp);
         }
@@ -409,15 +414,95 @@ impl<'a> PodParser<'a> {
                 }
             }
         }
+        let tail = if has_tail {
+            if let Some((StmtView::Expr(tail_e), _)) = stmts.last().copied() {
+                stmts.pop();
+                tail_e
+            } else {
+                ExprId::NONE
+            }
+        } else {
+            ExprId::NONE
+        };
         let (stmt_start, stmt_len) = self.table.pod.push_stmts(&stmts);
         self.table.pod.push_expr(
             ExprView::Block {
                 stmt_start,
                 stmt_len: stmt_len as u16,
-                tail: ExprId::NONE,
+                tail,
             },
             sp,
         )
+    }
+
+    fn promote_tail_expr_to_return(&mut self, expr: ExprId, sp: Span) -> StmtView {
+        let ret_expr = if self.current_return_ty != TypeId::UNKNOWN {
+            self.coerce_expr_for_expected_ty(expr, self.current_return_ty, sp)
+        } else {
+            expr
+        };
+        StmtView::Return(ret_expr)
+    }
+
+    fn promote_pushed_if_tail(&mut self, then_start: u32, then_len: u16, else_len: u16) {
+        let Some((then_tail, else_tail)) =
+            self.tail_if_meta.remove(&(then_start, then_len, else_len))
+        else {
+            return;
+        };
+        if then_tail && then_len > 0 {
+            let sid = crate::core::StmtId(then_start + then_len as u32 - 1);
+            self.promote_pushed_stmt_by_id(sid);
+        }
+        if else_tail && else_len > 0 {
+            let sid = crate::core::StmtId(then_start + then_len as u32 + else_len as u32 - 1);
+            self.promote_pushed_stmt_by_id(sid);
+        }
+    }
+
+    fn promote_pushed_stmt_by_id(&mut self, sid: crate::core::StmtId) {
+        let Some((st, sp)) = self.table.pod.stmt_node(sid) else {
+            return;
+        };
+        match st {
+            StmtView::Expr(expr) => {
+                let ret_st = self.promote_tail_expr_to_return(expr, sp);
+                self.table.pod.replace_stmt(sid, ret_st);
+            }
+            StmtView::IfStmt {
+                then_start,
+                then_len,
+                else_len,
+                ..
+            } if else_len > 0 => {
+                self.promote_pushed_if_tail(then_start, then_len, else_len);
+            }
+            _ => {}
+        }
+    }
+
+    fn promote_tail_if_vec(&mut self, items: &mut [(StmtView, Span)], has_tail: bool) {
+        if !has_tail {
+            return;
+        }
+        let Some((st, sp)) = items.last_mut() else {
+            return;
+        };
+        match *st {
+            StmtView::Expr(expr) => {
+                let ret_st = self.promote_tail_expr_to_return(expr, *sp);
+                *st = ret_st;
+            }
+            StmtView::IfStmt {
+                then_start,
+                then_len,
+                else_len,
+                ..
+            } if else_len > 0 => {
+                self.promote_pushed_if_tail(then_start, then_len, else_len);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn parse_if_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
@@ -443,25 +528,32 @@ impl<'a> PodParser<'a> {
                 }
             }
             let saved_scope = self.save_lexical_scope();
-            let (then_items, then_span) = self.parse_stmt_vec();
+            let (then_items, then_span, then_has_tail) = self.parse_non_tail_stmt_vec_tail();
             self.restore_lexical_scope(saved_scope);
             self.restore_iter_var_bindings(saved_if_bind);
-            let then_body = self.stmts_to_block_expr(then_items, then_span);
+            let then_body = self.stmts_to_block_expr(then_items, then_span, then_has_tail);
             let mut end_pos = then_span.end;
+            let mut has_else = false;
+            let mut else_has_tail = false;
             let else_body = if self.peek().kind == TokenKind::KwElse {
+                has_else = true;
                 self.advance();
                 let saved_else = self.save_lexical_scope();
-                let (else_items, else_span) = if self.peek().kind == TokenKind::KwIf {
+                let (else_items, else_span, else_tail) = if self.peek().kind == TokenKind::KwIf {
                     let mut nested = Vec::new();
+                    let prev_expr_blk = self.in_expr_block;
+                    self.in_expr_block = true;
                     self.parse_stmt_into(&mut nested);
+                    self.in_expr_block = prev_expr_blk;
                     let sp_end = nested.last().map(|x| x.1.end).unwrap_or(then_span.end);
-                    (nested, Span::new(kw.span.start, sp_end))
+                    (nested, Span::new(kw.span.start, sp_end), self.last_stmt_is_unsemi_expr)
                 } else {
-                    self.parse_stmt_vec()
+                    self.parse_non_tail_stmt_vec_tail()
                 };
+                else_has_tail = else_tail;
                 self.restore_lexical_scope(saved_else);
                 end_pos = else_span.end;
-                self.stmts_to_block_expr(else_items, else_span)
+                self.stmts_to_block_expr(else_items, else_span, else_tail)
             } else {
                 self.table.pod.push_expr(ExprView::IntLit(0), then_span)
             };
@@ -498,30 +590,67 @@ impl<'a> PodParser<'a> {
                 },
                 full_sp,
             );
-            out.push((StmtView::Expr(match_e), full_sp));
+            let can_return_match = has_else
+                && (then_has_tail || else_has_tail)
+                && !self.in_expr_block
+                && self.current_return_ty != TypeId::UNIT
+                && self.current_return_ty != TypeId::UNKNOWN
+                && self.peek().kind == TokenKind::RBrace;
+            if can_return_match {
+                let ret_expr = self.promote_tail_expr_to_return(match_e, full_sp);
+                out.push((ret_expr, full_sp));
+            } else {
+                if has_else && (then_has_tail || else_has_tail) && self.peek().kind == TokenKind::RBrace {
+                    self.last_stmt_is_unsemi_expr = true;
+                }
+                out.push((StmtView::Expr(match_e), full_sp));
+            }
             return;
         }
         let cond = self.parse_expr(0);
         out.extend(self.pending_stmts.drain(..));
-        let (mut then_items, then_span) = self.parse_stmt_vec();
-        let then_len = then_items.len() as u16;
-        let mut else_len = 0u16;
+        let (mut then_items, then_span, then_has_tail) = self.parse_non_tail_stmt_vec_tail();
+        let mut has_else = false;
+        let mut else_has_tail = false;
+        let mut else_items = Vec::new();
         let mut end_pos = then_span.end;
         if self.peek().kind == TokenKind::KwElse {
+            has_else = true;
             self.advance();
-            let (else_items, else_span) = if self.peek().kind == TokenKind::KwIf {
-                let mut nested = Vec::new();
-                self.parse_stmt_into(&mut nested);
-                let sp_end = nested.last().map(|x| x.1.end).unwrap_or(then_span.end);
-                (nested, Span::new(kw.span.start, sp_end))
+            if self.peek().kind == TokenKind::KwIf {
+                let prev_expr_blk = self.in_expr_block;
+                self.in_expr_block = true;
+                self.parse_stmt_into(&mut else_items);
+                self.in_expr_block = prev_expr_blk;
+                else_has_tail = self.last_stmt_is_unsemi_expr;
+                end_pos = else_items.last().map(|x| x.1.end).unwrap_or(then_span.end);
             } else {
-                self.parse_stmt_vec()
-            };
-            else_len = else_items.len() as u16;
-            end_pos = else_span.end;
-            then_items.extend(else_items);
+                let (ei, es, et) = self.parse_non_tail_stmt_vec_tail();
+                else_items = ei;
+                else_has_tail = et;
+                end_pos = es.end;
+            }
         }
+        let is_outer_tail_if = has_else
+            && (then_has_tail || else_has_tail)
+            && !self.in_expr_block
+            && self.current_return_ty != TypeId::UNIT
+            && self.current_return_ty != TypeId::UNKNOWN
+            && self.peek().kind == TokenKind::RBrace;
+        if is_outer_tail_if {
+            self.promote_tail_if_vec(&mut then_items, then_has_tail);
+            self.promote_tail_if_vec(&mut else_items, else_has_tail);
+        }
+        let then_len = then_items.len() as u16;
+        let else_len = else_items.len() as u16;
+        then_items.extend(else_items);
         let (then_start, _) = self.table.pod.push_stmts(&then_items);
+        if !is_outer_tail_if && has_else && (then_has_tail || else_has_tail) {
+            self.tail_if_meta
+                .insert((then_start, then_len, else_len), (then_has_tail, else_has_tail));
+        }
+        self.last_stmt_is_unsemi_expr =
+            has_else && (then_has_tail || else_has_tail) && self.peek().kind == TokenKind::RBrace;
         out.push((
             StmtView::IfStmt {
                 cond,

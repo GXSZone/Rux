@@ -5,15 +5,19 @@ use super::{callbacks, platform};
 use crate::link::StdHostCallbacks;
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-const HDR_WORDS: usize = 2; // [user_size: usize, eff_align: usize]
+const HDR_WORDS: usize = 4; // [user_size, eff_align, counter_arc_raw, reserved]
 
 static NEXT_JIT_TLS_KEY: AtomicU64 = AtomicU64::new(1);
+static JIT_STD_ALLOC_PTRS: LazyLock<Mutex<HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static JIT_INIT_FN_TO_KEY: LazyLock<Mutex<HashMap<usize, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[repr(C)]
 struct JitUnwindFrame {
@@ -30,22 +34,46 @@ struct JitDropNode {
 }
 
 thread_local! {
-    static JIT_STD_LIVE_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static JIT_STD_LIVE_COUNTER: RefCell<Arc<AtomicIsize>> =
+        RefCell::new(Arc::new(AtomicIsize::new(0)));
     static JIT_STD_TLS_MAP: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
     static JIT_UNWIND_HEAD: Cell<*mut JitUnwindFrame> = const { Cell::new(ptr::null_mut()) };
     static JIT_PANIC_JMP_BUF: Cell<*mut u64> = const { Cell::new(ptr::null_mut()) };
 }
 
 pub(super) fn prepare_std_tls_for_run() {
-    JIT_STD_LIVE_ALLOCS.with(|c| c.set(0));
+    JIT_STD_LIVE_COUNTER.with(|c| *c.borrow_mut() = Arc::new(AtomicIsize::new(0)));
     JIT_STD_TLS_MAP.with(|m| m.borrow_mut().clear());
+    if let Ok(mut map) = JIT_INIT_FN_TO_KEY.lock() {
+        map.clear();
+    }
     JIT_UNWIND_HEAD.with(|h| h.set(ptr::null_mut()));
     JIT_PANIC_JMP_BUF.with(|p| p.set(ptr::null_mut()));
 }
 
 pub(super) fn drain_std_tls_after_run() -> usize {
-    let live = JIT_STD_LIVE_ALLOCS.with(|c| c.replace(0));
-    JIT_STD_TLS_MAP.with(|m| m.borrow_mut().clear());
+    let tls_ptrs: Vec<usize> = JIT_STD_TLS_MAP.with(|m| {
+        let mut guard = m.borrow_mut();
+        let vals: Vec<usize> = guard.values().copied().collect();
+        guard.clear();
+        vals
+    });
+    for ptr_addr in tls_ptrs {
+        let is_owned_alloc = JIT_STD_ALLOC_PTRS
+            .lock()
+            .map(|s| s.contains(&ptr_addr))
+            .unwrap_or(false);
+        if is_owned_alloc {
+            host_jit_dealloc(ptr_addr as *mut u8, 0, 8);
+        }
+    }
+    if let Ok(mut map) = JIT_INIT_FN_TO_KEY.lock() {
+        map.clear();
+    }
+    let live = JIT_STD_LIVE_COUNTER.with(|c| {
+        let prev = std::mem::replace(&mut *c.borrow_mut(), Arc::new(AtomicIsize::new(0)));
+        prev.load(Ordering::SeqCst).max(0) as usize
+    });
     JIT_UNWIND_HEAD.with(|h| h.set(ptr::null_mut()));
     JIT_PANIC_JMP_BUF.with(|p| p.set(ptr::null_mut()));
     live
@@ -53,7 +81,7 @@ pub(super) fn drain_std_tls_after_run() -> usize {
 
 /// Returns live `host_jit_alloc` count on the current thread (for leak verification).
 pub fn host_jit_std_live_alloc_count() -> usize {
-    JIT_STD_LIVE_ALLOCS.with(|c| c.get())
+    JIT_STD_LIVE_COUNTER.with(|c| c.borrow().load(Ordering::SeqCst).max(0) as usize)
 }
 
 #[inline]
@@ -86,13 +114,19 @@ unsafe fn alloc_with_header(size: usize, align: usize, zeroed: bool) -> *mut u8 
     if raw.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: `hdr_pad >= 16` and `raw + hdr_pad` is aligned to `eff_align`.
+    // SAFETY: `hdr_pad >= 32` and `raw + hdr_pad` is aligned to `eff_align`.
     unsafe {
         let user_ptr = raw.add(hdr_pad);
+        let counter = JIT_STD_LIVE_COUNTER.with(|c| Arc::clone(&c.borrow()));
+        counter.fetch_add(1, Ordering::SeqCst);
         let hdr = (user_ptr as *mut usize).sub(HDR_WORDS);
         *hdr = size;
         *hdr.add(1) = eff_align;
-        JIT_STD_LIVE_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+        *hdr.add(2) = Arc::into_raw(counter) as usize;
+        *hdr.add(3) = 0;
+        if let Ok(mut set) = JIT_STD_ALLOC_PTRS.lock() {
+            set.insert(user_ptr as usize);
+        }
         user_ptr
     }
 }
@@ -114,16 +148,25 @@ pub extern "C" fn host_jit_dealloc(ptr: *mut u8, _size: usize, _align: usize) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` was returned by `alloc_with_header` and carries `[user_size, eff_align]` before it.
+    if let Ok(mut set) = JIT_STD_ALLOC_PTRS.lock() {
+        if !set.remove(&(ptr as usize)) {
+            return;
+        }
+    }
+    // SAFETY: `ptr` was returned by `alloc_with_header` and carries `[user_size, eff_align, counter_raw, 0]`.
     unsafe {
         let hdr = (ptr as *const usize).sub(HDR_WORDS);
         let old_size = *hdr;
         let eff_align = *hdr.add(1);
+        let counter_raw = *hdr.add(2) as *const AtomicIsize;
         let hdr_pad = eff_align.max(HDR_WORDS * std::mem::size_of::<usize>());
         let raw = ptr.sub(hdr_pad);
+        if !counter_raw.is_null() {
+            let counter = Arc::from_raw(counter_raw);
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
         let layout = Layout::from_size_align_unchecked(old_size + hdr_pad, eff_align);
         dealloc(raw, layout);
-        JIT_STD_LIVE_ALLOCS.with(|c| c.set(c.get().saturating_sub(1)));
     }
 }
 
@@ -162,10 +205,30 @@ pub extern "C" fn host_jit_tls_get(key_slot: *mut u64, init_fn: usize) -> *mut u
     let slot_atomic = unsafe { AtomicU64::from_ptr(key_slot) };
     let mut key = slot_atomic.load(Ordering::Acquire);
     if key == 0 {
-        let cand = NEXT_JIT_TLS_KEY.fetch_add(1, Ordering::Relaxed);
-        match slot_atomic.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => key = cand,
-            Err(winner) => key = winner,
+        let mut reused = 0u64;
+        if init_fn != 0 {
+            if let Ok(map) = JIT_INIT_FN_TO_KEY.lock() {
+                if let Some(&k) = map.get(&init_fn) {
+                    reused = k;
+                }
+            }
+        }
+        if reused != 0 {
+            match slot_atomic.compare_exchange(0, reused, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => key = reused,
+                Err(winner) => key = winner,
+            }
+        } else {
+            let cand = NEXT_JIT_TLS_KEY.fetch_add(1, Ordering::Relaxed);
+            match slot_atomic.compare_exchange(0, cand, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => key = cand,
+                Err(winner) => key = winner,
+            }
+            if init_fn != 0 {
+                if let Ok(mut map) = JIT_INIT_FN_TO_KEY.lock() {
+                    key = *map.entry(init_fn).or_insert(key);
+                }
+            }
         }
     }
 

@@ -9,8 +9,8 @@ use crate::core::layout::{
     resolve_type_size_align, ComputedLayout, FieldLayoutInput, LayoutEngine, LayoutOptions,
     ReprKind, ReprSpec,
 };
-use crate::core::pod_ast::{EnumDef, EnumVariantDef, StructDef, StructFieldDef};
-use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
+use crate::core::pod_ast::{EnumDef, EnumVariantDef, ExprView, StructDef, StructFieldDef};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::Token;
 use crate::syntax::state::{ParseError, PodParser};
 use crate::syntax::sugar::ensure_builtin_enum;
@@ -950,4 +950,44 @@ impl<'a> PodParser<'a> {
         None
     }
 
+    pub(in crate::syntax) fn resolve_thread_spawn_ret_ty(&self, arg0: ExprId) -> TypeId {
+        match self.table.pod.expr_node(arg0).map(|(v, _)| v) {
+            Some(ExprView::Closure { closure_idx, .. }) => self
+                .table
+                .cold
+                .closure_meta(closure_idx)
+                .map(|m| m.return_ty)
+                .filter(|&t| t != TypeId::UNKNOWN)
+                .unwrap_or(TypeId::UNIT),
+            Some(ExprView::Var(sym)) => self
+                .table
+                .functions
+                .iter()
+                .find(|f| f.name == sym)
+                .map(|f| f.return_ty)
+                .filter(|&t| t != TypeId::UNKNOWN)
+                .unwrap_or(TypeId::UNIT),
+            _ => TypeId::UNIT,
+        }
+    }
+
+    pub(in crate::syntax) fn infer_thread_spawn_join_handle_ty(
+        &self,
+        list_start: u32,
+        arg_count: u16,
+    ) -> Option<TypeId> {
+        let &arg0 = self.table.pod.expr_list(list_start, arg_count).first()?;
+        let ret_ty = self.resolve_thread_spawn_ret_ty(arg0);
+        self.table.structs.iter().enumerate().find_map(|(i, sd)| {
+            let sname = self.table.symbols.resolve(sd.name);
+            let is_jh = sname.starts_with("JoinHandle__")
+                || sname.starts_with("std::thread::JoinHandle__");
+            let matches_ret = sd
+                .fields
+                .get(1)
+                .and_then(|f| f.ty.strip_one_raw_ptr())
+                .is_some_and(|(elem, _)| elem == ret_ty);
+            (is_jh && matches_ret).then(|| TypeId::struct_type(i as u32))
+        })
+    }
 }

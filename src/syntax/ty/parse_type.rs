@@ -139,16 +139,16 @@ impl<'a> PodParser<'a> {
                         }
                         self.pending_close_gt = true;
                         break;
-                    }
-                    depth -= 2;
-                    cur.push_str(">>");
-                    if depth == 0 {
+                    } else if depth == 2 {
+                        cur.push('>');
                         let t = cur.trim().to_string();
                         if !t.is_empty() {
                             args.push(t);
                         }
                         break;
                     }
+                    depth -= 2;
+                    cur.push_str(">>");
                 }
                 TokenKind::Comma if depth == 1 && paren_depth == 0 && brack_depth == 0 => {
                     self.advance();
