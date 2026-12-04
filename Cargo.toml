@@ -46,6 +46,34 @@ name = "phase_b_parity_test"
 path = "tests/parity/phase_b_parity_test.rs"
 
 [[test]]
+name = "bench_suite_d_test"
+path = "tests/parity/bench_suite_d_test.rs"
+
+[[test]]
+name = "atomic_64bit_asm_test"
+path = "tests/legacy_suites/atomic_64bit_asm_test.rs"
+
+[[test]]
+name = "gat_hrtb_closure_test"
+path = "tests/legacy_suites/gat_hrtb_closure_test.rs"
+
+[[test]]
+name = "many_args_test"
+path = "tests/legacy_suites/many_args_test.rs"
+
+[[test]]
+name = "phase_c_ffi_test"
+path = "tests/legacy_suites/phase_c_ffi_test.rs"
+
+[[test]]
+name = "trait_solver_parity_test"
+path = "tests/legacy_suites/trait_solver_parity_test.rs"
+
+[[test]]
+name = "unsafe_repr_union_test"
+path = "tests/legacy_suites/unsafe_repr_union_test.rs"
+
+[[test]]
 name = "phase_c_std_test"
 path = "tests/phase_c/phase_c_std_test.rs"
 

@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use crate::core::SymbolId;
 use crate::mir::{CallArgEntry, MirOptStats};
 

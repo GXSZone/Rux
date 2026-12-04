@@ -2,16 +2,15 @@
 //! `--error-format=json`, `--extern`, `-L`, `-l`, `-C`, and Cargo multi-crate builds).
 
 use super::proc_macro_support::{
-    augment_proc_macro_source, discover_dylib_proc_macros, mask_proc_macro_crate_uses,
+    augment_proc_macro_source, discover_dylib_proc_macros, extract_exported_macro_rules,
+    mask_proc_macro_crate_uses,
 };
 use super::rustc_args::{
     Edition, EmitKind, ErrorFormat, LibSearchKind, PanicStrategy, PrintKind, RustcInvocation,
 };
 use rux::core::ext_meta::{CfgEnv, CrateType, ExtConfigOp, LinkLibKind};
 use rux::core::pod_ast::AstTable;
-use rux::core::rmeta::{
-    decode_cold_meta_snapshot, mangle_crate_pub_symbol, ExportedMacroRule, ExternCrateRef,
-};
+use rux::core::rmeta::{decode_cold_meta_snapshot, mangle_crate_pub_symbol, ExternCrateRef};
 use rux::core::{OptLevel, TargetTriple};
 use rux::emit::{emit_binary, emit_shared_library, write_binary_to_file};
 use rux::link::ext::{ExtExportSpec, ExtInput, ExtLinkOptions};
@@ -36,7 +35,7 @@ use rux::syntax::macro_exp::{
     expand_source_tokens_scoped_with_proc_macros, proc_bridge::ProcMacroEntry,
     take_last_macro_env_log,
 };
-use rux::syntax::{PodParser, SwarLexer, TokenKind};
+use rux::syntax::PodParser;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -196,10 +195,7 @@ pub fn format_print_outputs(inv: &RustcInvocation) -> Result<String, String> {
                 }
             }
             PrintKind::SplitDebuginfo => {
-                let mode = match target {
-                    TargetTriple::X86_64Windows | TargetTriple::AArch64MacOS => "packed",
-                    TargetTriple::X86_64Linux | TargetTriple::AArch64Linux => "off",
-                };
+                let mode = super::debug_opts::format_split_debuginfo_for_print(target, &inv.codegen)?;
                 out.push_str(&format!("{}\n", mode));
             }
             PrintKind::NativeStaticLibs => {
@@ -235,6 +231,17 @@ impl CompileFailure {
             format!("error: {}", msg)
         };
         Self { stderr_lines: vec![line] }
+    }
+
+    fn with_count_summary(inv: &RustcInvocation, mut lines: Vec<String>, count: usize) -> Self {
+        if inv.error_format == ErrorFormat::Json {
+            lines.push(format_json_message(
+                "error",
+                None,
+                &format!("aborting due to {} previous error(s)", count),
+            ));
+        }
+        Self { stderr_lines: lines }
     }
 }
 
@@ -425,7 +432,7 @@ fn parse_source_with_externs_and_cfg(
     });
 
     parse_res.map_err(|errs| {
-        let mut lines: Vec<String> = errs
+        let lines: Vec<String> = errs
             .iter()
             .map(|err| {
                 if inv.error_format == ErrorFormat::Json {
@@ -435,75 +442,8 @@ fn parse_source_with_externs_and_cfg(
                 }
             })
             .collect();
-        if inv.error_format == ErrorFormat::Json {
-            lines.push(format_json_message("error", None, &format!("aborting due to {} previous error(s)", errs.len())));
-        }
-        CompileFailure { stderr_lines: lines }
+        CompileFailure::with_count_summary(inv, lines, errs.len())
     })
-}
-
-/// Extracts `#[macro_export] macro_rules! <name> { ... }` raw definitions from `source`.
-fn extract_exported_macro_rules(source: &str) -> Vec<ExportedMacroRule> {
-    let tokens = SwarLexer::tokenize(source);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if tokens[i].kind != TokenKind::Hash || tokens.get(i + 1).map(|t| t.kind) != Some(TokenKind::LBracket) {
-            i += 1;
-            continue;
-        }
-        let attr_start = tokens[i].span.start as usize;
-        let mut j = i + 2;
-        let mut has_export = false;
-        while j < tokens.len() && tokens[j].kind != TokenKind::RBracket {
-            if tokens[j].kind == TokenKind::Ident && tokens[j].lexeme(source) == "macro_export" {
-                has_export = true;
-            }
-            j += 1;
-        }
-        let k = j + 1;
-        if !has_export
-            || j >= tokens.len()
-            || tokens.get(k).map(|t| t.lexeme(source)) != Some("macro_rules")
-            || tokens.get(k + 1).map(|t| t.kind) != Some(TokenKind::Bang)
-            || tokens.get(k + 2).map(|t| t.kind) != Some(TokenKind::Ident)
-        {
-            i += 1;
-            continue;
-        }
-        let macro_name = tokens[k + 2].lexeme(source).to_string();
-        let Some(open_tok) = tokens.get(k + 3) else { break };
-        let close_kind = match open_tok.kind {
-            TokenKind::LBrace => TokenKind::RBrace,
-            TokenKind::LParen => TokenKind::RParen,
-            TokenKind::LBracket => TokenKind::RBracket,
-            _ => {
-                i = k + 3;
-                continue;
-            }
-        };
-        let (open_kind, mut depth, mut m) = (open_tok.kind, 1usize, k + 4);
-        while m < tokens.len() && depth > 0 {
-            if tokens[m].kind == open_kind {
-                depth += 1;
-            } else if tokens[m].kind == close_kind {
-                depth -= 1;
-            }
-            m += 1;
-        }
-        if depth == 0 {
-            let mut end_byte = tokens[m - 1].span.end as usize;
-            if close_kind != TokenKind::RBrace && tokens.get(m).map(|t| t.kind) == Some(TokenKind::Semi) {
-                end_byte = tokens[m].span.end as usize;
-                m += 1;
-            }
-            if let Some(snippet) = source.get(attr_start..end_byte) {
-                out.push(ExportedMacroRule { name: macro_name, raw_source: snippet.to_string() });
-            }
-        }
-        i = m;
-    }
-    out
 }
 
 fn resolve_rust_submodule(base_dir: &Path, entry_stem: Option<&str>, mod_name: &str) -> Option<PathBuf> {
@@ -537,7 +477,7 @@ fn run_sema_and_check(
     if report.is_ok() {
         return Ok(());
     }
-    let mut lines: Vec<String> = report
+    let lines: Vec<String> = report
         .diagnostics
         .iter()
         .map(|d| {
@@ -548,14 +488,7 @@ fn run_sema_and_check(
             }
         })
         .collect();
-    if inv.error_format == ErrorFormat::Json {
-        lines.push(format_json_message(
-            "error",
-            None,
-            &format!("aborting due to {} previous error(s)", report.diagnostics.len()),
-        ));
-    }
-    Err(CompileFailure { stderr_lines: lines })
+    Err(CompileFailure::with_count_summary(inv, lines, report.diagnostics.len()))
 }
 
 fn build_ext_link_options(
@@ -609,49 +542,35 @@ fn build_ext_link_options(
 fn collect_cdylib_exports(ct: CrateType, ast: &AstTable, crate_name: &str, svh: u64, mir_mod: &MirModule) -> Vec<ExtExportSpec> {
     let mut exports = Vec::new();
     let mut seen = HashSet::new();
+    let mut push_exp = |export_name: String, internal_symbol: String| {
+        if seen.insert(export_name.clone()) {
+            exports.push(ExtExportSpec { export_name, internal_symbol, is_data: false });
+        }
+    };
     for mf in &mir_mod.functions {
         if let Some(ref exp) = mf.export_symbol {
-            if seen.insert(exp.clone()) {
-                exports.push(ExtExportSpec {
-                    export_name: exp.clone(),
-                    internal_symbol: mf.symbol_name.clone(),
-                    is_data: false,
-                });
-            }
+            push_exp(exp.clone(), mf.symbol_name.clone());
         }
     }
     if ct == CrateType::ProcMacro {
         for pm in ast.cold.pools().proc_macro_defs {
-            let macro_name = ast.symbols.resolve(pm.macro_name);
-            let fn_name = ast.symbols.resolve(pm.fn_name);
-            let pm_sym = format!("__rux_pm_{}", macro_name.replace('-', "_"));
-            if mir_mod.name_to_fn.contains_key(fn_name) && seen.insert(pm_sym.clone()) {
-                exports.push(ExtExportSpec {
-                    export_name: pm_sym,
-                    internal_symbol: fn_name.to_string(),
-                    is_data: false,
-                });
+            let (macro_name, fn_name) = (ast.symbols.resolve(pm.macro_name), ast.symbols.resolve(pm.fn_name));
+            if mir_mod.name_to_fn.contains_key(fn_name) {
+                push_exp(format!("__rux_pm_{}", macro_name.replace('-', "_")), fn_name.to_string());
             }
         }
     }
     for (idx, func) in ast.functions.iter().enumerate() {
         let fn_name = ast.symbols.resolve(func.name);
-        if func.is_generic || ast.fn_attrs(idx).is_test || fn_name == "main" {
+        if func.is_generic || ast.fn_attrs(idx).is_test || fn_name == "main" || !mir_mod.name_to_fn.contains_key(fn_name) {
             continue;
         }
-        let exp_meta = ast.cold.pools().ext.fn_exports.iter().find(|m| m.fn_idx == idx as u32);
-        let exp_name = match exp_meta {
+        let exp_name = match ast.cold.pools().ext.fn_exports.iter().find(|m| m.fn_idx == idx as u32) {
             Some(m) if m.export_name.is_some() => m.export_name.clone().unwrap(),
             Some(m) if m.no_mangle => fn_name.to_string(),
             _ => mangle_crate_pub_symbol(svh, crate_name, "", fn_name),
         };
-        if seen.insert(exp_name.clone()) && mir_mod.name_to_fn.contains_key(fn_name) {
-            exports.push(ExtExportSpec {
-                export_name: exp_name,
-                internal_symbol: fn_name.to_string(),
-                is_data: false,
-            });
-        }
+        push_exp(exp_name, fn_name.to_string());
     }
     exports
 }
@@ -711,9 +630,42 @@ fn edition_code_from_cli(ed: Edition) -> u8 {
     }
 }
 
+fn load_and_check_module(
+    inv: &RustcInvocation,
+    path: &Path,
+    src: &str,
+    resolved: &ResolvedExterns,
+    cfg_env: &CfgEnv,
+    is_linkable_lib: bool,
+    dep_paths: &mut Vec<PathBuf>,
+) -> Result<AstTable, CompileFailure> {
+    let disp = path.display().to_string();
+    let mut table = parse_source_with_externs_and_cfg(inv, path, src, resolved, cfg_env, dep_paths)?;
+    table.cold.apply_crate_attr(rux::core::cold_meta::CrateAttrOp::RlibCrate(is_linkable_lib));
+    run_sema_and_check(inv, &disp, src, &mut table, &resolved.table)?;
+    Ok(table)
+}
+
+fn compile_relocatable_obj_bytes(
+    target: TargetTriple,
+    crate_name: &str,
+    svh: u64,
+    entry_table: &AstTable,
+    mir_mod: &MirModule,
+    opt: OptLevel,
+) -> Result<Vec<u8>, String> {
+    let objects = StaticLinker::compile_module_objects(mir_mod, target, opt);
+    let pub_syms = collect_exported_fn_symbols(entry_table, crate_name, svh);
+    emit_relocatable_object_with_externs(
+        target, crate_name, svh, &objects, &[], &pub_syms, &mir_mod.extern_imports,
+    )
+}
+
 fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailure> {
     let input_path = inv.input_file.as_ref().ok_or_else(|| CompileFailure::single(inv, None, "no input filename given"))?;
     let target = inv.target.unwrap_or_else(TargetTriple::host);
+    let _debug_opts = super::debug_opts::DebugOptions::from_codegen(&inv.codegen, target)
+        .map_err(|e| CompileFailure::single(inv, None, &e))?;
     let opt = if matches!(inv.codegen.opt_level.as_str(), "" | "0") { OptLevel::O0 } else { OptLevel::O2 };
     let crate_name = derive_crate_name(inv);
     let extra = inv.codegen.extra_filename.as_deref().unwrap_or("");
@@ -735,23 +687,13 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let raw_entry_src = fs::read_to_string(input_path)
         .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", entry_disp, e)))?;
     dep_paths.push(input_path.clone());
-    let entry_src = if primary_ct == CrateType::ProcMacro {
-        augment_proc_macro_source(&raw_entry_src)
-    } else {
-        raw_entry_src
-    };
-
+    let entry_src = if primary_ct == CrateType::ProcMacro { augment_proc_macro_source(&raw_entry_src) } else { raw_entry_src };
     let macro_rules = extract_exported_macro_rules(&entry_src);
     let is_linkable_lib = inv.crate_types.iter().any(|ct| {
-        matches!(
-            ct,
-            CrateType::Rlib | CrateType::Lib | CrateType::Staticlib | CrateType::Dylib | CrateType::Cdylib
-        )
+        matches!(ct, CrateType::Rlib | CrateType::Lib | CrateType::Staticlib | CrateType::Dylib | CrateType::Cdylib)
     });
-    let mut entry_table = parse_source_with_externs_and_cfg(inv, input_path, &entry_src, &resolved_ext, &cfg_env, &mut dep_paths)?;
-    entry_table.cold.apply_crate_attr(rux::core::cold_meta::CrateAttrOp::RlibCrate(is_linkable_lib));
+    let mut entry_table = load_and_check_module(inv, input_path, &entry_src, &resolved_ext, &cfg_env, is_linkable_lib, &mut dep_paths)?;
     entry_table.cold.pools_mut().ext.apply_config(ExtConfigOp::SetCrateType(Some(primary_ct)));
-    run_sema_and_check(inv, &entry_disp, &entry_src, &mut entry_table, externs)?;
 
     let base_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
     let entry_stem = input_path.file_stem().and_then(|s| s.to_str());
@@ -762,20 +704,14 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let mut queue: Vec<String> = entry_table.imports.iter().map(|imp| entry_table.symbols.resolve(imp.module_name).to_string()).collect();
     let mut extra_modules: Vec<(String, AstTable)> = Vec::new();
     while let Some(mod_name) = queue.pop() {
-        if externs.get(&mod_name).is_some()
-            || resolved_ext.pm_crates.contains(&mod_name)
-            || !visited.insert(mod_name.clone())
-        {
+        if externs.get(&mod_name).is_some() || resolved_ext.pm_crates.contains(&mod_name) || !visited.insert(mod_name.clone()) {
             continue;
         }
         if let Some(sub_path) = resolve_rust_submodule(base_dir, entry_stem, &mod_name) {
-            let sub_disp = sub_path.display().to_string();
             let sub_src = fs::read_to_string(&sub_path)
-                .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_disp, e)))?;
+                .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_path.display(), e)))?;
             dep_paths.push(sub_path.clone());
-            let mut sub_table = parse_source_with_externs_and_cfg(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, &mut dep_paths)?;
-            sub_table.cold.apply_crate_attr(rux::core::cold_meta::CrateAttrOp::RlibCrate(is_linkable_lib));
-            run_sema_and_check(inv, &sub_disp, &sub_src, &mut sub_table, externs)?;
+            let sub_table = load_and_check_module(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, is_linkable_lib, &mut dep_paths)?;
             for imp in &sub_table.imports {
                 let dep = sub_table.symbols.resolve(imp.module_name).to_string();
                 if !visited.contains(&dep) {
@@ -842,17 +778,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
                 emit_artifact_notice(inv, &p, "metadata");
             }
             EmitKind::Obj => {
-                let objects = StaticLinker::compile_module_objects(&mir_mod, target, opt);
-                let pub_syms = collect_exported_fn_symbols(&entry_table, &crate_name, svh);
-                let obj = emit_relocatable_object_with_externs(
-                    target,
-                    &crate_name,
-                    svh,
-                    &objects,
-                    &[],
-                    &pub_syms,
-                    &mir_mod.extern_imports,
-                )
+                let obj = compile_relocatable_obj_bytes(target, &crate_name, svh, &entry_table, &mir_mod, opt)
                     .map_err(|e| CompileFailure::single(inv, None, &e))?;
                 let ext = if target == TargetTriple::X86_64Windows { "obj" } else { "o" };
                 let p = explicit_path.clone().unwrap_or_else(|| out_dir.join(format!("{}{}.{}", crate_name, extra, ext)));
@@ -898,17 +824,7 @@ fn emit_link_artifact(
 ) -> Result<(), String> {
     match ct {
         CrateType::Rlib | CrateType::Lib | CrateType::Staticlib => {
-            let objects = StaticLinker::compile_module_objects(mir_mod, target, opt);
-            let public_mangled = collect_exported_fn_symbols(entry_table, crate_name, svh);
-            let obj_bytes = emit_relocatable_object_with_externs(
-                target,
-                crate_name,
-                svh,
-                &objects,
-                &[],
-                &public_mangled,
-                &mir_mod.extern_imports,
-            )?;
+            let obj_bytes = compile_relocatable_obj_bytes(target, crate_name, svh, entry_table, mir_mod, opt)?;
             let obj_name = default_rlib_object_name(crate_name, svh, target);
             let archive = if ct == CrateType::Staticlib {
                 pack_staticlib_archive(&obj_name, &obj_bytes)?
@@ -959,36 +875,32 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         TmpGuard(dir)
     }
+    fn parse_strs(items: &[&str]) -> RustcInvocation {
+        let args: Vec<String> = items.iter().map(|s| (*s).to_string()).collect();
+        RustcInvocation::parse(&args).unwrap()
+    }
 
     #[test]
     fn version_and_print_queries_match_cargo_expectations() {
         let v_txt = format_version_output(true, TargetTriple::X86_64Windows);
-        assert!(v_txt.contains("rustc 1.84.0-rux"));
-        assert!(v_txt.contains("binary: rux"));
-        assert!(v_txt.contains("commit-hash:"));
-        assert!(v_txt.contains("commit-date: 2026-12-04"));
-        assert!(v_txt.contains("host: x86_64-pc-windows-msvc"));
-        assert!(v_txt.contains("release: 1.84.0-rux"));
-        assert!(v_txt.contains("LLVM version: 19.1.0-rux-native"));
+        for needle in ["rustc 1.84.0-rux", "binary: rux", "commit-hash:", "commit-date: 2026-12-04",
+            "host: x86_64-pc-windows-msvc", "release: 1.84.0-rux", "LLVM version: 19.1.0-rux-native"] {
+            assert!(v_txt.contains(needle));
+        }
 
         let tmp = make_tmp("sysroot");
-        let args = vec![
-            "rux".into(), "--crate-name".into(), "demo_pkg".into(), "--crate-type".into(), "rlib,bin".into(),
-            "--target".into(), "x86_64-unknown-linux-gnu".into(), "--sysroot".into(), tmp.0.display().to_string(),
-            "-C".into(), "extra-filename=-xyz".into(), "--cfg".into(), "feature=\"fast\"".into(),
-            "--print".into(), "cfg".into(), "--print".into(), "sysroot".into(), "--print".into(), "target-libdir".into(),
-            "--print".into(), "crate-name".into(), "--print".into(), "file-names".into(),
-            "--print".into(), "target-list".into(), "--print".into(), "split-debuginfo".into(),
-        ];
-        let inv = RustcInvocation::parse(&args).unwrap();
+        let sr = tmp.0.display().to_string();
+        let inv = parse_strs(&[
+            "rux", "--crate-name", "demo_pkg", "--crate-type", "rlib,bin", "--target", "x86_64-unknown-linux-gnu",
+            "--sysroot", &sr, "-C", "extra-filename=-xyz", "--cfg", "feature=\"fast\"", "--print", "cfg",
+            "--print", "sysroot", "--print", "target-libdir", "--print", "crate-name", "--print", "file-names",
+            "--print", "target-list", "--print", "split-debuginfo",
+        ]);
         let out = format_print_outputs(&inv).unwrap();
-        assert!(out.contains("target_os=\"linux\""));
-        assert!(out.contains("feature=\"fast\""));
-        assert!(out.contains("demo_pkg\n"));
-        assert!(out.contains("libdemo_pkg-xyz.rlib\n"));
-        assert!(out.contains("demo_pkg-xyz\n"));
-        assert!(out.contains("aarch64-apple-darwin\n"));
-        assert!(out.contains("off\n"));
+        for needle in ["target_os=\"linux\"", "feature=\"fast\"", "demo_pkg\n", "libdemo_pkg-xyz.rlib\n",
+            "demo_pkg-xyz\n", "aarch64-apple-darwin\n", "off\n"] {
+            assert!(out.contains(needle));
+        }
         assert!(tmp.0.join("lib").join("rustlib").join("x86_64-unknown-linux-gnu").join("lib").is_dir());
     }
 
@@ -1001,39 +913,33 @@ mod tests {
         let lib_src = tmp.0.join("math_dep.rs");
         fs::write(&lib_src, "#[macro_export] macro_rules! add_ten { ($x:expr) => { $x + 10 }; }\npub fn mul_add(a: i32, b: i32) -> i32 { a * 2 + b }\n").unwrap();
 
-        let lib_args = vec![
-            "rux".into(), "--crate-name".into(), "math_dep".into(), "--crate-type".into(), "rlib,staticlib,cdylib".into(),
-            "--emit=dep-info,metadata,link".into(), "-C".into(), "opt-level=2".into(), "-C".into(), "extra-filename=-001".into(),
-            "--out-dir".into(), deps_dir.display().to_string(), lib_src.display().to_string(),
-        ];
-        let lib_inv = RustcInvocation::parse(&lib_args).unwrap();
+        let (dd, ls) = (deps_dir.display().to_string(), lib_src.display().to_string());
+        let lib_inv = parse_strs(&[
+            "rux", "--crate-name", "math_dep", "--crate-type", "rlib,staticlib,cdylib", "--emit=dep-info,metadata,link",
+            "-C", "opt-level=2", "-C", "extra-filename=-001", "--out-dir", &dd, &ls,
+        ]);
         assert!(execute_compile_invocation(&lib_inv).is_ok());
 
-        let rmeta_path = deps_dir.join("libmath_dep-001.rmeta");
-        let rlib_path = deps_dir.join("libmath_dep-001.rlib");
-        let dep_path = deps_dir.join("math_dep-001.d");
         let static_spec = ArtifactNameSpec::new("math_dep", CrateType::Staticlib, "-001", TargetTriple::host());
         let dylib_spec = ArtifactNameSpec::new("math_dep", CrateType::Cdylib, "-001", TargetTriple::host());
-        assert!(fs::read(&rmeta_path).unwrap().starts_with(&RUXM01_MAGIC));
-        assert!(fs::read(&rlib_path).unwrap().starts_with(b"!<arch>\n"));
+        assert!(fs::read(deps_dir.join("libmath_dep-001.rmeta")).unwrap().starts_with(&RUXM01_MAGIC));
+        assert!(fs::read(deps_dir.join("libmath_dep-001.rlib")).unwrap().starts_with(b"!<arch>\n"));
         assert!(fs::read(static_spec.output_path(&deps_dir)).unwrap().starts_with(b"!<arch>\n"));
         assert!(dylib_spec.output_path(&deps_dir).is_file());
-        assert!(fs::read_to_string(&dep_path).unwrap().contains("math_dep.rs"));
+        assert!(fs::read_to_string(deps_dir.join("math_dep-001.d")).unwrap().contains("math_dep.rs"));
 
         let app_src = tmp.0.join("app_bin.rs");
         fs::write(&app_src, "use math_dep::mul_add;\nfn main() -> i32 { mul_add(math_dep::add_ten!(5), 3) }\n").unwrap();
 
-        let bin_args = vec![
-            "rux".into(), "--crate-name".into(), "app_bin".into(), "--crate-type".into(), "bin".into(),
-            "--emit=dep-info,link".into(), "-L".into(), format!("dependency={}", deps_dir.display()),
-            "--extern".into(), "math_dep".into(), "--out-dir".into(), tmp.0.display().to_string(), app_src.display().to_string(),
-        ];
-        let bin_inv = RustcInvocation::parse(&bin_args).unwrap();
+        let (dep_flag, od, ap) = (format!("dependency={}", dd), tmp.0.display().to_string(), app_src.display().to_string());
+        let bin_inv = parse_strs(&[
+            "rux", "--crate-name", "app_bin", "--crate-type", "bin", "--emit=dep-info,link",
+            "-L", &dep_flag, "--extern", "math_dep", "--out-dir", &od, &ap,
+        ]);
         assert!(execute_compile_invocation(&bin_inv).is_ok());
 
         let exe_path = ArtifactNameSpec::new("app_bin", CrateType::Bin, "", TargetTriple::host()).output_path(&tmp.0);
-        let exe_out = std::process::Command::new(&exe_path).output().unwrap();
-        assert_eq!(exe_out.status.code(), Some(33));
+        assert_eq!(std::process::Command::new(&exe_path).output().unwrap().status.code(), Some(33));
     }
 
     #[test]
@@ -1041,11 +947,8 @@ mod tests {
         let tmp = make_tmp("json_err");
         let bad_src = tmp.0.join("bad.rs");
         fs::write(&bad_src, "fn main() { let a: f32 = 1.0f32; let b: f64 = a + 1.0f64; }\n").unwrap();
-        let args = vec![
-            "rux".into(), "--crate-name".into(), "bad".into(), "--error-format=json".into(),
-            "--out-dir".into(), tmp.0.display().to_string(), bad_src.display().to_string(),
-        ];
-        let inv = RustcInvocation::parse(&args).unwrap();
+        let (od, bs) = (tmp.0.display().to_string(), bad_src.display().to_string());
+        let inv = parse_strs(&["rux", "--crate-name", "bad", "--error-format=json", "--out-dir", &od, &bs]);
         let err = execute_compile_invocation(&inv).err().expect("must fail sema");
         assert!(!err.stderr_lines.is_empty());
         assert!(err.stderr_lines[0].contains("\"$message_type\":\"diagnostic\""));

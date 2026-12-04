@@ -2,6 +2,7 @@
 //! for `RUSTC=rux` Cargo multi-crate builds.
 
 use rux::core::cold_meta::ProcMacroKind;
+use rux::core::rmeta::ExportedMacroRule;
 use rux::syntax::macro_exp::proc_bridge::ProcMacroEntry;
 use rux::syntax::{SwarLexer, TokenKind};
 use std::collections::HashSet;
@@ -329,6 +330,70 @@ pub(super) fn mask_proc_macro_crate_uses(source: &str, pm_crates: &HashSet<Strin
         } else {
             out.push_str(line);
         }
+    }
+    out
+}
+
+/// Extracts `#[macro_export] macro_rules! <name> { ... }` raw definitions from `source`.
+pub(super) fn extract_exported_macro_rules(source: &str) -> Vec<ExportedMacroRule> {
+    let tokens = SwarLexer::tokenize(source);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind != TokenKind::Hash || tokens.get(i + 1).map(|t| t.kind) != Some(TokenKind::LBracket) {
+            i += 1;
+            continue;
+        }
+        let attr_start = tokens[i].span.start as usize;
+        let mut j = i + 2;
+        let mut has_export = false;
+        while j < tokens.len() && tokens[j].kind != TokenKind::RBracket {
+            if tokens[j].kind == TokenKind::Ident && tokens[j].lexeme(source) == "macro_export" {
+                has_export = true;
+            }
+            j += 1;
+        }
+        let k = j + 1;
+        if !has_export
+            || j >= tokens.len()
+            || tokens.get(k).map(|t| t.lexeme(source)) != Some("macro_rules")
+            || tokens.get(k + 1).map(|t| t.kind) != Some(TokenKind::Bang)
+            || tokens.get(k + 2).map(|t| t.kind) != Some(TokenKind::Ident)
+        {
+            i += 1;
+            continue;
+        }
+        let macro_name = tokens[k + 2].lexeme(source).to_string();
+        let Some(open_tok) = tokens.get(k + 3) else { break };
+        let close_kind = match open_tok.kind {
+            TokenKind::LBrace => TokenKind::RBrace,
+            TokenKind::LParen => TokenKind::RParen,
+            TokenKind::LBracket => TokenKind::RBracket,
+            _ => {
+                i = k + 3;
+                continue;
+            }
+        };
+        let (open_kind, mut depth, mut m) = (open_tok.kind, 1usize, k + 4);
+        while m < tokens.len() && depth > 0 {
+            if tokens[m].kind == open_kind {
+                depth += 1;
+            } else if tokens[m].kind == close_kind {
+                depth -= 1;
+            }
+            m += 1;
+        }
+        if depth == 0 {
+            let mut end_byte = tokens[m - 1].span.end as usize;
+            if close_kind != TokenKind::RBrace && tokens.get(m).map(|t| t.kind) == Some(TokenKind::Semi) {
+                end_byte = tokens[m].span.end as usize;
+                m += 1;
+            }
+            if let Some(snippet) = source.get(attr_start..end_byte) {
+                out.push(ExportedMacroRule { name: macro_name, raw_source: snippet.to_string() });
+            }
+        }
+        i = m;
     }
     out
 }
