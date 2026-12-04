@@ -744,20 +744,21 @@ fn verify_impl_completeness(
                     message: format!("trait `{}` requires `{}`", tname, joined),
                 });
             }
-            diags.push(SemaDiagnostic {
-                code: "E0046",
-                message: format!(
-                    "Not all trait items implemented in `impl {} for {}`, missing: `{}`",
-                    tname, target_label, joined
-                ),
-                span: imp.span,
-                labels,
-                help: Some(format!(
+            diags.push(
+                SemaDiagnostic::error(
+                    "E0046",
+                    format!(
+                        "Not all trait items implemented in `impl {} for {}`, missing: `{}`",
+                        tname, target_label, joined
+                    ),
+                    imp.span,
+                )
+                .with_labels(labels)
+                .with_help(Some(format!(
                     "implement missing item(s) `{}` inside `impl {} for {}`",
                     joined, tname, target_label
-                )),
-                fix: None,
-            });
+                ))),
+            );
         }
     }
 }

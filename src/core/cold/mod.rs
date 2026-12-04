@@ -93,6 +93,8 @@ pub struct AstColdMeta {
     pub ext: AstExtMeta,
     /// User-defined generic `struct<T>` / `enum<T>` templates exported for cross-crate instantiation.
     pub(in crate::core) generic_templates: Vec<ExportedGenericTemplate>,
+    /// Per-function `#[test]` / `#[ignore]` / `#[should_panic]` cold metadata indexed by `fn_idx`.
+    fn_test_attrs: Vec<TestAttrMeta>,
 }
 
 fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
@@ -217,6 +219,17 @@ impl AstColdMeta {
             FnColdAttr::Cold(v) => set_vec_slot(&mut self.fn_is_cold, fn_idx, false, v),
             FnColdAttr::Intrinsic(v) => set_vec_slot(&mut self.fn_is_intrinsic, fn_idx, false, v),
         }
+    }
+
+    /// Returns cold test attribute metadata (`#[test]`, `#[ignore]`, `#[should_panic]`) for `fn_idx`.
+    #[inline]
+    pub fn fn_test_attr(&self, fn_idx: usize) -> Option<&TestAttrMeta> {
+        self.fn_test_attrs.get(fn_idx).filter(|meta| meta.is_active())
+    }
+
+    /// Sets cold test attribute metadata for `fn_idx`, growing storage on demand.
+    pub fn set_fn_test_attr(&mut self, fn_idx: usize, meta: TestAttrMeta) {
+        set_vec_slot(&mut self.fn_test_attrs, fn_idx, TestAttrMeta::default(), meta);
     }
 
     fn set_crate_flag(&mut self, mask: u8, enabled: bool) {

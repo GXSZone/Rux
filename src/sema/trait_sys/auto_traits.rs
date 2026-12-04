@@ -185,17 +185,19 @@ fn copy_drop_e0184(
             message: format!("`Drop` implementation for `{}` defined here", type_label),
         });
     }
-    SemaDiagnostic {
-        code: "E0184",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0184",
+        format!(
             "The trait `Copy` cannot be implemented for `{}`; the type has a destructor (`Drop`)",
             type_label
         ),
-        span: primary_span,
-        labels,
-        help: Some(format!("remove either `Copy` or the `Drop` implementation on `{}`", type_label)),
-        fix: None,
-    }
+        primary_span,
+    )
+    .with_labels(labels)
+    .with_help(Some(format!(
+        "remove either `Copy` or the `Drop` implementation on `{}`",
+        type_label
+    )))
 }
 
 fn eval_marker_inner(

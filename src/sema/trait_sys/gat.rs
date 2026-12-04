@@ -80,23 +80,24 @@ pub(super) fn validate_gat_arity(
         if supplied == 0 {
             return None;
         }
-        return Some(SemaDiagnostic {
-            code: "E0107",
-            message: format!(
-                "Associated type `{}::{}` takes 0 generic arguments but {} {} supplied",
-                owner_desc,
-                assoc_name,
-                supplied,
-                if supplied == 1 { "was" } else { "were" }
-            ),
-            span,
-            labels: vec![DiagnosticLabel {
+        return Some(
+            SemaDiagnostic::error(
+                "E0107",
+                format!(
+                    "Associated type `{}::{}` takes 0 generic arguments but {} {} supplied",
+                    owner_desc,
+                    assoc_name,
+                    supplied,
+                    if supplied == 1 { "was" } else { "were" }
+                ),
+                span,
+            )
+            .with_labels(vec![DiagnosticLabel {
                 span: decl.span,
                 message: format!("associated type `{}` defined here with no generic parameters", assoc_name),
-            }],
-            help: Some(format!("remove the generic arguments on `{}`", assoc_name)),
-            fix: None,
-        });
+            }])
+            .with_help(Some(format!("remove the generic arguments on `{}`", assoc_name))),
+        );
     }
 
     let valid_type_only = supplied >= req_ty_cnt && supplied <= max_ty_cnt;
@@ -113,27 +114,28 @@ pub(super) fn validate_gat_arity(
     } else {
         format!("between {} and {}", req_ty_cnt, max_ty_cnt)
     };
-    Some(SemaDiagnostic {
-        code: "E0107",
-        message: format!(
-            "Associated type `{}::{}` takes {} generic type argument(s) but {} {} supplied",
-            owner_desc,
-            assoc_name,
-            expected_desc,
-            supplied,
-            if supplied == 1 { "was" } else { "were" }
-        ),
-        span,
-        labels: vec![DiagnosticLabel {
+    Some(
+        SemaDiagnostic::error(
+            "E0107",
+            format!(
+                "Associated type `{}::{}` takes {} generic type argument(s) but {} {} supplied",
+                owner_desc,
+                assoc_name,
+                expected_desc,
+                supplied,
+                if supplied == 1 { "was" } else { "were" }
+            ),
+            span,
+        )
+        .with_labels(vec![DiagnosticLabel {
             span: decl.span,
             message: format!("expected {} type argument(s) here", expected_desc),
-        }],
-        help: Some(format!(
+        }])
+        .with_help(Some(format!(
             "adjust the generic arguments supplied to `{}::{}`",
             owner_desc, assoc_name
-        )),
-        fix: None,
-    })
+        ))),
+    )
 }
 
 /// Builds a type substitution map binding GAT `Type` parameters (and `default_ty` fallbacks)
@@ -398,23 +400,24 @@ pub(super) fn verify_module_gat_impls<'a>(
                 let (t_lt, _, t_ty) = count_gat_param_kinds(&trait_assoc.generic_params);
                 let (i_lt, _, i_ty) = count_gat_param_kinds(&impl_assoc.generic_params);
                 if (t_lt, t_ty) != (i_lt, i_ty) {
-                    diags.push(SemaDiagnostic {
-                        code: "E0107",
-                        message: format!(
-                            "Impl of associated type `{}::{}` has {} lifetime and {} type parameter(s), but trait declares {} lifetime and {} type parameter(s)",
-                            tname, aname, i_lt, i_ty, t_lt, t_ty
-                        ),
-                        span: impl_assoc.span,
-                        labels: vec![DiagnosticLabel {
+                    diags.push(
+                        SemaDiagnostic::error(
+                            "E0107",
+                            format!(
+                                "Impl of associated type `{}::{}` has {} lifetime and {} type parameter(s), but trait declares {} lifetime and {} type parameter(s)",
+                                tname, aname, i_lt, i_ty, t_lt, t_ty
+                            ),
+                            impl_assoc.span,
+                        )
+                        .with_labels(vec![DiagnosticLabel {
                             span: trait_assoc.span,
                             message: format!("trait GAT `{}` declared here", aname),
-                        }],
-                        help: Some(format!(
+                        }])
+                        .with_help(Some(format!(
                             "match the generic parameters of `type {}` in `trait {}`",
                             aname, tname
-                        )),
-                        fix: None,
-                    });
+                        ))),
+                    );
                 }
             }
 
@@ -425,23 +428,24 @@ pub(super) fn verify_module_gat_impls<'a>(
                 for iwp in &impl_assoc.where_clauses {
                     if !trait_where_covers(table, trait_assoc, iwp) {
                         impl_stricter = true;
-                        diags.push(SemaDiagnostic {
-                            code: "E0277",
-                            message: format!(
-                                "Impl has stricter requirements than trait on GAT `{}::{}` (`where` bound not implied by trait)",
-                                tname, aname
-                            ),
-                            span: iwp.span,
-                            labels: vec![DiagnosticLabel {
+                        diags.push(
+                            SemaDiagnostic::error(
+                                "E0277",
+                                format!(
+                                    "Impl has stricter requirements than trait on GAT `{}::{}` (`where` bound not implied by trait)",
+                                    tname, aname
+                                ),
+                                iwp.span,
+                            )
+                            .with_labels(vec![DiagnosticLabel {
                                 span: trait_assoc.span,
                                 message: format!("trait declaration of `{}` does not require this bound", aname),
-                            }],
-                            help: Some(format!(
+                            }])
+                            .with_help(Some(format!(
                                 "add the `where` clause to `trait {}`'s `type {}` or remove it from the impl",
                                 tname, aname
-                            )),
-                            fix: None,
-                        });
+                            ))),
+                        );
                     }
                 }
                 if !impl_stricter
@@ -606,18 +610,16 @@ fn collect_gat_lifetimes(
 }
 
 fn gat_overflow_diag(table: &AstTable, assoc_name: SymbolId, target_ty: TypeId, span: Span) -> SemaDiagnostic {
-    SemaDiagnostic {
-        code: "E0275",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0275",
+        format!(
             "Overflow evaluating GAT obligation on `{}` for `{}`",
             table.symbols.resolve(assoc_name),
             format_ty(table, target_ty)
         ),
         span,
-        labels: Vec::new(),
-        help: Some("break the cyclic GAT `where` bound".to_string()),
-        fix: None,
-    }
+    )
+    .with_help(Some("break the cyclic GAT `where` bound".to_string()))
 }
 
 fn gat_bound_e0277(
@@ -627,16 +629,14 @@ fn gat_bound_e0277(
     reason: &str,
     span: Span,
 ) -> SemaDiagnostic {
-    SemaDiagnostic {
-        code: "E0277",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0277",
+        format!(
             "The GAT bound `{}: {}` is not satisfied",
             format_ty(table, target_ty),
             req_desc
         ),
         span,
-        labels: Vec::new(),
-        help: Some(reason.to_string()),
-        fix: None,
-    }
+    )
+    .with_help(Some(reason.to_string()))
 }

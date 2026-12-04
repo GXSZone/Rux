@@ -21,6 +21,7 @@ use rux::mir::{
 use rux::sema::{
     format_json_artifact_notice, format_json_diagnostic, format_json_message,
     format_json_syntax_diagnostic, populate_ast_view_masks, DiagnosticRenderer, SemaAnalyzer,
+    SemaOptions,
 };
 use rux::service::{
     collect_exported_fn_symbols, compute_input_svh, default_rlib_object_name,
@@ -469,10 +470,14 @@ fn run_sema_and_check(
     externs: &ExternCrateTable,
 ) -> Result<(), CompileFailure> {
     populate_ast_view_masks(table);
+    let options = SemaOptions::new().with_lint_config(RustcInvocation::build_lint_config(
+        &inv.lint_flags,
+        inv.cap_lints.as_deref(),
+    ));
     let report = if externs.is_empty() {
-        SemaAnalyzer::analyze(table)
+        SemaAnalyzer::analyze_with_options(table, &options)
     } else {
-        SemaAnalyzer::analyze_with_extern_crates(table, &externs.blobs())
+        SemaAnalyzer::analyze_with_extern_crates_options(table, &externs.blobs(), &options)
     };
     if report.is_ok() {
         return Ok(());
@@ -482,7 +487,7 @@ fn run_sema_and_check(
         .iter()
         .map(|d| {
             if inv.error_format == ErrorFormat::Json {
-                format_json_diagnostic(file_disp, src, d, "error")
+                format_json_diagnostic(file_disp, src, d, d.severity.as_str())
             } else {
                 DiagnosticRenderer::render_sema(file_disp, src, d)
             }

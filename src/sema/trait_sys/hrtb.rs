@@ -615,24 +615,25 @@ fn check_hrtb_return_escape(
     });
 
     if bound_produces_ref && ((ret_is_ref && outer_lt_names.is_empty()) || ret_is_proj_from_hrtb) {
-        diags.push(SemaDiagnostic {
-            code: "E0312",
-            message: format!(
-                "Higher-ranked lifetime `{}` from `for<...>` bound escapes into external return type `{}`",
-                hrtb_lt_names.join(", "),
-                format_ty(table, func.return_ty)
-            ),
-            span,
-            labels: vec![DiagnosticLabel {
+        diags.push(
+            SemaDiagnostic::error(
+                "E0312",
+                format!(
+                    "Higher-ranked lifetime `{}` from `for<...>` bound escapes into external return type `{}`",
+                    hrtb_lt_names.join(", "),
+                    format_ty(table, func.return_ty)
+                ),
+                span,
+            )
+            .with_labels(vec![DiagnosticLabel {
                 span: func.name_span,
                 message: "external concrete return type cannot capture higher-ranked lifetime".to_string(),
-            }],
-            help: Some(
+            }])
+            .with_help(Some(
                 "introduce an explicit outer lifetime parameter on the function instead of `for<'a>`"
                     .to_string(),
-            ),
-            fix: None,
-        });
+            )),
+        );
     }
 }
 
@@ -673,21 +674,24 @@ fn check_hrtb_bound_return_escape(
                 .map(|&s| table.symbols.resolve(s))
                 .collect::<Vec<_>>()
                 .join(", ");
-            diags.push(SemaDiagnostic {
-                code: "E0312",
-                message: format!(
-                    "Higher-ranked lifetime `{}` cannot escape into return type `{}`",
-                    lts,
-                    format_ty(table, func.return_ty)
-                ),
-                span,
-                labels: vec![DiagnosticLabel {
+            diags.push(
+                SemaDiagnostic::error(
+                    "E0312",
+                    format!(
+                        "Higher-ranked lifetime `{}` cannot escape into return type `{}`",
+                        lts,
+                        format_ty(table, func.return_ty)
+                    ),
+                    span,
+                )
+                .with_labels(vec![DiagnosticLabel {
                     span: func.name_span,
                     message: "return type outlives the higher-ranked `for<...>` scope".to_string(),
-                }],
-                help: Some("return an owned value or declare an outer lifetime parameter on the function".to_string()),
-                fix: None,
-            });
+                }])
+                .with_help(Some(
+                    "return an owned value or declare an outer lifetime parameter on the function".to_string(),
+                )),
+            );
         }
     }
 }
@@ -711,16 +715,14 @@ fn hrtb_e0277(
     reason: &str,
     span: Span,
 ) -> SemaDiagnostic {
-    SemaDiagnostic {
-        code: "E0277",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0277",
+        format!(
             "The higher-ranked trait bound `{}: {}` is not satisfied",
             format_ty(table, target_ty),
             bound_desc
         ),
         span,
-        labels: Vec::new(),
-        help: Some(reason.to_string()),
-        fix: None,
-    }
+    )
+    .with_help(Some(reason.to_string()))
 }

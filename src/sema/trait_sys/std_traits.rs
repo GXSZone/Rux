@@ -668,50 +668,50 @@ pub(in crate::sema) fn verify_std_closure_call_bounds_with(
     if let Some(cidx) = arg_ty.closure_idx() {
         if let Some(cmeta) = table.cold.closure_meta(cidx) {
             if !cmeta.param_types.is_empty() {
-                diags.push(SemaDiagnostic {
-                    code: "E0277",
-                    message: format!(
-                        "Expected a `FnOnce()` closure taking 0 arguments for `{}`, found {} parameter(s)",
-                        cname,
-                        cmeta.param_types.len()
-                    ),
-                    span: call_span,
-                    labels: Vec::new(),
-                    help: Some("pass a zero-argument closure `|| ...`".to_string()),
-                    fix: None,
-                });
+                diags.push(
+                    SemaDiagnostic::error(
+                        "E0277",
+                        format!(
+                            "Expected a `FnOnce()` closure taking 0 arguments for `{}`, found {} parameter(s)",
+                            cname,
+                            cmeta.param_types.len()
+                        ),
+                        call_span,
+                    )
+                    .with_help(Some("pass a zero-argument closure `|| ...`".to_string())),
+                );
             }
             if is_spawn {
                 for cap in &cmeta.captures {
                     if matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
                         let vname = table.symbols.resolve(cap.name);
-                        diags.push(SemaDiagnostic {
-                            code: "E0597",
-                            message: format!(
-                                "Closure may outlive the current function, but it borrows `{}`, which is owned by the current function (`'static` required for `{}`)",
-                                vname, cname
-                            ),
-                            span: call_span,
-                            labels: Vec::new(),
-                            help: Some(format!("use `move || ...` so the closure takes ownership of `{}`", vname)),
-                            fix: None,
-                        });
+                        diags.push(
+                            SemaDiagnostic::error(
+                                "E0597",
+                                format!(
+                                    "Closure may outlive the current function, but it borrows `{}`, which is owned by the current function (`'static` required for `{}`)",
+                                    vname, cname
+                                ),
+                                call_span,
+                            )
+                            .with_help(Some(format!("use `move || ...` so the closure takes ownership of `{}`", vname))),
+                        );
                     } else if cap.ty.is_explicit_ref()
                         && !matches!(cap.ty, TypeId::STR | TypeId::BYTES)
                     {
-                        diags.push(SemaDiagnostic {
-                            code: "E0277",
-                            message: format!(
-                                "Captured reference `{}` of type `{}` does not fulfill `'static` requirement for `{}`",
-                                table.symbols.resolve(cap.name),
-                                format_ty(table, cap.ty),
-                                cname
-                            ),
-                            span: call_span,
-                            labels: Vec::new(),
-                            help: Some("pass owned or `'static` data into `thread::spawn`".to_string()),
-                            fix: None,
-                        });
+                        diags.push(
+                            SemaDiagnostic::error(
+                                "E0277",
+                                format!(
+                                    "Captured reference `{}` of type `{}` does not fulfill `'static` requirement for `{}`",
+                                    table.symbols.resolve(cap.name),
+                                    format_ty(table, cap.ty),
+                                    cname
+                                ),
+                                call_span,
+                            )
+                            .with_help(Some("pass owned or `'static` data into `thread::spawn`".to_string())),
+                        );
                     }
                 }
             }
@@ -719,50 +719,47 @@ pub(in crate::sema) fn verify_std_closure_call_bounds_with(
     } else if let Some(sig_idx) = arg_ty.fn_ptr_idx() {
         if let Some(sig) = table.cold.fn_ptr_sig(sig_idx) {
             if !sig.param_types.is_empty() {
-                diags.push(SemaDiagnostic {
-                    code: "E0277",
-                    message: format!(
+                diags.push(SemaDiagnostic::error(
+                    "E0277",
+                    format!(
                         "Expected a `FnOnce()` function taking 0 arguments for `{}`, found {} parameter(s)",
                         cname,
                         sig.param_types.len()
                     ),
-                    span: call_span,
-                    labels: Vec::new(),
-                    help: None,
-                    fix: None,
-                });
+                    call_span,
+                ));
             }
         }
     } else {
-        diags.push(SemaDiagnostic {
-            code: "E0277",
-            message: format!(
-                "The trait bound `{}: FnOnce()` is not satisfied for `{}`",
-                format_ty(table, arg_ty),
-                cname
-            ),
-            span: call_span,
-            labels: Vec::new(),
-            help: Some("pass a closure `|| { ... }` or function pointer `fn()`".to_string()),
-            fix: None,
-        });
+        diags.push(
+            SemaDiagnostic::error(
+                "E0277",
+                format!(
+                    "The trait bound `{}: FnOnce()` is not satisfied for `{}`",
+                    format_ty(table, arg_ty),
+                    cname
+                ),
+                call_span,
+            )
+            .with_help(Some("pass a closure `|| { ... }` or function pointer `fn()`".to_string())),
+        );
         return;
     }
 
     if is_spawn {
         if let Err(reason) = check_send(arg_ty) {
-            diags.push(SemaDiagnostic {
-                code: "E0277",
-                message: format!(
-                    "The trait bound `{}: Send` is not satisfied in `{}`",
-                    format_ty(table, arg_ty),
-                    cname
-                ),
-                span: call_span,
-                labels: Vec::new(),
-                help: Some(reason),
-                fix: None,
-            });
+            diags.push(
+                SemaDiagnostic::error(
+                    "E0277",
+                    format!(
+                        "The trait bound `{}: Send` is not satisfied in `{}`",
+                        format_ty(table, arg_ty),
+                        cname
+                    ),
+                    call_span,
+                )
+                .with_help(Some(reason)),
+            );
         }
     }
 }

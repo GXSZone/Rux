@@ -106,7 +106,12 @@ fn collect_sorted_annotations(diag: &SemaDiagnostic) -> Vec<(Span, char, String)
         annotations.push((lbl.span, marker, lbl.message.clone()));
     }
     if !annotations.iter().any(|(sp, _, _)| *sp == diag.span) {
-        annotations.push((diag.span, '^', "error occurs here".to_string()));
+        let fallback = if diag.severity.is_warning() {
+            "warning emitted here"
+        } else {
+            "error occurs here"
+        };
+        annotations.push((diag.span, '^', fallback.to_string()));
     }
     annotations.sort_by_key(|(sp, _, _)| sp.start);
     annotations
@@ -197,7 +202,11 @@ impl DiagnosticRenderer {
     pub fn render_sema(file_name: &str, source: &str, diag: &SemaDiagnostic) -> String {
         let mut out = String::with_capacity(384);
         let (p_line, p_col, _, _) = Self::locate_line(source, diag.span.start);
-        let _ = writeln!(out, "error[{}]: {}", diag.code, diag.message);
+        if diag.code.is_empty() {
+            let _ = writeln!(out, "{}: {}", diag.severity.as_str(), diag.message);
+        } else {
+            let _ = writeln!(out, "{}[{}]: {}", diag.severity.as_str(), diag.code, diag.message);
+        }
         let _ = writeln!(out, "  --> {}:{}:{}", file_name, p_line, p_col);
 
         let annotations = collect_sorted_annotations(diag);
@@ -213,14 +222,7 @@ impl DiagnosticRenderer {
 
     /// Formats a syntax `ParseError` with source line numbers and caret underlining.
     pub fn render_syntax(file_name: &str, source: &str, message: &str, span: Span) -> String {
-        let diag = SemaDiagnostic {
-            code: "E0001",
-            message: message.to_string(),
-            span,
-            labels: Vec::new(),
-            help: None,
-            fix: None,
-        };
+        let diag = SemaDiagnostic::error("E0001", message.to_string(), span);
         Self::render_sema(file_name, source, &diag)
     }
 }

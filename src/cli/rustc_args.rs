@@ -5,6 +5,7 @@
 
 use rux::core::ext_meta::CrateType;
 use rux::core::TargetTriple;
+use rux::sema::diag::{LintConfig, LintLevel};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,13 @@ pub enum PanicStrategy {
     Abort,
 }
 
+/// CLI lint flag parsed from `-A`/`-W`/`-D`/`-F` or `--allow`/`--warn`/`--deny`/`--forbid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintFlag {
+    pub level: LintLevel,
+    pub lint: String,
+}
+
 /// Subset of `-C <key>=<value>` codegen flags recognized by Rux under Cargo.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CodegenOptions {
@@ -181,6 +189,7 @@ pub struct RustcInvocation {
     pub json_options: Vec<String>,
     pub test_mode: bool,
     pub cap_lints: Option<String>,
+    pub lint_flags: Vec<LintFlag>,
     pub codegen: CodegenOptions,
     pub debuginfo: rux::core::debug_info::DebugInfoLevel,
     pub sysroot: Option<PathBuf>,
@@ -210,6 +219,7 @@ impl Default for RustcInvocation {
             json_options: Vec::new(),
             test_mode: false,
             cap_lints: None,
+            lint_flags: Vec::new(),
             codegen: CodegenOptions {
                 opt_level: "0".to_string(),
                 ..CodegenOptions::default()
@@ -390,6 +400,36 @@ fn parse_link_lib(spec: &str) -> LinkLibSpec {
     LinkLibSpec { kind, name, modifiers }
 }
 
+fn parse_lint_flag_prefix(arg: &str) -> Option<(LintLevel, Option<&str>, &'static str)> {
+    let long_table = [
+        ("--allow", LintLevel::Allow, "--allow"),
+        ("--warn", LintLevel::Warn, "--warn"),
+        ("--deny", LintLevel::Deny, "--deny"),
+        ("--forbid", LintLevel::Forbid, "--forbid"),
+    ];
+    for (prefix, level, flag) in long_table {
+        if arg == prefix {
+            return Some((level, None, flag));
+        }
+        if let Some(rest) = arg.strip_prefix(prefix).and_then(|s| s.strip_prefix('=')) {
+            return Some((level, Some(rest), flag));
+        }
+    }
+    let short_table = [
+        ("-A", LintLevel::Allow, "-A"),
+        ("-W", LintLevel::Warn, "-W"),
+        ("-D", LintLevel::Deny, "-D"),
+        ("-F", LintLevel::Forbid, "-F"),
+    ];
+    for (prefix, level, flag) in short_table {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            let inline = (!rest.is_empty()).then_some(rest);
+            return Some((level, inline, flag));
+        }
+    }
+    None
+}
+
 fn apply_codegen_flag(cg: &mut CodegenOptions, spec: &str) {
     let (key, val) = if let Some((k, v)) = spec.split_once('=') {
         (k.trim(), Some(v.trim()))
@@ -527,16 +567,12 @@ impl RustcInvocation {
             } else if let Some(rest) = a.strip_prefix("-l") {
                 let v = take_val(&args, &mut i, (!rest.is_empty()).then_some(rest), "-l")?;
                 inv.link_libs.push(parse_link_lib(&v));
+            } else if let Some((level, inline, flag)) = parse_lint_flag_prefix(a) {
+                let v = take_val(&args, &mut i, inline, flag)?;
+                inv.lint_flags.push(LintFlag { level, lint: v });
             } else if matches!(
                 a,
-                "-W" | "-A"
-                    | "-D"
-                    | "-F"
-                    | "-Z"
-                    | "--allow"
-                    | "--warn"
-                    | "--deny"
-                    | "--forbid"
+                "-Z"
                     | "--color"
                     | "--diagnostic-width"
                     | "--remap-path-prefix"
@@ -565,6 +601,21 @@ impl RustcInvocation {
         }
         inv.debuginfo = Self::resolve_debug_info_level(&inv.codegen);
         Ok(inv)
+    }
+
+    /// Builds a resolved [`LintConfig`] from parsed `-A`/`-W`/`-D`/`-F` flags and `--cap-lints`.
+    pub fn build_lint_config(
+        lint_flags: &[LintFlag],
+        cap_lints: Option<&str>,
+    ) -> LintConfig {
+        let mut cfg = LintConfig::default();
+        for flag in lint_flags {
+            cfg.apply_cli_flag(flag.level, &flag.lint);
+        }
+        if let Some(cap) = cap_lints {
+            let _ = cfg.set_cap_lints_str(cap);
+        }
+        cfg
     }
 
     /// Resolves the normalized `DebugInfoLevel` from `-g` and `-C debuginfo=...`.
@@ -670,5 +721,40 @@ mod tests {
             .unwrap();
             assert_eq!(inv.debuginfo, expected, "failed for {}", flag);
         }
+    }
+
+    #[test]
+    fn parses_lint_flags_and_builds_lint_config() {
+        use rux::sema::diag::DiagSeverity;
+
+        let args = vec![
+            "rux".into(),
+            "-D".into(),
+            "warnings".into(),
+            "-Aunused-variables".into(),
+            "--warn=dead_code".into(),
+            "-F".into(),
+            "unsafe_code".into(),
+            "main.rs".into(),
+        ];
+        let inv = RustcInvocation::parse(&args).expect("parse lint flags");
+        assert_eq!(inv.lint_flags.len(), 4);
+        let cfg = RustcInvocation::build_lint_config(&inv.lint_flags, inv.cap_lints.as_deref());
+        assert_eq!(cfg.effective_severity("unused_variables"), None);
+        assert_eq!(cfg.effective_severity("dead_code"), Some(DiagSeverity::Error));
+        assert_eq!(cfg.effective_severity("unsafe_code"), Some(DiagSeverity::Error));
+
+        let capped = RustcInvocation::parse(&[
+            "rux".into(),
+            "-Dwarnings".into(),
+            "--cap-lints=allow".into(),
+            "main.rs".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            RustcInvocation::build_lint_config(&capped.lint_flags, capped.cap_lints.as_deref())
+                .effective_severity("unused_mut"),
+            None
+        );
     }
 }

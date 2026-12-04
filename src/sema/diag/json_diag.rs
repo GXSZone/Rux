@@ -210,14 +210,7 @@ pub fn format_json_syntax_diagnostic(
     message: &str,
     span: Span,
 ) -> String {
-    let diag = SemaDiagnostic {
-        code: "E0001",
-        message: message.to_string(),
-        span,
-        labels: Vec::new(),
-        help: None,
-        fix: None,
-    };
+    let diag = SemaDiagnostic::error("E0001", message.to_string(), span);
     format_json_diagnostic(file_name, source, &diag, "error")
 }
 
@@ -255,21 +248,21 @@ mod tests {
         let src = "fn main() {\n    let x: i32 = true;\n}\n";
         let start = src.find("true").unwrap() as u32;
         let lbl_start = src.find("i32").unwrap() as u32;
-        let diag = SemaDiagnostic {
-            code: "E0308",
-            message: "mismatched types: expected `i32`, found `bool`".into(),
+        let diag = SemaDiagnostic::error(
+            "E0308",
+            "mismatched types: expected `i32`, found `bool`".into(),
+            Span::new(start, start + 4),
+        )
+        .with_labels(vec![DiagnosticLabel {
+            span: Span::new(lbl_start, lbl_start + 3),
+            message: "expected due to this".into(),
+        }])
+        .with_help(Some("use an integer literal".into()))
+        .with_fix(Some(CodeFix {
+            title: "replace with 1".into(),
             span: Span::new(start, start + 4),
-            labels: vec![DiagnosticLabel {
-                span: Span::new(lbl_start, lbl_start + 3),
-                message: "expected due to this".into(),
-            }],
-            help: Some("use an integer literal".into()),
-            fix: Some(CodeFix {
-                title: "replace with 1".into(),
-                span: Span::new(start, start + 4),
-                replacement: "1".into(),
-            }),
-        };
+            replacement: "1".into(),
+        }));
 
         let json = format_json_diagnostic("src/main.rs", src, &diag, "error");
         assert!(!json.contains('\n'), "must be single-line NDJSON");

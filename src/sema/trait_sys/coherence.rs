@@ -709,35 +709,35 @@ fn check_orphan_rules(
                 .find(|gp| gp.kind == GenericParamKind::Type)
                 .map(|gp| table.symbols.resolve(gp.name))
                 .unwrap_or("T");
-            diags.push(SemaDiagnostic {
-                code: "E0210",
-                message: format!(
-                    "Type parameter `{}` must be used as the type parameter for some local type in `impl {} for {}`",
-                    param_name, trait_str, target_label
-                ),
-                span: imp.span,
-                labels: Vec::new(),
-                help: Some(
+            diags.push(
+                SemaDiagnostic::error(
+                    "E0210",
+                    format!(
+                        "Type parameter `{}` must be used as the type parameter for some local type in `impl {} for {}`",
+                        param_name, trait_str, target_label
+                    ),
+                    imp.span,
+                )
+                .with_help(Some(
                     "only traits defined in the current crate can be implemented for a type parameter (RFC 2451 orphan rule)"
                         .to_string(),
-                ),
-                fix: None,
-            });
+                )),
+            );
         } else if !scan.found_local {
-            diags.push(SemaDiagnostic {
-                code: "E0117",
-                message: format!(
-                    "Only traits defined in the current crate can be implemented for types defined outside of the crate (`impl {} for {}`)",
-                    trait_str, target_label
-                ),
-                span: imp.span,
-                labels: Vec::new(),
-                help: Some(format!(
+            diags.push(
+                SemaDiagnostic::error(
+                    "E0117",
+                    format!(
+                        "Only traits defined in the current crate can be implemented for types defined outside of the crate (`impl {} for {}`)",
+                        trait_str, target_label
+                    ),
+                    imp.span,
+                )
+                .with_help(Some(format!(
                     "define and implement a trait or newtype wrapper in the current crate instead of `impl {} for {}`",
                     trait_str, target_label
-                )),
-                fix: None,
-            });
+                ))),
+            );
         }
     }
 }
@@ -765,23 +765,24 @@ fn check_overlapping_impls(
                     } else {
                         format_ty(table, imp_b.target_ty)
                     };
-                    diags.push(SemaDiagnostic {
-                        code: "E0119",
-                        message: format!(
-                            "Conflicting implementations of trait `{}` for type `{}`",
-                            tname, target_b
-                        ),
-                        span: imp_b.span,
-                        labels: vec![DiagnosticLabel {
+                    diags.push(
+                        SemaDiagnostic::error(
+                            "E0119",
+                            format!(
+                                "Conflicting implementations of trait `{}` for type `{}`",
+                                tname, target_b
+                            ),
+                            imp_b.span,
+                        )
+                        .with_labels(vec![DiagnosticLabel {
                             span: imp_a.span,
                             message: format!("first implementation of `{}` here", tname),
-                        }],
-                        help: Some(format!(
+                        }])
+                        .with_help(Some(format!(
                             "remove or specialize one of the overlapping `{}` implementations",
                             tname
-                        )),
-                        fix: None,
-                    });
+                        ))),
+                    );
                 }
             }
         }

@@ -452,6 +452,28 @@ pub struct FnColdAttrs {
     pub is_intrinsic: bool,
 }
 
+/// Cold-side test attribute metadata (`#[test]`, `#[ignore]`, `#[should_panic]`) for a function.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TestAttrMeta {
+    pub is_test: bool,
+    pub is_ignore: bool,
+    pub ignore_reason: Option<String>,
+    pub should_panic: bool,
+    pub expected_panic: Option<String>,
+}
+
+impl TestAttrMeta {
+    /// Returns `true` when any test-attribute field is populated beyond `Default`.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.is_test
+            || self.is_ignore
+            || self.ignore_reason.is_some()
+            || self.should_panic
+            || self.expected_panic.is_some()
+    }
+}
+
 /// Single per-function cold attribute update operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnColdAttr {

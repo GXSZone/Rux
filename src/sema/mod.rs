@@ -23,8 +23,8 @@ pub mod view_mask;
 mod tests;
 
 pub use diag::{
-    edit_distance, suggest_closest, CodeFix, DiagnosticLabel, DiagnosticRenderer, SemaDiagnostic,
-    SemaReport,
+    edit_distance, suggest_closest, CodeFix, DiagSeverity, DiagnosticLabel, DiagnosticRenderer,
+    LintConfig, LintLevel, SemaDiagnostic, SemaReport,
 };
 pub use diag::json_diag::{
     format_json_artifact_notice, format_json_diagnostic, format_json_message,
@@ -55,12 +55,44 @@ thread_local! {
     static CURRENT_FN_RET_TY: Cell<TypeId> = const { Cell::new(TypeId::UNKNOWN) };
 }
 
+/// Configuration options passed to [`SemaAnalyzer`] entrypoints.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SemaOptions {
+    pub lint_config: LintConfig,
+}
+
+impl SemaOptions {
+    /// Creates default semantic analysis options (`LintConfig::default()`).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the active [`LintConfig`] and returns `self` for chaining.
+    #[inline]
+    pub fn with_lint_config(mut self, lint_config: LintConfig) -> Self {
+        self.lint_config = lint_config;
+        self
+    }
+
+    /// Returns a shared reference to the configured [`LintConfig`].
+    #[inline]
+    pub fn lint_config(&self) -> &LintConfig {
+        &self.lint_config
+    }
+}
+
 pub struct SemaAnalyzer;
 
 impl SemaAnalyzer {
     /// Runs causal Polonius NLL split-field borrow verification, typo checks, `unsafe` boundary checks, and `match` exhaustiveness analysis.
     pub fn analyze(table: &AstTable) -> SemaReport {
-        Self::analyze_with_external_sigs(table, &[])
+        Self::analyze_with_external_sigs_options(table, &[], &SemaOptions::default())
+    }
+
+    /// Runs semantic analysis with explicit [`SemaOptions`] (e.g. CLI lint flags and `--cap-lints`).
+    pub fn analyze_with_options(table: &AstTable, options: &SemaOptions) -> SemaReport {
+        Self::analyze_with_external_sigs_options(table, &[], options)
     }
 
     /// Runs semantic analysis together with cross-crate SVH, visibility, coherence, and signature checks.
@@ -68,7 +100,16 @@ impl SemaAnalyzer {
         table: &AstTable,
         blobs: &[crate::core::rmeta::CrateMetadataBlob],
     ) -> SemaReport {
-        let mut report = Self::analyze(table);
+        Self::analyze_with_extern_crates_options(table, blobs, &SemaOptions::default())
+    }
+
+    /// Runs cross-crate semantic analysis with explicit [`SemaOptions`].
+    pub fn analyze_with_extern_crates_options(
+        table: &AstTable,
+        blobs: &[crate::core::rmeta::CrateMetadataBlob],
+        options: &SemaOptions,
+    ) -> SemaReport {
+        let mut report = Self::analyze_with_options(table, options);
         let cross = crate_resolve::analyze_cross_crate(table, blobs);
         Self::merge_reports(&mut report, cross);
         report
@@ -76,6 +117,16 @@ impl SemaAnalyzer {
 
     /// Runs semantic analysis with external module function signatures (enforcing cross-module `FN_FLAG_UNSAFE` boundaries).
     pub fn analyze_with_external_sigs(table: &AstTable, ext_sigs: &[FunctionSignature]) -> SemaReport {
+        Self::analyze_with_external_sigs_options(table, ext_sigs, &SemaOptions::default())
+    }
+
+    /// Runs semantic analysis with external signatures and explicit [`SemaOptions`].
+    pub fn analyze_with_external_sigs_options(
+        table: &AstTable,
+        ext_sigs: &[FunctionSignature],
+        options: &SemaOptions,
+    ) -> SemaReport {
+        let _lint_config = options.lint_config();
         let mut report = SemaReport {
             checked_functions: table.functions.len(),
             ..Default::default()

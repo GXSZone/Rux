@@ -100,34 +100,34 @@ impl<'a> TraitSolver<'a> {
     ) -> Option<SemaDiagnostic> {
         match self.solve_bound(env, target_ty, bound, 0) {
             SolveResult::Proven => None,
-            SolveResult::RecursionLimit => Some(SemaDiagnostic {
-                code: "E0275",
-                message: format!(
-                    "Overflow evaluating the requirement `{}: {}` (recursion limit {})",
-                    format_ty(self.table, target_ty),
-                    format_bound(self.table, bound),
-                    MAX_RECURSION_DEPTH
-                ),
-                span,
-                labels: Vec::new(),
-                help: Some(format!(
+            SolveResult::RecursionLimit => Some(
+                SemaDiagnostic::error(
+                    "E0275",
+                    format!(
+                        "Overflow evaluating the requirement `{}: {}` (recursion limit {})",
+                        format_ty(self.table, target_ty),
+                        format_bound(self.table, bound),
+                        MAX_RECURSION_DEPTH
+                    ),
+                    span,
+                )
+                .with_help(Some(format!(
                     "consider breaking the recursive trait bound cycle (limit is {})",
                     MAX_RECURSION_DEPTH
-                )),
-                fix: None,
-            }),
-            SolveResult::Failed(reason) => Some(SemaDiagnostic {
-                code: "E0277",
-                message: format!(
-                    "The trait bound `{}: {}` is not satisfied",
-                    format_ty(self.table, target_ty),
-                    format_bound(self.table, bound)
-                ),
-                span,
-                labels: Vec::new(),
-                help: Some(reason),
-                fix: None,
-            }),
+                ))),
+            ),
+            SolveResult::Failed(reason) => Some(
+                SemaDiagnostic::error(
+                    "E0277",
+                    format!(
+                        "The trait bound `{}: {}` is not satisfied",
+                        format_ty(self.table, target_ty),
+                        format_bound(self.table, bound)
+                    ),
+                    span,
+                )
+                .with_help(Some(reason)),
+            ),
         }
     }
 

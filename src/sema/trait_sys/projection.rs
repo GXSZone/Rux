@@ -201,17 +201,17 @@ fn normalize_assoc_proj_parts<'a>(
 ) -> Result<TypeId, SemaDiagnostic> {
     if depth >= MAX_RECURSION_DEPTH {
         let label = format_proj(solver.ast_table(), self_ty, trait_name, assoc_name);
-        return Err(SemaDiagnostic {
-            code: "E0275",
-            message: format!(
-                "Overflow evaluating associated type projection `{}` (recursion limit {})",
-                label, MAX_RECURSION_DEPTH
-            ),
-            span,
-            labels: Vec::new(),
-            help: Some("break the cyclic associated type projection or bound".to_string()),
-            fix: None,
-        });
+        return Err(
+            SemaDiagnostic::error(
+                "E0275",
+                format!(
+                    "Overflow evaluating associated type projection `{}` (recursion limit {})",
+                    label, MAX_RECURSION_DEPTH
+                ),
+                span,
+            )
+            .with_help(Some("break the cyclic associated type projection or bound".to_string())),
+        );
     }
 
     let norm_self = normalize_ty_depth(solver, env, self_ty, depth + 1)?;
@@ -286,17 +286,17 @@ fn normalize_assoc_proj_parts<'a>(
             ProjSolveOutcome::Proven => {}
             ProjSolveOutcome::RecursionLimit => {
                 let label = format_proj(solver.ast_table(), norm_self, trait_name, assoc_name);
-                return Err(SemaDiagnostic {
-                    code: "E0275",
-                    message: format!(
-                        "Overflow evaluating associated type projection `{}` (recursion limit {})",
-                        label, MAX_RECURSION_DEPTH
-                    ),
-                    span,
-                    labels: Vec::new(),
-                    help: Some("break the cyclic trait obligation".to_string()),
-                    fix: None,
-                });
+                return Err(
+                    SemaDiagnostic::error(
+                        "E0275",
+                        format!(
+                            "Overflow evaluating associated type projection `{}` (recursion limit {})",
+                            label, MAX_RECURSION_DEPTH
+                        ),
+                        span,
+                    )
+                    .with_help(Some("break the cyclic trait obligation".to_string())),
+                );
             }
             ProjSolveOutcome::Failed(_) => continue,
         }
@@ -390,17 +390,11 @@ fn normalize_assoc_proj_parts<'a>(
                         }
                         ProjSolveOutcome::RecursionLimit => {
                             let label = format_proj(solver.ast_table(), norm_self, trait_name, assoc_name);
-                            return Err(SemaDiagnostic {
-                                code: "E0275",
-                                message: format!(
-                                    "Overflow evaluating associated type `{}`",
-                                    label
-                                ),
+                            return Err(SemaDiagnostic::error(
+                                "E0275",
+                                format!("Overflow evaluating associated type `{}`", label),
                                 span,
-                                labels: Vec::new(),
-                                help: None,
-                                fix: None,
-                            });
+                            ));
                         }
                         ProjSolveOutcome::Failed(_) => {}
                     }
@@ -413,24 +407,24 @@ fn normalize_assoc_proj_parts<'a>(
     let tr_desc = trait_name
         .map(|s| solver.ast_table().symbols.resolve(s))
         .unwrap_or("<inferred>");
-    Err(SemaDiagnostic {
-        code: "E0277",
-        message: format!(
-            "Cannot normalize associated type `{}`: `{}` does not implement `{}`",
-            proj_desc,
-            format_ty(solver.ast_table(), norm_self),
-            tr_desc
-        ),
-        span,
-        labels: Vec::new(),
-        help: Some(format!(
+    Err(
+        SemaDiagnostic::error(
+            "E0277",
+            format!(
+                "Cannot normalize associated type `{}`: `{}` does not implement `{}`",
+                proj_desc,
+                format_ty(solver.ast_table(), norm_self),
+                tr_desc
+            ),
+            span,
+        )
+        .with_help(Some(format!(
             "ensure `{}` implements `{}` and defines `type {}`",
             format_ty(solver.ast_table(), norm_self),
             tr_desc,
             solver.ast_table().symbols.resolve(assoc_name)
-        )),
-        fix: None,
-    })
+        ))),
+    )
 }
 
 fn keep_original_proj_or_unknown<'a>(
@@ -553,18 +547,16 @@ fn check_impl_obligations<'a>(
 }
 
 fn projection_overflow_diag(table: &crate::core::pod_ast::AstTable, ty: TypeId, span: Span) -> SemaDiagnostic {
-    SemaDiagnostic {
-        code: "E0275",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0275",
+        format!(
             "Overflow evaluating requirement involving `{}` (recursion limit {})",
             format_ty(table, ty),
             MAX_RECURSION_DEPTH
         ),
         span,
-        labels: Vec::new(),
-        help: Some("consider breaking the cyclic associated type reference".to_string()),
-        fix: None,
-    }
+    )
+    .with_help(Some("consider breaking the cyclic associated type reference".to_string()))
 }
 
 fn format_proj(

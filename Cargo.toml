@@ -93,6 +93,14 @@ path = "tests/phase_c/workspace_cargo_e2e_test.rs"
 name = "debuginfo_test"
 path = "tests/phase_d/debuginfo_test.rs"
 
+[[test]]
+name = "ui_parity_runner"
+path = "tests/ui/ui_parity_runner.rs"
+
+[[test]]
+name = "cargo_test_protocol_test"
+path = "tests/phase_d/cargo_test_protocol_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

@@ -593,15 +593,14 @@ fn make_e0038(
             message: reason.clone(),
         });
     }
-    SemaDiagnostic {
-        code: "E0038",
-        message: format!(
+    SemaDiagnostic::error(
+        "E0038",
+        format!(
             "The trait `{}` cannot be made into an object: {}",
             trait_name, reason
         ),
         span,
-        labels,
-        help,
-        fix: None,
-    }
+    )
+    .with_labels(labels)
+    .with_help(help)
 }
