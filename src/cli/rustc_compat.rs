@@ -12,7 +12,7 @@ use rux::core::ext_meta::{CfgEnv, CrateType, ExtConfigOp, LinkLibKind};
 use rux::core::pod_ast::AstTable;
 use rux::core::rmeta::{decode_cold_meta_snapshot, mangle_crate_pub_symbol, ExternCrateRef};
 use rux::core::{OptLevel, TargetTriple};
-use rux::emit::{emit_binary, emit_shared_library, write_binary_to_file};
+use rux::emit::{emit_shared_library, write_binary_to_file};
 use rux::link::ext::{ExtExportSpec, ExtInput, ExtLinkOptions};
 use rux::link::{emit_relocatable_object_with_externs, StaticLinker};
 use rux::mir::{
@@ -664,7 +664,7 @@ fn compile_relocatable_obj_bytes(
 fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailure> {
     let input_path = inv.input_file.as_ref().ok_or_else(|| CompileFailure::single(inv, None, "no input filename given"))?;
     let target = inv.target.unwrap_or_else(TargetTriple::host);
-    let _debug_opts = super::debug_opts::DebugOptions::from_codegen(&inv.codegen, target)
+    let debug_opts = super::debug_opts::DebugOptions::from_rustc_invocation(inv, target)
         .map_err(|e| CompileFailure::single(inv, None, &e))?;
     let opt = if matches!(inv.codegen.opt_level.as_str(), "" | "0") { OptLevel::O0 } else { OptLevel::O2 };
     let crate_name = derive_crate_name(inv);
@@ -679,6 +679,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
 
     let cfg_env = build_cfg_env(inv, target, opt);
     let mut dep_paths = Vec::new();
+    let mut source_paths = Vec::new();
     let mut link_inputs = Vec::new();
     let resolved_ext = resolve_all_externs(inv, &mut dep_paths, &mut link_inputs)?;
     let externs = &resolved_ext.table;
@@ -687,6 +688,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     let raw_entry_src = fs::read_to_string(input_path)
         .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", entry_disp, e)))?;
     dep_paths.push(input_path.clone());
+    source_paths.push(input_path.clone());
     let entry_src = if primary_ct == CrateType::ProcMacro { augment_proc_macro_source(&raw_entry_src) } else { raw_entry_src };
     let macro_rules = extract_exported_macro_rules(&entry_src);
     let is_linkable_lib = inv.crate_types.iter().any(|ct| {
@@ -711,6 +713,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
             let sub_src = fs::read_to_string(&sub_path)
                 .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_path.display(), e)))?;
             dep_paths.push(sub_path.clone());
+            source_paths.push(sub_path.clone());
             let sub_table = load_and_check_module(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, is_linkable_lib, &mut dep_paths)?;
             for imp in &sub_table.imports {
                 let dep = sub_table.symbols.resolve(imp.module_name).to_string();
@@ -744,7 +747,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
     }
     let ext_opts = build_ext_link_options(inv, &table_refs, externs, link_inputs);
 
-    let mir_mod = if extra_modules.is_empty() {
+    let mut mir_mod = if extra_modules.is_empty() {
         if externs.is_empty() {
             MirLowerer::lower_module_for_target(&entry_table, opt, target)
         } else {
@@ -762,6 +765,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
         all_mods.extend(extra_modules);
         MirLowerer::lower_program_for_target("__entry__", &all_mods, opt, target)
     };
+    super::debug_opts::attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &source_paths);
 
     let emits = if inv.emits.is_empty() { vec![(EmitKind::Link, None)] } else { inv.emits.clone() };
     let spec = ArtifactNameSpec::new(&crate_name, primary_ct, extra, target);
@@ -793,7 +797,7 @@ fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), CompileFailur
                     } else {
                         ct_spec.output_path(&out_dir)
                     };
-                    emit_link_artifact(ct, &crate_name, svh, &entry_table, &rmeta_bytes, &mir_mod, target, opt, &ext_opts, &out_path)
+                    emit_link_artifact(ct, &crate_name, svh, &entry_table, &rmeta_bytes, &mir_mod, target, opt, &ext_opts, &out_path, debug_opts)
                         .map_err(|e| CompileFailure::single(inv, None, &e))?;
                     emit_artifact_notice(inv, &out_path, "link");
                 }
@@ -821,6 +825,7 @@ fn emit_link_artifact(
     opt: OptLevel,
     ext_opts: &ExtLinkOptions,
     out_path: &Path,
+    debug_opts: super::debug_opts::DebugOptions,
 ) -> Result<(), String> {
     match ct {
         CrateType::Rlib | CrateType::Lib | CrateType::Staticlib => {
@@ -835,8 +840,10 @@ fn emit_link_artifact(
         }
         CrateType::Bin => {
             let img = StaticLinker::link_standalone_with_ext(mir_mod, target, opt, ext_opts)?;
-            let bin = emit_binary(&img, 0, 0)?;
-            write_binary_to_file(&bin, out_path)
+            let _ = super::debug_opts::emit_binary_with_debug_sidecars(
+                &img, 0, 0, out_path, debug_opts, crate_name,
+            )?;
+            Ok(())
         }
         CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro => {
             let mut shared_opts = ext_opts.clone();

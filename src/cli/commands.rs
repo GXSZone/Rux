@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::debug_opts::{
+    attach_source_table_if_debug, emit_binary_with_debug_sidecars, DebugOptions,
+};
 use super::project::{
     die, load_project, load_project_for_target, relative_display_path, resolve_project_root,
     try_readonly_cache, LoadedProject,
@@ -12,7 +15,7 @@ use super::project::{
 use rux::core::hash::fnv1a_64;
 use rux::core::pod_ast::AstTable;
 use rux::core::{OptLevel, TargetTriple};
-use rux::emit::{emit_binary, write_binary_to_file, JitExecutor};
+use rux::emit::JitExecutor;
 use rux::isa::{ObjectCode, RelocTarget};
 use rux::link::ext::ExtLinkOptions;
 use rux::link::{LinkedImage, StaticLinker};
@@ -58,12 +61,37 @@ pub fn cmd_check(path: &str, no_cache: bool) {
     );
 }
 
+fn collect_project_source_paths(proj: &LoadedProject) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(1 + proj.extra_modules.len());
+    paths.push(proj.resolved_entry.clone());
+    for unit in &proj.extra_modules {
+        paths.push(proj.project_root.join(&unit.rel_path));
+    }
+    paths
+}
+
 pub fn cmd_run(path: &str, opt: OptLevel, explicit_ab: Option<(i32, i32)>, no_cache: bool) {
+    let debug_opts = DebugOptions::from_env_subcommand("run", TargetTriple::host())
+        .unwrap_or_else(|e| die(&e));
+    cmd_run_with_debug(path, opt, explicit_ab, no_cache, debug_opts);
+}
+
+pub fn cmd_run_with_debug(
+    path: &str,
+    opt: OptLevel,
+    explicit_ab: Option<(i32, i32)>,
+    no_cache: bool,
+    debug_opts: DebugOptions,
+) {
     let t0 = Instant::now();
     let proj = load_project(path);
     let _ro_cache = try_readonly_cache(&proj.cache_path(), no_cache);
     let (arg0, arg1) = proj.default_entry_ab(explicit_ab);
-    let mir_mod = proj.lower_mir(opt);
+    let mut mir_mod = proj.lower_mir(opt);
+    if debug_opts.is_enabled() {
+        let paths = collect_project_source_paths(&proj);
+        attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &paths);
+    }
     let ext_opts = proj.ext_link_options();
     let compile_time = t0.elapsed();
 
@@ -117,6 +145,7 @@ fn build_with_cache(
     target: TargetTriple,
     no_cache: bool,
     max_cache: usize,
+    debug_opts: DebugOptions,
 ) -> (LinkedImage, usize, usize, Option<usize>) {
     let cache_path = proj.cache_path();
     let ro_cache = try_readonly_cache(&cache_path, no_cache);
@@ -163,7 +192,7 @@ fn build_with_cache(
     }
 
     let entry_key_hash = unit_meta.last().unwrap().1;
-    let cached_program = if all_hits && !proj.has_ext_metadata() {
+    let cached_program = if all_hits && !proj.has_ext_metadata() && !debug_opts.is_enabled() {
         ro_cache.as_ref().and_then(|cf| {
             let entry = cf.find_entry(entry_key_hash)?;
             if (entry.flags & FLAG_HAS_OBJ) != 0 {
@@ -183,10 +212,14 @@ fn build_with_cache(
                 .unwrap_or_else(|e| die(&e));
             (img, total_units, 0usize, objs, entry_off)
         } else {
-            let mir_mod = proj.lower_mir(opt);
+            let mut mir_mod = proj.lower_mir(opt);
+            if debug_opts.is_enabled() {
+                let paths = collect_project_source_paths(proj);
+                attach_source_table_if_debug(&mut mir_mod, debug_opts.level, &paths);
+            }
             let img = StaticLinker::link_standalone_with_ext(&mir_mod, target, opt, &ext_opts)
                 .unwrap_or_else(|e| die(&e));
-            let objs = if no_cache {
+            let objs = if no_cache || debug_opts.is_enabled() {
                 Vec::new()
             } else {
                 StaticLinker::compile_module_objects(&mir_mod, target, opt)
@@ -212,7 +245,7 @@ fn build_with_cache(
     }
 
     let mut payloads: Vec<CacheEntryPayload> = Vec::new();
-    if !no_cache {
+    if !no_cache && !debug_opts.is_enabled() {
         for (idx, (mod_name, key_hash, src_hash, iface_hash, deps_iface, table)) in
             unit_meta.into_iter().enumerate()
         {
@@ -240,7 +273,7 @@ fn build_with_cache(
     // Release read-only mmap handles before writing the updated `.ruxcache` file on Windows.
     drop(ro_cache);
 
-    let cache_written = if no_cache {
+    let cache_written = if no_cache || debug_opts.is_enabled() {
         None
     } else {
         Some(
@@ -262,11 +295,38 @@ pub fn cmd_build(
     no_cache: bool,
     max_cache: usize,
 ) {
+    let debug_opts =
+        DebugOptions::from_env_subcommand("build", target).unwrap_or_else(|e| die(&e));
+    cmd_build_with_debug(
+        path,
+        opt,
+        target,
+        custom_out,
+        budget,
+        explicit_ab,
+        no_cache,
+        max_cache,
+        debug_opts,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_build_with_debug(
+    path: &str,
+    opt: OptLevel,
+    target: TargetTriple,
+    custom_out: Option<String>,
+    budget: Option<usize>,
+    explicit_ab: Option<(i32, i32)>,
+    no_cache: bool,
+    max_cache: usize,
+    debug_opts: DebugOptions,
+) {
     let t0 = Instant::now();
     let mut proj = load_project_for_target(path, target);
     let (arg0, arg1) = proj.default_entry_ab(explicit_ab);
     let (image, hits, misses, cache_written) =
-        build_with_cache(&proj, opt, target, no_cache, max_cache);
+        build_with_cache(&proj, opt, target, no_cache, max_cache, debug_opts);
 
     let reclaimed = if budget.is_some() {
         proj.entry_table.pod.govern_memory(true).2
@@ -300,8 +360,15 @@ pub fn cmd_build(
             .to_string()
     });
 
-    let bin = emit_binary(&image, arg0, arg1).unwrap_or_else(|e| die(&e));
-    write_binary_to_file(&bin, &out_path).unwrap_or_else(|e| die(&e));
+    let (bin, sidecar_path) = emit_binary_with_debug_sidecars(
+        &image,
+        arg0,
+        arg1,
+        Path::new(&out_path),
+        debug_opts,
+        stem,
+    )
+    .unwrap_or_else(|e| die(&e));
 
     println!(
         "[Rux Build ({:?}, target={})] `{}` -> `{}` ({} Bytes, entry=0x{:X}, ICF={}->{}, cache={}/{}, time={:?})",
@@ -317,6 +384,13 @@ pub fn cmd_build(
         hits + misses,
         t0.elapsed()
     );
+    if let Some(sidecar) = sidecar_path {
+        println!(
+            "  [DebugInfo ({:?})] `{}`",
+            debug_opts.level,
+            sidecar.display()
+        );
+    }
     if let Some(bytes) = cache_written {
         println!(
             "  [RuxCache] `{}` = {} B / {} B quota",
