@@ -4,6 +4,7 @@
 //! `ContainerBreakdown` / `EmittedBinary`), maintaining complete orthogonality from all
 //! frontend, MIR, ISA, and sibling `emit` backends.
 
+mod debug_pdb;
 mod edata;
 mod idata_ext;
 mod stub;
@@ -37,6 +38,7 @@ fn is_compact_fast_path(image: &LinkedImage) -> bool {
         && image.rw_data.is_empty()
         && image.bss_size == 0
         && image.exports.is_empty()
+        && image.debug_info.is_none()
 }
 
 pub struct PeEmitter;
@@ -45,6 +47,9 @@ impl PeEmitter {
     /// Returns the exact Win64 PE32+ container byte breakdown for `image`.
     pub fn breakdown(image: &LinkedImage) -> Result<ContainerBreakdown, String> {
         Self::validate_image(image)?;
+        if image.debug_info.is_some() {
+            return debug_pdb::breakdown_debug_pe(image);
+        }
         if !is_compact_fast_path(image) {
             return idata_ext::breakdown_extended(image);
         }
@@ -61,7 +66,7 @@ impl PeEmitter {
         let idata_rva = TEXT_RVA
             .checked_add(text_aligned_vsize as u32)
             .ok_or_else(|| "PE .idata RVA overflow".to_string())?;
-        let (idata_content, _, _) = Self::build_idata(idata_rva, &active_imports);
+        let (idata_content, _, _) = build_compact_idata(idata_rva, &active_imports);
         let idata_payload_bytes = idata_content.len();
         let idata_section_raw = align_up(idata_payload_bytes.max(1), FILE_ALIGNMENT);
         let total_bytes = HEADERS_RAW_SIZE + text_section_raw + idata_section_raw;
@@ -88,6 +93,10 @@ impl PeEmitter {
     ///   and patches all `DynImportPatch` IAT slots.
     pub fn emit(image: &LinkedImage, arg0: i32, arg1: i32) -> Result<EmittedBinary, String> {
         Self::validate_image(image)?;
+        if image.debug_info.is_some() {
+            let (bin, _) = debug_pdb::emit_pe_with_pdb(image, arg0, arg1, "rux_module.pdb")?;
+            return Ok(bin);
+        }
         if !is_compact_fast_path(image) {
             return idata_ext::emit_extended(image, arg0, arg1);
         }
@@ -122,7 +131,7 @@ impl PeEmitter {
             .checked_add(text_raw_size as u32)
             .ok_or_else(|| "PE .idata PointerToRawData overflow".to_string())?;
 
-        let (idata_content, iat_rva, iat_byte_len) = Self::build_idata(idata_rva, &active_imports);
+        let (idata_content, iat_rva, iat_byte_len) = build_compact_idata(idata_rva, &active_imports);
         let idata_virtual_size = idata_content.len() as u32;
         let idata_raw_size = align_up(idata_content.len().max(1), FILE_ALIGNMENT);
         let idata_aligned_vsize = align_up(idata_content.len().max(1), SECTION_ALIGNMENT);
@@ -197,7 +206,7 @@ impl PeEmitter {
         // 6. Emit 512B PE32+ headers + `.text` + `.idata`.
         let total_size = HEADERS_RAW_SIZE + text_raw_size + idata_raw_size;
         let mut out = Vec::with_capacity(total_size);
-        let headers = Self::build_headers(
+        let headers = build_compact_headers(
             text_virtual_size as u32,
             text_raw_size as u32,
             idata_rva,
@@ -224,6 +233,24 @@ impl PeEmitter {
         })
     }
 
+    /// Packages a relocated `LinkedImage` into a PE32+ executable and optional standalone `.pdb`.
+    ///
+    /// Returns `(pe_binary, None)` when `image.debug_info` is `None`, preserving the exact
+    /// zero-bloat non-debug output.
+    pub fn emit_pe_with_pdb(
+        image: &LinkedImage,
+        arg0: i32,
+        arg1: i32,
+        pdb_name: &str,
+    ) -> Result<(EmittedBinary, Option<Vec<u8>>), String> {
+        Self::validate_image(image)?;
+        if image.debug_info.is_none() {
+            return Ok((Self::emit(image, arg0, arg1)?, None));
+        }
+        let (bin, pdb) = debug_pdb::emit_pe_with_pdb(image, arg0, arg1, pdb_name)?;
+        Ok((bin, Some(pdb)))
+    }
+
     /// Packages a relocated `LinkedImage` into a Windows x86_64 PE32+ DLL (`.dll`).
     pub fn emit_dll(image: &LinkedImage) -> Result<EmittedBinary, String> {
         Self::validate_image(image)?;
@@ -246,10 +273,14 @@ impl PeEmitter {
         }
         Ok(())
     }
+}
 
-    /// Builds the compact `.idata` section containing only active `Win64Import` slots.
-    /// Returns `(idata_bytes, iat_rva, iat_byte_size)`.
-    fn build_idata(idata_rva: u32, active_imports: &[Win64Import]) -> (Vec<u8>, u32, u32) {
+/// Builds the compact `.idata` section containing only active `Win64Import` slots.
+/// Returns `(idata_bytes, iat_rva, iat_byte_size)`.
+pub(super) fn build_compact_idata(
+    idata_rva: u32,
+    active_imports: &[Win64Import],
+) -> (Vec<u8>, u32, u32) {
         let num_imports = active_imports.len();
 
         // IDT: 2 * 20B = 40B (KERNEL32 descriptor + null terminator)
@@ -312,8 +343,8 @@ impl PeEmitter {
         (buf, iat_rva, table_size as u32)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_headers(
+#[allow(clippy::too_many_arguments)]
+fn build_compact_headers(
         text_vsize: u32,
         text_raw_size: u32,
         idata_rva: u32,
@@ -416,7 +447,6 @@ impl PeEmitter {
 
         h
     }
-}
 
 #[inline]
 pub(super) fn put_u16(buf: &mut [u8], pos: &mut usize, val: u16) {
