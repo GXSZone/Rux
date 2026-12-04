@@ -1,0 +1,9 @@
+error[E0382]: Use of moved value `msg`
+  --> <FILE>:12:28
+    |
+ 12 |         total += drop_text(msg);
+    |                  -------------- [1] value `msg` moved here
+ 12 |         total += drop_text(msg);
+    |                            ^^^ [2] value read here after move
+    |
+    = help: borrow `&msg` instead of moving if you still need `msg`

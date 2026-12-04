@@ -1,0 +1,8 @@
+error[E0599]: Unknown variant `Redy` for enum `Status`
+  --> <FILE>:10:9
+    |
+ 10 |         Status::Redy => 1,
+    |         ^^^^^^^^^^^^^^^^^ Unknown variant `Redy` for enum `Status`
+    |
+    = help: did you mean `Status::Ready`?
+    = fix [Replace variant with `Status::Ready`]: `Status::Ready => 0`

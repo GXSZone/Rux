@@ -1,0 +1,9 @@
+error[E0382]: Use of partially moved value `pair`
+  --> <FILE>:22:15
+    |
+ 21 |     let _x = take_str(pair.left);
+    |              ------------------- [1] field of `pair` moved here
+ 22 |     take_pair(pair)
+    |               ^^^^ [2] value read here after move
+    |
+    = help: borrow `&pair` instead of moving if you still need `pair`

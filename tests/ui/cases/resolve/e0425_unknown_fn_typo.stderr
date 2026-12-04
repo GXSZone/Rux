@@ -1,0 +1,8 @@
+error[E0425]: Cannot find function `comput_sum` in this scope
+  --> <FILE>:8:5
+    |
+  8 |     comput_sum(5)
+    |     ^^^^^^^^^^^^^ Cannot find function `comput_sum` in this scope
+    |
+    = help: did you mean function `compute_sum`?
+    = fix [Replace callee with `compute_sum`]: `compute_sum`

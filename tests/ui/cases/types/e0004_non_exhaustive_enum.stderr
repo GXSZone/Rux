@@ -1,0 +1,10 @@
+error[E0004]: Non-exhaustive patterns on `Color`: missing `Blue`
+  --> <FILE>:10:5
+    |
+  3 | enum Color {
+    |      ----- enum `Color` defined here
+ 10 |     match c {
+    |     ^^^^^^^^^ error occurs here
+    |
+    = help: ensure all variants are handled: Color::Blue => 0,
+    = fix [Add missing `Color` match arms]: ` Color::Blue => 0, `

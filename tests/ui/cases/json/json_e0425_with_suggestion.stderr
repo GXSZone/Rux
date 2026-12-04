@@ -1,0 +1,4 @@
+error[E0425]: Cannot find value `alpa` in this scope
+  --> <FILE>:7:5
+    = help: did you mean local variable `alpha`?
+    = fix [Replace with `alpha`]: `alpha`

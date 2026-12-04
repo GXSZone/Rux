@@ -1,0 +1,5 @@
+error[E0609]: No field `_5` on tuple `(i32, i32)`
+  --> <FILE>:5:5
+    |
+  5 |     t.5
+    |     ^^^ No field `_5` on tuple `(i32, i32)`

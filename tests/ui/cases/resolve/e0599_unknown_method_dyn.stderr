@@ -1,0 +1,5 @@
+error[E0599]: No method named `gett` found for trait object `dyn Counter` in the current scope
+  --> <FILE>:20:5
+    |
+ 20 |     d.gett()
+    |     ^^^^^^^^ No method named `gett` found for trait object `dyn Counter` in the current scope

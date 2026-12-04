@@ -1,0 +1,3 @@
+warning: unreachable statement
+  --> <FILE>:8:9
+  note: #[warn(unreachable_code)]

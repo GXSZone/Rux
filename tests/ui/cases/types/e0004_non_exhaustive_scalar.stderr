@@ -1,0 +1,8 @@
+error[E0004]: Non-exhaustive scalar `match`: wildcard `_` arm required
+  --> <FILE>:4:5
+    |
+  4 |     match n {
+    |     ^^^^^^^^^ Non-exhaustive scalar `match`: wildcard `_` arm required
+    |
+    = help: scalar integer `match` requires a catch-all `_ => ...` arm
+    = fix [Add wildcard `_ => 0` arm]: ` _ => 0, `

@@ -1,0 +1,3 @@
+error: function `orphan_fn` is never used
+  --> <FILE>:6:4
+  note: -D dead_code

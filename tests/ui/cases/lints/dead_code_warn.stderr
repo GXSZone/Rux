@@ -1,0 +1,3 @@
+warning: function `never_called` is never used
+  --> <FILE>:5:4
+  note: #[warn(dead_code)]

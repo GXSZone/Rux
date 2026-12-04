@@ -1,0 +1,5 @@
+error[E0004]: Non-exhaustive patterns on `Direction`: missing `South`
+  --> <FILE>:11:5
+  5 | enum Direction {
+    |      --------- enum `Direction` defined here
+    = help: ensure all variants are handled: Direction::South => 0,

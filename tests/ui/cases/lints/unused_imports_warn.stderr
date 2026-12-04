@@ -1,0 +1,3 @@
+warning: unused import `helper`
+  --> <FILE>:11:1
+  note: #[warn(unused_imports)]

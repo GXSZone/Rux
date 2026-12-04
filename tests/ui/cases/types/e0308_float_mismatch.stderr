@@ -1,0 +1,10 @@
+error[E0308]: Mismatched types in binary expression: expected `f32`, found `f64`
+  --> <FILE>:5:19
+    |
+  5 |     let _b: f64 = a + 2.0f64;
+    |                   ^^^^^^^^^^ Mismatched types in binary expression: expected `f32`, found `f64`
+error[E0308]: Mismatched types in let binding: expected `f64`, found `f32`
+  --> <FILE>:5:5
+    |
+  5 |     let _b: f64 = a + 2.0f64;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^ Mismatched types in let binding: expected `f64`, found `f32`

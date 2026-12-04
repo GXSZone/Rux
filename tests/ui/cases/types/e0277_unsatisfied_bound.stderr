@@ -1,0 +1,7 @@
+error[E0277]: The trait bound `Missing: Printable` is not satisfied
+  --> <FILE>:17:5
+    |
+ 17 |     need_print(&m)
+    |     ^^^^^^^^^^^^^^ The trait bound `Missing: Printable` is not satisfied
+    |
+    = help: no implementation of `Printable` found for `Missing`

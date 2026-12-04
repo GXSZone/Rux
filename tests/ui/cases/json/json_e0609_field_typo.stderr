@@ -1,0 +1,3 @@
+error[E0609]: No field `widht` on struct `Box2D`
+  --> <FILE>:12:5
+    = help: did you mean `b.width`?

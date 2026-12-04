@@ -1,0 +1,8 @@
+error[E0425]: Cannot find value `countr` in this scope
+  --> <FILE>:5:17
+    |
+  5 |     let total = countr + 1;
+    |                 ^^^^^^ Cannot find value `countr` in this scope
+    |
+    = help: did you mean local variable `counter`?
+    = fix [Replace with `counter`]: `counter`

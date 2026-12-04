@@ -1,0 +1,11 @@
+error[E0502]: Cannot borrow `x` as mutable because it is also borrowed as immutable
+  --> <FILE>:6:23
+    |
+  5 |     let r: &i32 = &x;
+    |                   -- [1] immutable (`&`) borrow originates here
+  6 |     let m: &mut i32 = &mut x;
+    |                       ^^^^^^ [2] mutable borrow conflicts with active shared loan
+  8 |     *r + *m
+    |     ------- [3] borrow held by `r` stays live until its last NLL use here
+    |
+    = help: Polonius NLL automatically releases `r` right after that last use; move the conflicting statement past it

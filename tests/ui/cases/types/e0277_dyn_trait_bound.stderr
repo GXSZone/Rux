@@ -1,0 +1,7 @@
+error[E0277]: The trait bound `Rock: Speak` is not satisfied
+  --> <FILE>:13:26
+    |
+ 13 |     let _d: &dyn Speak = &r;
+    |                          ^^ The trait bound `Rock: Speak` is not satisfied
+    |
+    = help: no implementation of `Speak` found for `Rock`

@@ -1,0 +1,8 @@
+error[E0609]: No field `x_pss` on struct `Point`
+  --> <FILE>:10:5
+    |
+ 10 |     p.x_pss + p.y_pos
+    |     ^^^^^^^ No field `x_pss` on struct `Point`
+    |
+    = help: did you mean `p.x_pos`?
+    = fix [Replace field with `x_pos`]: `x_pos`

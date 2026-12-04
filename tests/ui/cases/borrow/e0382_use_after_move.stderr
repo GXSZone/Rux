@@ -1,0 +1,9 @@
+error[E0382]: Use of moved value `pkt`
+  --> <FILE>:16:21
+    |
+ 15 |     let a = consume(pkt);
+    |             ------------ [1] value `pkt` moved here
+ 16 |     let b = consume(pkt);
+    |                     ^^^ [2] value read here after move
+    |
+    = help: borrow `&pkt` instead of moving if you still need `pkt`

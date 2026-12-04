@@ -1,0 +1,4 @@
+error[E0308]: Mismatched types in binary expression: expected `f32`, found `f64`
+  --> <FILE>:7:19
+error[E0308]: Mismatched types in let binding: expected `f64`, found `f32`
+  --> <FILE>:7:5
