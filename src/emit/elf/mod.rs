@@ -9,6 +9,7 @@
 //! (plus parent `EmittedBinary`), maintaining zero cross-coupling with sibling `emit` backends.
 
 mod dyn_elf;
+mod dyn_so;
 mod tables;
 
 #[cfg(test)]
@@ -135,6 +136,11 @@ impl ElfEmitter {
             bytes: out,
             entry_vaddr,
         })
+    }
+
+    /// Packages a relocated `LinkedImage` into a PIC Linux ELF64 shared object (`.so`).
+    pub fn emit_shared(image: &LinkedImage) -> Result<EmittedBinary, String> {
+        dyn_so::emit_shared(image)
     }
 
     /// Synthesizes the Linux x86_64 SysV `_start` stub with `argc`/`argv[1..=2]` integer parsing.

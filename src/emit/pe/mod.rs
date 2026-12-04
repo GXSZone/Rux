@@ -4,6 +4,7 @@
 //! `ContainerBreakdown` / `EmittedBinary`), maintaining complete orthogonality from all
 //! frontend, MIR, ISA, and sibling `emit` backends.
 
+mod edata;
 mod idata_ext;
 mod stub;
 #[cfg(test)]
@@ -221,6 +222,12 @@ impl PeEmitter {
             bytes: out,
             entry_vaddr: IMAGE_BASE + (TEXT_RVA as u64),
         })
+    }
+
+    /// Packages a relocated `LinkedImage` into a Windows x86_64 PE32+ DLL (`.dll`).
+    pub fn emit_dll(image: &LinkedImage) -> Result<EmittedBinary, String> {
+        Self::validate_image(image)?;
+        edata::emit_dll(image)
     }
 
     fn validate_image(image: &LinkedImage) -> Result<(), String> {
