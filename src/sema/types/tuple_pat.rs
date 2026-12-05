@@ -425,6 +425,17 @@ fn check_variant_pat_against_type(
     report: &mut SemaReport,
 ) {
     let base_ty = scrut_ty.strip_ref();
+    if subpats.is_empty() {
+        if let TypeKind::Struct(sidx) = base_ty.classify() {
+            if let Some(sdef) = table.structs.get(sidx) {
+                let sname = table.symbols.resolve(sdef.name);
+                let pname = table.symbols.resolve(enum_name);
+                if sdef.name == enum_name || sname == pname || sname.ends_with(&format!("::{}", pname)) {
+                    return;
+                }
+            }
+        }
+    }
     if is_concrete_type(base_ty) && !matches!(base_ty.classify(), TypeKind::Enum(_)) {
         report.push_simple(
             "E0308",
@@ -762,7 +773,7 @@ fn integer_ranges_cover(pats: &[&MatchPatKind], min_val: i64, max_val: i64) -> b
 }
 
 fn tuple_pats_exhaustive(
-    _table: &AstTable,
+    table: &AstTable,
     pats: &[&MatchPatKind],
     elem_types: &[TypeId],
 ) -> bool {
@@ -783,35 +794,71 @@ fn tuple_pats_exhaustive(
     if tuple_rows.is_empty() {
         return false;
     }
+    tuple_rows_exhaustive(table, &tuple_rows, elem_types)
+}
+
+fn tuple_rows_exhaustive(
+    table: &AstTable,
+    rows: &[&[MatchPatKind]],
+    elem_types: &[TypeId],
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    if elem_types.is_empty() {
+        return true;
+    }
     let first_ty = elem_types[0].strip_ref();
     if first_ty == TypeId::BOOL {
-        let mut true_rest: Vec<&MatchPatKind> = Vec::new();
-        let mut false_rest: Vec<&MatchPatKind> = Vec::new();
-        for row in &tuple_rows {
-            match &row[0] {
-                MatchPatKind::BoolLit(true) => {
-                    if row.len() == 1 {
-                        true_rest.push(&row[0]);
-                    } else if row[1..].iter().all(pat_is_irrefutable) {
-                        true_rest.push(&row[0]);
-                    }
-                }
-                MatchPatKind::BoolLit(false) => {
-                    if row.len() == 1 || row[1..].iter().all(pat_is_irrefutable) {
-                        false_rest.push(&row[0]);
-                    }
-                }
-                p0 if pat_is_irrefutable(p0) => {
-                    if row.len() == 1 || row[1..].iter().all(pat_is_irrefutable) {
-                        return true;
-                    }
-                }
-                _ => {}
+        for expected in [false, true] {
+            let sub: Vec<&[MatchPatKind]> = rows
+                .iter()
+                .filter(|r| match &r[0] {
+                    MatchPatKind::BoolLit(b) => *b == expected,
+                    p => pat_is_irrefutable(p),
+                })
+                .map(|r| &r[1..])
+                .collect();
+            if !tuple_rows_exhaustive(table, &sub, &elem_types[1..]) {
+                return false;
             }
         }
-        return !true_rest.is_empty() && !false_rest.is_empty();
+        return true;
     }
-    false
+    if let TypeKind::Enum(eidx) = first_ty.classify() {
+        if let Some(edef) = table.enums.get(eidx) {
+            if !edef.variants.is_empty() && edef.variants.len() <= 32 {
+                for v in &edef.variants {
+                    let vn = table.symbols.resolve(v.name);
+                    let sub: Vec<&[MatchPatKind]> = rows
+                        .iter()
+                        .filter(|r| {
+                            let mut alts = Vec::new();
+                            flatten_or_pats(&r[0], &mut alts);
+                            alts.into_iter().any(|p| match p {
+                                MatchPatKind::Variant { variant_name, subpats, .. } => {
+                                    (*variant_name == v.name || table.symbols.resolve(*variant_name) == vn)
+                                        && subpats.iter().all(pat_is_irrefutable)
+                                }
+                                other => pat_is_irrefutable(other),
+                            })
+                        })
+                        .map(|r| &r[1..])
+                        .collect();
+                    if !tuple_rows_exhaustive(table, &sub, &elem_types[1..]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    let sub: Vec<&[MatchPatKind]> = rows
+        .iter()
+        .filter(|r| pat_is_irrefutable(&r[0]))
+        .map(|r| &r[1..])
+        .collect();
+    tuple_rows_exhaustive(table, &sub, &elem_types[1..])
 }
 
 /// Validates a `StmtView::LetElse(le_idx)` statement:

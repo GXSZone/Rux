@@ -538,9 +538,10 @@ impl<'a> PodParser<'a> {
         };
         let (stages, out_elem_ty, enum_idx_sym, _is_borrowed) =
             self.parse_iter_chain_stages(init_elem_ty, is_slice, starts_enumerated);
-        if stages
-            .iter()
-            .any(|st| matches!(st, IterStage::FilterMap { .. }))
+        if self.peek().kind == TokenKind::Dot
+            || stages
+                .iter()
+                .any(|st| matches!(st, IterStage::FilterMap { .. }))
         {
             self.cursor = saved_cursor;
             self.errors.truncate(saved_err_len);

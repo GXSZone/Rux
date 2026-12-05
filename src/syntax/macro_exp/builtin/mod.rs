@@ -137,6 +137,38 @@ impl<'a> PodParser<'a> {
         macro_name: &str,
         out: &mut Vec<(StmtView, Span)>,
     ) {
+        self.parse_assert_macro_inner(kw, macro_name, true, out);
+    }
+
+    pub(in crate::syntax) fn parse_assert_macro_expr(
+        &mut self,
+        kw: Token,
+        macro_name: &str,
+    ) -> ExprId {
+        let mut stmts = Vec::new();
+        self.parse_assert_macro_inner(kw, macro_name, false, &mut stmts);
+        let sp = stmts
+            .last()
+            .map(|&(_, s)| Span::new(kw.span.start, s.end))
+            .unwrap_or(kw.span);
+        let (stmt_start, stmt_len) = self.table.pod.push_stmts(&stmts);
+        self.table.pod.push_expr(
+            crate::core::pod_ast::ExprView::Block {
+                stmt_start,
+                stmt_len: stmt_len as u16,
+                tail: crate::core::ExprId::NONE,
+            },
+            sp,
+        )
+    }
+
+    fn parse_assert_macro_inner(
+        &mut self,
+        kw: Token,
+        macro_name: &str,
+        consume_semi: bool,
+        out: &mut Vec<(StmtView, Span)>,
+    ) {
         let parse_expr = self.parse_expr_hook;
         self.advance(); // `!`
         self.expect(TokenKind::LParen, "`(`");
@@ -149,7 +181,7 @@ impl<'a> PodParser<'a> {
                 let cond = parse_expr(self, 0);
                 self.skip_assert_trailing_args();
                 let rp = self.expect(TokenKind::RParen, "`)`");
-                let end_pos = self.consume_optional_macro_semi(rp.span.end);
+                let end_pos = if consume_semi { self.consume_optional_macro_semi(rp.span.end) } else { rp.span.end };
                 build_assert_stmt(
                     &mut self.table,
                     cond,
@@ -164,7 +196,7 @@ impl<'a> PodParser<'a> {
                 let rhs = parse_expr(self, 0);
                 self.skip_assert_trailing_args();
                 let rp = self.expect(TokenKind::RParen, "`)`");
-                let end_pos = self.consume_optional_macro_semi(rp.span.end);
+                let end_pos = if consume_semi { self.consume_optional_macro_semi(rp.span.end) } else { rp.span.end };
                 build_assert_eq_stmt(
                     &mut self.table,
                     lhs,
@@ -180,7 +212,7 @@ impl<'a> PodParser<'a> {
                 let rhs = parse_expr(self, 0);
                 self.skip_assert_trailing_args();
                 let rp = self.expect(TokenKind::RParen, "`)`");
-                let end_pos = self.consume_optional_macro_semi(rp.span.end);
+                let end_pos = if consume_semi { self.consume_optional_macro_semi(rp.span.end) } else { rp.span.end };
                 build_assert_ne_stmt(
                     &mut self.table,
                     lhs,

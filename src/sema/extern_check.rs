@@ -98,6 +98,9 @@ pub(super) fn validate_extern_and_ffi(table: &AstTable, report: &mut SemaReport)
     }
 
     for st in ext.extern_statics {
+        if st.link_name.starts_with("__rux_local_static::") {
+            continue;
+        }
         let ctx = format!("`extern static` `{}`", table.symbols.resolve(st.local_name));
         check_ffi_safe_type(table, st.ty, &ctx, st.span, report, 0);
     }
@@ -355,7 +358,10 @@ pub(super) fn check_extern_static_read(
         .view()
         .extern_statics
         .iter()
-        .any(|s| s.local_name == sym)
+        .any(|s| {
+            s.local_name == sym
+                && (!s.link_name.starts_with("__rux_local_static::") || s.is_mut)
+        })
         && !checker.is_in_unsafe()
     {
         report.push_simple(
@@ -400,7 +406,9 @@ pub(super) fn check_extern_static_raw_addr(
                     .iter()
                     .find(|s| s.local_name == sym)
                 {
-                    if !checker.is_in_unsafe() {
+                    let requires_unsafe =
+                        !st.link_name.starts_with("__rux_local_static::") || st.is_mut;
+                    if requires_unsafe && !checker.is_in_unsafe() {
                         report.push_simple(
                             "E0133",
                             format!(
@@ -459,7 +467,8 @@ pub(super) fn check_extern_static_assign(
         return false;
     };
     let sname = table.symbols.resolve(target);
-    if !checker.is_in_unsafe() {
+    let requires_unsafe = !st.link_name.starts_with("__rux_local_static::") || st.is_mut;
+    if requires_unsafe && !checker.is_in_unsafe() {
         report.push_simple(
             "E0133",
             format!(

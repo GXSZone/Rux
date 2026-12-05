@@ -8,6 +8,7 @@ mod adt_sugar;
 mod attrs;
 mod expr_infer;
 mod expr_kinds;
+pub(in crate::syntax) mod item_ext;
 pub(in crate::syntax) mod layout;
 pub(in crate::syntax) mod state;
 pub(in crate::syntax) mod sugar;

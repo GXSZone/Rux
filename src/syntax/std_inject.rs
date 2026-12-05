@@ -371,7 +371,7 @@ fn classify_std_path_deps(
         }
         "collections" => {
             mask.insert(StdModuleMask::CORE_ALLOC);
-            if matches!(sub2, "BTreeMap" | "BTreeSet" | "VecDeque") {
+            if matches!(sub2, "BTreeMap" | "BTreeSet" | "VecDeque" | "HashSet") {
                 mask.insert(StdModuleMask::COLLECTIONS_EXT);
                 inject_mask.insert(StdModuleMask::COLLECTIONS_EXT);
             }
@@ -475,7 +475,7 @@ fn classify_unqualified_std_ident(
             mask.insert(StdModuleMask::CORE_ALLOC);
             inject_mask.insert(StdModuleMask::CORE_ALLOC);
         }
-        "BTreeMap" | "BTreeSet" | "VecDeque" if is_path_or_generic => {
+        "BTreeMap" | "BTreeSet" | "VecDeque" | "HashSet" if is_path_or_generic => {
             mask.insert(StdModuleMask::COLLECTIONS_EXT);
             inject_mask.insert(StdModuleMask::COLLECTIONS_EXT);
         }

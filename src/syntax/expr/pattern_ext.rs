@@ -411,7 +411,15 @@ impl<'a> PodParser<'a> {
             return MatchPatKind::Wildcard;
         }
 
-        let mut segs = vec![first_lex.clone()];
+        let resolved_first = if first_lex == "Self" {
+            self.current_impl
+                .as_ref()
+                .map(|c| c.target_name.clone())
+                .unwrap_or_else(|| first_lex.clone())
+        } else {
+            first_lex.clone()
+        };
+        let mut segs = vec![resolved_first];
         while self.peek().kind == TokenKind::ColonColon {
             self.advance();
             let (_, seg_idx) = self.expect_idx(TokenKind::Ident, "pattern path segment");
@@ -495,6 +503,22 @@ impl<'a> PodParser<'a> {
     ) -> MatchPatKind {
         let var_str = segs.pop().unwrap_or_default();
         let raw_base = (!segs.is_empty()).then(|| segs.join("::"));
+        if !has_tuple_args && !has_struct_args {
+            if let Some(ref rb) = raw_base {
+                let const_sym = self.table.symbols.intern(&format!("{}::{}", rb, var_str));
+                if expected_ty.is_some_and(|t| t.strip_ref().is_integer()) {
+                    if let Some(&v) = self.const_values.get(&const_sym) {
+                        return MatchPatKind::IntLit(v as i64);
+                    } else if let Some(&(bits, _)) = self.const_int64_values.get(&const_sym) {
+                        return MatchPatKind::IntLit(bits as i64);
+                    }
+                }
+                if let Some((_, sdef)) = self.lookup_struct_by_name(rb) {
+                    let (sname, vname) = (sdef.name, self.table.symbols.intern(&var_str));
+                    return MatchPatKind::Variant { enum_name: sname, variant_name: vname, subpats: Vec::new() };
+                }
+            }
+        }
         let enum_name =
             self.resolve_enum_name_for_pat(scrutinee, raw_base.as_deref(), &var_str, expected_ty);
         let variant_name = self.table.symbols.intern(&var_str);
@@ -552,27 +576,55 @@ impl<'a> PodParser<'a> {
 
         if has_struct_args {
             self.advance(); // `{`
-            let mut subpats = Vec::new();
-            let struct_fields: Vec<(SymbolId, TypeId)> = self
-                .lookup_struct_by_name(&var_str)
-                .or_else(|| {
-                    raw_base
-                        .as_deref()
-                        .and_then(|b| self.lookup_struct_by_name(&format!("{}::{}", b, var_str)))
-                })
-                .map(|(_, sd)| sd.fields.iter().map(|f| (f.name, f.ty)).collect())
+            let variant_field_names = self
+                .enum_variant_fields
+                .get(&(enum_name, variant_name))
+                .cloned()
                 .unwrap_or_default();
+            let variant_payload_tys: Vec<TypeId> = self
+                .lookup_enum(enum_name)
+                .and_then(|(_, ed)| ed.variants.iter().find(|v| v.name == variant_name))
+                .map(|v| v.payload_types.clone())
+                .unwrap_or_default();
+            let struct_fields: Vec<(SymbolId, TypeId)> = if !variant_field_names.is_empty() {
+                variant_field_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &fn_sym)| {
+                        (
+                            fn_sym,
+                            variant_payload_tys.get(i).copied().unwrap_or(TypeId::I32),
+                        )
+                    })
+                    .collect()
+            } else {
+                self.lookup_struct_by_name(&var_str)
+                    .or_else(|| {
+                        raw_base
+                            .as_deref()
+                            .and_then(|b| self.lookup_struct_by_name(&format!("{}::{}", b, var_str)))
+                    })
+                    .map(|(_, sd)| sd.fields.iter().map(|f| (f.name, f.ty)).collect())
+                    .unwrap_or_default()
+            };
+            let mut named_subpats: Vec<(SymbolId, MatchPatKind)> = Vec::new();
             while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
                 if self.peek().kind == TokenKind::DotDot {
                     self.advance();
                     break;
                 }
-                let is_mut = if self.peek().kind == TokenKind::KwMut {
+                let mut is_mut = false;
+                let mut is_ref = false;
+                while matches!(self.peek().kind, TokenKind::KwMut)
+                    || (self.peek().kind == TokenKind::Ident && self.peek_lex() == "ref")
+                {
+                    if self.peek().kind == TokenKind::KwMut {
+                        is_mut = true;
+                    } else {
+                        is_ref = true;
+                    }
                     self.advance();
-                    true
-                } else {
-                    false
-                };
+                }
                 if self.peek().kind != TokenKind::Ident {
                     self.advance();
                     continue;
@@ -587,19 +639,20 @@ impl<'a> PodParser<'a> {
                 if self.peek().kind == TokenKind::Colon {
                     self.advance();
                     let sub = self.parse_pat_with_expected(scrutinee, field_ty, bindings);
-                    subpats.push(sub);
+                    named_subpats.push((fsym, sub));
                 } else {
+                    let fty = field_ty.unwrap_or(TypeId::I32);
                     push_unique_binding(
                         bindings,
                         PatBindingInfo {
                             sym: fsym,
-                            ty: field_ty.unwrap_or(TypeId::I32),
+                            ty: fty,
                             is_mut,
-                            is_ref: false,
-                            is_borrowed_payload: false,
+                            is_ref,
+                            is_borrowed_payload: is_ref || fty.is_explicit_ref(),
                         },
                     );
-                    subpats.push(MatchPatKind::Binding(fsym));
+                    named_subpats.push((fsym, MatchPatKind::Binding(fsym)));
                 }
                 if self.peek().kind == TokenKind::Comma {
                     self.advance();
@@ -608,6 +661,20 @@ impl<'a> PodParser<'a> {
                 }
             }
             self.expect(TokenKind::RBrace, "`}`");
+            let subpats: Vec<MatchPatKind> = if variant_field_names.is_empty() {
+                named_subpats.into_iter().map(|(_, p)| p).collect()
+            } else {
+                variant_field_names
+                    .iter()
+                    .map(|&fn_sym| {
+                        named_subpats
+                            .iter()
+                            .find(|&&(k, _)| k == fn_sym)
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or(MatchPatKind::Wildcard)
+                    })
+                    .collect()
+            };
             return MatchPatKind::Variant {
                 enum_name,
                 variant_name,

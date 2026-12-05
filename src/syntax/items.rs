@@ -12,7 +12,6 @@ use crate::core::pod_ast::{
 use crate::core::Span;
 use crate::syntax::state::GenericTemplate;
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
-use crate::syntax::parser::layout::ParsedStructField;
 use crate::syntax::state::{ParseError, ParsedAttrFlags, PodParser};
 
 fn is_builtin_std_generic_template(name: &str) -> bool {
@@ -22,6 +21,7 @@ fn is_builtin_std_generic_template(name: &str) -> bool {
             "Box"
                 | "Vec"
                 | "HashMap"
+                | "HashSet"
                 | "BTreeMap"
                 | "BTreeSet"
                 | "VecDeque"
@@ -197,6 +197,7 @@ impl<'a> PodParser<'a> {
 
     fn parse_item_sequence(&mut self, stop_on_rbrace: bool) {
         self.precollect_generic_fn_templates(stop_on_rbrace);
+        self.precollect_fn_sigs_in_scope(stop_on_rbrace);
         let mut pending_attrs = ParsedAttrFlags::default();
         let mut pending_test_meta = TestAttrMeta::default();
         let mut pending_lint_attrs: Vec<LintAttrEntry> = Vec::new();
@@ -242,7 +243,36 @@ impl<'a> PodParser<'a> {
             match self.peek().kind {
                 TokenKind::KwMod => self.parse_mod_decl(attrs),
                 TokenKind::KwUse => self.parse_use_decl(),
-                TokenKind::KwConst => self.parse_const_decl(),
+                TokenKind::KwConst => {
+                    if self.is_const_fn_start() {
+                        let fn_before = self.table.functions.len();
+                        self.parse_function(attrs);
+                        self.record_pending_fn_attrs(fn_before, test_meta, lint_attrs);
+                    } else {
+                        self.parse_const_decl();
+                    }
+                }
+                TokenKind::Ident if self.peek_lex() == "static" => self.parse_static_decl(),
+                TokenKind::Ident if self.peek_lex() == "type" => {
+                    self.advance();
+                    if Self::is_ident_like(self.peek().kind) {
+                        let (_, tidx) = self.advance_idx();
+                        let tname = self.lex_at(tidx).to_string();
+                        self.skip_angle_args();
+                        if self.peek().kind == TokenKind::Eq {
+                            self.advance();
+                            let rhs_ty = self.parse_type();
+                            self.type_aliases.insert(self.qualify_in_mod(&tname), rhs_ty);
+                            self.type_aliases.insert(tname, rhs_ty);
+                        }
+                    }
+                    while !self.is_eof() && self.peek().kind != TokenKind::Semi {
+                        self.advance();
+                    }
+                    if self.peek().kind == TokenKind::Semi {
+                        self.advance();
+                    }
+                }
                 TokenKind::KwTrait => self.parse_trait_decl(attrs.lang_item),
                 TokenKind::Ident
                     if self.peek_lex() == "auto" && self.peek_n(1).kind == TokenKind::KwTrait =>
@@ -564,18 +594,47 @@ impl<'a> PodParser<'a> {
 
     fn parse_top_struct(&mut self, attrs: ParsedAttrFlags) {
         if self.peek_n(2).kind == TokenKind::Lt {
+            let saved = self.cursor;
             let _kw = self.expect(TokenKind::KwStruct, "`struct`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "struct name");
             let name = self.lex_at(name_idx).to_string();
+            let type_params = self.parse_generic_param_names();
+            if type_params.is_empty() {
+                self.cursor = saved;
+                self.parse_concrete_struct(attrs.derive_copy, attrs.repr, attrs.lang_item);
+                return;
+            }
             if let Some(lang) = attrs.lang_item {
                 let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
                 self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, sym));
             }
-            let type_params = self.parse_generic_param_names();
-            while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
+            while !self.is_eof()
+                && !matches!(
+                    self.peek().kind,
+                    TokenKind::LBrace | TokenKind::LParen | TokenKind::Semi
+                )
+            {
                 self.advance();
             }
-            let body_tokens = self.capture_body_tokens();
+            let body_tokens = if self.peek().kind == TokenKind::LBrace {
+                self.capture_body_tokens()
+            } else {
+                let start = self.cursor;
+                while !self.is_eof() && self.peek().kind != TokenKind::Semi {
+                    self.advance();
+                }
+                if self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                }
+                let end = self.cursor.saturating_sub(1);
+                crate::syntax::generics::snapshot_body_tokens(
+                    self.source,
+                    &self.tokens,
+                    self.token_lexemes.as_deref(),
+                    start,
+                    end,
+                )
+            };
             self.generic_templates.insert(
                 name.clone(),
                 GenericTemplate {
@@ -594,14 +653,20 @@ impl<'a> PodParser<'a> {
 
     fn parse_top_enum(&mut self, attrs: ParsedAttrFlags) {
         if self.peek_n(2).kind == TokenKind::Lt {
+            let saved = self.cursor;
             let _kw = self.expect(TokenKind::KwEnum, "`enum`");
             let (_, name_idx) = self.expect_idx(TokenKind::Ident, "enum name");
             let name = self.lex_at(name_idx).to_string();
+            let type_params = self.parse_generic_param_names();
+            if type_params.is_empty() {
+                self.cursor = saved;
+                self.parse_concrete_enum(attrs.repr, attrs.lang_item);
+                return;
+            }
             if let Some(lang) = attrs.lang_item {
                 let sym = self.table.symbols.intern(&self.qualify_in_mod(&name));
                 self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, sym));
             }
-            let type_params = self.parse_generic_param_names();
             while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                 self.advance();
             }
@@ -679,6 +744,7 @@ impl<'a> PodParser<'a> {
                 {
                     sub.parse_async_function(attrs)
                 }
+                TokenKind::KwConst if sub.is_const_fn_start() => sub.parse_function(attrs),
                 TokenKind::KwFn | TokenKind::KwUnsafe => sub.parse_function(attrs),
                 _ => {
                     sub.advance();
@@ -733,63 +799,12 @@ impl<'a> PodParser<'a> {
             });
         }
         self.skip_angle_args();
-        self.expect(TokenKind::LBrace, "`{`");
-        let mut parsed_fields = Vec::new();
-        let mut field_borrows = Vec::new();
-        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
-            let mut field_attrs = ParsedAttrFlags::default();
-            while self.peek().kind == TokenKind::Hash {
-                let sp = self.peek().span;
-                let f = self.parse_attribute_flags();
-                field_attrs.merge_from(f, &mut self.errors, sp);
-            }
-            if self.peek().kind == TokenKind::RBrace {
-                break;
-            }
-            if field_attrs.cfg_disabled {
-                while !self.is_eof()
-                    && !matches!(
-                        self.peek().kind,
-                        TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace
-                    )
-                {
-                    self.advance();
-                }
-                if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
-                    self.advance();
-                }
-                continue;
-            }
-            self.skip_visibility();
-            let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field name");
-            let f_sym = self.intern_at(f_idx);
-            self.expect(TokenKind::Colon, "`:`");
-            let (raw_ty, mut f_borrow) = self.parse_type_with_borrow();
-            let mut f_ty = raw_ty;
-            if f_borrow.is_none() {
-                f_borrow = f_ty.borrow_kind();
-            }
-            if f_borrow.is_some() && f_ty.is_explicit_ref() && !f_ty.is_dyn_fat_ptr() {
-                f_ty = f_ty.strip_one_ref();
-            }
-            parsed_fields.push(ParsedStructField {
-                tok: f_tok,
-                name: f_sym,
-                ty: f_ty,
-                borrow: f_borrow,
-                raw_ty,
-            });
-            field_borrows.push(f_borrow);
-            if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
-                self.advance();
-            }
-        }
-        let rb = self.expect(TokenKind::RBrace, "`}`");
+        let (parsed_fields, field_borrows, end_sp) = self.parse_concrete_struct_body(name);
         self.finalize_struct_def(
             sidx,
             name,
             name_tok.span,
-            Span::new(kw.span.start, rb.span.end),
+            Span::new(kw.span.start, end_sp.end),
             is_copy,
             repr,
             &parsed_fields,
@@ -934,25 +949,8 @@ impl<'a> PodParser<'a> {
             }
             let (v_tok, v_idx) = self.expect_idx(TokenKind::Ident, "enum variant");
             let v_sym = self.intern_at(v_idx);
-            let mut payload_types = Vec::new();
-            let mut v_end = v_tok.span.end;
-            if self.peek().kind == TokenKind::LParen {
-                self.advance();
-                while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                    payload_types.push(self.parse_elem_type_preserving_borrow());
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                    }
-                }
-                v_end = self.expect(TokenKind::RParen, "`)`").span.end;
-            } else if self.peek().kind == TokenKind::Eq {
-                self.advance();
-                let d_tok = self.advance();
-                if let TokenKind::IntLit(v) = d_tok.kind {
-                    discr = v;
-                    v_end = d_tok.span.end;
-                }
-            }
+            let (payload_types, v_end) =
+                self.parse_enum_variant_payload(name, v_sym, v_tok, &mut discr);
             let p_slots: u32 = payload_types.iter().map(|&t| self.type_slots(t)).sum();
             if p_slots > max_payload_slots {
                 max_payload_slots = p_slots;

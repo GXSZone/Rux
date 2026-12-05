@@ -16,9 +16,28 @@ use std::collections::HashMap;
 pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
     cname.starts_with("__rux_")
         || cname.starts_with("intrinsic::")
+        || cname.strip_prefix("__Option_").and_then(|s| s.split_once("::")).is_some_and(|(_, m)| {
+            matches!(m, "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "is_some" | "is_none" | "map" | "and_then" | "or_else" | "filter" | "copied" | "cloned" | "as_ref" | "as_deref" | "ok_or" | "ok_or_else")
+        })
+        || cname.strip_prefix("__Result_").and_then(|s| s.split_once("::")).is_some_and(|(_, m)| {
+            matches!(m, "unwrap" | "expect" | "unwrap_err" | "unwrap_or" | "unwrap_or_else" | "is_ok" | "is_err" | "ok" | "err" | "map" | "map_err" | "and_then" | "or_else" | "as_ref")
+        })
+        || cname.split_once("::").is_some_and(|(pfx, m)| {
+            matches!(pfx, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
+                && matches!(m, "from" | "min" | "max" | "clamp" | "is_multiple_of" | "is_power_of_two" | "next_power_of_two" | "saturating_add" | "saturating_sub" | "saturating_mul" | "checked_add" | "checked_sub" | "checked_mul" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "rotate_left" | "rotate_right" | "to_le_bytes" | "to_be_bytes" | "from_le_bytes" | "from_be_bytes" | "leading_zeros" | "trailing_zeros" | "count_ones")
+        })
         || matches!(
             cname,
             "fs_write"
+                | "str::to_string"
+                | "ImplTrait::into"
+                | "Default::default"
+                | "Vec::into_iter"
+                | "HashMap::into_iter"
+                | "Self::map"
+                | "Self::collect"
+                | "Self::min"
+                | "Self::max"
                 | "fs_size"
                 | "fs_read_byte"
                 | "os_alloc_page"
@@ -33,8 +52,14 @@ pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
                 | "String::len" | "String::is_empty" | "String::capacity" | "String::clear"
                 | "String::as_bytes" | "String::as_str" | "String::as_ptr" | "String::byte_at"
                 | "Vec::new" | "Vec::with_capacity" | "Vec::push" | "Vec::pop"
+                | "Vec::extend_from_slice" | "Vec::extend" | "Vec::sort" | "Vec::sort_by" | "Vec::sort_by_key"
+                | "Vec::retain" | "Vec::dedup" | "Vec::reverse" | "Vec::truncate" | "Vec::reserve" | "Vec::resize"
                 | "Vec::len" | "Vec::is_empty" | "Vec::capacity" | "Vec::clear"
-                | "Vec::as_ptr" | "Vec::as_mut_ptr"
+                | "Vec::as_ptr" | "Vec::as_mut_ptr" | "Vec::as_slice" | "Vec::as_mut_slice"
+                | "Vec::iter" | "Vec::iter_mut" | "Vec::first" | "Vec::last" | "Vec::get" | "Vec::get_mut"
+                | "u8::from" | "u16::from" | "u32::from" | "u64::from" | "usize::from"
+                | "i8::from" | "i16::from" | "i32::from" | "i64::from" | "isize::from"
+                | "__rux_range" | "__rux_range_inclusive" | "Range::contains"
                 | "Array::as_ptr" | "Array::as_mut_ptr"
                 | "str::as_ptr" | "str::as_mut_ptr"
                 | "HashMap::new"
@@ -105,6 +130,46 @@ pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
         )
         || is_atomic_builtin_callee(cname)
         || is_async_builtin_callee(cname)
+        || is_primitive_assoc_builtin_callee(cname)
+}
+
+#[inline]
+fn is_primitive_assoc_builtin_callee(cname: &str) -> bool {
+    if matches!(
+        cname,
+        "char::from_u32" | "core::char::from_u32" | "std::char::from_u32"
+    ) {
+        return true;
+    }
+    let Some((ty_pfx, method)) = cname.split_once("::") else {
+        return false;
+    };
+    let is_int_ty = matches!(
+        ty_pfx,
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
+    );
+    is_int_ty
+        && matches!(
+            method,
+            "from_str_radix"
+                | "from_le_bytes"
+                | "from_be_bytes"
+                | "from_ne_bytes"
+                | "to_le_bytes"
+                | "to_be_bytes"
+                | "to_ne_bytes"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "rotate_left"
+                | "rotate_right"
+                | "trailing_zeros"
+                | "leading_zeros"
+                | "count_ones"
+        )
 }
 
 pub(in crate::sema) fn scan_last_uses(
@@ -778,6 +843,47 @@ pub(super) fn check_param_owned_non_copy(
                             | "as_bytes"
                             | "as_ptr"
                             | "as_mut_ptr"
+                            | "as_slice"
+                            | "as_mut_slice"
+                            | "extend_from_slice"
+                            | "extend"
+                            | "sort"
+                            | "sort_by"
+                            | "sort_by_key"
+                            | "retain"
+                            | "dedup"
+                            | "reverse"
+                            | "truncate"
+                            | "reserve"
+                            | "resize"
+                            | "get_or_init"
+                            | "read"
+                            | "write"
+                            | "try_read"
+                            | "try_write"
+                            | "lock"
+                            | "try_lock"
+                            | "unwrap_or_else"
+                            | "unwrap_or"
+                            | "map_or"
+                            | "map_or_else"
+                            | "and_then"
+                            | "or_else"
+                            | "as_deref"
+                            | "to_vec"
+                            | "to_owned"
+                            | "get_mut"
+                            | "first_mut"
+                            | "last_mut"
+                            | "chunks"
+                            | "windows"
+                            | "position"
+                            | "rposition"
+                            | "binary_search"
+                            | "min"
+                            | "max"
+                            | "clamp"
+                            | "zip"
                             | "as_path"
                             | "exists"
                             | "is_file"

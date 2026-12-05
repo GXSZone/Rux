@@ -83,6 +83,37 @@ impl<'a> PodParser<'a> {
         let expr_hook = self.parse_expr_hook;
         let mut provided = Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::DotDot {
+                let dd = self.advance();
+                let base_e = expr_hook(self, 0);
+                let base_sp = self.span_of(base_e);
+                let fru_sym = self.fresh_synth_sym("fru");
+                self.pending_stmts.push((
+                    crate::core::pod_ast::StmtView::Let {
+                        name: fru_sym,
+                        mutable: false,
+                        ty: TypeId::UNKNOWN,
+                        init: base_e,
+                    },
+                    Span::new(dd.span.start, base_sp.end),
+                ));
+                if let Some(fs) = expected_fields {
+                    for &(f_sym, _) in fs {
+                        if !provided.iter().any(|&(k, _)| k == f_sym) {
+                            let bvar = self.table.pod.push_expr(ExprView::Var(fru_sym), dd.span);
+                            let facc = self.table.pod.push_expr(
+                                ExprView::FieldAccess { base: bvar, field: f_sym },
+                                dd.span,
+                            );
+                            provided.push((f_sym, facc));
+                        }
+                    }
+                }
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                }
+                break;
+            }
             let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field initializer");
             let f_sym = self.intern_at(f_idx);
             let field_ty = expected_fields.and_then(|fs| {

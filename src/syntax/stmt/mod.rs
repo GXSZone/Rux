@@ -19,8 +19,18 @@ impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn parse_const_decl(&mut self) {
         let kw = self.expect(TokenKind::KwConst, "`const`");
         let (_, name_idx) = self.expect_idx(TokenKind::Ident, "constant name");
+        let raw_name = self.lex_at(name_idx).to_string();
         let short_sym = self.intern_at(name_idx);
-        let qual_name = self.qualify_in_mod(self.lex_at(name_idx));
+        let impl_qual_sym = self.current_impl.as_ref().map(|ctx| {
+            self.table
+                .symbols
+                .intern(&format!("{}::{}", ctx.target_name, raw_name))
+        });
+        let qual_name = if let Some(ref ctx) = self.current_impl {
+            self.qualify_in_mod(&format!("{}::{}", ctx.target_name, raw_name))
+        } else {
+            self.qualify_in_mod(&raw_name)
+        };
         let qual_sym = self.table.symbols.intern(&qual_name);
         let mut const_ty = TypeId::UNKNOWN;
         if self.peek().kind == TokenKind::Colon {
@@ -30,14 +40,22 @@ impl<'a> PodParser<'a> {
         self.expect(TokenKind::Eq, "`=`");
         let prev_exp_int = self.expected_int_ty;
         self.expected_int_ty = Self::is_64bit_int_ty(const_ty).then_some(const_ty);
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
         let expr = self.parse_expr(0);
+        self.pending_stmts = saved_pending;
         self.expected_int_ty = prev_exp_int;
         let semi = self.expect(TokenKind::Semi, "`;`");
+        if raw_name == "_" {
+            return;
+        }
         if const_ty.strip_ref() == TypeId::STR {
             if let Some((ExprView::StrLit(str_sym), _)) = self.table.pod.expr_node(expr) {
                 let s_val = self.table.symbols.resolve(str_sym).to_string();
                 self.const_str_values.insert(short_sym, s_val.clone());
                 self.const_str_values.insert(qual_sym, s_val.clone());
+                if let Some(isym) = impl_qual_sym {
+                    self.const_str_values.insert(isym, s_val.clone());
+                }
                 self.table.cold.push_const_str(qual_sym, s_val);
                 self.table.constants.push(ConstDef {
                     name: qual_sym,
@@ -56,6 +74,9 @@ impl<'a> PodParser<'a> {
             );
             self.const_int64_values.insert(short_sym, (bits, const_ty));
             self.const_int64_values.insert(qual_sym, (bits, const_ty));
+            if let Some(isym) = impl_qual_sym {
+                self.const_int64_values.insert(isym, (bits, const_ty));
+            }
             self.table.constants.push(ConstDef {
                 name: qual_sym,
                 value: bits as i32,
@@ -66,6 +87,9 @@ impl<'a> PodParser<'a> {
         let val = eval_const_expr(&self.table, &self.const_values, expr);
         self.const_values.insert(short_sym, val);
         self.const_values.insert(qual_sym, val);
+        if let Some(isym) = impl_qual_sym {
+            self.const_values.insert(isym, val);
+        }
         self.table.constants.push(ConstDef {
             name: qual_sym,
             value: val,
@@ -119,13 +143,21 @@ impl<'a> PodParser<'a> {
             TokenKind::KwLet => self.parse_let_stmt(out),
             TokenKind::KwBreak => {
                 let kw = self.advance();
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((StmtView::Break, Span::new(kw.span.start, semi.span.end)));
+                let end_pos = if self.peek().kind == TokenKind::RBrace {
+                    kw.span.end
+                } else {
+                    self.expect(TokenKind::Semi, "`;`").span.end
+                };
+                out.push((StmtView::Break, Span::new(kw.span.start, end_pos)));
             }
             TokenKind::KwContinue => {
                 let kw = self.advance();
-                let semi = self.expect(TokenKind::Semi, "`;`");
-                out.push((StmtView::Continue, Span::new(kw.span.start, semi.span.end)));
+                let end_pos = if self.peek().kind == TokenKind::RBrace {
+                    kw.span.end
+                } else {
+                    self.expect(TokenKind::Semi, "`;`").span.end
+                };
+                out.push((StmtView::Continue, Span::new(kw.span.start, end_pos)));
             }
             TokenKind::KwReturn => {
                 let kw = self.advance();
@@ -175,13 +207,28 @@ impl<'a> PodParser<'a> {
                 self.expected_ptr_ty = prev_exp_ptr;
                 self.expected_atomic_ty = prev_exp_atomic;
                 self.expected_transmute_ty = prev_exp_transmute;
-                let semi = self.expect(TokenKind::Semi, "`;`");
+                let end_pos = if self.peek().kind == TokenKind::RBrace {
+                    self.span_of(val).end
+                } else {
+                    self.expect(TokenKind::Semi, "`;`").span.end
+                };
                 out.extend(self.pending_stmts.drain(..));
                 out.push((
                     StmtView::Return(val),
-                    Span::new(kw.span.start, semi.span.end),
+                    Span::new(kw.span.start, end_pos),
                 ));
             }
+            TokenKind::Hash => {
+                let flags = self.parse_attribute_flags();
+                if flags.cfg_disabled {
+                    self.skip_prescan_item();
+                }
+            }
+            TokenKind::KwEnum => self.parse_local_enum_in_block(),
+            TokenKind::KwStruct => self.parse_local_struct_in_block(),
+            TokenKind::KwUse => self.skip_local_use_in_block(),
+            TokenKind::KwConst if !self.is_const_fn_start() => self.parse_const_decl(),
+            TokenKind::Ident if self.peek_lex() == "static" => self.parse_static_decl(),
             TokenKind::Star => self.parse_deref_assign_stmt(out),
             TokenKind::LParen => self.parse_paren_lvalue_or_expr_stmt(out),
             TokenKind::Ident | TokenKind::KwUnion => self.parse_ident_stmt(out),

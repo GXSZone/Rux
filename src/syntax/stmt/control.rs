@@ -12,46 +12,47 @@ use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{emit_for_range_loop, emit_while_let_loop};
 
 impl<'a> PodParser<'a> {
-    fn parse_for_pattern_ident(&mut self) -> (SymbolId, Span) {
-        while matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
-            self.advance();
-        }
-        let (tok, tok_idx) = self.expect_idx(TokenKind::Ident, "loop variable");
-        let sym = if self.lex_at(tok_idx) == "_" {
-            SymbolId::NONE
-        } else {
-            self.intern_at(tok_idx)
-        };
-        (sym, tok.span)
-    }
-
     pub(super) fn parse_for_stmt(&mut self, out: &mut Vec<(StmtView, Span)>) {
         let kw = self.advance();
-        let (tuple_pat, single_sym, var_span) = if self.peek().kind == TokenKind::LParen {
-            let lp = self.advance();
-            let (a_sym, _) = self.parse_for_pattern_ident();
-            self.expect(TokenKind::Comma, "`,`");
-            let (b_sym, _) = self.parse_for_pattern_ident();
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
+        let (for_pat, var_span) = self.parse_for_pat();
+        let pat_sym = |p: &crate::syntax::parser::item_ext::ForPat| match p {
+            crate::syntax::parser::item_ext::ForPat::Ident(s) => *s,
+            _ => SymbolId::NONE,
+        };
+        let mut nested_elem_pat: Option<crate::syntax::parser::item_ext::ForPat> = None;
+        let mut full_tuple_pat: Option<crate::syntax::parser::item_ext::ForPat> = None;
+        let (tuple_pat, single_sym) = match &for_pat {
+            crate::syntax::parser::item_ext::ForPat::Tuple(elems) if elems.len() == 2 => {
+                let a = pat_sym(&elems[0]);
+                let b = match &elems[1] {
+                    crate::syntax::parser::item_ext::ForPat::Tuple(_) => {
+                        let tmp = self.fresh_synth_sym("for_elem");
+                        nested_elem_pat = Some(elems[1].clone());
+                        tmp
+                    }
+                    other => pat_sym(other),
+                };
+                (Some((a, b)), b)
             }
-            let rp = self.expect(TokenKind::RParen, "`)`");
-            (Some((a_sym, b_sym)), b_sym, Span::new(lp.span.start, rp.span.end))
-        } else {
-            let (v_sym, v_sp) = self.parse_for_pattern_ident();
-            let eff = if v_sym == SymbolId::NONE {
-                self.fresh_synth_sym("for_unused")
-            } else {
-                v_sym
-            };
-            (None, eff, v_sp)
+            crate::syntax::parser::item_ext::ForPat::Tuple(_) => {
+                let tmp = self.fresh_synth_sym("for_tup");
+                full_tuple_pat = Some(for_pat.clone());
+                (None, tmp)
+            }
+            crate::syntax::parser::item_ext::ForPat::Wild => {
+                (None, self.fresh_synth_sym("for_unused"))
+            }
+            crate::syntax::parser::item_ext::ForPat::Ident(s) => (None, *s),
         };
         self.expect(TokenKind::KwIn, "`in`");
 
         let prev_allow_for = self.allow_for_iter;
+        let prev_disallow = self.disallow_unknown_struct_lit;
         self.allow_for_iter = true;
+        self.disallow_unknown_struct_lit = true;
         self.pending_for_iter = None;
         let start_or_coll = self.parse_expr(0);
+        self.disallow_unknown_struct_lit = prev_disallow;
         self.allow_for_iter = prev_allow_for;
         out.extend(self.pending_stmts.drain(..));
 
@@ -121,8 +122,37 @@ impl<'a> PodParser<'a> {
                     saved.push(self.save_and_bind_iter_var(user_idx, TypeId::I32));
                 }
 
-                let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
+                let mut destr_stmts: Vec<(StmtView, Span)> = Vec::new();
+                let mut extra_binds = Vec::new();
+                if let Some(ref sub_p) = nested_elem_pat {
+                    self.emit_for_pat_destructure(
+                        sub_p,
+                        bind_sym,
+                        chain.elem_ty,
+                        var_span,
+                        &mut extra_binds,
+                        &mut destr_stmts,
+                    );
+                } else if let Some(ref fp) = full_tuple_pat {
+                    self.emit_for_pat_destructure(
+                        fp,
+                        bind_sym,
+                        chain.elem_ty,
+                        var_span,
+                        &mut extra_binds,
+                        &mut destr_stmts,
+                    );
+                }
+                for (sym, ty, b) in extra_binds {
+                    saved.push(self.save_and_bind_iter_var_borrowed(sym, ty, b));
+                }
+
+                let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
                 self.restore_iter_var_bindings(saved);
+                if !destr_stmts.is_empty() {
+                    destr_stmts.append(&mut user_body);
+                    user_body = destr_stmts;
+                }
 
                 let source_kind = if chain.is_slice {
                     IterSourceKind::Slice
@@ -328,7 +358,14 @@ impl<'a> PodParser<'a> {
                     .or_else(|| self.is_array_expr(start_or_coll))
             };
             let elem_ty = if is_slice {
-                TypeId::I32
+                self.vec_vars
+                    .get(&coll_sym)
+                    .copied()
+                    .or_else(|| match self.resolve_expr_type(start_or_coll)?.classify() {
+                        TypeKind::Vec(et) => Some(et),
+                        _ => None,
+                    })
+                    .unwrap_or(TypeId::I32)
             } else if let Some((ety, _)) = arr_info {
                 ety
             } else {
@@ -384,6 +421,44 @@ impl<'a> PodParser<'a> {
                     );
                     return;
                 }
+            }
+            if let Some(ref fp) = full_tuple_pat {
+                let eff_item = var_sym;
+                let mut saved = vec![self.save_and_bind_iter_var_borrowed(
+                    eff_item,
+                    elem_ty,
+                    var_borrowed,
+                )];
+                let mut proj_stmts: Vec<(StmtView, Span)> = Vec::new();
+                let mut extra_binds = Vec::new();
+                self.emit_for_pat_destructure(
+                    fp,
+                    eff_item,
+                    elem_ty,
+                    var_span,
+                    &mut extra_binds,
+                    &mut proj_stmts,
+                );
+                for (sym, ty, b) in extra_binds {
+                    saved.push(self.save_and_bind_iter_var_borrowed(sym, ty, b));
+                }
+                let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
+                self.restore_iter_var_bindings(saved);
+                proj_stmts.append(&mut user_body);
+                emit_for_collection_loop(
+                    &mut self.table,
+                    coll_sym,
+                    source_kind,
+                    eff_item,
+                    idx_sym,
+                    cur_sym,
+                    end_sym,
+                    proj_stmts,
+                    var_span,
+                    Span::new(kw.span.start, blk_span.end),
+                    out,
+                );
+                return;
             }
             if let Some((a_sym, b_sym)) = tuple_pat {
                 let eff_item = self.fresh_synth_sym("for_tup");
@@ -446,6 +521,20 @@ impl<'a> PodParser<'a> {
                         var_span,
                     ));
                 }
+                if let Some(ref sub_p) = nested_elem_pat {
+                    let mut extra_binds = Vec::new();
+                    self.emit_for_pat_destructure(
+                        sub_p,
+                        b_sym,
+                        sub_tys.get(1).copied().unwrap_or(TypeId::I32),
+                        var_span,
+                        &mut extra_binds,
+                        &mut proj_stmts,
+                    );
+                    for (sym, ty, b) in extra_binds {
+                        saved.push(self.save_and_bind_iter_var_borrowed(sym, ty, b));
+                    }
+                }
                 let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
                 self.restore_iter_var_bindings(saved);
                 proj_stmts.append(&mut user_body);
@@ -490,7 +579,11 @@ impl<'a> PodParser<'a> {
             self.expect(TokenKind::DotDot, "`..`");
             false
         };
-        let end_expr = self.parse_expr(0);
+        let end_expr = if self.peek().kind == TokenKind::LBrace {
+            self.table.pod.push_expr(ExprView::IntLit(i32::MAX), kw.span)
+        } else {
+            self.parse_expr(0)
+        };
         out.extend(self.pending_stmts.drain(..));
         let cur_sym = self.fresh_synth_sym("for_cur");
         let end_sym = self.fresh_synth_sym("for_end");
@@ -558,7 +651,10 @@ impl<'a> PodParser<'a> {
             );
             return;
         }
+        let prev_disallow = self.disallow_unknown_struct_lit;
+        self.disallow_unknown_struct_lit = true;
         let cond = self.parse_expr(0);
+        self.disallow_unknown_struct_lit = prev_disallow;
         out.extend(self.pending_stmts.drain(..));
         let (items, blk_span) = self.parse_non_tail_stmt_vec();
         let (body_start, body_len) = self.table.pod.push_stmts(&items);
@@ -785,58 +881,83 @@ impl<'a> PodParser<'a> {
             }
             return;
         }
-        let cond = self.parse_expr(0);
-        out.extend(self.pending_stmts.drain(..));
-        let (mut then_items, then_span, then_has_tail) = self.parse_non_tail_stmt_vec_tail();
-        let mut has_else = false;
-        let mut else_has_tail = false;
-        let mut else_items = Vec::new();
-        let mut end_pos = then_span.end;
-        if self.peek().kind == TokenKind::KwElse {
+        let mut branches: Vec<(u32, ExprId, Vec<(StmtView, Span)>, Span, bool)> = Vec::new();
+        let mut cur_start = kw.span.start;
+        let (mut else_items, mut else_has_tail, mut has_else, mut end_pos) = (Vec::new(), false, false, kw.span.end);
+        loop {
+            let prev_disallow = self.disallow_unknown_struct_lit;
+            self.disallow_unknown_struct_lit = true;
+            let cond = self.parse_expr(0);
+            self.disallow_unknown_struct_lit = prev_disallow;
+            out.extend(self.pending_stmts.drain(..));
+            let (then_items, then_span, then_has_tail) = self.parse_non_tail_stmt_vec_tail();
+            branches.push((cur_start, cond, then_items, then_span, then_has_tail));
+            let _ = end_pos;
+            end_pos = then_span.end;
+            if self.peek().kind != TokenKind::KwElse {
+                break;
+            }
             has_else = true;
             self.advance();
             if self.peek().kind == TokenKind::KwIf {
-                let prev_expr_blk = self.in_expr_block;
-                self.in_expr_block = true;
-                self.parse_stmt_into(&mut else_items);
-                self.in_expr_block = prev_expr_blk;
-                else_has_tail = self.last_stmt_is_unsemi_expr;
-                end_pos = else_items.last().map(|x| x.1.end).unwrap_or(then_span.end);
+                if self.peek_n(1).kind == TokenKind::KwLet {
+                    let prev_expr_blk = self.in_expr_block;
+                    self.in_expr_block = true;
+                    self.parse_stmt_into(&mut else_items);
+                    self.in_expr_block = prev_expr_blk;
+                    else_has_tail = self.last_stmt_is_unsemi_expr;
+                    end_pos = else_items.last().map(|x| x.1.end).unwrap_or(then_span.end);
+                    break;
+                }
+                cur_start = self.advance().span.start;
+                continue;
+            }
+            let (ei, es, et) = self.parse_non_tail_stmt_vec_tail();
+            else_items = ei;
+            else_has_tail = et;
+            end_pos = es.end;
+            break;
+        }
+        let mut acc_else = else_items;
+        let mut acc_else_tail = else_has_tail;
+        let mut acc_has_else = has_else;
+        let mut acc_end = end_pos;
+        for idx in (0..branches.len()).rev() {
+            let (b_start, cond, mut then_items, then_span, then_has_tail) = branches.remove(idx);
+            let eff_end = if acc_has_else { acc_end } else { then_span.end };
+            let is_outer_tail_if = idx == 0
+                && acc_has_else
+                && (then_has_tail || acc_else_tail)
+                && !self.in_expr_block
+                && self.current_return_ty != TypeId::UNIT
+                && self.current_return_ty != TypeId::UNKNOWN
+                && self.peek().kind == TokenKind::RBrace;
+            if is_outer_tail_if {
+                self.promote_tail_if_vec(&mut then_items, then_has_tail);
+                self.promote_tail_if_vec(&mut acc_else, acc_else_tail);
+            }
+            let then_len = then_items.len() as u16;
+            let else_len = acc_else.len() as u16;
+            then_items.extend(std::mem::take(&mut acc_else));
+            let (then_start, _) = self.table.pod.push_stmts(&then_items);
+            if !is_outer_tail_if && acc_has_else && (then_has_tail || acc_else_tail) {
+                self.tail_if_meta
+                    .insert((then_start, then_len, else_len), (then_has_tail, acc_else_tail));
+            }
+            let stmt = (
+                StmtView::IfStmt { cond, then_start, then_len, else_len },
+                Span::new(b_start, eff_end),
+            );
+            if idx == 0 {
+                self.last_stmt_is_unsemi_expr =
+                    acc_has_else && (then_has_tail || acc_else_tail) && self.peek().kind == TokenKind::RBrace;
+                out.push(stmt);
             } else {
-                let (ei, es, et) = self.parse_non_tail_stmt_vec_tail();
-                else_items = ei;
-                else_has_tail = et;
-                end_pos = es.end;
+                acc_else = vec![stmt];
+                acc_else_tail = acc_has_else && (then_has_tail || acc_else_tail);
+                acc_has_else = true;
+                acc_end = eff_end;
             }
         }
-        let is_outer_tail_if = has_else
-            && (then_has_tail || else_has_tail)
-            && !self.in_expr_block
-            && self.current_return_ty != TypeId::UNIT
-            && self.current_return_ty != TypeId::UNKNOWN
-            && self.peek().kind == TokenKind::RBrace;
-        if is_outer_tail_if {
-            self.promote_tail_if_vec(&mut then_items, then_has_tail);
-            self.promote_tail_if_vec(&mut else_items, else_has_tail);
-        }
-        let then_len = then_items.len() as u16;
-        let else_len = else_items.len() as u16;
-        then_items.extend(else_items);
-        let (then_start, _) = self.table.pod.push_stmts(&then_items);
-        if !is_outer_tail_if && has_else && (then_has_tail || else_has_tail) {
-            self.tail_if_meta
-                .insert((then_start, then_len, else_len), (then_has_tail, else_has_tail));
-        }
-        self.last_stmt_is_unsemi_expr =
-            has_else && (then_has_tail || else_has_tail) && self.peek().kind == TokenKind::RBrace;
-        out.push((
-            StmtView::IfStmt {
-                cond,
-                then_start,
-                then_len,
-                else_len,
-            },
-            Span::new(kw.span.start, end_pos),
-        ));
     }
 }

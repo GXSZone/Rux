@@ -195,15 +195,7 @@ impl<'a> PodParser<'a> {
         let elem_ty = self.parse_elem_type_preserving_borrow();
         if self.peek().kind == TokenKind::Semi {
             self.advance();
-            let (len_tok, len_idx) = self.advance_idx();
-            let len = match len_tok.kind {
-                TokenKind::IntLit(n) if n > 0 => n as u32,
-                TokenKind::Ident => {
-                    let s = self.intern_at(len_idx);
-                    self.const_values.get(&s).copied().unwrap_or(1).max(1) as u32
-                }
-                _ => 1,
-            };
+            let len = self.parse_const_array_len();
             self.expect(TokenKind::RBracket, "`]`");
             return (TypeId::array_of(elem_ty, len), Some(kind));
         }
@@ -214,7 +206,9 @@ impl<'a> PodParser<'a> {
     fn skip_optional_lifetime(&mut self) {
         let tok = self.peek();
         let lx = self.peek_lex().to_string();
-        if tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\'') {
+        if tok.kind == TokenKind::Lifetime
+            || (tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\''))
+        {
             self.advance();
             return;
         }
@@ -717,16 +711,13 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::LBracket {
             self.advance();
             let elem_ty = self.parse_elem_type_preserving_borrow();
+            if self.peek().kind == TokenKind::RBracket {
+                self.advance();
+                let sty = if elem_ty == TypeId::U8 { TypeId::BYTES } else { TypeId::vec_of(elem_ty) };
+                return (sty, None);
+            }
             self.expect(TokenKind::Semi, "`;`");
-            let (len_tok, len_idx) = self.advance_idx();
-            let len = match len_tok.kind {
-                TokenKind::IntLit(n) if n > 0 => n as u32,
-                TokenKind::Ident => {
-                    let s = self.intern_at(len_idx);
-                    self.const_values.get(&s).copied().unwrap_or(1).max(1) as u32
-                }
-                _ => 1,
-            };
+            let len = self.parse_const_array_len();
             self.expect(TokenKind::RBracket, "`]`");
             return (TypeId::array_of(elem_ty, len), None);
         }
@@ -886,6 +877,12 @@ impl<'a> PodParser<'a> {
             }
         } else if let Some(al) = self.use_aliases.get(&raw_ty) {
             raw_ty = al.clone();
+        }
+        if let Some(&ty) = self.type_aliases.get(&raw_ty).or_else(|| {
+            let qual = self.qualify_in_mod(&raw_ty);
+            self.type_aliases.get(&qual)
+        }) {
+            return (ty, ty.borrow_kind());
         }
         let atomic_short = raw_ty
             .strip_prefix("core::sync::atomic::")

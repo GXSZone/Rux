@@ -513,6 +513,7 @@ pub const fn static_token_text(kind: TokenKind) -> Option<&'static str> {
         TokenKind::Hash => Some("#"),
         TokenKind::Eof => Some(""),
         TokenKind::Ident
+        | TokenKind::Lifetime
         | TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
         | TokenKind::Int64Lit(_, _)
@@ -594,6 +595,9 @@ fn coalesce_lifetime_token(tokens: &[Token], source: &str, cursor: &mut usize) -
     *cursor += 1;
     let lex = slice_token_lexeme(tok, source);
 
+    if tok.kind == TokenKind::Lifetime {
+        return (tok, lex);
+    }
     if matches!(tok.kind, TokenKind::IntLit(_)) && is_lifetime_lexeme(&lex) {
         if let Some(&next_tok) = tokens.get(*cursor) {
             if next_tok.span.start == tok.span.end
@@ -660,7 +664,8 @@ fn is_word_like(kind: TokenKind, lex: &str) -> bool {
     }
     match kind {
         TokenKind::Ident => lex != "$" && !lex.is_empty(),
-        TokenKind::IntLit(_)
+        TokenKind::Lifetime
+        | TokenKind::IntLit(_)
         | TokenKind::TypedIntLit(_, _)
         | TokenKind::Int64Lit(_, _)
         | TokenKind::FloatLit(_, _)

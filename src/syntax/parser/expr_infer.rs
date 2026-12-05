@@ -302,9 +302,19 @@ impl<'a> PodParser<'a> {
                     "HashMap::new" | "HashMap::with_capacity" => {
                         Some(TypeId::map_of(TypeId::I32, TypeId::I32))
                     }
-                    "String::new" | "String::from" | "to_string" | "__rux_cli_arg" => {
+                    "String::new" | "String::from" | "to_string" | "str::to_string" | "String::to_string" | "__rux_cli_arg" => {
                         Some(TypeId::STRING)
                     }
+                    "u8::from" => Some(TypeId::U8),
+                    "u16::from" => Some(TypeId::U16),
+                    "u32::from" => Some(TypeId::U32),
+                    "u64::from" => Some(TypeId::U64),
+                    "usize::from" => Some(TypeId::USIZE),
+                    "i8::from" => Some(TypeId::I8),
+                    "i16::from" => Some(TypeId::I16),
+                    "i32::from" => Some(TypeId::I32),
+                    "i64::from" => Some(TypeId::I64),
+                    "isize::from" => Some(TypeId::ISIZE),
                     "String::as_str" => Some(TypeId::STR),
                     "String::as_bytes" => Some(TypeId::BYTES),
                     "f32::abs" | "f32::sqrt" | "f32::min" | "f32::max" | "f32::from_bits" => {
@@ -576,6 +586,21 @@ impl<'a> PodParser<'a> {
                                         .iter()
                                         .find(|ef| ef.local_name == callee)
                                         .map(|ef| ef.return_ty)
+                                })
+                                .or_else(|| self.precollected_fn_sigs.get(&callee).copied())
+                                .or_else(|| {
+                                    let short = cname.rsplit("::").next()?;
+                                    let pfx = cname.rsplit_once("::")?.0;
+                                    if pfx.starts_with("__Option_") || pfx.starts_with("__Result_") {
+                                        let vname = if pfx.starts_with("__Option_") { "Some" } else { "Ok" };
+                                        if matches!(short, "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else") {
+                                            return self.lookup_enum_by_name(pfx)
+                                                .and_then(|(_, ed)| ed.variants.iter().find(|v| self.table.symbols.resolve(v.name) == vname))
+                                                .and_then(|v| v.payload_types.first().copied());
+                                        }
+                                        if matches!(short, "is_some" | "is_none" | "is_ok" | "is_err") { return Some(TypeId::BOOL); }
+                                    }
+                                    None
                                 })
                                 .filter(|&ty| ty != TypeId::UNKNOWN && ty != TypeId::UNIT)
                         }

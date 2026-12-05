@@ -113,7 +113,32 @@ impl MacroEnvContext {
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
         let candidate = Path::new(raw);
-        if candidate.is_absolute() { candidate.to_path_buf() } else { self.active_dir().join(candidate) }
+        if candidate.is_absolute() {
+            return candidate.to_path_buf();
+        }
+        let direct = self.active_dir().join(candidate);
+        if direct.exists() {
+            return direct;
+        }
+        let tail = raw.trim_start_matches(|c| c == '.' || c == '/' || c == '\\');
+        if tail != raw && !tail.is_empty() {
+            let mut cur = self.active_dir();
+            for _ in 0..4 {
+                let probe = cur.join(tail);
+                if probe.exists() {
+                    return probe;
+                }
+                if let Some(p) = cur.parent() {
+                    cur = p.to_path_buf();
+                } else {
+                    break;
+                }
+            }
+            if Path::new(tail).exists() {
+                return PathBuf::from(tail);
+            }
+        }
+        direct
     }
 
     fn read_bytes(&self, raw_path: &str, span: Span, log: &mut MacroEnvLog) -> Result<(PathBuf, Vec<u8>), MacroError> {

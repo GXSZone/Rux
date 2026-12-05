@@ -56,6 +56,12 @@ impl BorrowChecker {
             if table.functions.iter().any(|f| f.name == sym)
                 || ext.extern_statics.iter().any(|s| s.local_name == sym)
                 || ext.extern_fns.iter().any(|ef| ef.local_name == sym)
+                || table.constants.iter().any(|c| c.name == sym)
+                || table
+                    .structs
+                    .iter()
+                    .any(|s| s.name == sym && s.fields.is_empty())
+                || is_known_const_or_imported_path(table, sym, name)
             {
                 return;
             }
@@ -891,4 +897,64 @@ impl BorrowChecker {
             );
         }
     }
+}
+
+fn is_known_const_or_imported_path(table: &AstTable, sym: SymbolId, name: &str) -> bool {
+    if matches!(
+        name,
+        "char::REPLACEMENT_CHARACTER"
+            | "core::char::REPLACEMENT_CHARACTER"
+            | "std::char::REPLACEMENT_CHARACTER"
+    ) || name.starts_with("Self::")
+    {
+        return true;
+    }
+    if let Some((enum_path, var_name)) = name.rsplit_once("::") {
+        if table.enums.iter().any(|e| {
+            let en = table.symbols.resolve(e.name);
+            (en == enum_path || en.ends_with(&format!("::{}", enum_path)))
+                && e.variants
+                    .iter()
+                    .any(|v| table.symbols.resolve(v.name) == var_name)
+        }) {
+            return true;
+        }
+        if table.constants.iter().any(|c| {
+            let cn = table.symbols.resolve(c.name);
+            cn == name || cn.ends_with(&format!("::{}", name))
+        }) {
+            return true;
+        }
+    }
+    if table.imports.is_empty() {
+        return false;
+    }
+    if table.imports.iter().any(|imp| imp.item_name == Some(sym)) {
+        return true;
+    }
+    let prefix = name.split("::").next().unwrap_or(name);
+    let type_prefix = name.rsplit_once("::").map(|(l, _)| l).unwrap_or(prefix);
+    table.imports.iter().any(|imp| {
+        let mod_name = table.symbols.resolve(imp.module_name);
+        if mod_name == prefix || mod_name == type_prefix {
+            return true;
+        }
+        if let Some(item) = imp.item_name {
+            let iname = table.symbols.resolve(item);
+            if iname == name
+                || iname == prefix
+                || iname == type_prefix
+                || format!("{}::{}", mod_name, iname) == name
+                || format!("{}::{}", mod_name, iname) == type_prefix
+            {
+                return true;
+            }
+            if let Some(rest) = name.strip_prefix(mod_name).and_then(|s| s.strip_prefix("::")) {
+                if rest == iname || rest.starts_with(&format!("{}::", iname)) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }

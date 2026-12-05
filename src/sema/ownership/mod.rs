@@ -154,21 +154,25 @@ fn callee_matches_imports(table: &AstTable, callee: SymbolId, cname: &str) -> bo
     if prefix == "Self" {
         return true;
     }
-    let type_prefix = cname.rsplit_once("::").map(|(l, _)| l).unwrap_or(prefix);
+    let eff_cname = cname.strip_prefix("crate::").unwrap_or(cname);
+    let type_prefix = eff_cname.rsplit_once("::").map(|(l, _)| l).unwrap_or(prefix);
     table.imports.iter().any(|imp| {
-        let mod_name = table.symbols.resolve(imp.module_name);
+        let mod_raw = table.symbols.resolve(imp.module_name);
+        let mod_name = mod_raw.strip_prefix("crate::").unwrap_or(mod_raw);
         if mod_name == prefix || mod_name == type_prefix {
             return true;
         }
         if let Some(item) = imp.item_name {
             let iname = table.symbols.resolve(item);
+            let full_item = format!("{}::{}", mod_name, iname);
             if iname == prefix
                 || iname == type_prefix
-                || format!("{}::{}", mod_name, iname) == type_prefix
+                || full_item == type_prefix
+                || full_item == eff_cname
             {
                 return true;
             }
-            if let Some(rest) = cname.strip_prefix(mod_name).and_then(|s| s.strip_prefix("::")) {
+            if let Some(rest) = eff_cname.strip_prefix(mod_name).and_then(|s| s.strip_prefix("::")) {
                 if rest == iname || rest.starts_with(&format!("{}::", iname)) {
                     return true;
                 }
@@ -191,7 +195,9 @@ pub(in crate::sema) fn verify_call_target(
         || (!clone_missing_recv
             && super::trait_sys::is_std_rt_enabled(table)
             && super::trait_sys::is_std_builtin_callee(cname))
-        || table.functions.iter().any(|f| f.name == callee)
+        || table.functions.iter().any(|f| {
+            f.name == callee || table.symbols.resolve(f.name).ends_with(&format!("::{}", cname))
+        })
         || table.cold.pools().ext.view().extern_fns.iter().any(|ef| ef.local_name == callee)
         || callee_matches_imports(table, callee, cname)
     {

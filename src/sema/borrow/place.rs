@@ -151,7 +151,7 @@ impl BorrowChecker {
                 }
             }
         }
-        if let TypeKind::Struct(sidx) = ty.classify() {
+        if let TypeKind::Struct(sidx) = eff_ty.classify() {
             let Some(sdef) = table.structs.get(sidx) else {
                 return;
             };

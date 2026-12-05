@@ -222,6 +222,8 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) ref_param_kinds: HashMap<SymbolId, BorrowKind>,
     pub(in crate::syntax) generic_templates: HashMap<String, GenericTemplate>,
     pub(in crate::syntax) generic_fn_templates: HashMap<String, GenericFnTemplate>,
+    pub(in crate::syntax) precollected_fn_sigs: HashMap<SymbolId, TypeId>,
+    pub(in crate::syntax) type_aliases: HashMap<String, TypeId>,
     pub(in crate::syntax) monomorphized_types: HashSet<String>,
     pub(in crate::syntax) monomorphized_fns: HashSet<String>,
     pub(in crate::syntax) monomorphized_origins: HashMap<String, (String, Vec<String>)>,
@@ -267,6 +269,10 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) async_scope_stack: Vec<AsyncParseCtx>,
     pub(in crate::syntax) cfg_env: CfgEnv,
     pub(in crate::syntax) has_explicit_cfg_env: bool,
+    pub(in crate::syntax) disallow_unknown_struct_lit: bool,
+    pub(in crate::syntax) unit_structs: HashSet<SymbolId>,
+    pub(in crate::syntax) tuple_structs: HashSet<SymbolId>,
+    pub(in crate::syntax) enum_variant_fields: HashMap<(SymbolId, SymbolId), Vec<SymbolId>>,
     pub(in crate::syntax) parse_mono_items: fn(&mut PodParser<'_>),
     pub(in crate::syntax) parse_stmt_block: fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span),
     pub(in crate::syntax) parse_expr_hook: fn(&mut PodParser<'_>, u8) -> ExprId,
@@ -346,6 +352,8 @@ impl<'a> PodParser<'a> {
             ref_param_kinds: HashMap::new(),
             generic_templates: HashMap::new(),
             generic_fn_templates: HashMap::new(),
+            precollected_fn_sigs: HashMap::new(),
+            type_aliases: HashMap::new(),
             monomorphized_types: HashSet::new(),
             monomorphized_fns: HashSet::new(),
             monomorphized_origins: HashMap::new(),
@@ -391,6 +399,10 @@ impl<'a> PodParser<'a> {
             async_scope_stack: Vec::new(),
             cfg_env: CfgEnv::default(),
             has_explicit_cfg_env: false,
+            disallow_unknown_struct_lit: false,
+            unit_structs: HashSet::new(),
+            tuple_structs: HashSet::new(),
+            enum_variant_fields: HashMap::new(),
             parse_mono_items,
             parse_stmt_block,
             parse_expr_hook,
@@ -444,6 +456,8 @@ impl<'a> PodParser<'a> {
         sub.mod_local_unions = self.mod_local_unions.clone();
         sub.generic_templates = self.generic_templates.clone();
         sub.generic_fn_templates = self.generic_fn_templates.clone();
+        sub.precollected_fn_sigs = self.precollected_fn_sigs.clone();
+        sub.type_aliases = self.type_aliases.clone();
         sub.monomorphized_types = self.monomorphized_types.clone();
         sub.monomorphized_fns = self.monomorphized_fns.clone();
         sub.monomorphized_origins = self.monomorphized_origins.clone();
@@ -461,6 +475,9 @@ impl<'a> PodParser<'a> {
         sub.async_machine_by_struct = self.async_machine_by_struct.clone();
         sub.cfg_env = self.cfg_env.clone();
         sub.has_explicit_cfg_env = self.has_explicit_cfg_env;
+        sub.unit_structs = self.unit_structs.clone();
+        sub.tuple_structs = self.tuple_structs.clone();
+        sub.enum_variant_fields = self.enum_variant_fields.clone();
         sub.coerce_expected_hook = self.coerce_expected_hook;
         sub.is_extern_block_start_hook = self.is_extern_block_start_hook;
         sub.parse_extern_block_hook = self.parse_extern_block_hook;
@@ -473,6 +490,8 @@ impl<'a> PodParser<'a> {
         self.table = sub.table;
         self.generic_templates = sub.generic_templates;
         self.generic_fn_templates = sub.generic_fn_templates;
+        self.precollected_fn_sigs = sub.precollected_fn_sigs;
+        self.type_aliases = sub.type_aliases;
         self.monomorphized_types = sub.monomorphized_types;
         self.monomorphized_fns = sub.monomorphized_fns;
         self.monomorphized_origins = sub.monomorphized_origins;
@@ -488,6 +507,9 @@ impl<'a> PodParser<'a> {
         self.async_prim_mask |= sub.async_prim_mask;
         self.async_machine_by_name.extend(sub.async_machine_by_name);
         self.async_machine_by_struct.extend(sub.async_machine_by_struct);
+        self.unit_structs.extend(sub.unit_structs);
+        self.tuple_structs.extend(sub.tuple_structs);
+        self.enum_variant_fields.extend(sub.enum_variant_fields);
         self.errors.extend(sub.errors);
     }
 
@@ -803,7 +825,9 @@ impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn try_parse_lifetime_sym(&mut self) -> Option<SymbolId> {
         let tok = self.peek();
         let lx = self.peek_lex().to_string();
-        if tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\'') {
+        if tok.kind == TokenKind::Lifetime
+            || (tok.kind == TokenKind::Ident && lx.starts_with('\'') && !lx.ends_with('\''))
+        {
             self.advance();
             return Some(self.table.symbols.intern(&lx));
         }

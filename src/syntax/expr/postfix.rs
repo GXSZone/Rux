@@ -21,6 +21,7 @@ enum PrefixOpKind {
 enum InfixOpKind {
     ShortOr,
     ShortAnd,
+    Range { inclusive: bool },
     Bin(BinaryOp),
 }
 
@@ -132,7 +133,20 @@ impl<'a> PodParser<'a> {
                     let next_step: ParseStep;
                     loop {
                         let cur = self.peek();
-                        if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
+                        let simple_infix = if matches!(cur.kind, TokenKind::DotDot | TokenKind::DotDotEq)
+                            && 1 >= min_prec
+                            && stack.iter().any(|f| matches!(f, ExprFrame::Paren { .. }))
+                            && !matches!(self.peek_n(1).kind, TokenKind::RParen | TokenKind::Comma | TokenKind::Semi)
+                        {
+                            Some((InfixOpKind::Range { inclusive: cur.kind == TokenKind::DotDotEq }, 2))
+                        } else if cur.kind == TokenKind::PipePipe && 1 >= min_prec {
+                            Some((InfixOpKind::ShortOr, 2))
+                        } else if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
+                            Some((InfixOpKind::ShortAnd, 3))
+                        } else {
+                            None
+                        };
+                        if let Some((op, next_min)) = simple_infix {
                             self.advance();
                             let outer_exp = self.expected_float_ty;
                             let outer_exp_int = self.expected_int_ty;
@@ -140,30 +154,13 @@ impl<'a> PodParser<'a> {
                             self.expected_int_ty = None;
                             stack.push(ExprFrame::Infix {
                                 lhs: expr,
-                                op: InfixOpKind::ShortOr,
+                                op,
                                 op_span: cur.span,
                                 outer_min_prec: min_prec,
                                 outer_expected_float_ty: outer_exp,
                                 outer_expected_int_ty: outer_exp_int,
                             });
-                            next_step = ParseStep::ParseOperand { min_prec: 2 };
-                            break;
-                        }
-                        if cur.kind == TokenKind::AmpAmp && 2 >= min_prec {
-                            self.advance();
-                            let outer_exp = self.expected_float_ty;
-                            let outer_exp_int = self.expected_int_ty;
-                            self.expected_float_ty = None;
-                            self.expected_int_ty = None;
-                            stack.push(ExprFrame::Infix {
-                                lhs: expr,
-                                op: InfixOpKind::ShortAnd,
-                                op_span: cur.span,
-                                outer_min_prec: min_prec,
-                                outer_expected_float_ty: outer_exp,
-                                outer_expected_int_ty: outer_exp_int,
-                            });
-                            next_step = ParseStep::ParseOperand { min_prec: 3 };
+                            next_step = ParseStep::ParseOperand { min_prec: next_min };
                             break;
                         }
                         if let Some((op, prec)) = token_binop_prec(cur.kind) {
@@ -249,6 +246,11 @@ impl<'a> PodParser<'a> {
                                         op_span,
                                         sp,
                                     ),
+                                    InfixOpKind::Range { inclusive } => {
+                                        let cal = self.table.symbols.intern(if inclusive { "__rux_range_inclusive" } else { "__rux_range" });
+                                        let (ls, ac) = self.table.pod.push_expr_list(&[lhs_eff, rhs_eff]);
+                                        self.table.pod.push_expr(ExprView::Call { callee: cal, list_start: ls, arg_count: ac }, sp)
+                                    }
                                     InfixOpKind::Bin(bop) => {
                                         if let Some(lang_call) =
                                             self.try_lower_lang_binop(bop, lhs_eff, rhs_eff, sp)
@@ -464,9 +466,18 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn build_tuple_literal(&mut self, elems: Vec<ExprId>, sp: Span) -> ExprId {
+    fn build_tuple_literal(&mut self, mut elems: Vec<ExprId>, sp: Span) -> ExprId {
+        let exp_elems: Option<Vec<TypeId>> = self
+            .expected_transmute_ty
+            .and_then(|t| t.tuple_idx())
+            .and_then(|i| self.table.cold.tuple_meta(i))
+            .map(|m| m.elem_types.clone());
         let mut elem_types = Vec::with_capacity(elems.len());
-        for &el in &elems {
+        for (idx, el) in elems.iter_mut().enumerate() {
+            if let Some(exp_ty) = exp_elems.as_ref().and_then(|v| v.get(idx).copied()) {
+                *el = self.coerce_expr_for_expected_ty(*el, exp_ty, sp);
+            }
+            let el = *el;
             let mut ty = self.resolve_elem_expr_type_preserving_borrow(el).unwrap_or_else(|| {
                 let base = self.infer_expr_type_hint(el);
                 if let Some(bk) = self.infer_expr_borrow_hint(el) {
@@ -622,6 +633,21 @@ impl<'a> PodParser<'a> {
                             }
                         }
 
+                        if mname == "contains" {
+                            if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(expr) {
+                                if matches!(self.table.symbols.resolve(callee), "__rux_range" | "__rux_range_inclusive") {
+                                    let (args, rp_end) = self.parse_paren_args();
+                                    let sp = Span::new(self.span_of(expr).start, rp_end);
+                                    if args.len() == 1 {
+                                        if let Some(lowered) = self.try_lower_range_contains(expr, args[0], sp) {
+                                            expr = lowered;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if self.allow_for_iter
                             && mname == "iter"
                             && method_targs.is_empty()
@@ -658,7 +684,22 @@ impl<'a> PodParser<'a> {
                                 expr = fused;
                                 continue;
                             }
-                            if self.allow_for_iter {
+                            if mname == "contains" {
+                            if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(expr) {
+                                if matches!(self.table.symbols.resolve(callee), "__rux_range" | "__rux_range_inclusive") {
+                                    let (args, rp_end) = self.parse_paren_args();
+                                    let sp = Span::new(self.span_of(expr).start, rp_end);
+                                    if args.len() == 1 {
+                                        if let Some(lowered) = self.try_lower_range_contains(expr, args[0], sp) {
+                                            expr = lowered;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.allow_for_iter {
                                 if let Some(coll) =
                                     self.parse_for_iter_chain_pending(expr, starts_enumerated)
                                 {
@@ -733,31 +774,14 @@ impl<'a> PodParser<'a> {
                             } else {
                                 Vec::new()
                             }
-                        } else if mname == "map_err" {
-                            let err_ty_opt = self.resolve_expr_type(expr).and_then(|t| {
-                                let TypeKind::Enum(eidx) = t.strip_ref().classify() else {
-                                    return None;
-                                };
-                                let ed = self.table.enums.get(eidx)?;
-                                ed.variants
-                                    .iter()
-                                    .find(|v| self.table.symbols.resolve(v.name) == "Err")
-                                    .and_then(|v| v.payload_types.first().copied())
-                            });
-                            if let Some(et) = err_ty_opt {
-                                let fptr_ty = self.table.cold.intern_fn_ptr(
-                                    crate::core::cold_meta::FnPtrSig {
-                                        param_types: vec![et],
-                                        return_ty: TypeId::UNKNOWN,
-                                        is_unsafe: false,
-                                        hrtb_lifetimes: Vec::new(),
-                                        span: self.span_of(expr),
-                                    },
-                                );
-                                vec![fptr_ty]
-                            } else {
-                                Vec::new()
-                            }
+                        } else if matches!(
+                            mname.as_str(),
+                            "map" | "and_then" | "or_else" | "filter" | "map_or" | "map_or_else"
+                            | "unwrap_or_else" | "map_err" | "any" | "all" | "find"
+                            | "position" | "rposition" | "for_each" | "filter_map" | "flat_map"
+                        ) {
+                            let rt = self.resolve_expr_type(expr);
+                            self.infer_enum_combinator_expected_params(expr, rt, &mname, self.span_of(expr))
                         } else {
                             Vec::new()
                         };

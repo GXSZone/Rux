@@ -43,6 +43,9 @@ impl<'a> PodParser<'a> {
             if self.peek().kind == TokenKind::Ident && self.peek_lex() == "async" {
                 fn_off += 1;
             }
+            if self.peek_n(fn_off).kind == TokenKind::KwConst {
+                fn_off += 1;
+            }
             if self.peek_n(fn_off).kind == TokenKind::KwUnsafe {
                 fn_off += 1;
             }
@@ -56,8 +59,17 @@ impl<'a> PodParser<'a> {
                 && self.peek_n(fn_off + 1).kind == TokenKind::Ident
                 && self.peek_n(fn_off + 2).kind == TokenKind::Lt
             {
-                self.capture_generic_fn_template(attrs);
-                continue;
+                let check_saved = self.cursor;
+                for _ in 0..=fn_off {
+                    self.advance();
+                }
+                self.advance();
+                let has_type_params = !self.parse_generic_param_names().is_empty();
+                self.cursor = check_saved;
+                if has_type_params {
+                    self.capture_generic_fn_template(attrs);
+                    continue;
+                }
             }
             self.skip_prescan_item();
         }
@@ -144,7 +156,7 @@ impl<'a> PodParser<'a> {
                         target_name = String::new();
                     }
                 }
-                if self.generic_templates.contains_key(&target_name) {
+                if !impl_type_params.is_empty() && self.generic_templates.contains_key(&target_name) {
                     while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
                         self.advance();
                     }
@@ -219,7 +231,12 @@ impl<'a> PodParser<'a> {
             self.skip_visibility();
             if self.peek().kind == TokenKind::Ident && self.peek_lex() == "type" {
                 assoc_types.push(self.parse_trait_assoc_type_item(&mut assoc_default_srcs));
-            } else if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe) {
+            } else if matches!(self.peek().kind, TokenKind::KwFn | TokenKind::KwUnsafe)
+                || self.is_const_fn_start()
+            {
+                if self.peek().kind == TokenKind::KwConst {
+                    self.advance();
+                }
                 methods.push(self.parse_trait_method_item(
                     &trait_type_params,
                     &mut required_methods,
@@ -364,6 +381,9 @@ impl<'a> PodParser<'a> {
             assoc_type_srcs: HashMap::new(),
             assoc_type_params: HashMap::new(),
         });
+        if target.is_concrete {
+            self.precollect_fn_sigs_in_scope(true);
+        }
 
         let mut pending_attrs = ParsedAttrFlags::default();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
@@ -428,8 +448,36 @@ impl<'a> PodParser<'a> {
                     self.skip_prescan_item();
                 }
             } else if self.peek().kind == TokenKind::KwConst {
-                pending_attrs = ParsedAttrFlags::default();
-                self.parse_const_decl();
+                if self.is_const_fn_start() {
+                    let mut m_off = 1usize;
+                    if self.peek_n(m_off).kind == TokenKind::KwUnsafe {
+                        m_off += 1;
+                    }
+                    if self.peek_n(m_off).kind == TokenKind::Ident
+                        && self.peek_n_lex(m_off) == "extern"
+                    {
+                        m_off += 1;
+                        if self.peek_n(m_off).kind == TokenKind::StrLit {
+                            m_off += 1;
+                        }
+                    }
+                    m_off += 1; // `fn`
+                    let m_tok = self.peek_n(m_off);
+                    if Self::is_ident_like(m_tok.kind) {
+                        let m_str = self.lex_at(self.cursor + m_off).to_string();
+                        implemented_methods.push(self.table.symbols.intern(&m_str));
+                        overridden_methods.insert(m_str);
+                    }
+                    let fn_attrs = std::mem::take(&mut pending_attrs);
+                    if target.is_concrete {
+                        self.parse_function(fn_attrs);
+                    } else {
+                        self.skip_prescan_item();
+                    }
+                } else {
+                    pending_attrs = ParsedAttrFlags::default();
+                    self.parse_const_decl();
+                }
             } else {
                 pending_attrs = ParsedAttrFlags::default();
                 self.advance();
@@ -551,15 +599,20 @@ impl<'a> PodParser<'a> {
         self.clear_fn_local_scopes();
         let saved_active_generics = self.active_generic_params.clone();
         self.active_generic_params.clear();
+        let mut is_const = false;
         let mut is_unsafe = false;
         let mut fn_start_span = self.peek().span;
+        if self.peek().kind == TokenKind::KwConst {
+            is_const = true;
+            self.advance();
+        }
         if self.peek().kind == TokenKind::KwUnsafe {
             is_unsafe = true;
             self.advance();
         }
         let mut fn_abi = crate::core::ext_meta::ExternAbi::Rust;
         if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
-            if !is_unsafe {
+            if !is_const && !is_unsafe {
                 fn_start_span = self.peek().span;
             }
             fn_abi = self
@@ -578,7 +631,12 @@ impl<'a> PodParser<'a> {
             } else {
                 raw_fn
             };
-            if !self.generic_fn_templates.contains_key(&tmpl_key) {
+            let check_saved = self.cursor;
+            self.advance();
+            self.advance();
+            let has_type_params = !self.parse_generic_param_names().is_empty();
+            self.cursor = check_saved;
+            if has_type_params && !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
                 self.capture_generic_fn_template(attrs.clone());
                 if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {
@@ -588,7 +646,7 @@ impl<'a> PodParser<'a> {
             }
         }
         let fn_tok = self.expect(TokenKind::KwFn, "`fn`");
-        let start_pos = if is_unsafe { fn_start_span.start } else { fn_tok.span.start };
+        let start_pos = if is_const || is_unsafe { fn_start_span.start } else { fn_tok.span.start };
         let (name_tok, name_idx) = self.expect_idx(TokenKind::Ident, "function name");
         let name = if let Some(ref ctx) = self.current_impl {
             let full = format!("{}::{}", ctx.target_name, self.lex_at(name_idx));
@@ -602,7 +660,9 @@ impl<'a> PodParser<'a> {
             self.intern_at(name_idx)
         };
         let fn_gen_params = self.parse_generic_params_spec();
-        let mut is_generic = !fn_gen_params.is_empty();
+        let mut is_generic = fn_gen_params
+            .iter()
+            .any(|p| p.kind == GenericParamKind::Type);
         self.expect(TokenKind::LParen, "`(`");
         let mut params = Vec::new();
         let mut param_borrows: Vec<Option<BorrowKind>> = Vec::new();

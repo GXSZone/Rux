@@ -790,7 +790,8 @@ fn strip_std_submod(short: &str) -> &str {
 pub(in crate::sema) fn is_std_builtin_callee(cname: &str) -> bool {
     let short = strip_std_fn_path(cname);
     let canon = strip_std_submod(short);
-    let prefix = canon.split("::").next().unwrap_or(canon);
+    let raw_prefix = canon.split("::").next().unwrap_or(canon);
+    let prefix = raw_prefix.split("__").next().unwrap_or(raw_prefix);
     if matches!(
         canon,
         "Vec::capacity"
@@ -915,7 +916,11 @@ pub(in crate::sema) fn infer_std_call_ty(
         return None;
     }
     let short = strip_std_fn_path(cname);
-    let canon = strip_std_submod(short);
+    let raw_canon = strip_std_submod(short);
+    let canon_owned = raw_canon
+        .split_once("::")
+        .and_then(|(p, m)| p.split_once("__").map(|(b, _)| format!("{}::{}", b, m)));
+    let canon = canon_owned.as_deref().unwrap_or(raw_canon);
     let res = match canon {
         "__rux_rt_alloc"
         | "__rux_rt_alloc_zeroed"

@@ -702,6 +702,7 @@ impl<'a> PodParser<'a> {
             "write" => Some(self.parse_write_macro_expr(kw_tok, false)),
             "writeln" => Some(self.parse_write_macro_expr(kw_tok, true)),
             "panic" => Some(self.parse_panic_macro_expr(kw_tok)),
+            "assert" | "assert_eq" | "assert_ne" => Some(self.parse_assert_macro_expr(kw_tok, ident)),
             _ => None,
         }
     }

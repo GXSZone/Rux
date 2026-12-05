@@ -456,13 +456,29 @@ pub(super) fn lookup_composite_field_ty(
         }
     }
     match base.classify() {
-        TypeKind::Struct(sidx) => table
-            .structs
-            .get(sidx)?
-            .fields
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| f.ty),
+        TypeKind::Struct(sidx) => {
+            let sdef = table.structs.get(sidx)?;
+            if let Some(f) = sdef.fields.iter().find(|f| f.name == field) {
+                return Some(f.ty);
+            }
+            let sname = table.symbols.resolve(sdef.name);
+            let inner_name = sname
+                .strip_prefix("RwLockWriteGuard__")
+                .or_else(|| sname.strip_prefix("RwLockReadGuard__"))
+                .or_else(|| sname.strip_prefix("MutexGuard__"))
+                .map(|s| s.trim_end_matches('_'));
+            inner_name.and_then(|iname| {
+                table
+                    .structs
+                    .iter()
+                    .find(|sd| {
+                        let sn = table.symbols.resolve(sd.name);
+                        sn == iname || sn.ends_with(&format!("::{}", iname))
+                    })
+                    .and_then(|sd| sd.fields.iter().find(|f| f.name == field))
+                    .map(|f| f.ty)
+            })
+        }
         TypeKind::Union(uidx) => table
             .cold
             .union_def(uidx)?
@@ -736,6 +752,23 @@ pub(super) fn infer_builtin_call_ty(
             }
         }
         "__rux_str_starts_with" | "__rux_str_ends_with" => Some(TypeId::BOOL),
+        "char::from_u32" | "core::char::from_u32" | "std::char::from_u32" => {
+            find_option_enum_for(table, TypeId::I32)
+        }
+        "u8::from_str_radix"
+        | "u16::from_str_radix"
+        | "u32::from_str_radix"
+        | "u64::from_str_radix"
+        | "usize::from_str_radix"
+        | "i8::from_str_radix"
+        | "i16::from_str_radix"
+        | "i32::from_str_radix"
+        | "i64::from_str_radix"
+        | "isize::from_str_radix" => table
+            .enums
+            .iter()
+            .position(|e| table.symbols.resolve(e.name) == "Result")
+            .map(|i| TypeId::enum_type(i as u32)),
         "__rux_str_parse_i32" => table
             .enums
             .iter()
@@ -764,6 +797,20 @@ pub(super) fn infer_builtin_call_ty(
             })
             .map(|i| TypeId::enum_type(i as u32)),
         "__rux_assert_fail" => Some(TypeId::UNIT),
+        "str::to_string" | "ImplTrait::into" => Some(TypeId::STRING),
+        "Self::min" | "Self::max" => args.first().and_then(|&a| infer_arg(a)),
+        "__rux_range" | "__rux_range_inclusive" => Some(TypeId::I32),
+        "Range::contains" => Some(TypeId::BOOL),
+        "u8::from" => Some(TypeId::U8),
+        "u16::from" => Some(TypeId::U16),
+        "u32::from" => Some(TypeId::U32),
+        "u64::from" => Some(TypeId::U64),
+        "usize::from" => Some(TypeId::USIZE),
+        "i8::from" => Some(TypeId::I8),
+        "i16::from" => Some(TypeId::I16),
+        "i32::from" => Some(TypeId::I32),
+        "i64::from" => Some(TypeId::I64),
+        "isize::from" => Some(TypeId::ISIZE),
         "Vec::len"
         | "String::len"
         | "HashMap::len"
@@ -820,6 +867,37 @@ pub(super) fn infer_builtin_call_ty(
             })
         }
         _ => {
+            if let Some((prefix, method)) = cname.split_once("::") {
+                if matches!(prefix, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize") {
+                    if matches!(method, "is_multiple_of" | "is_power_of_two") {
+                        return Some(Some(TypeId::BOOL));
+                    }
+                    if matches!(method, "min" | "max" | "clamp" | "saturating_add" | "saturating_sub" | "saturating_mul" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "rotate_left" | "rotate_right" | "next_power_of_two") {
+                        return Some(args.first().and_then(|&a| infer_arg(a)));
+                    }
+                }
+                if prefix.starts_with("__Option_") || prefix.starts_with("__Result_") {
+                    let vname = if prefix.starts_with("__Option_") { "Some" } else { "Ok" };
+                    if matches!(method, "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else") {
+                        return Some(table.enums.iter().find(|e| table.symbols.resolve(e.name) == prefix)
+                            .and_then(|ed| ed.variants.iter().find(|v| table.symbols.resolve(v.name) == vname))
+                            .and_then(|v| v.payload_types.first().copied()));
+                    }
+                    if matches!(method, "is_some" | "is_none" | "is_ok" | "is_err") {
+                        return Some(Some(TypeId::BOOL));
+                    }
+                }
+                if let Some(inner) = prefix.strip_prefix("OnceLock__").map(|s| s.trim_end_matches('_')) {
+                    if method == "get_or_init" {
+                        if let Some(sidx) = table.structs.iter().position(|s| {
+                            let sn = table.symbols.resolve(s.name);
+                            sn == inner || sn.ends_with(&format!("::{}", inner))
+                        }) {
+                            return Some(Some(TypeId::struct_type(sidx as u32)));
+                        }
+                    }
+                }
+            }
             if let Some(async_res) = infer_async_builtin_call_ty(table, cname, args, infer_arg) {
                 return Some(async_res);
             }

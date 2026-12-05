@@ -48,6 +48,7 @@ pub enum TokenKind {
     FloatLit(u64, Option<bool>),
     StrLit,
     ByteStrLit,
+    Lifetime,
 
     LParen,
     RParen,
@@ -165,6 +166,10 @@ impl<'a> SwarLexer<'a> {
             while self.pos < len && matches!(self.src[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
                 self.pos += 1;
             }
+            if self.pos + 3 <= len && self.src[self.pos..self.pos + 3] == [0xEF, 0xBB, 0xBF] {
+                self.pos += 3;
+                continue;
+            }
             if self.pos + 1 < len && self.src[self.pos] == b'/' && self.src[self.pos + 1] == b'/' {
                 self.pos += 2;
                 while self.pos < len && self.src[self.pos] != b'\n' {
@@ -232,6 +237,15 @@ impl<'a> SwarLexer<'a> {
                 b'\\' => b'\\',
                 b'\'' => b'\'',
                 b'"' => b'"',
+                b'x' if self.pos + 2 <= self.src.len()
+                    && self.src[self.pos].is_ascii_hexdigit()
+                    && self.src[self.pos + 1].is_ascii_hexdigit() =>
+                {
+                    let hi = hex_nibble(self.src[self.pos]);
+                    let lo = hex_nibble(self.src[self.pos + 1]);
+                    self.pos += 2;
+                    (hi << 4) | lo
+                }
                 other => other,
             }
         } else {
@@ -241,6 +255,96 @@ impl<'a> SwarLexer<'a> {
             self.pos += 1;
         }
         val as i32
+    }
+
+    fn scan_char_or_lifetime(&mut self) -> TokenKind {
+        if self.pos >= self.src.len() {
+            return TokenKind::IntLit(0);
+        }
+        let first = self.src[self.pos];
+        if first == b'\\' {
+            self.pos += 1;
+            if self.pos >= self.src.len() {
+                return TokenKind::IntLit(0);
+            }
+            let esc = self.src[self.pos];
+            self.pos += 1;
+            let code: i32 = match esc {
+                b'n' => b'\n' as i32,
+                b'r' => b'\r' as i32,
+                b't' => b'\t' as i32,
+                b'0' => 0,
+                b'\\' => b'\\' as i32,
+                b'\'' => b'\'' as i32,
+                b'"' => b'"' as i32,
+                b'x' if self.pos + 2 <= self.src.len()
+                    && self.src[self.pos].is_ascii_hexdigit()
+                    && self.src[self.pos + 1].is_ascii_hexdigit() =>
+                {
+                    let hi = hex_nibble(self.src[self.pos]) as i32;
+                    let lo = hex_nibble(self.src[self.pos + 1]) as i32;
+                    self.pos += 2;
+                    (hi << 4) | lo
+                }
+                b'u' if self.pos < self.src.len() && self.src[self.pos] == b'{' => {
+                    self.pos += 1;
+                    let mut cp: u32 = 0;
+                    let mut digits = 0usize;
+                    while self.pos < self.src.len() {
+                        let ch = self.src[self.pos];
+                        if ch == b'}' {
+                            self.pos += 1;
+                            break;
+                        }
+                        if ch == b'_' {
+                            self.pos += 1;
+                            continue;
+                        }
+                        if ch.is_ascii_hexdigit() && digits < 6 {
+                            cp = (cp << 4) | (hex_nibble(ch) as u32);
+                            digits += 1;
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if char::from_u32(cp).is_some() {
+                        cp as i32
+                    } else {
+                        0
+                    }
+                }
+                other => other as i32,
+            };
+            if self.pos < self.src.len() && self.src[self.pos] == b'\'' {
+                self.pos += 1;
+            }
+            return TokenKind::IntLit(code);
+        }
+
+        if !matches!(first, b'\'' | b'\n' | b'\r') {
+            if let Ok(rest) = std::str::from_utf8(&self.src[self.pos..]) {
+                if let Some(ch) = rest.chars().next() {
+                    let clen = ch.len_utf8();
+                    if self.pos + clen < self.src.len() && self.src[self.pos + clen] == b'\'' {
+                        self.pos += clen + 1;
+                        return TokenKind::IntLit(ch as u32 as i32);
+                    }
+                }
+            }
+        }
+
+        if first.is_ascii_alphabetic() || first == b'_' {
+            self.pos += 1;
+            while self.pos < self.src.len()
+                && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            return TokenKind::Lifetime;
+        }
+
+        TokenKind::IntLit(0)
     }
 
     fn scan_integer_suffix(&mut self) -> Option<TypeId> {
@@ -529,10 +633,7 @@ impl<'a> SwarLexer<'a> {
                 self.scan_quoted_string();
                 TokenKind::StrLit
             }
-            b'\'' => {
-                let byte_val = self.scan_byte_char();
-                TokenKind::IntLit(byte_val)
-            }
+            b'\'' => self.scan_char_or_lifetime(),
             b'<' => {
                 if self.pos < self.src.len() && self.src[self.pos] == b'=' {
                     self.pos += 1;
@@ -806,7 +907,39 @@ pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('\\') => out.push('\\'),
                 Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
                 Some('0') => out.push('\0'),
+                Some('x') => {
+                    let h1 = chars.next().and_then(|ch| ch.to_digit(16));
+                    let h2 = chars.next().and_then(|ch| ch.to_digit(16));
+                    if let (Some(a), Some(b)) = (h1, h2) {
+                        let byte = ((a << 4) | b) as u8;
+                        out.push(byte as char);
+                    }
+                }
+                Some('u') => {
+                    if chars.next() == Some('{') {
+                        let mut cp: u32 = 0;
+                        while let Some(hc) = chars.next() {
+                            if hc == '}' {
+                                break;
+                            }
+                            if hc == '_' {
+                                continue;
+                            }
+                            if let Some(d) = hc.to_digit(16) {
+                                cp = (cp << 4) | d;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    } else {
+                        out.push_str("\\u");
+                    }
+                }
                 Some(o) => {
                     out.push('\\');
                     out.push(o);
@@ -818,4 +951,14 @@ pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
         }
     }
     out
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
 }

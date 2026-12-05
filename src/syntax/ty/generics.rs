@@ -202,29 +202,8 @@ fn tokenize_type_str_raw(raw: &str) -> Vec<String> {
         if tok.kind == TokenKind::Amp {
             out.push("&".to_string());
             i += 1;
-            if i < toks.len() {
-                let lt = toks[i];
-                let llx = lt.lexeme(raw);
-                if matches!(lt.kind, TokenKind::IntLit(_))
-                    && llx.starts_with('\'')
-                    && !llx.ends_with('\'')
-                {
-                    let mut last_end = lt.span.end;
-                    i += 1;
-                    while i < toks.len() {
-                        let nxt = toks[i];
-                        if nxt.span.start != last_end {
-                            break;
-                        }
-                        let nlx = nxt.lexeme(raw);
-                        if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                            last_end = nxt.span.end;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+            if i < toks.len() && toks[i].kind == TokenKind::Lifetime {
+                i += 1;
             }
             continue;
         }
@@ -824,28 +803,9 @@ impl<'a> PodParser<'a> {
                     }
                 }
                 let lx = self.peek_lex().to_string();
-                if matches!(tk.kind, TokenKind::IntLit(_))
-                    && lx.starts_with('\'')
-                    && !lx.ends_with('\'')
-                {
-                    let mut merged = lx;
-                    let mut last_end = tk.span.end;
+                if tk.kind == TokenKind::Lifetime {
+                    param_toks.push((false, lx));
                     self.advance();
-                    while !self.is_eof() {
-                        let nxt = self.peek();
-                        if nxt.span.start != last_end {
-                            break;
-                        }
-                        let nlx = self.peek_lex();
-                        if nlx.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                            merged.push_str(nlx);
-                            last_end = nxt.span.end;
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    param_toks.push((false, merged));
                     continue;
                 }
                 match tk.kind {

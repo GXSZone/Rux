@@ -428,16 +428,51 @@ impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn canonical_target_prefix(target_src: &str, ty: TypeId) -> String {
         let trimmed = target_src.trim();
         let toks = SwarLexer::tokenize(trimmed);
-        let non_eof: Vec<&str> = toks
+        let non_eof: Vec<(&str, TokenKind)> = toks
             .iter()
             .take_while(|t| t.kind != TokenKind::Eof)
-            .map(|t| t.lexeme(trimmed))
+            .map(|t| (t.lexeme(trimmed), t.kind))
             .collect();
         if non_eof.len() == 1 {
-            return non_eof[0].to_string();
+            return non_eof[0].0.to_string();
         }
+        // Strip lifetime-only angle lists (e.g. `PodParser<'a>` -> `PodParser`).
+        let mut stripped_parts: Vec<&str> = Vec::with_capacity(non_eof.len());
+        let mut idx = 0usize;
+        while idx < non_eof.len() {
+            if non_eof[idx].1 == TokenKind::Lt {
+                let mut end = idx + 1;
+                let mut depth = 1usize;
+                let mut only_lifetimes = true;
+                while end < non_eof.len() && depth > 0 {
+                    match non_eof[end].1 {
+                        TokenKind::Lt => {
+                            depth += 1;
+                            only_lifetimes = false;
+                        }
+                        TokenKind::Gt => depth -= 1,
+                        TokenKind::Shr => depth = depth.saturating_sub(2),
+                        TokenKind::Lifetime | TokenKind::Comma => {}
+                        _ => only_lifetimes = false,
+                    }
+                    end += 1;
+                }
+                if only_lifetimes && depth == 0 {
+                    idx = end;
+                    continue;
+                }
+            }
+            if non_eof[idx].1 != TokenKind::Lifetime {
+                stripped_parts.push(non_eof[idx].0);
+            }
+            idx += 1;
+        }
+        if stripped_parts.len() == 1 {
+            return stripped_parts[0].to_string();
+        }
+        let cleaned = stripped_parts.join(" ");
         let mut out = String::new();
-        for ch in trimmed.chars() {
+        for ch in cleaned.chars() {
             if ch.is_ascii_alphanumeric() || ch == '_' {
                 out.push(ch);
             } else if ch == '*' {

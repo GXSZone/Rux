@@ -745,7 +745,10 @@ impl<'a> PodParser<'a> {
                 .tuple_meta(tidx)
                 .map(|m| m.elem_types.clone())
             {
-                if elem_types.iter().any(|t| t.is_dyn_fat_ptr()) {
+                if elem_types
+                    .iter()
+                    .any(|t| t.is_dyn_fat_ptr() || t.is_integer() || *t == TypeId::F32)
+                {
                     if let Some((
                         ExprView::TupleLit {
                             list_start,
@@ -770,16 +773,45 @@ impl<'a> PodParser<'a> {
                         }
                         if changed {
                             let (ns, nl) = self.table.pod.push_expr_list(&new_elems);
-                            return self.table.pod.push_expr(
+                            let new_tup = self.table.pod.push_expr(
                                 ExprView::TupleLit {
                                     list_start: ns,
                                     list_len: nl,
                                 },
                                 node_sp,
                             );
+                            self.tuple_lit_types.insert(new_tup, expected_ty);
+                            return new_tup;
                         }
                     }
                 }
+            }
+        }
+        if expected_ty.is_integer() && expected_ty != TypeId::I32 {
+            if let Some((ExprView::IntLit(v), node_sp)) = self.table.pod.expr_node(expr) {
+                if Self::is_64bit_int_ty(expected_ty) {
+                    return self.push_int64_expr(v as i64 as u64, expected_ty, node_sp);
+                }
+                return self.table.pod.push_expr(ExprView::Cast { expr, ty: expected_ty }, node_sp);
+            }
+        }
+        if let Some((ExprView::Match { scrutinee, arm_start, arm_count }, node_sp)) =
+            self.table.pod.expr_node(expr)
+        {
+            let mut arms = self.table.pod.match_arms(arm_start, arm_count).to_vec();
+            let mut changed = false;
+            for arm in &mut arms {
+                let nb = self.coerce_expr_for_expected_ty(arm.body, expected_ty, arm.span);
+                if nb != arm.body {
+                    arm.body = nb;
+                    changed = true;
+                }
+            }
+            if changed {
+                let m_masks = self.table.pod.match_arm_mut_masks(arm_start, arm_count).to_vec();
+                let r_masks = self.table.pod.match_arm_ref_masks(arm_start, arm_count).to_vec();
+                let (ns, nc) = self.table.pod.push_match_arms_with_muts_and_refs(&arms, &m_masks, &r_masks);
+                return self.table.pod.push_expr(ExprView::Match { scrutinee, arm_start: ns, arm_count: nc }, node_sp);
             }
         }
         expr

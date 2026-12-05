@@ -18,6 +18,7 @@ impl<'a> PodParser<'a> {
         let k0 = self.peek().kind;
         match k0 {
             TokenKind::LParen
+            | TokenKind::LBracket
             | TokenKind::Pipe
             | TokenKind::Amp
             | TokenKind::Minus
@@ -340,6 +341,10 @@ impl<'a> PodParser<'a> {
         kw: Token,
         out: &mut Vec<(StmtView, Span)>,
     ) {
+        if self.peek().kind == TokenKind::LBracket {
+            self.parse_array_destructure_let_stmt(kw, out);
+            return;
+        }
         let parsed = self.parse_match_pat_kind(ExprId::NONE, None);
         let mut_flags: Vec<(SymbolId, bool, bool)> = parsed
             .bindings
@@ -469,6 +474,112 @@ impl<'a> PodParser<'a> {
                 });
                 out.push((StmtView::LetElse(idx), full_sp));
             }
+        }
+    }
+
+    fn parse_array_destructure_let_stmt(
+        &mut self,
+        kw: Token,
+        out: &mut Vec<(StmtView, Span)>,
+    ) {
+        self.advance(); // `[`
+        let mut elem_pats: Vec<(bool, SymbolId, Span)> = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+            if self.peek().kind == TokenKind::DotDot {
+                self.advance();
+                break;
+            }
+            let mut is_mut = false;
+            while matches!(self.peek().kind, TokenKind::Amp | TokenKind::KwMut) {
+                if self.peek().kind == TokenKind::KwMut {
+                    is_mut = true;
+                }
+                self.advance();
+            }
+            if self.peek().kind == TokenKind::Ident && self.peek_lex() == "_" {
+                let tok = self.advance();
+                elem_pats.push((false, SymbolId::NONE, tok.span));
+            } else if Self::is_ident_like(self.peek().kind) {
+                let (tok, idx) = self.advance_idx();
+                elem_pats.push((is_mut, self.intern_at(idx), tok.span));
+            } else {
+                self.advance();
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBracket, "`]`");
+        let mut explicit_ty = TypeId::UNKNOWN;
+        if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            explicit_ty = self.parse_type();
+        }
+        self.expect(TokenKind::Eq, "`=`");
+        let init = self.parse_expr(0);
+        out.extend(self.pending_stmts.drain(..));
+        let semi = self.expect(TokenKind::Semi, "`;`");
+        let full_sp = Span::new(kw.span.start, semi.span.end);
+
+        let src_ty = if explicit_ty != TypeId::UNKNOWN {
+            explicit_ty
+        } else {
+            self.infer_scrutinee_pat_type(init)
+                .unwrap_or(TypeId::array_of(TypeId::I32, elem_pats.len().max(1) as u32))
+        };
+        let elem_ty = match src_ty.strip_ref().classify() {
+            TypeKind::Array(et, _) | TypeKind::Vec(et) => et,
+            TypeKind::ArrayI32(_) => TypeId::I32,
+            _ => TypeId::I32,
+        };
+        let arr_sym = self.fresh_synth_sym("arr_pat");
+        let reg_arr_ty = self.register_let_binding_types(arr_sym, src_ty, init);
+        out.push((
+            StmtView::Let {
+                name: arr_sym,
+                mutable: false,
+                ty: reg_arr_ty,
+                init,
+            },
+            full_sp,
+        ));
+        for (idx, (is_mut, sym, sp)) in elem_pats.into_iter().enumerate() {
+            if sym == SymbolId::NONE {
+                continue;
+            }
+            let idx_e = self.table.pod.push_expr(ExprView::IntLit(idx as i32), sp);
+            let elem_init = if self.slice_vars.contains(&arr_sym)
+                || self.vec_vars.contains_key(&arr_sym)
+            {
+                let base_v = self.table.pod.push_expr(ExprView::Var(arr_sym), sp);
+                self.table.pod.push_expr(
+                    ExprView::SliceIndex {
+                        base: base_v,
+                        index: idx_e,
+                    },
+                    sp,
+                )
+            } else {
+                self.table.pod.push_expr(
+                    ExprView::ArrayIndex {
+                        base: arr_sym,
+                        index: idx_e,
+                    },
+                    sp,
+                )
+            };
+            let eff_ty = self.register_let_binding_types(sym, elem_ty, elem_init);
+            out.push((
+                StmtView::Let {
+                    name: sym,
+                    mutable: is_mut,
+                    ty: eff_ty,
+                    init: elem_init,
+                },
+                full_sp,
+            ));
         }
     }
 }
