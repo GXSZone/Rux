@@ -1,6 +1,7 @@
 //! Built-in dynamic String, slice, Vec, and OS intrinsic MIR lowering methods
 //! for [crate::mir::fn_ctx::FnLowerer].
 
+pub(in crate::mir::lower) mod d5_builtins;
 mod fmt_ext;
 mod map;
 mod sys_bridge;
@@ -222,6 +223,9 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
         if let Some(dst) = self.try_lower_fmt_spec_builtin(callee_name, args) {
+            return Some(dst);
+        }
+        if let Some(dst) = self.try_lower_d5_builtin_call(callee_name, args, dest_base) {
             return Some(dst);
         }
         match callee_name {

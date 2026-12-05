@@ -1022,12 +1022,14 @@ impl<'a> FnLowerer<'a> {
         let sdef = self.table.structs.get(struct_idx)?;
         let raw = self.table.symbols.resolve(sdef.name);
         let short = raw.rsplit("::").next().unwrap_or(raw);
-        let is_ext = matches!(short, "BTreeMap" | "BTreeSet" | "VecDeque")
+        let is_ext = matches!(short, "BTreeMap" | "BTreeSet" | "HashSet" | "VecDeque")
             || short.starts_with("__BTreeMap_")
             || short.starts_with("__BTreeSet_")
+            || short.starts_with("__HashSet_")
             || short.starts_with("__VecDeque_")
             || short.starts_with("BTreeMap__")
             || short.starts_with("BTreeSet__")
+            || short.starts_with("HashSet__")
             || short.starts_with("VecDeque__");
         if !is_ext {
             return None;

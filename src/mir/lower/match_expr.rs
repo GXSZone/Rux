@@ -149,7 +149,7 @@ impl<'a> FnLowerer<'a> {
                             has_index: false,
                         });
                         (tr, Some(bslot), eidx, None, Some(ty), false)
-                    } else if let Some((agg_ty, slots)) = self.infer_expr_agg_info(scrutinee) {
+                    } else if let Some((agg_ty, slots)) = self.infer_d5_or_base_agg_info(scrutinee) {
                         let bslot = self.alloc_agg(slots.max(2));
                         let is_temp_owned = self.expr_owns_temp_agg(scrutinee);
                         let _ = self.lower_temp_agg_with_ownership(
@@ -723,7 +723,7 @@ impl<'a> FnLowerer<'a> {
                     (bslot, sty, eslots, lsym, false)
                 }
                 _ => {
-                    let (ety, eslots) = self.infer_expr_agg_info(inner).unwrap_or((TypeId::I32, 2));
+                    let (ety, eslots) = self.infer_d5_or_base_agg_info(inner).unwrap_or((TypeId::I32, 2));
                     let s = self.alloc_agg(eslots.max(2));
                     let owned = self.expr_owns_temp_agg(inner);
                     let _ = self.lower_temp_agg_with_ownership(inner, s, ety, owned);

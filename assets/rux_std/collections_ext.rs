@@ -609,5 +609,209 @@ pub mod std {
                 self.cap = 0usize;
             }
         }
+
+        pub struct HashSet<T> {
+            pub elems: *mut T,
+            pub len: usize,
+            pub cap: usize,
+        }
+
+        impl<T> HashSet<T> {
+            #[inline]
+            pub fn new() -> HashSet<T> {
+                HashSet::<T> {
+                    elems: core::ptr::null_mut(),
+                    len: 0usize,
+                    cap: 0usize,
+                }
+            }
+
+            pub fn with_capacity(capacity: usize) -> HashSet<T> {
+                if capacity == 0usize {
+                    return HashSet::<T>::new();
+                }
+                let esz: usize = core::mem::size_of::<T>();
+                let eal: usize = core::mem::align_of::<T>();
+                let eff_sz: usize = if esz == 0usize { 1usize } else { esz };
+                let eff_al: usize = if eal == 0usize { 1usize } else { eal };
+                let np: *mut T = unsafe { __rux_rt_alloc(capacity * eff_sz, eff_al) as *mut T };
+                HashSet::<T> {
+                    elems: np,
+                    len: 0usize,
+                    cap: capacity,
+                }
+            }
+
+            #[inline]
+            pub fn len(&self) -> usize {
+                self.len
+            }
+
+            #[inline]
+            pub fn is_empty(&self) -> bool {
+                self.len == 0usize
+            }
+
+            #[inline]
+            pub fn capacity(&self) -> usize {
+                self.cap
+            }
+
+            #[inline]
+            pub fn clear(&mut self) {
+                let mut i: usize = 0usize;
+                while i < self.len {
+                    let _e: T = unsafe { core::ptr::read(self.elems.add(i) as *const T) };
+                    i += 1usize;
+                }
+                self.len = 0usize;
+            }
+
+            fn grow_to(&mut self, new_cap: usize) {
+                let target_cap: usize = if new_cap < 8usize { 8usize } else { new_cap };
+                if target_cap <= self.cap {
+                    return;
+                }
+                let esz: usize = core::mem::size_of::<T>();
+                let eal: usize = core::mem::align_of::<T>();
+                let eff_sz: usize = if esz == 0usize { 1usize } else { esz };
+                let eff_al: usize = if eal == 0usize { 1usize } else { eal };
+                unsafe {
+                    let np: *mut T = __rux_rt_alloc(target_cap * eff_sz, eff_al) as *mut T;
+                    let mut i: usize = 0usize;
+                    while i < self.len {
+                        core::ptr::copy_nonoverlapping(
+                            self.elems.add(i) as *const u8,
+                            np.add(i) as *mut u8,
+                            eff_sz,
+                        );
+                        i += 1usize;
+                    }
+                    if !core::ptr::is_null(self.elems) && self.cap > 0usize {
+                        __rux_rt_dealloc(self.elems as *mut u8, self.cap * eff_sz, eff_al);
+                    }
+                    self.elems = np;
+                    self.cap = target_cap;
+                }
+                if false {
+                    self.__rux_drop();
+                }
+            }
+
+            pub fn reserve(&mut self, additional: usize) {
+                let needed: usize = self.len + additional;
+                if needed > self.cap {
+                    let doubled: usize = self.cap * 2usize;
+                    let target: usize = if doubled > needed { doubled } else { needed };
+                    self.grow_to(target);
+                }
+            }
+
+            fn find_idx(&self, val: &T) -> Option<usize> {
+                let mut i: usize = 0usize;
+                while i < self.len {
+                    if unsafe { *self.elems.add(i) } == *val {
+                        return Some(i);
+                    }
+                    i += 1usize;
+                }
+                None
+            }
+
+            pub fn insert(&mut self, val: T) -> bool {
+                match self.find_idx(&val) {
+                    Some(_) => false,
+                    None => {
+                        if self.len == self.cap {
+                            let next_cap: usize = if self.cap == 0usize { 8usize } else { self.cap * 2usize };
+                            self.grow_to(next_cap);
+                        }
+                        unsafe {
+                            core::ptr::write(self.elems.add(self.len), val);
+                        }
+                        self.len += 1usize;
+                        true
+                    }
+                }
+            }
+
+            pub fn contains(&self, val: &T) -> bool {
+                match self.find_idx(val) {
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+
+            pub fn remove(&mut self, val: &T) -> bool {
+                match self.find_idx(val) {
+                    None => false,
+                    Some(idx) => {
+                        let esz: usize = core::mem::size_of::<T>();
+                        let eff_sz: usize = if esz == 0usize { 1usize } else { esz };
+                        let _old_e: T = unsafe { core::ptr::read(self.elems.add(idx) as *const T) };
+                        let last: usize = self.len - 1usize;
+                        if idx != last {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    self.elems.add(last) as *const u8,
+                                    self.elems.add(idx) as *mut u8,
+                                    eff_sz,
+                                );
+                            }
+                        }
+                        self.len = last;
+                        true
+                    }
+                }
+            }
+
+            pub fn take(&mut self, val: &T) -> Option<T> {
+                match self.find_idx(val) {
+                    None => None,
+                    Some(idx) => {
+                        let esz: usize = core::mem::size_of::<T>();
+                        let eff_sz: usize = if esz == 0usize { 1usize } else { esz };
+                        let old_e: T = unsafe { core::ptr::read(self.elems.add(idx) as *const T) };
+                        let last: usize = self.len - 1usize;
+                        if idx != last {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    self.elems.add(last) as *const u8,
+                                    self.elems.add(idx) as *mut u8,
+                                    eff_sz,
+                                );
+                            }
+                        }
+                        self.len = last;
+                        Some(old_e)
+                    }
+                }
+            }
+
+            #[inline]
+            pub fn __elem_at(&self, i: usize) -> &T {
+                unsafe { &*self.elems.add(i) }
+            }
+
+            pub fn __rux_drop(&mut self) {
+                let mut i: usize = 0usize;
+                while i < self.len {
+                    let _e: T = unsafe { core::ptr::read(self.elems.add(i) as *const T) };
+                    i += 1usize;
+                }
+                let esz: usize = core::mem::size_of::<T>();
+                let eal: usize = core::mem::align_of::<T>();
+                let eff_sz: usize = if esz == 0usize { 1usize } else { esz };
+                let eff_al: usize = if eal == 0usize { 1usize } else { eal };
+                unsafe {
+                    if !core::ptr::is_null(self.elems) && self.cap > 0usize {
+                        __rux_rt_dealloc(self.elems as *mut u8, self.cap * eff_sz, eff_al);
+                    }
+                }
+                self.elems = core::ptr::null_mut();
+                self.len = 0usize;
+                self.cap = 0usize;
+            }
+        }
     }
 }

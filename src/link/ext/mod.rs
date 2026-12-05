@@ -195,11 +195,87 @@ pub(in crate::link) fn has_ext_features(objects: &[ObjectCode], opts: &ExtLinkOp
     objects.iter().any(|obj| {
         !obj.data_sections.is_empty()
             || !obj.ext_relocs.is_empty()
-            || obj
-                .relocs
-                .iter()
-                .any(|r| matches!(r.target, RelocTarget::DynImport { .. }))
+            || obj.relocs.iter().any(|r| match &r.target {
+                RelocTarget::DynImport { .. } => true,
+                RelocTarget::UserFnAddr { fn_name } => fn_name.starts_with("__rux_static_data::"),
+                _ => false,
+            })
     })
+}
+
+fn parse_local_static_bss_spec(sym: &str) -> Option<(usize, usize)> {
+    let rest = sym.strip_prefix("__rux_static_data::")?;
+    let mut parts = rest.splitn(3, "::");
+    let sz: usize = parts.next()?.parse().ok()?;
+    let al: usize = parts.next()?.parse().ok()?;
+    let _qual = parts.next()?;
+    Some((sz.max(8), al.max(1)))
+}
+
+pub(in crate::link) fn rewrite_mir_local_statics_for_host_jit(
+    mir_mod: &crate::mir::MirModule,
+) -> Option<crate::mir::MirModule> {
+    if !mir_mod
+        .functions
+        .iter()
+        .any(|f| f.symbol_name.starts_with("__rux_static_get::"))
+    {
+        return None;
+    }
+    let mut out = mir_mod.clone();
+    for f in &mut out.functions {
+        let Some(qual) = f.symbol_name.strip_prefix("__rux_static_get::") else {
+            continue;
+        };
+        let box_name = format!("__rux_static_box_init::{qual}");
+        f.agg_slots = 6;
+        f.callees = vec![box_name];
+        f.call_args_pool.clear();
+        f.ptr_offsets.clear();
+        f.strings.clear();
+        f.float_consts.clear();
+        f.inline_asms.clear();
+        f.insts = vec![
+            crate::mir::MirInst::LoadImm64 {
+                dst: 0,
+                lo: 0,
+                hi: 0,
+            },
+            crate::mir::MirInst::StackStore64 {
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+                src: 0,
+            },
+            crate::mir::MirInst::PtrOp(crate::mir::MirPtrOp::AddrOfSlot {
+                ptr_slot: 2,
+                base_slot: 0,
+                index_reg: 0,
+                has_index: false,
+            }),
+            crate::mir::MirInst::PtrOp(crate::mir::MirPtrOp::PtrToInt {
+                dst: 1,
+                ptr_slot: 2,
+            }),
+            crate::mir::MirInst::FnAddr {
+                dst_slot: 4,
+                fn_idx: 0,
+            },
+            crate::mir::MirInst::PtrOp(crate::mir::MirPtrOp::PtrToInt {
+                dst: 2,
+                ptr_slot: 4,
+            }),
+            crate::mir::MirInst::StdRt {
+                op: crate::mir::StdRtOp::TlsGet,
+                dst: 3,
+                a: 1,
+                b: 2,
+                c: u16::MAX,
+            },
+            crate::mir::MirInst::Ret { src: 3 },
+        ];
+    }
+    Some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -697,6 +773,26 @@ pub(in crate::link) fn link_objects_with_ext(
         }
     }
 
+    let mut local_static_bss_placed: Vec<(String, usize)> = Vec::new();
+    let mut seen_local_static_bss: HashSet<String> = HashSet::new();
+    for (o_idx, obj) in objects.iter().enumerate() {
+        if emitted_offsets[o_idx].is_none() {
+            continue;
+        }
+        for reloc in &obj.relocs {
+            if let RelocTarget::UserFnAddr { fn_name } = &reloc.target {
+                if let Some((sz, a)) = parse_local_static_bss_spec(fn_name) {
+                    if seen_local_static_bss.insert(fn_name.clone()) {
+                        max_bss_align = max_bss_align.max(a);
+                        bss_size = align_up(bss_size, a);
+                        local_static_bss_placed.push((fn_name.clone(), bss_size));
+                        bss_size += sz;
+                    }
+                }
+            }
+        }
+    }
+
     for (o_idx, obj) in ext_objects.iter().enumerate() {
         for (s_idx, sec) in obj.sections.iter().enumerate() {
             if !sec_kept[o_idx][s_idx] {
@@ -804,6 +900,9 @@ pub(in crate::link) fn link_objects_with_ext(
                 }
             }
         }
+    }
+    for (sym_name, local_offset) in local_static_bss_placed {
+        symbol_offsets.insert(sym_name, bss_vbase + local_offset);
     }
 
     let ext_sym_table = dedup::resolve_ext_symbols(

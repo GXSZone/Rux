@@ -138,7 +138,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    fn emit_str_src_len(&mut self, src: StrSource) -> u16 {
+    pub(in crate::mir::lower) fn emit_str_src_len(&mut self, src: StrSource) -> u16 {
         let dst = self.alloc_reg();
         match src {
             StrSource::SliceHandle(sreg) => {
@@ -156,7 +156,7 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
-    fn emit_str_src_byte(&mut self, src: StrSource, index_reg: u16) -> u16 {
+    pub(in crate::mir::lower) fn emit_str_src_byte(&mut self, src: StrSource, index_reg: u16) -> u16 {
         let dst = self.alloc_reg();
         match src {
             StrSource::SliceHandle(sreg) => {

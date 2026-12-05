@@ -4,9 +4,10 @@ use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use super::super::agg_help::{
-    call_exprs_pass_agg, is_str_like_ty, resolve_composite_field_layout, resolve_mir_type,
-    resolve_nested_agg_slot, subword_array_elem_bytes,
+    call_exprs_pass_agg, is_str_like_ty, resolve_mir_type, resolve_nested_agg_slot,
+    subword_array_elem_bytes,
 };
+use super::super::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use super::super::sret_scan::{fn_effective_return_ty, fn_uses_str_sret};
 use super::super::drop_lower::DropScopeTracker;
 use super::super::fn_ctx::{strip_ptr_callee_prefix, FnLowerer, PtrOrigin};
@@ -242,8 +243,10 @@ impl<'a> FnLowerer<'a> {
                 if let Some(sslot) = self.scalar_addr_slots.get(&s).copied() {
                     let vty = self.var_tys.get(&s).copied().unwrap_or(TypeId::I32);
                     self.emit_scalar_stack_load(sslot, 0, false, vty)
+                } else if let Some(&r) = self.var_regs.get(&s) {
+                    r
                 } else {
-                    self.var_regs.get(&s).copied().unwrap_or(0)
+                    self.try_lower_d5_scalar_var(s).unwrap_or(0)
                 }
             }
             ExprView::Borrow { target: s, .. } => {
@@ -253,7 +256,7 @@ impl<'a> FnLowerer<'a> {
                     let vty = self.var_tys.get(&s).copied().unwrap_or(TypeId::I32);
                     self.emit_scalar_stack_load(sslot, 0, false, vty)
                 } else {
-                    0
+                    self.try_lower_local_static_scalar_read(s).unwrap_or(0)
                 }
             }
             ExprView::BorrowField { base, field, .. } => {
@@ -391,7 +394,7 @@ impl<'a> FnLowerer<'a> {
                         layout.is_packed_or_union,
                     );
                 }
-                if let Some((sty, slots)) = self.infer_expr_agg_info(base) {
+                if let Some((sty, slots)) = self.infer_d5_or_base_agg_info(base) {
                     let tmp = self.alloc_agg(slots);
                     let owned = self.expr_owns_temp_agg(base);
                     let _ = self.lower_temp_agg_with_ownership(base, tmp, sty, owned);
@@ -659,10 +662,7 @@ impl<'a> FnLowerer<'a> {
                             (self.resolve_vec_slot(exprs[0]), None)
                         };
                     let br = self.lower_expr(exprs[1]);
-                    self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-                        base_slot: bslot,
-                        byte_reg: br,
-                    }));
+                    self.emit_string_push_byte_or_char(bslot, exprs[1], br);
                     if let Some(wb) = writeback {
                         self.emit_indirect_or_elem_writeback(&wb);
                     }
@@ -843,7 +843,7 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_expr(exprs[0]);
                 }
                 if self.inline_ret_stack.len() < 8 {
-                    if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
+                    if let Some((ctable, cprefix, f)) = self.resolve_d5_ast_callee(callee) {
                         if self.can_inline_callee(ctable, f) {
                             let eff_ret = fn_effective_return_ty(ctable, f);
                             let inline_agg_ret = if eff_ret == TypeId::MUT_REF_I32 {
@@ -902,6 +902,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some(res) =
                     self.try_lower_extern_or_c_call(callee, callee_name, &exprs, None)
                 {
+                    return res;
+                }
+                if let Some(res) = self.try_lower_d5_scalar_call(callee, callee_name, &exprs) {
                     return res;
                 }
                 return self.lower_noninline_call(callee_name, callee, &exprs, None);

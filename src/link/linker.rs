@@ -298,28 +298,30 @@ impl StaticLinker {
             ));
         }
         let target = TargetTriple::host();
-        let objects = if mir_mod.source_files.is_some()
-            && mir_mod.functions.iter().any(|f| f.debug_meta.is_some())
+        let rewritten_mir = crate::link::ext::rewrite_mir_local_statics_for_host_jit(mir_mod);
+        let eff_mir = rewritten_mir.as_ref().unwrap_or(mir_mod);
+        let objects = if eff_mir.source_files.is_some()
+            && eff_mir.functions.iter().any(|f| f.debug_meta.is_some())
         {
-            compile_module_objects_with_debug(mir_mod, target, opt)
+            compile_module_objects_with_debug(eff_mir, target, opt)
         } else {
-            Self::compile_module_objects(mir_mod, target, opt)
+            Self::compile_module_objects(eff_mir, target, opt)
         };
-        let vtables = link_vtables_from_mir(&mir_mod.vtables);
-        let merged_opts = Self::build_mir_ext_opts(mir_mod, Some(ext_opts));
+        let vtables = link_vtables_from_mir(&eff_mir.vtables);
+        let merged_opts = Self::build_mir_ext_opts(eff_mir, Some(ext_opts));
         let mut image = Self::link_objects_dispatch(
             &objects,
             &vtables,
-            mir_mod.entry_index,
+            eff_mir.entry_index,
             target,
             opt,
             RuntimeKind::HostJit(callbacks),
             true,
             &merged_opts,
         )?;
-        let level = infer_module_debug_level(mir_mod);
+        let level = infer_module_debug_level(eff_mir);
         if level.is_enabled() {
-            merge_attach_debug_info(&mut image, mir_mod, &objects, level);
+            merge_attach_debug_info(&mut image, eff_mir, &objects, level);
         }
         Ok(image)
     }

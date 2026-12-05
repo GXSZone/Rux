@@ -406,7 +406,7 @@ impl<'a> FnLowerer<'a> {
                                                     if ty != TypeId::UNKNOWN {
                                                         self.resolve_mir_ty(ty).strip_ref()
                                                     } else {
-                                                        self.infer_expr_agg_info(init)
+                                                        self.infer_d5_or_base_agg_info(init)
                                                             .map(|(t, _)| t.strip_ref())
                                                             .unwrap_or(TypeId::UNKNOWN)
                                                     }
@@ -518,7 +518,7 @@ impl<'a> FnLowerer<'a> {
                                     let inferred_agg = if is_pure_lit_slice {
                                         None
                                     } else {
-                                        self.infer_expr_agg_info(init)
+                                        self.infer_d5_or_base_agg_info(init)
                                     };
                                     let resolved_agg = if is_promoted_dyn_str {
                                         Some((TypeId::STR, 4))
@@ -585,7 +585,7 @@ impl<'a> FnLowerer<'a> {
                                         if !is_concrete_registered_enum
                                             && self.drop_resource_for_ty(base, agg_ty).is_none()
                                         {
-                                            if let Some(pty) = self.infer_init_enum_payload_ty(init) {
+                                            if let Some(pty) = self.infer_d5_or_base_enum_payload_ty(init) {
                                                 self.enum_payload_tys.insert(name, pty);
                                             } else {
                                                 self.enum_payload_tys.remove(&name);
@@ -1018,7 +1018,7 @@ impl<'a> FnLowerer<'a> {
                             )
                     );
                     if !skip_agg_wrap {
-                        if let Some((agg_ty, slots)) = self.infer_expr_agg_info(e) {
+                        if let Some((agg_ty, slots)) = self.infer_d5_or_base_agg_info(e) {
                             let tmp = self.alloc_agg(slots);
                             let owned = self.expr_owns_temp_agg(e);
                             last = self.lower_temp_agg_with_ownership(e, tmp, agg_ty, owned);

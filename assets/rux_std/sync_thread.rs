@@ -670,21 +670,18 @@ pub mod std {
 
         pub struct OnceLock<T> {
             pub state: core::sync::atomic::AtomicUsize,
-            pub ptr: *mut T,
+            pub ptr: core::sync::atomic::AtomicUsize,
         }
 
         impl<T> OnceLock<T> {
             pub fn new() -> OnceLock<T> {
                 OnceLock {
                     state: core::sync::atomic::AtomicUsize::new(0usize),
-                    ptr: core::ptr::null_mut(),
+                    ptr: core::sync::atomic::AtomicUsize::new(0usize),
                 }
             }
 
-            pub fn set(&mut self, value: T) -> Result<i32, i32> {
-                if self.state.load(core::sync::atomic::Ordering::Acquire) != 0usize {
-                    return Err(-1);
-                }
+            fn __alloc_and_store(&self, value: T) -> *const T {
                 let sz: usize = core::mem::size_of::<T>();
                 let al: usize = core::mem::align_of::<T>();
                 unsafe {
@@ -694,9 +691,28 @@ pub mod std {
                     );
                     let typed: *mut T = raw as *mut T;
                     core::ptr::write(typed, value);
-                    self.ptr = typed;
+                    self.ptr
+                        .store(typed as usize, core::sync::atomic::Ordering::Release);
+                    self.state
+                        .store(2usize, core::sync::atomic::Ordering::Release);
+                    typed as *const T
                 }
-                self.state.store(2usize, core::sync::atomic::Ordering::Release);
+            }
+
+            pub fn set(&self, value: T) -> Result<i32, i32> {
+                let won: bool = match self.state.compare_exchange(
+                    0usize,
+                    1usize,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                if !won {
+                    return Err(-1);
+                }
+                let _ = self.__alloc_and_store(value);
                 Ok(0)
             }
 
@@ -705,24 +721,54 @@ pub mod std {
                 if self.state.load(core::sync::atomic::Ordering::Acquire) != 2usize {
                     return None;
                 }
-                unsafe { Some(core::ptr::read(self.ptr)) }
+                let typed: *const T = self.ptr.load(core::sync::atomic::Ordering::Acquire) as *const T;
+                unsafe { Some(core::ptr::read(typed)) }
+            }
+
+            pub fn get_or_init<F>(&self, f: F) -> &T {
+                loop {
+                    let st: usize = self.state.load(core::sync::atomic::Ordering::Acquire);
+                    if st == 2usize {
+                        let typed: *const T =
+                            self.ptr.load(core::sync::atomic::Ordering::Acquire) as *const T;
+                        return unsafe { &*typed };
+                    }
+                    if st == 0usize {
+                        let won: bool = match self.state.compare_exchange(
+                            0usize,
+                            1usize,
+                            core::sync::atomic::Ordering::AcqRel,
+                            core::sync::atomic::Ordering::Acquire,
+                        ) {
+                            Ok(_) => true,
+                            Err(_) => false,
+                        };
+                        if won {
+                            let val: T = f();
+                            let typed: *const T = self.__alloc_and_store(val);
+                            return unsafe { &*typed };
+                        }
+                    }
+                }
             }
         }
 
         impl<T> Drop for OnceLock<T> {
             fn drop(&mut self) {
+                let raw_ptr: usize = self.ptr.load(core::sync::atomic::Ordering::Acquire);
                 if self.state.load(core::sync::atomic::Ordering::Acquire) == 2usize
-                    && !core::ptr::is_null(self.ptr)
+                    && raw_ptr != 0usize
                 {
                     let sz: usize = core::mem::size_of::<T>();
                     let al: usize = core::mem::align_of::<T>();
                     let eff_sz: usize = if sz == 0usize { 1usize } else { sz };
                     let eff_al: usize = if al == 0usize { 1usize } else { al };
+                    let typed: *mut T = raw_ptr as *mut T;
                     unsafe {
-                        let _val: T = core::ptr::read(self.ptr);
-                        __rux_rt_dealloc(self.ptr as *mut u8, eff_sz, eff_al);
+                        let _val: T = core::ptr::read(typed);
+                        __rux_rt_dealloc(typed as *mut u8, eff_sz, eff_al);
                     }
-                    self.ptr = core::ptr::null_mut();
+                    self.ptr.store(0usize, core::sync::atomic::Ordering::Release);
                 }
             }
         }

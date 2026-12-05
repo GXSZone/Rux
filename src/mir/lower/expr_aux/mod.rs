@@ -1,6 +1,7 @@
 //! 64-bit integer, inline assembly, and indirect/dyn-dispatch expression lowering helpers
 //! for [`crate::mir::fn_ctx::FnLowerer`].
 
+pub(in crate::mir::lower) mod d5_lower;
 mod indirect;
 
 use crate::core::cold_meta::{AsmDir, Const64Kind};
@@ -176,3 +177,6 @@ impl<'a> FnLowerer<'a> {
         0
     }
 }
+
+#[cfg(test)]
+mod d5_tests;

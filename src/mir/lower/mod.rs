@@ -430,6 +430,11 @@ impl<'a> FnLowerer<'a> {
                     ef.insts = opt_insts;
                     ef.opt_stats = opt_stats;
                 }
+                if ef.symbol_name.starts_with("__rux_static_")
+                    && out.iter().any(|existing| existing.symbol_name == ef.symbol_name)
+                {
+                    continue;
+                }
                 out.push(ef);
             }
         }

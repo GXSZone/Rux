@@ -9,10 +9,8 @@ pub(in crate::mir::lower) mod tuple_n;
 use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
-use crate::mir::agg_help::{
-    is_str_like_ty, resolve_composite_field_layout, resolve_nested_agg_slot,
-    ty_byte_width_and_signed,
-};
+use crate::mir::agg_help::{is_str_like_ty, resolve_nested_agg_slot, ty_byte_width_and_signed};
+use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use crate::mir::sret_scan::fn_uses_agg_sret;
 use crate::mir::drop_lower::DropScopeTracker;
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
@@ -245,7 +243,8 @@ impl<'a> FnLowerer<'a> {
                     TypeKind::Struct(si) => self.table.cold.repr(ColdReprTarget::Struct(si)).packed.is_some(),
                     _ => false,
                 };
-                let has_subword_or_packed = sty_packed
+                let has_subword_or_packed = list_len == 0
+                    || sty_packed
                     || sdef_opt.is_some_and(|sd| {
                         sd.fields.iter().any(|f| {
                             ty_byte_width_and_signed(self.resolve_mir_ty(f.ty))
@@ -442,7 +441,7 @@ impl<'a> FnLowerer<'a> {
                         let decl_pty = raw_decl_pty
                             .filter(|&t| self.is_agg_ty(t))
                             .map(|t| (t, self.agg_type_slots(t)));
-                        if let Some((pty, pslots)) = decl_pty.or_else(|| self.infer_expr_agg_info(eid)) {
+                        if let Some((pty, pslots)) = decl_pty.or_else(|| self.infer_d5_or_base_agg_info(eid)) {
                             if pty.borrow_kind() == Some(BorrowKind::Mutable) && !pty.is_dyn_fat_ptr() {
                                 self.emit_store_mut_ptr(eid, dest_base + slot_off);
                                 slot_off = slot_off.saturating_add(2);
@@ -526,7 +525,7 @@ impl<'a> FnLowerer<'a> {
                     self.lower_string_push_str(dest_base, expr_id);
                     0
                 } else {
-                    0
+                    self.try_lower_d5_agg_var(sym, dest_base, dest_ty).unwrap_or(0)
                 }
             }
             ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)
@@ -848,7 +847,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     return r;
                 }
-                if let Some((sty, bslots)) = self.infer_expr_agg_info(base) {
+                if let Some((sty, bslots)) = self.infer_d5_or_base_agg_info(base) {
                     let tmp_base = self.alloc_agg(bslots);
                     let prev_own = self.own_agg_dest;
                     let base_owns = self.expr_owns_temp_agg(base);
@@ -1012,7 +1011,7 @@ impl<'a> FnLowerer<'a> {
                 if Self::is_pin_passthrough_callee(cname) && !exprs.is_empty() {
                     return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
                 }
-                if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
+                if let Some((ctable, cprefix, func)) = self.resolve_d5_ast_callee(callee) {
                     if self.can_inline_callee(ctable, func) {
                         return self.lower_inline_fn_call(
                             ctable,
@@ -1042,6 +1041,8 @@ impl<'a> FnLowerer<'a> {
                         return sreg;
                     }
                 } else if let Some(res) = self.try_lower_extern_or_c_call(callee, cname, &exprs, Some(dest_base)) {
+                    return res;
+                } else if let Some(res) = self.try_lower_d5_agg_call(callee, cname, &exprs, dest_base, dest_ty) {
                     return res;
                 }
                 0

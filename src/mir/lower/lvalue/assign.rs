@@ -4,9 +4,10 @@
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    resolve_agg_path_with_ancestors, resolve_composite_field_layout, resolve_nested_agg_slot,
-    strip_mut_ref_target, subword_array_elem_bytes,
+    resolve_agg_path_with_ancestors, resolve_nested_agg_slot, strip_mut_ref_target,
+    subword_array_elem_bytes,
 };
+use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin};
 use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
@@ -14,6 +15,9 @@ use std::collections::HashSet;
 
 impl<'a> FnLowerer<'a> {
     pub(in crate::mir::lower) fn lower_assign_stmt(&mut self, target: SymbolId, value: ExprId) -> u16 {
+        if let Some(res) = self.try_lower_local_static_assign(target, value) {
+            return res;
+        }
         if let Some(&(ptr_slot, _bare_ty)) = self.mut_ptr_vars.get(&target) {
             self.emit_store_mut_ptr(value, ptr_slot);
             return 0;
@@ -212,7 +216,7 @@ impl<'a> FnLowerer<'a> {
         field: SymbolId,
         value: ExprId,
     ) -> u16 {
-        if let Some(&(ptr_slot, sty)) = self.mut_ptr_vars.get(&base) {
+        if let Some((ptr_slot, sty)) = self.mut_ptr_vars.get(&base).copied().or_else(|| self.resolve_local_static_ptr_slot_and_ty(base)) {
             let layout =
                 resolve_composite_field_layout(self.table, self.all_modules, sty, field);
             return self.assign_indirect_slot_at_offset(
@@ -817,7 +821,7 @@ impl<'a> FnLowerer<'a> {
     ) -> u16 {
         let ir = (self.eval_expr_cb)(self, index);
         let mut last = 0u16;
-        let resolved = if let Some(&(pslot, bare_ty)) = self.mut_ptr_vars.get(&base) {
+        let resolved = if let Some((pslot, bare_ty)) = self.mut_ptr_vars.get(&base).copied().or_else(|| self.resolve_local_static_ptr_slot_and_ty(base)) {
             let slots = self.agg_type_slots(bare_ty).max(1);
             let shadow = self.alloc_agg(slots);
             self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
@@ -935,7 +939,7 @@ impl<'a> FnLowerer<'a> {
         base: SymbolId,
         index: ExprId,
     ) -> Option<u16> {
-        let (ptr_slot, bty) = self.mut_ptr_vars.get(&base).copied()?;
+        let (ptr_slot, bty) = self.mut_ptr_vars.get(&base).copied().or_else(|| self.resolve_local_static_ptr_slot_and_ty(base))?;
         let ir = (self.eval_expr_cb)(self, index);
         let slots = self.agg_type_slots(bty);
         let tmp = self.alloc_agg(slots);

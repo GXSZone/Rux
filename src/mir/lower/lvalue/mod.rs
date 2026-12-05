@@ -257,9 +257,12 @@ impl<'a> FnLowerer<'a> {
                 if self.scalar_addr_slots.contains_key(&sym) {
                     return Some((TypeId::I32, false));
                 }
+                if let Some(info) = self.resolve_local_static_info(sym) {
+                    return Some((info.ty, true));
+                }
                 None
             }
-            ExprView::Borrow { target: sym, .. } => {
+            ExprView::Borrow { target: sym, kind } => {
                 if let Some(&(_, bare_ty)) = self.mut_ptr_vars.get(&sym) {
                     return Some((TypeId::ref_of_elem(bare_ty, BorrowKind::Mutable), false));
                 }
@@ -268,6 +271,9 @@ impl<'a> FnLowerer<'a> {
                 }
                 if self.scalar_addr_slots.contains_key(&sym) {
                     return Some((TypeId::I32, false));
+                }
+                if let Some(info) = self.resolve_local_static_info(sym) {
+                    return Some((TypeId::ref_of_elem(info.ty, kind), true));
                 }
                 None
             }
@@ -557,6 +563,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some(PtrOrigin::AggSlot(slot)) = self.ptr_origins.get(&sym).copied() {
                     return Some(PlaceLoc::StackSlot(slot, TypeId::I32));
                 }
+                if let Some((pslot, bty)) = self.resolve_local_static_ptr_slot_and_ty(sym) {
+                    return Some(PlaceLoc::IndirectPtr(pslot, bty));
+                }
                 None
             }
             ExprView::Borrow { target: sym, .. } => {
@@ -574,6 +583,9 @@ impl<'a> FnLowerer<'a> {
                 }
                 if let Some(PtrOrigin::AggSlot(slot)) = self.ptr_origins.get(&sym).copied() {
                     return Some(PlaceLoc::StackSlot(slot, TypeId::I32));
+                }
+                if let Some((pslot, bty)) = self.resolve_local_static_ptr_slot_and_ty(sym) {
+                    return Some(PlaceLoc::IndirectPtr(pslot, bty));
                 }
                 None
             }
@@ -866,7 +878,7 @@ impl<'a> FnLowerer<'a> {
             .unwrap_or_else(|| TypeId::ref_of_elem(TypeId::STRING, BorrowKind::Mutable))
     }
 
-    pub(super) fn emit_store_mut_ptr(&mut self, expr_id: ExprId, dst_ptr_slot: u16) {
+    pub(in crate::mir::lower) fn emit_store_mut_ptr(&mut self, expr_id: ExprId, dst_ptr_slot: u16) {
         let expr_id = self.unwrap_pin_expr(expr_id);
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
             return;
@@ -978,7 +990,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn resolve_mut_agg_target(
+    pub(in crate::mir::lower) fn resolve_mut_agg_target(
         &mut self,
         expr_id: ExprId,
     ) -> Option<(u16, TypeId, Option<ElemBorrowOrigin>)> {
@@ -1026,7 +1038,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn emit_indirect_or_elem_writeback(&mut self, orig: &ElemBorrowOrigin) {
+    pub(in crate::mir::lower) fn emit_indirect_or_elem_writeback(&mut self, orig: &ElemBorrowOrigin) {
         if let Some((sym, ptr_slot)) = orig.host_writeback {
             if sym == SymbolId::NONE {
                 let slots = self.agg_type_slots(orig.target_ty).max(1);

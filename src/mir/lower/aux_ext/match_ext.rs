@@ -6,8 +6,9 @@ use crate::core::pod_ast::{ExprView, MatchArm};
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     is_option_enum_name, is_result_enum_name, is_str_like_ty, resolve_nested_agg_slot,
-    resolve_tuple_layout, strip_mut_ref_target,
+    resolve_tuple_layout, strip_mut_ref_target, subword_array_elem_bytes,
 };
+use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5;
 use crate::mir::drop_lower::{emit_set_drop_flag, DropScopeTracker};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin, SavedSymBinding};
 use crate::mir::ir::{MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp};
@@ -215,6 +216,16 @@ impl<'a> FnLowerer<'a> {
         let (mut base_slot, mut base_off, mut ty, mut is_borrowed) =
             self.materialize_agg_pat_val(val, fallback_ty);
         for _ in 0..8 {
+            if ty.borrow_kind() == Some(BorrowKind::Shared)
+                && !ty.is_dyn_fat_ptr()
+                && !ty.strip_one_ref().is_slice()
+                && !is_str_like_ty(ty)
+                && ty.strip_one_ref().borrow_kind() == Some(BorrowKind::Mutable)
+            {
+                ty = self.resolve_mir_ty(ty.strip_one_ref());
+                is_borrowed = true;
+                continue;
+            }
             if ty.borrow_kind() != Some(BorrowKind::Mutable)
                 || ty.is_dyn_fat_ptr()
                 || ty.strip_one_ref().is_slice()
@@ -346,8 +357,8 @@ impl<'a> FnLowerer<'a> {
                 }
                 let (base_slot, base_off, ty, is_borrowed) = self.deref_agg_pat_val(val, TypeId::UNKNOWN);
                 let child_borrowed = is_borrowed || ty.is_explicit_ref();
-                if let Some(layout) = ty
-                    .strip_ref()
+                let bare_pat_ty = self.resolve_mir_ty(ty.strip_ref());
+                if let Some(layout) = bare_pat_ty
                     .tuple_idx()
                     .and_then(|tidx| resolve_tuple_layout(self.table, self.all_modules, tidx, 0))
                 {
@@ -362,6 +373,68 @@ impl<'a> FnLowerer<'a> {
                         self.emit_pat_match(sp, elem_val, fail_lbl, bindings, is_ref_ctx, None);
                     }
                     return;
+                }
+                match bare_pat_ty.classify() {
+                    TypeKind::Array(elem_ty, _) => {
+                        let elem_ty = self.resolve_mir_ty(elem_ty);
+                        let elem_bytes: u32 = subword_array_elem_bytes(elem_ty)
+                            .map(|(w, _)| w as u32)
+                            .unwrap_or_else(|| {
+                                (self
+                                    .agg_type_slots(elem_ty)
+                                    .max(self.scalar_slot_count(elem_ty))
+                                    .max(1) as u32)
+                                    * 4
+                            });
+                        for (i, sp) in subpats.iter().enumerate() {
+                            let elem_val = PatVal::AggSlot {
+                                base_slot,
+                                offset_bytes: base_off.saturating_add((i as u32) * elem_bytes),
+                                ty: elem_ty,
+                                is_borrowed: child_borrowed,
+                            };
+                            self.emit_pat_match(sp, elem_val, fail_lbl, bindings, is_ref_ctx, None);
+                        }
+                        return;
+                    }
+                    TypeKind::ArrayI32(_) => {
+                        for (i, sp) in subpats.iter().enumerate() {
+                            let elem_val = PatVal::AggSlot {
+                                base_slot,
+                                offset_bytes: base_off.saturating_add((i as u32) * 4),
+                                ty: TypeId::I32,
+                                is_borrowed: child_borrowed,
+                            };
+                            self.emit_pat_match(sp, elem_val, fail_lbl, bindings, is_ref_ctx, None);
+                        }
+                        return;
+                    }
+                    TypeKind::Struct(sidx) => {
+                        let field_names: Vec<SymbolId> = self
+                            .table
+                            .structs
+                            .get(sidx)
+                            .map(|sd| sd.fields.iter().map(|f| f.name).collect())
+                            .unwrap_or_default();
+                        for (i, sp) in subpats.iter().enumerate() {
+                            let Some(&fname) = field_names.get(i) else { break };
+                            let layout = resolve_composite_field_layout_d5(
+                                self.table,
+                                self.all_modules,
+                                bare_pat_ty,
+                                fname,
+                            );
+                            let elem_val = PatVal::AggSlot {
+                                base_slot,
+                                offset_bytes: base_off.saturating_add(layout.offset_bytes),
+                                ty: layout.ty,
+                                is_borrowed: child_borrowed,
+                            };
+                            self.emit_pat_match(sp, elem_val, fail_lbl, bindings, is_ref_ctx, None);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
                 for (i, sp) in subpats.iter().enumerate() {
                     let elem_val = PatVal::AggSlot {
@@ -605,7 +678,13 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             let (pr, _) = self.pat_val_scalar_reg(b.val);
-            self.var_regs.insert(b.sym, pr);
+            if self.reassigned_vars.contains(&b.sym) {
+                let sslot = self.alloc_agg(self.scalar_slot_count(pty).max(1));
+                self.emit_scalar_stack_store(sslot, 0, false, pr, pty);
+                self.scalar_addr_slots.insert(b.sym, sslot);
+            } else {
+                self.var_regs.insert(b.sym, pr);
+            }
         }
         moved_sources
     }
@@ -680,7 +759,7 @@ impl<'a> FnLowerer<'a> {
 
     fn build_scrutinee_pat_val(&self, ctx: ScrutineeContext) -> (PatVal, bool, Option<TypeId>) {
         let scrut_borrowed = self.infer_expr_is_borrowed_agg(ctx.scrutinee);
-        let fallback_pty = self.infer_scrutinee_payload_agg_ty(ctx.scrutinee);
+        let fallback_pty = self.infer_d5_or_base_enum_payload_ty(ctx.scrutinee);
         let val = if let (Some(bslot), Some(sty)) = (ctx.payload_base, ctx.scrut_agg_ty) {
             PatVal::AggSlot {
                 base_slot: bslot,
@@ -793,7 +872,7 @@ impl<'a> FnLowerer<'a> {
                         resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, meta.init)
                     {
                         (PatVal::AggSlot { base_slot: bslot, offset_bytes: 0, ty: sty, is_borrowed: true }, None, Some(sty), Some(bslot), false, true)
-                    } else if let Some((agg_ty, slots)) = self.infer_expr_agg_info(meta.init) {
+                    } else if let Some((agg_ty, slots)) = self.infer_d5_or_base_agg_info(meta.init) {
                         let bslot = self.alloc_agg(slots.max(2));
                         let owned = self.expr_owns_temp_agg(meta.init);
                         let _ = self.lower_temp_agg_with_ownership(meta.init, bslot, agg_ty, owned);
@@ -807,7 +886,7 @@ impl<'a> FnLowerer<'a> {
                 }
             };
 
-        let fallback_pty = self.infer_scrutinee_payload_agg_ty(meta.init);
+        let fallback_pty = self.infer_d5_or_base_enum_payload_ty(meta.init);
         let snap_before = self.drop_tracker.clone();
         let else_lbl = self.alloc_label();
         let ok_lbl = self.alloc_label();

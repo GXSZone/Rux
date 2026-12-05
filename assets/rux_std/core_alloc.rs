@@ -299,8 +299,32 @@ pub mod std {
                 Ok(0)
             }
 
+            pub fn write_char(&mut self, c: char) -> Result<i32, Error> {
+                self.buf.push(c);
+                Ok(0)
+            }
+
             pub fn finish(self) -> String {
                 self.buf
+            }
+        }
+
+        pub trait Write {
+            fn write_str(&mut self, s: &str) -> Result<i32, Error>;
+            fn write_char(&mut self, _c: char) -> Result<i32, Error> {
+                Ok(0)
+            }
+        }
+
+        impl Write for Formatter {
+            fn write_str(&mut self, s: &str) -> Result<i32, Error> {
+                self.buf.push_str(s);
+                Ok(0)
+            }
+
+            fn write_char(&mut self, c: char) -> Result<i32, Error> {
+                self.buf.push(c);
+                Ok(0)
             }
         }
 
@@ -327,6 +351,93 @@ pub mod std {
         pub fn format(args: Arguments) -> String {
             let _ = args.piece_count;
             String::new()
+        }
+    }
+
+    pub mod cmp {
+        #[lang = "eq"]
+        pub trait PartialEq {
+            fn eq(&self, other: &Self) -> bool;
+        }
+
+        #[lang = "partial_ord"]
+        pub trait PartialOrd {
+            fn lt(&self, other: &Self) -> bool;
+            fn le(&self, other: &Self) -> bool {
+                self.lt(other) || !other.lt(self)
+            }
+            fn gt(&self, other: &Self) -> bool {
+                other.lt(self)
+            }
+            fn ge(&self, other: &Self) -> bool {
+                !self.lt(other)
+            }
+        }
+
+        pub struct Reverse<T> {
+            pub _0: T,
+        }
+
+        impl<T> Reverse<T> {
+            #[inline]
+            pub fn new(v: T) -> Reverse<T> {
+                Reverse::<T> { _0: v }
+            }
+        }
+
+        impl<T> PartialEq for Reverse<T> {
+            #[inline]
+            fn eq(&self, other: &Reverse<T>) -> bool {
+                self._0 == other._0
+            }
+        }
+
+        impl<T> PartialOrd for Reverse<T> {
+            #[inline]
+            fn lt(&self, other: &Reverse<T>) -> bool {
+                other._0 < self._0
+            }
+        }
+    }
+
+    pub mod borrow {
+        pub enum Cow<B> {
+            Borrowed(B),
+            Owned(B),
+        }
+
+        impl<B> Cow<B> {
+            #[inline]
+            pub fn is_borrowed(&self) -> bool {
+                match self {
+                    Cow::Borrowed(_) => true,
+                    Cow::Owned(_) => false,
+                }
+            }
+
+            #[inline]
+            pub fn is_owned(&self) -> bool {
+                match self {
+                    Cow::Borrowed(_) => false,
+                    Cow::Owned(_) => true,
+                }
+            }
+
+            #[inline]
+            pub fn into_owned(self) -> B {
+                match self {
+                    Cow::Borrowed(v) => v,
+                    Cow::Owned(v) => v,
+                }
+            }
+
+            #[inline]
+            pub fn as_ref(&self) -> &B {
+                match self {
+                    Cow::Borrowed(v) => v,
+                    Cow::Owned(v) => v,
+                }
+            }
         }
     }
 
