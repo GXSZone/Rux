@@ -35,7 +35,15 @@ impl<'a> PodParser<'a> {
         self.monomorphized_types.insert(mangled.clone());
         self.monomorphized_origins
             .insert(mangled.clone(), (tmpl_name.to_string(), canon_args.clone()));
-        let mono_src = build_monomorphized_source(&tmpl, &canon_args, &mangled);
+        let mono_src = if tmpl_name == "Box"
+            && canon_args
+                .first()
+                .is_some_and(|a| a.trim_start().starts_with("dyn "))
+        {
+            format!("pub struct {} {{ pub ptr: *mut {}; }}", mangled, canon_args[0])
+        } else {
+            build_monomorphized_source(&tmpl, &canon_args, &mangled)
+        };
         let hook = self.parse_mono_items;
         let mut sub = self.spawn_sub_parser(&mono_src);
         sub.mod_stack.clear();
@@ -664,6 +672,15 @@ impl<'a> PodParser<'a> {
             .iter()
             .any(|f| self.table.symbols.resolve(f.name) == full)
             || self.generic_fn_templates.contains_key(&full)
+            || self
+                .table
+                .cold
+                .pools()
+                .ext
+                .view()
+                .extern_fns
+                .iter()
+                .any(|ef| self.table.symbols.resolve(ef.local_name) == full)
     }
 
     /// Monomorphizes an omitted trait default method into `target_prefix::method_name`
@@ -764,7 +781,9 @@ impl<'a> PodParser<'a> {
             .flatten();
         if let Some(bk) = wants_borrow {
             if let Some((ExprView::Var(sym), sp)) = self.table.pod.expr_node(arg) {
-                if !self.ref_params.contains(&sym) {
+                if !self.ref_params.contains(&sym)
+                    && !self.resolve_expr_type(arg).is_some_and(|t| t.is_explicit_ref())
+                {
                     return self
                         .table
                         .pod
@@ -907,7 +926,8 @@ impl<'a> PodParser<'a> {
         }
         if let Some(ref exp) = self.expected_struct_name {
             let pfx = format!("{}__", tmpl);
-            if exp.starts_with(&pfx) {
+            let is_box_dyn = tmpl == "Box" && exp.starts_with("Box__dyn_");
+            if !is_box_dyn && exp.starts_with(&pfx) {
                 return Some(format!("{}::{}", exp, method));
             }
         }

@@ -198,6 +198,20 @@ impl<'a> FnLowerer<'a> {
             ),
             None => (None, None, &[][..]),
         };
+        let mut active_drop_structs = HashSet::new();
+        let cur_fn_raw = table.symbols.resolve(func.name);
+        if let Some(struct_pfx) = cur_fn_raw
+            .strip_suffix("::__rux_drop")
+            .or_else(|| cur_fn_raw.strip_suffix("::drop"))
+        {
+            let short_pfx = struct_pfx.rsplit("::").next().unwrap_or(struct_pfx);
+            if let Some(sidx) = table.structs.iter().position(|sd| {
+                let sname = table.symbols.resolve(sd.name);
+                sname == struct_pfx || sname == short_pfx
+            }) {
+                active_drop_structs.insert(sidx);
+            }
+        }
         let mut low = Self {
             table,
             all_modules,
@@ -241,8 +255,11 @@ impl<'a> FnLowerer<'a> {
             var_scope_depths: HashMap::new(),
             var_drop_flags: HashMap::new(),
             active_drop_slots: HashSet::new(),
+            active_drop_structs,
             stmt_temp_drop_frames: vec![Vec::new()],
             inline_ret_stack: Vec::new(),
+            root_fn_ptr: func as *const FunctionDef as usize,
+            recursive_inline_count: 0,
             async_ctx: None,
             catch_unwind_reachable,
             tls_key_slots: HashMap::new(),

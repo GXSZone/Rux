@@ -13,7 +13,7 @@ use super::callable::check_value_against_expected;
 use super::compat::{describe_type, infer_concrete_ty, SemaBorrowEnv};
 use crate::core::cold_meta::{AssocBindingSpec, DynTraitSpec, TraitBoundSpec, TraitExtKey};
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{BorrowKind, ExprId, Span, TypeId};
+use crate::core::{BorrowKind, ExprId, Span, TypeId, TypeKind};
 
 #[derive(Clone, Copy)]
 enum FatPtrSource {
@@ -107,6 +107,24 @@ fn classify_fat_ptr_source(table: &AstTable, ty: TypeId) -> Option<FatPtrSource>
         return Some(FatPtrSource::Boxed { inner: box_inner });
     }
     None
+}
+
+/// Returns true if `a` and `b` represent the same type, treating a closure `TypeId`
+/// and its synthesized `__ClosureEnv_N` struct as equivalent.
+fn closure_types_equivalent(table: &AstTable, a: TypeId, b: TypeId) -> bool {
+    if a == b {
+        return true;
+    }
+    let matches_env = |c_ty: TypeId, s_ty: TypeId| {
+        if let (Some(cidx), TypeKind::Struct(sidx)) = (c_ty.closure_idx(), s_ty.classify()) {
+            return table
+                .cold
+                .closure_meta(cidx)
+                .is_some_and(|m| m.env_struct_idx == Some(sidx));
+        }
+        false
+    };
+    matches_env(a, b) || matches_env(b, a)
 }
 
 /// Validates `ExprView::DynCoerce { expr, vtable_spec_idx, is_mut }`:
@@ -206,7 +224,7 @@ pub(in crate::sema) fn check_dyn_coerce(
             if !matches!(inner, TypeId::UNKNOWN | TypeId::GENERIC_T) {
                 src_concrete_from_expr = Some(inner);
                 if !matches!(vt.concrete_ty, TypeId::UNKNOWN | TypeId::GENERIC_T)
-                    && inner != vt.concrete_ty
+                    && !closure_types_equivalent(table, inner, vt.concrete_ty)
                 {
                     report.push_simple(
                         "E0308",
@@ -534,7 +552,15 @@ pub(in crate::sema) fn check_dyn_fat_ptr_assign(
         return;
     }
     // `DynCoerce` runs its own full validation, but we also verify its output fat pointer matches `expected`.
-    let Some(act_ty) = effective_dyn_expr_ty(table, env, value) else {
+    let eff_val_expr = if exp_box_dyn.is_some() {
+        match table.pod.expr_node(value).map(|(v, _)| v) {
+            Some(ExprView::DynCoerce { expr: inner, .. }) => inner,
+            _ => value,
+        }
+    } else {
+        value
+    };
+    let Some(act_ty) = effective_dyn_expr_ty(table, env, eff_val_expr) else {
         return;
     };
     if matches!(act_ty, TypeId::UNKNOWN | TypeId::GENERIC_T | TypeId::NEVER) {

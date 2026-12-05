@@ -4,7 +4,7 @@ use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, subword_array_elem_bytes};
 use crate::mir::fn_ctx::FnLowerer;
-use crate::mir::ir::{MirInst, MirVecOp};
+use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
 use crate::mir::rt::{RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
@@ -55,7 +55,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(0)
             }
-            "__rux_str_starts_with"
+            "__rux_str_starts_with" | "__rux_str_ends_with"
                 if args.len() >= 2 && (is_arr_str(args[0]) || is_arr_str(args[1])) =>
             {
                 let (s_src, s_tmp) = if let Some((slot, ty)) =
@@ -80,10 +80,18 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     self.prepare_str_input(args[1])
                 };
-                let res = self.emit_rt(RtEmitOp::StrStartsWith {
-                    src: s_src,
-                    prefix: p_src,
-                });
+                let op = if cname == "__rux_str_ends_with" {
+                    RtEmitOp::StrEndsWith {
+                        src: s_src,
+                        suffix: p_src,
+                    }
+                } else {
+                    RtEmitOp::StrStartsWith {
+                        src: s_src,
+                        prefix: p_src,
+                    }
+                };
+                let res = self.emit_rt(op);
                 self.free_temp_str(s_tmp);
                 self.free_temp_str(p_tmp);
                 Some(res)
@@ -400,7 +408,7 @@ impl<'a> FnLowerer<'a> {
                 return Some(0);
             }
         }
-        if matches!(cname, "String::from" | "to_string") {
+        if matches!(cname, "String::from" | "String::clone" | "to_string") {
             self.insts
                 .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
             if let Some(&arg0) = exprs.first() {
@@ -447,6 +455,140 @@ impl<'a> FnLowerer<'a> {
                 .unwrap_or((0, TypeId::I32));
             let stride = self.vec_elem_stride(elem_ty);
             self.lower_dyn_pop(vslot, dest_base, stride);
+            return Some(0);
+        }
+        if matches!(cname, "Vec::get" | "Vec::first" | "Vec::last") {
+            if let Some(&recv) = exprs.first() {
+                let (vslot, tmp_agg) = self.resolve_or_eval_vec_slot(recv);
+                let (_, elem_ty) = self.resolve_vec_slot_and_elem(recv);
+                let arr_len = crate::mir::agg_help::resolve_nested_agg_slot(
+                    self.table,
+                    self.all_modules,
+                    &self.agg_vars,
+                    recv,
+                )
+                .and_then(|(_, bty)| match bty.strip_ref().classify() {
+                    TypeKind::Array(_, n) | TypeKind::ArrayI32(n) => Some(n as i32),
+                    _ => None,
+                });
+                let base_ptr_slot = if arr_len.is_some() {
+                    let p = self.alloc_agg(2);
+                    self.emit_addr_of_slot(p, vslot);
+                    p
+                } else {
+                    vslot
+                };
+                let len_r = self.alloc_reg();
+                if let Some(n) = arr_len {
+                    self.insts.push(MirInst::LoadImm { dst: len_r, imm: n });
+                } else {
+                    self.insts.push(MirInst::StackLoad {
+                        dst: len_r,
+                        base_slot: vslot + 2,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                }
+                let l_none = self.alloc_label();
+                let l_done = self.alloc_label();
+                let idx_r = if cname == "Vec::get" && exprs.len() >= 2 {
+                    let ir = (self.eval_expr_cb)(self, exprs[1]);
+                    let zero_r = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: zero_r, imm: 0 });
+                    let ge_zero = self.alloc_reg();
+                    self.insts.push(MirInst::BinOp {
+                        op: BinaryOp::Ge,
+                        dst: ge_zero,
+                        lhs: ir,
+                        rhs: zero_r,
+                    });
+                    self.insts.push(MirInst::JumpIfZero {
+                        cond_reg: ge_zero,
+                        target_label: l_none,
+                    });
+                    let lt_len = self.alloc_reg();
+                    self.insts.push(MirInst::BinOp {
+                        op: BinaryOp::Lt,
+                        dst: lt_len,
+                        lhs: ir,
+                        rhs: len_r,
+                    });
+                    self.insts.push(MirInst::JumpIfZero {
+                        cond_reg: lt_len,
+                        target_label: l_none,
+                    });
+                    ir
+                } else if cname == "Vec::last" {
+                    self.insts.push(MirInst::JumpIfZero {
+                        cond_reg: len_r,
+                        target_label: l_none,
+                    });
+                    let one_r = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: one_r, imm: 1 });
+                    let ir = self.alloc_reg();
+                    self.insts.push(MirInst::BinOp {
+                        op: BinaryOp::Sub,
+                        dst: ir,
+                        lhs: len_r,
+                        rhs: one_r,
+                    });
+                    ir
+                } else {
+                    self.insts.push(MirInst::JumpIfZero {
+                        cond_reg: len_r,
+                        target_label: l_none,
+                    });
+                    let ir = self.alloc_reg();
+                    self.insts.push(MirInst::LoadImm { dst: ir, imm: 0 });
+                    ir
+                };
+                let elem_bytes = if let Some((w, _)) = subword_array_elem_bytes(elem_ty) {
+                    w as u32
+                } else {
+                    (self.vec_elem_stride(elem_ty) as u32) * 4
+                };
+                let elem_ptr_slot = self.alloc_agg(2);
+                self.emit_offset_bytes(elem_ptr_slot, base_ptr_slot, 0, idx_r, elem_bytes, true);
+                let one_tag = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: one_tag, imm: 1 });
+                self.insts.push(MirInst::StackStore {
+                    base_slot: dest_base,
+                    index_reg: 0,
+                    has_index: false,
+                    src: one_tag,
+                });
+                let is_agg_elem = self.is_agg_ty(elem_ty);
+                let zero_slots = if is_agg_elem {
+                    let stride = self.vec_elem_stride(elem_ty).max(1);
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                        dst_slot: dest_base + 1,
+                        ptr_slot: elem_ptr_slot,
+                        slot_count: stride,
+                    }));
+                    1 + stride
+                } else {
+                    self.copy_agg_slots(elem_ptr_slot, dest_base + 1, 2);
+                    3
+                };
+                self.insts.push(MirInst::Jump(l_done));
+                self.insts.push(MirInst::Label(l_none));
+                let zr = self.alloc_reg();
+                self.insts.push(MirInst::LoadImm { dst: zr, imm: 0 });
+                for off in 0..zero_slots {
+                    self.insts.push(MirInst::StackStore {
+                        base_slot: dest_base + off,
+                        index_reg: 0,
+                        has_index: false,
+                        src: zr,
+                    });
+                }
+                self.insts.push(MirInst::Label(l_done));
+                if let Some((tmp_ty, tmp_slot)) = tmp_agg {
+                    if let Some(res) = self.drop_resource_for_ty(tmp_slot, tmp_ty) {
+                        self.emit_drop_resource(res, 0);
+                    }
+                }
+            }
             return Some(0);
         }
         if matches!(cname, "__rux_hashmap_slot_key" | "__rux_hashmap_slot_val")

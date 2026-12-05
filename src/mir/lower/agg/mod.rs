@@ -1013,7 +1013,7 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_agg_into_slots(exprs[0], dest_base, dest_ty);
                 }
                 if let Some((ctable, cprefix, func)) = self.resolve_ast_callee(callee) {
-                    if self.inline_ret_stack.len() < 8 && !self.is_async_poll_fn_def(ctable, func) {
+                    if self.can_inline_callee(ctable, func) {
                         return self.lower_inline_fn_call(
                             ctable,
                             cprefix,

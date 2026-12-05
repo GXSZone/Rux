@@ -533,17 +533,17 @@ impl<'a> FnLowerer<'a> {
                                         }
                                     };
                                     if let Some((agg_ty, slots)) = resolved_agg {
-                                        let is_addr_borrow = !agg_ty.is_dyn_fat_ptr()
+                                        let is_dyn_slice = is_promoted_dyn_str
+                                            || (is_str_like_ty(agg_ty)
+                                                && (agg_ty.strip_ref() != TypeId::STRING
+                                                    || self.is_dyn_slice_source_expr(init)
+                                                    || matches!(ty, TypeId::BYTES | TypeId::STR)));
+                                        let is_addr_borrow = !is_dyn_slice
+                                            && !agg_ty.is_dyn_fat_ptr()
                                             && !ty.is_dyn_fat_ptr()
                                             && (self.expr_is_addr_of_borrow(init)
                                                 || ty.borrow_kind().is_some()
                                                 || agg_ty.borrow_kind().is_some());
-                                        let is_dyn_slice = !is_addr_borrow
-                                            && (is_promoted_dyn_str
-                                                || (is_str_like_ty(agg_ty)
-                                                    && (agg_ty.strip_ref() != TypeId::STRING
-                                                        || self.is_dyn_slice_source_expr(init)
-                                                        || matches!(ty, TypeId::BYTES | TypeId::STR))));
                                         let is_borrowed = is_addr_borrow
                                             || (!is_dyn_slice
                                                 && !agg_ty.is_dyn_fat_ptr()

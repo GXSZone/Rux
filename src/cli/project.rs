@@ -169,24 +169,9 @@ fn resolve_rust_submodule(
     base_dir: &Path,
     entry_stem: Option<&str>,
     mod_name: &str,
+    path_override: Option<&str>,
 ) -> Option<PathBuf> {
-    let direct_rs = base_dir.join(format!("{}.rs", mod_name));
-    if direct_rs.exists() {
-        return Some(direct_rs);
-    }
-    let nested_mod_rs = base_dir.join(mod_name).join("mod.rs");
-    if nested_mod_rs.exists() {
-        return Some(nested_mod_rs);
-    }
-    if let Some(stem) = entry_stem {
-        if !matches!(stem, "main" | "lib" | "mod") {
-            let sibling_sub = base_dir.join(stem).join(format!("{}.rs", mod_name));
-            if sibling_sub.exists() {
-                return Some(sibling_sub);
-            }
-        }
-    }
-    None
+    super::mod_flatten::resolve_rust_submodule(base_dir, entry_stem, mod_name, path_override)
 }
 
 fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, SemaReport, u64) {
@@ -236,25 +221,17 @@ pub fn load_project_for_target(entry_path: &str, target: TargetTriple) -> Loaded
         visited.insert(stem.to_string());
     }
 
-    let mut queue: Vec<String> = entry_table
-        .imports
-        .iter()
-        .map(|imp| entry_table.symbols.resolve(imp.module_name).to_string())
-        .collect();
+    let mut queue = Vec::new();
+    super::mod_flatten::collect_submod_imports(&entry_table, &visited, &mut queue);
 
     let mut extra_modules = Vec::new();
-    while let Some(mod_name) = queue.pop() {
+    while let Some((mod_name, path_ov)) = queue.pop() {
         if !visited.insert(mod_name.clone()) {
             continue;
         }
-        if let Some(candidate) = resolve_rust_submodule(base_dir, entry_stem, &mod_name) {
+        if let Some(candidate) = resolve_rust_submodule(base_dir, entry_stem, &mod_name, path_ov.as_deref()) {
             let (mtable, _, mhash) = parse_and_sema_file(&candidate, cross_cfg.as_ref());
-            for imp in &mtable.imports {
-                let dep = mtable.symbols.resolve(imp.module_name).to_string();
-                if !visited.contains(&dep) {
-                    queue.push(dep);
-                }
-            }
+            super::mod_flatten::collect_submod_imports(&mtable, &visited, &mut queue);
             let rel_path = relative_display_path(&project_root, &candidate);
             extra_modules.push(ModuleUnit {
                 name: mod_name,

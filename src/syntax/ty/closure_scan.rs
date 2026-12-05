@@ -325,10 +325,44 @@ impl<'a> PodParser<'a> {
                     | "atomic::load"
                     | "__rux_str_trim"
                     | "__rux_str_starts_with"
+                    | "__rux_str_ends_with"
                     | "__rux_str_parse_i32"
                     | "__rux_hashmap_slot_key"
                     | "__rux_hashmap_slot_val"
-            ) {
+            ) || cname.rsplit("::").next().is_some_and(|m| {
+                matches!(
+                    m,
+                    "clone"
+                        | "len"
+                        | "is_empty"
+                        | "as_str"
+                        | "as_bytes"
+                        | "as_ptr"
+                        | "lines"
+                        | "chars"
+                        | "split"
+                        | "trim"
+                        | "contains"
+                        | "contains_key"
+                        | "starts_with"
+                        | "ends_with"
+                        | "iter"
+                        | "keys"
+                        | "values"
+                        | "get"
+                        | "first"
+                        | "last"
+                        | "exists"
+                        | "is_file"
+                        | "is_dir"
+                        | "to_str"
+                        | "file_name"
+                        | "extension"
+                        | "parent"
+                        | "join"
+                        | "as_path"
+                )
+            }) {
                 return AccessUsage::Read;
             }
         }

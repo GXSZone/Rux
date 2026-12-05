@@ -735,7 +735,7 @@ pub(super) fn infer_builtin_call_ty(
                 Some(TypeId::BYTES)
             }
         }
-        "__rux_str_starts_with" => Some(TypeId::BOOL),
+        "__rux_str_starts_with" | "__rux_str_ends_with" => Some(TypeId::BOOL),
         "__rux_str_parse_i32" => table
             .enums
             .iter()

@@ -216,6 +216,16 @@ pub mod std {
                 out
             }
 
+            #[inline]
+            pub fn __key_at(&self, i: usize) -> &K {
+                unsafe { &*self.keys.add(i) }
+            }
+
+            #[inline]
+            pub fn __val_at(&self, i: usize) -> &V {
+                unsafe { &*self.vals.add(i) }
+            }
+
             pub fn __rux_drop(&mut self) {
                 let mut i: usize = 0usize;
                 while i < self.len {
@@ -396,6 +406,11 @@ pub mod std {
                     return None;
                 }
                 Some(unsafe { &*self.elems.add(self.len - 1usize) })
+            }
+
+            #[inline]
+            pub fn __elem_at(&self, i: usize) -> &T {
+                unsafe { &*self.elems.add(i) }
             }
 
             pub fn __rux_drop(&mut self) {

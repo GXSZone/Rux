@@ -3,6 +3,7 @@
 mod bloat_bench;
 mod commands;
 mod debug_opts;
+mod mod_flatten;
 mod proc_macro_support;
 mod project;
 mod rustc_args;

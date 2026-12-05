@@ -140,6 +140,13 @@ impl TypeUnifier {
                 || table.enums.iter().any(|en| {
                     let en_s = table.symbols.resolve(en.name);
                     en_s == s || en_s.rsplit("::").next() == Some(s)
+                })
+                || table.cold.pools().generic_templates.iter().any(|gt| {
+                    gt.name == s || gt.name.rsplit("::").next() == Some(s)
+                })
+                || table.cold.pools().unions.iter().any(|u| {
+                    let us = table.symbols.resolve(u.name);
+                    us == s || us.rsplit("::").next() == Some(s)
                 });
             if has_generics && !is_nominal {
                 return self.walk(Term::Var(side, 0));
@@ -521,6 +528,8 @@ fn is_local_nominal_type(table: &AstTable, ty: TypeId, fallback_name: SymbolId) 
         }) || table.enums.iter().any(|en| {
             let en_s = table.symbols.resolve(en.name);
             en.name == fallback_name || en_s.rsplit("::").next() == Some(short)
+        }) || table.cold.pools().generic_templates.iter().any(|gt| {
+            gt.name == s || gt.name == short || gt.name.rsplit("::").next() == Some(short)
         }) || table
             .cold
             .pools()

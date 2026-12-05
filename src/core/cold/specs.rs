@@ -665,6 +665,7 @@ pub enum MatchPatKind {
     IntLit(i64),
     CharLit(u32),
     BoolLit(bool),
+    StrLit(SymbolId),
     Range {
         start: i64,
         end: i64,

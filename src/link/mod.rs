@@ -254,3 +254,4 @@ pub use debug_merge::attach_debug_info;
 pub use ext::dedup::is_weak_odr_symbol;
 pub use ext::{emit_relocatable_object, emit_relocatable_object_with_externs};
 pub use linker::{link_with_debug_level, StaticLinker};
+pub use vtable::link_vtables_from_mir;

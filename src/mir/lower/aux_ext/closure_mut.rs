@@ -36,12 +36,14 @@ impl<'a> FnLowerer<'a> {
         let sdef = self.table.structs.get(sidx)?;
         let raw = self.table.symbols.resolve(sdef.name);
         let short = raw.rsplit("::").next().unwrap_or(raw);
-        let base = if let Some(rest) = short.strip_prefix("__") {
-            rest.split('_').next().unwrap_or(short)
-        } else {
-            short
-        };
-        if base != "Box" {
+        let is_box = short == "Box"
+            || short.starts_with("Box__")
+            || short.starts_with("Box<")
+            || short
+                .strip_prefix("__")
+                .and_then(|rest| rest.split('_').next())
+                .is_some_and(|base| base == "Box");
+        if !is_box {
             return None;
         }
         let inner = sdef

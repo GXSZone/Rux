@@ -4,15 +4,17 @@
 //! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`, `sugar`,
 //! `state`, and `expr_infer` (never referencing `types`, `expr`, `stmt`, or `items`).
 
+mod adt_sugar;
 mod attrs;
 mod expr_infer;
+mod expr_kinds;
 pub(in crate::syntax) mod layout;
 pub(in crate::syntax) mod state;
 pub(in crate::syntax) mod sugar;
 
 use crate::core::cold_meta::{Const64Kind};
 use crate::core::pod_ast::ExprView;
-use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{parse_f32_bits_from_lexeme, TokenKind};
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::{ensure_builtin_enum, lower_adt_method_sugar};
@@ -50,7 +52,23 @@ impl<'a> PodParser<'a> {
             self.expected_fn_sig = exp
                 .and_then(|t| t.fn_ptr_idx())
                 .and_then(|fidx| self.table.cold.fn_ptr_sig(fidx))
-                .map(|s| (s.param_types.clone(), s.return_ty));
+                .map(|s| (s.param_types.clone(), s.return_ty))
+                .or_else(|| {
+                    let didx = exp?.strip_ref().dyn_trait_idx()?;
+                    let spec = self.table.cold.pools().dyn_traits.get(didx as usize)?;
+                    let tname = self.table.symbols.resolve(spec.trait_name);
+                    let short = tname.rsplit("::").next().unwrap_or(tname);
+                    if !matches!(short, "Fn" | "FnMut" | "FnOnce") {
+                        return None;
+                    }
+                    let ret = spec
+                        .assoc_bindings
+                        .iter()
+                        .find(|ab| self.table.symbols.resolve(ab.name) == "Output")
+                        .map(|ab| ab.ty)
+                        .unwrap_or(TypeId::UNIT);
+                    Some((spec.trait_args.clone(), ret))
+                });
             let mut arg_expr = expr_hook(self, 0);
             if let Some(exp_ty) = exp {
                 let arg_sp = self.span_of(arg_expr);
@@ -139,89 +157,24 @@ impl<'a> PodParser<'a> {
         Vec::new()
     }
 
-    pub(in crate::syntax) fn is_map_expr(&self, expr: ExprId) -> bool {
-        matches!(
-            self.resolve_expr_type(expr).map(|t| t.classify()),
-            Some(TypeKind::Map(_, _))
-        )
-    }
-
-    pub(in crate::syntax) fn is_vec_expr(&self, expr: ExprId) -> bool {
-        matches!(
-            self.resolve_expr_type(expr).map(|t| t.classify()),
-            Some(TypeKind::Vec(_))
-        )
-    }
-
-    pub(in crate::syntax) fn is_array_expr(&self, expr: ExprId) -> Option<(TypeId, u32)> {
-        match self.resolve_expr_type(expr).map(|t| t.classify()) {
-            Some(TypeKind::ArrayI32(n)) => Some((TypeId::I32, n as u32)),
-            Some(TypeKind::Array(elem, n)) => Some((elem, n as u32)),
-            _ => None,
-        }
-    }
-
-    pub(in crate::syntax) fn is_result_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Var(sym)) if self.result_vars.contains(&sym) => true,
-            Some(ExprView::EnumInit { enum_name, .. }) => {
-                let en = self.table.symbols.resolve(enum_name);
-                en == "Result" || en.starts_with("__Result_")
-            }
-            Some(ExprView::Call { callee, .. })
-                if matches!(
-                    self.table.symbols.resolve(callee),
-                    "__rux_str_parse_i32" | "__rux_fs_read_to_string" | "__rux_fs_read"
-                ) =>
-            {
-                true
-            }
-            _ => matches!(
-                self.resolve_expr_type(expr).map(|t| t.classify()),
-                Some(TypeKind::Enum(eidx))
-                    if self
-                        .table
-                        .enums
-                        .get(eidx)
-                        .map(|e| {
-                            let en = self.table.symbols.resolve(e.name);
-                            en == "Result" || en.starts_with("__Result_")
-                        })
-                        .unwrap_or(false)
-            ),
-        }
-    }
-
-    pub(in crate::syntax) fn is_slice_expr(&self, expr: ExprId) -> bool {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::ByteStrLit(_) | ExprView::StrLit(_) | ExprView::SubSlice { .. }) => {
-                true
-            }
-            Some(ExprView::Call { callee, .. })
-                if matches!(
-                    self.table.symbols.resolve(callee),
-                    "String::as_str" | "String::as_bytes"
-                ) =>
-            {
-                true
-            }
-            Some(ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            }) if self.table.symbols.resolve(callee) == "__rux_str_trim" => {
-                if arg_count >= 1 {
-                    let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
-                    !self.is_string_expr(arg0)
-                } else {
-                    true
+    fn coerce_char_lit_to_str(&mut self, arg: ExprId, sp: Span) -> ExprId {
+        let ch_opt = match self.table.pod.expr_node(arg).map(|(v, _)| v) {
+            Some(ExprView::IntLit(ch)) => Some(ch as u32),
+            Some(ExprView::Cast { expr: inner, ty: TypeId::CHAR }) => {
+                match self.table.pod.expr_node(inner).map(|(v, _)| v) {
+                    Some(ExprView::IntLit(ch)) => Some(ch as u32),
+                    _ => None,
                 }
             }
-            _ => matches!(
-                self.resolve_expr_type(expr).map(|t| t.strip_ref()),
-                Some(TypeId::BYTES | TypeId::STR)
-            ),
+            _ => None,
+        };
+        if let Some(ch) = ch_opt {
+            let mut buf = [0u8; 4];
+            let s = char::from_u32(ch).unwrap_or('\0').encode_utf8(&mut buf);
+            let sym = self.table.symbols.intern(s);
+            return self.table.pod.push_expr(ExprView::StrLit(sym), sp);
         }
+        arg
     }
 
     pub(in crate::syntax) fn push_recv_call(
@@ -574,13 +527,19 @@ impl<'a> PodParser<'a> {
         if (self.is_string_expr(expr) || self.is_slice_expr(expr))
             && (mname == "trim"
                 || mname == "starts_with"
+                || mname == "ends_with"
                 || mname == "parse")
         {
             if mname == "trim" && args.is_empty() {
                 return Some(self.push_recv_call("__rux_str_trim", expr, &[], sp));
             }
             if mname == "starts_with" && args.len() == 1 {
-                return Some(self.push_recv_call("__rux_str_starts_with", expr, args, sp));
+                let arg0 = self.coerce_char_lit_to_str(args[0], sp);
+                return Some(self.push_recv_call("__rux_str_starts_with", expr, &[arg0], sp));
+            }
+            if mname == "ends_with" && args.len() == 1 {
+                let arg0 = self.coerce_char_lit_to_str(args[0], sp);
+                return Some(self.push_recv_call("__rux_str_ends_with", expr, &[arg0], sp));
             }
             if mname == "parse" && args.is_empty() {
                 if method_targs.first().is_some_and(|t| t == "TokenStream" || t == "proc_macro::TokenStream") {
@@ -611,11 +570,16 @@ impl<'a> PodParser<'a> {
             });
         }
         if mname == "as_str" && args.is_empty() {
-            return Some(if self.is_string_expr(expr) {
-                self.push_recv_call("String::as_str", expr, &[], sp)
-            } else {
-                expr
-            });
+            if self.is_string_expr(expr) {
+                return Some(self.push_recv_call("String::as_str", expr, &[], sp));
+            }
+            if self
+                .resolve_expr_type(expr)
+                .is_some_and(|t| t.strip_ref() == TypeId::STR)
+            {
+                return Some(expr);
+            }
+            return None;
         }
         if self.is_string_expr(expr)
             && matches!(mname, "push_str" | "push" | "len" | "is_empty" | "clear")
@@ -678,10 +642,31 @@ impl<'a> PodParser<'a> {
             }
             return Some(self.push_recv_call(&format!("Vec::{}", mname), expr, args, sp));
         }
+        if (self.is_vec_expr(expr)
+            || ((self.is_slice_expr(expr) || self.is_array_expr(expr).is_some())
+                && !self.is_string_expr(expr)))
+            && ((mname == "get" && args.len() == 1)
+                || (matches!(mname, "first" | "last") && args.is_empty()))
+        {
+            let elem_ty = self.resolve_expr_type(expr).and_then(|t| {
+                let bare = t.strip_ref();
+                bare.slice_elem_ty().or_else(|| match bare.classify() {
+                    TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
+                    _ => None,
+                })
+            });
+            if let Some(elem) = elem_ty.filter(|&e| e != TypeId::UNKNOWN) {
+                let _ = self.ensure_option_enum(TypeId::ref_of_elem(elem, BorrowKind::Shared));
+            } else {
+                let _ = ensure_builtin_enum(&mut self.table, "Option");
+            }
+            return Some(self.push_recv_call(&format!("Vec::{}", mname), expr, args, sp));
+        }
         if self.is_map_expr(expr)
             && matches!(
                 mname,
                 "insert" | "get" | "contains_key" | "remove" | "len" | "is_empty" | "clear"
+                    | "keys" | "values"
             )
         {
             if matches!(mname, "insert" | "get" | "remove") {
@@ -748,6 +733,9 @@ impl<'a> PodParser<'a> {
             if let Some(callee) = bit_op {
                 return Some(self.push_recv_call(callee, expr, args, sp));
             }
+        }
+        if let Some(ext_lowered) = self.try_lower_adt_method_call_ext(expr, mname, args, sp) {
+            return Some(ext_lowered);
         }
         if matches!(mname, "copied" | "cloned") && args.is_empty() {
             return Some(expr);
@@ -1031,67 +1019,5 @@ impl<'a> PodParser<'a> {
             self.untyped_vec_links.insert(name, (init, linked_untyped));
         }
         ty
-    }
-
-    pub(in crate::syntax) fn lower_index_postfix(
-        &mut self,
-        expr: ExprId,
-        index: ExprId,
-        sp: Span,
-    ) -> ExprId {
-        match self.table.pod.expr_node(expr).map(|(v, _)| v) {
-            Some(ExprView::Call {
-                callee,
-                list_start,
-                arg_count,
-            }) if self.table.symbols.resolve(callee) == "String::as_bytes" && arg_count >= 1 => {
-                let recv = self.table.pod.expr_list(list_start, arg_count)[0];
-                self.push_recv_call("String::byte_at", recv, &[index], sp)
-            }
-            Some(ExprView::Var(bs)) if self.bytes_alias_str.contains_key(&bs) => {
-                let str_sym = self.bytes_alias_str[&bs];
-                let s_var = self.table.pod.push_expr(ExprView::Var(str_sym), sp);
-                self.push_recv_call("String::byte_at", s_var, &[index], sp)
-            }
-            _ if self.is_map_expr(expr) => {
-                self.push_recv_call("HashMap::index", expr, &[index], sp)
-            }
-            Some(ExprView::Var(sym) | ExprView::Borrow { target: sym, .. })
-                if !self.slice_vars.contains(&sym) =>
-            {
-                self.table
-                    .pod
-                    .push_expr(ExprView::ArrayIndex { base: sym, index }, sp)
-            }
-            _ => self
-                .table
-                .pod
-                .push_expr(ExprView::SliceIndex { base: expr, index }, sp),
-        }
-    }
-
-    pub(in crate::syntax) fn resolve_unsigned_binop(
-        &self,
-        op: BinaryOp,
-        lhs: ExprId,
-        rhs: ExprId,
-    ) -> BinaryOp {
-        let lhs_u = self.resolve_expr_type(lhs).is_some_and(|t| t.is_unsigned());
-        if op == BinaryOp::Shr {
-            return if lhs_u { BinaryOp::UShr } else { BinaryOp::Shr };
-        }
-        let rhs_u = self.resolve_expr_type(rhs).is_some_and(|t| t.is_unsigned());
-        if !(lhs_u || rhs_u) {
-            return op;
-        }
-        match op {
-            BinaryOp::Div => BinaryOp::UDiv,
-            BinaryOp::Rem => BinaryOp::URem,
-            BinaryOp::Lt => BinaryOp::ULt,
-            BinaryOp::Le => BinaryOp::ULe,
-            BinaryOp::Gt => BinaryOp::UGt,
-            BinaryOp::Ge => BinaryOp::UGe,
-            _ => op,
-        }
     }
 }

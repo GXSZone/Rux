@@ -22,6 +22,7 @@ pub(in crate::syntax) use parser::sugar;
 pub(in crate::syntax) use ty as types;
 pub(in crate::syntax) use ty::generics;
 
+pub use crate_cfg::{collect_external_mod_decls, ExternalModDecl};
 pub use lexer::{SwarLexer, Token, TokenKind};
 pub use parser::state::{ParseError, PodParser};
 

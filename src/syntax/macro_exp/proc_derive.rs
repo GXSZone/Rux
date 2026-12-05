@@ -304,6 +304,7 @@ pub(super) struct DerivedVariant {
 #[derive(Debug, Clone)]
 pub(super) struct DerivedItemInfo {
     pub(super) is_enum: bool,
+    pub(super) is_union: bool,
     pub(super) name: String,
     pub(super) impl_generics: String,
     pub(super) type_args: String,
@@ -534,12 +535,13 @@ pub(super) fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemI
             cur += 1;
         }
     }
-    let is_enum = match item.get(cur) {
-        Some(TokenTree::Leaf(Token { kind: TokenKind::KwStruct, .. }, _)) => false,
-        Some(TokenTree::Leaf(Token { kind: TokenKind::KwEnum, .. }, _)) => true,
+    let (is_enum, is_union) = match item.get(cur) {
+        Some(TokenTree::Leaf(Token { kind: TokenKind::KwStruct, .. }, _)) => (false, false),
+        Some(TokenTree::Leaf(Token { kind: TokenKind::KwEnum, .. }, _)) => (true, false),
+        Some(TokenTree::Leaf(Token { kind: TokenKind::KwUnion, .. }, _)) => (false, true),
         _ => {
             return Err(MacroError::new(
-                "#[derive(...)] is only supported on `struct` and `enum` items",
+                "#[derive(...)] is only supported on `struct`, `enum`, and `union` items",
                 item.span(),
             ));
         }
@@ -622,6 +624,7 @@ pub(super) fn parse_derived_item_info(item: &TokenStream) -> Result<DerivedItemI
 
     Ok(DerivedItemInfo {
         is_enum,
+        is_union,
         name,
         impl_generics,
         type_args,

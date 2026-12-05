@@ -181,12 +181,16 @@ fn callee_matches_imports(table: &AstTable, callee: SymbolId, cname: &str) -> bo
 pub(in crate::sema) fn verify_call_target(
     table: &AstTable,
     callee: SymbolId,
+    arg_count: usize,
     span: Span,
     report: &mut SemaReport,
 ) {
     let cname = table.symbols.resolve(callee);
+    let clone_missing_recv = cname == "String::clone" && arg_count == 0;
     if is_builtin_callee(cname)
-        || (super::trait_sys::is_std_rt_enabled(table) && super::trait_sys::is_std_builtin_callee(cname))
+        || (!clone_missing_recv
+            && super::trait_sys::is_std_rt_enabled(table)
+            && super::trait_sys::is_std_builtin_callee(cname))
         || table.functions.iter().any(|f| f.name == callee)
         || table.cold.pools().ext.view().extern_fns.iter().any(|ef| ef.local_name == callee)
         || callee_matches_imports(table, callee, cname)
@@ -326,7 +330,12 @@ fn extract_index_root(
     for _ in 0..16 {
         let (view, _) = table.pod.expr_node(expr_id)?;
         match view {
-            ExprView::ArrayIndex { base, .. } => return Some(base),
+            ExprView::ArrayIndex { base, .. } => {
+                if table.symbols.resolve(base).starts_with("__for_owned_") {
+                    return None;
+                }
+                return Some(base);
+            }
             ExprView::SliceIndex { base, .. } => {
                 let mut cur = base;
                 for _ in 0..16 {

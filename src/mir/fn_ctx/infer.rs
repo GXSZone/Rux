@@ -249,6 +249,11 @@ impl<'a> FnLowerer<'a> {
                     self.resolve_map_layout(first).map(|l| l.val_ty)?
                 } else if cname == "Vec::pop" {
                     self.resolve_vec_slot_and_elem(first).1
+                } else if matches!(cname, "Vec::get" | "Vec::first" | "Vec::last") {
+                    TypeId::ref_of_elem(
+                        self.resolve_vec_slot_and_elem(first).1,
+                        BorrowKind::Shared,
+                    )
                 } else {
                     return None;
                 }
@@ -272,18 +277,19 @@ impl<'a> FnLowerer<'a> {
             _ => return None,
         };
         let val_ty = self.resolve_mir_ty(val_ty);
+        let bare_ty = val_ty.strip_ref();
         if matches!(
-            val_ty.classify(),
+            bare_ty.classify(),
             TypeKind::Struct(_)
                 | TypeKind::Enum(_)
                 | TypeKind::Vec(_)
                 | TypeKind::Map(_, _)
                 | TypeKind::Array(_, _)
-        ) || is_str_like_ty(val_ty)
-            || val_ty.is_tuple()
-            || val_ty.is_fn_ptr()
-            || val_ty.is_closure_ty()
-            || val_ty.is_future_sm()
+        ) || is_str_like_ty(bare_ty)
+            || bare_ty.is_tuple()
+            || bare_ty.is_fn_ptr()
+            || bare_ty.is_closure_ty()
+            || bare_ty.is_future_sm()
         {
             Some(val_ty)
         } else {

@@ -171,7 +171,9 @@ impl<'a> PodParser<'a> {
                     let ename = self.table.symbols.resolve(edef.name);
                     if ename != "Option" && ename != "Result" {
                         if let Some(vdef) = edef.variants.iter().find(|v| v.name == variant_name) {
-                            let bor = exp.is_explicit_ref();
+                            let bor = exp.is_explicit_ref()
+                                || (scrutinee != ExprId::NONE
+                                    && self.expr_is_borrowed_scrutinee(scrutinee));
                             return (0..sub_count)
                                 .map(|i| {
                                     let pty = vdef
@@ -335,6 +337,14 @@ impl<'a> PodParser<'a> {
         if matches!(self.peek().kind, TokenKind::KwTrue | TokenKind::KwFalse) {
             let b = self.advance().kind == TokenKind::KwTrue;
             return MatchPatKind::BoolLit(b);
+        }
+
+        if self.peek().kind == TokenKind::StrLit {
+            let unescaped =
+                crate::syntax::macro_exp::builtin::legacy::unescape_rust_str(self.peek_lex());
+            self.advance();
+            let sym = self.table.symbols.intern(&unescaped);
+            return MatchPatKind::StrLit(sym);
         }
 
         if let Some((start_val, is_char)) = self.peek_pat_literal_value() {
@@ -641,6 +651,143 @@ impl<'a> PodParser<'a> {
         let mut bindings = Vec::new();
         let eff_expected = expected_ty.or_else(|| self.infer_scrutinee_pat_type(scrutinee));
         let kind = self.parse_pat_with_expected(scrutinee, eff_expected, &mut bindings);
+        self.build_parsed_match_pat(kind, bindings)
+    }
+
+    /// Re-resolves `if let` enum names and binding types once `scrutinee` has been parsed.
+    pub(in crate::syntax) fn finalize_if_let_match_pat(
+        &mut self,
+        raw: ParsedMatchPat,
+        scrutinee: ExprId,
+    ) -> ParsedMatchPat {
+        let mut_flags: Vec<(SymbolId, bool, bool)> = raw
+            .bindings
+            .iter()
+            .map(|b| (b.sym, b.is_mut, b.is_ref))
+            .collect();
+        let kind = match raw.kind {
+            MatchPatKind::Variant {
+                enum_name,
+                variant_name,
+                subpats,
+            } => MatchPatKind::Variant {
+                enum_name: self.resolve_scrutinee_concrete_enum(scrutinee, enum_name),
+                variant_name,
+                subpats,
+            },
+            other => other,
+        };
+        let scrut_ty = self.infer_scrutinee_pat_type(scrutinee);
+        let mut refined = Vec::new();
+        self.collect_pat_bindings_refined(&kind, scrutinee, scrut_ty, &mut_flags, &mut refined);
+        self.build_parsed_match_pat(kind, refined)
+    }
+
+    fn collect_pat_bindings_refined(
+        &self,
+        pat: &MatchPatKind,
+        scrutinee: ExprId,
+        expected_ty: Option<TypeId>,
+        is_mut_map: &[(SymbolId, bool, bool)],
+        out: &mut Vec<PatBindingInfo>,
+    ) {
+        let lookup_flags = |sym: SymbolId| -> (bool, bool) {
+            is_mut_map
+                .iter()
+                .find(|(s, _, _)| *s == sym)
+                .map(|&(_, m, r)| (m, r))
+                .unwrap_or((false, false))
+        };
+        match pat {
+            MatchPatKind::Wildcard
+            | MatchPatKind::IntLit(_)
+            | MatchPatKind::CharLit(_)
+            | MatchPatKind::BoolLit(_)
+            | MatchPatKind::StrLit(_)
+            | MatchPatKind::Range { .. } => {}
+            MatchPatKind::Binding(sym) => {
+                if *sym == SymbolId::NONE {
+                    return;
+                }
+                let (is_mut, is_ref) = lookup_flags(*sym);
+                let ty = expected_ty.unwrap_or(TypeId::I32);
+                push_unique_binding(
+                    out,
+                    PatBindingInfo {
+                        sym: *sym,
+                        ty,
+                        is_mut,
+                        is_ref,
+                        is_borrowed_payload: is_ref || ty.is_explicit_ref(),
+                    },
+                );
+            }
+            MatchPatKind::Or(alts) => {
+                for alt in alts {
+                    self.collect_pat_bindings_refined(alt, scrutinee, expected_ty, is_mut_map, out);
+                }
+            }
+            MatchPatKind::Tuple(elems) => {
+                let elem_tys: Vec<TypeId> = expected_ty
+                    .and_then(|t| t.strip_ref().tuple_idx())
+                    .and_then(|tidx| self.table.cold.tuple_meta(tidx))
+                    .map(|m| m.elem_types.clone())
+                    .unwrap_or_default();
+                for (idx, sub) in elems.iter().enumerate() {
+                    let sub_ty = elem_tys.get(idx).copied();
+                    self.collect_pat_bindings_refined(sub, ExprId::NONE, sub_ty, is_mut_map, out);
+                }
+            }
+            MatchPatKind::Variant {
+                enum_name,
+                variant_name,
+                subpats,
+            } => {
+                let mut sub_infos = Vec::new();
+                if let Some(exp) = expected_ty {
+                    if let TypeKind::Enum(eidx) = exp.strip_ref().classify() {
+                        if let Some(edef) = self.table.enums.get(eidx) {
+                            let ename = self.table.symbols.resolve(edef.name);
+                            if ename != "Option" && ename != "Result" {
+                                if let Some(vdef) =
+                                    edef.variants.iter().find(|v| v.name == *variant_name)
+                                {
+                                    let bor = exp.is_explicit_ref()
+                                        || (scrutinee != ExprId::NONE
+                                            && self.expr_is_borrowed_scrutinee(scrutinee));
+                                    sub_infos = vdef.payload_types.iter().map(|&t| (t, bor)).collect();
+                                }
+                            }
+                        }
+                    }
+                }
+                if sub_infos.is_empty() && scrutinee != ExprId::NONE {
+                    sub_infos = self.infer_arm_binding_types(
+                        scrutinee,
+                        *enum_name,
+                        *variant_name,
+                        subpats.len(),
+                    );
+                }
+                for (idx, sub) in subpats.iter().enumerate() {
+                    let (pty, is_bor) = sub_infos.get(idx).copied().unwrap_or((TypeId::I32, false));
+                    let before = out.len();
+                    self.collect_pat_bindings_refined(sub, ExprId::NONE, Some(pty), is_mut_map, out);
+                    if is_bor {
+                        for b in &mut out[before..] {
+                            b.is_borrowed_payload = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_parsed_match_pat(
+        &mut self,
+        kind: MatchPatKind,
+        bindings: Vec<PatBindingInfo>,
+    ) -> ParsedMatchPat {
 
         let mut legacy_enum_name = SymbolId::NONE;
         let mut legacy_variant_name = SymbolId::NONE;
@@ -662,6 +809,9 @@ impl<'a> PodParser<'a> {
             }
             MatchPatKind::BoolLit(b) => {
                 legacy_variant_name = self.table.symbols.intern(if *b { "1" } else { "0" });
+            }
+            MatchPatKind::StrLit(s) => {
+                legacy_variant_name = *s;
             }
             MatchPatKind::Variant {
                 enum_name,

@@ -6,6 +6,7 @@ pub(in crate::syntax) mod async_sm;
 pub(in crate::syntax) mod closure;
 mod closure_rewrite;
 mod closure_scan;
+mod dyn_call;
 mod dyn_trait;
 pub(in crate::syntax) mod generics;
 mod mono_resolve;

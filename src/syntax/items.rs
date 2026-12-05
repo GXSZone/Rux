@@ -74,6 +74,20 @@ impl<'a> PodParser<'a> {
         cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
         install_extern: fn(&mut PodParser<'_>),
     ) -> Result<AstTable, Vec<ParseError>> {
+        Self::parse_module_with_pre_and_hook(source, expanded, cfg_env, install_extern, None, |_| {})
+    }
+
+    pub(in crate::syntax) fn parse_module_with_pre_and_hook<F>(
+        source: &'a str,
+        expanded: Option<(Vec<Token>, Vec<String>)>,
+        cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+        install_extern: fn(&mut PodParser<'_>),
+        pre_source: Option<&str>,
+        after_pre: F,
+    ) -> Result<AstTable, Vec<ParseError>>
+    where
+        F: FnOnce(&mut AstTable),
+    {
         let mut p = match expanded {
             Some((tokens, lexemes)) => Self::new(
                 source,
@@ -103,6 +117,16 @@ impl<'a> PodParser<'a> {
             p = p.with_cfg_env(env.clone());
         }
         p.apply_lazy_std_injection(Self::parse_std_shard_items);
+        if let Some(pre) = pre_source.filter(|s| !s.is_empty()) {
+            let mut sub = p.spawn_sub_parser(pre);
+            sub.parse_item_sequence(false);
+            p.inline_mods.extend(sub.inline_mods.drain());
+            p.const_values.extend(sub.const_values.drain());
+            p.const_int64_values.extend(sub.const_int64_values.drain());
+            p.const_str_values.extend(sub.const_str_values.drain());
+            p.absorb_sub_parser(sub);
+        }
+        after_pre(&mut p.table);
         p.parse_item_sequence(false);
         if p.errors.is_empty() {
             let mut exported: Vec<_> = p
@@ -315,6 +339,7 @@ impl<'a> PodParser<'a> {
             let prev_aliases = self.use_aliases.clone();
             let prev_consts = self.const_values.clone();
             let prev_consts64 = self.const_int64_values.clone();
+            let prev_consts_str = self.const_str_values.clone();
 
             self.mod_stack.push(raw_name);
             let full_mod = self.mod_stack.join("::");
@@ -331,8 +356,29 @@ impl<'a> PodParser<'a> {
             self.mod_local_enums = prev_enums;
             self.mod_local_unions = prev_unions;
             self.use_aliases = prev_aliases;
-            self.const_values = prev_consts;
-            self.const_int64_values = prev_consts64;
+            let mod_pfx = format!("{}::", self.mod_stack.join("::"));
+            let _ = mod_pfx;
+            let mut merged_consts = prev_consts;
+            for (k, v) in &self.const_values {
+                if self.table.symbols.resolve(*k).contains("::") {
+                    merged_consts.insert(*k, *v);
+                }
+            }
+            self.const_values = merged_consts;
+            let mut merged_consts64 = prev_consts64;
+            for (k, v) in &self.const_int64_values {
+                if self.table.symbols.resolve(*k).contains("::") {
+                    merged_consts64.insert(*k, *v);
+                }
+            }
+            self.const_int64_values = merged_consts64;
+            let mut merged_consts_str = prev_consts_str;
+            for (k, v) in &self.const_str_values {
+                if self.table.symbols.resolve(*k).contains("::") {
+                    merged_consts_str.insert(*k, v.clone());
+                }
+            }
+            self.const_str_values = merged_consts_str;
             return;
         }
         let module_name = self.table.symbols.intern(&raw_name);
@@ -835,6 +881,14 @@ impl<'a> PodParser<'a> {
             self.table.cold.apply_crate_attr(CrateAttrOp::LangItem(lang, name));
         }
         let eidx = self.table.enums.len();
+        self.table.enums.push(EnumDef {
+            name,
+            name_span: name_tok.span,
+            variants: Vec::new(),
+            max_payload_slots: 0,
+            total_slots: 1,
+            span: name_tok.span,
+        });
         if !self.mod_stack.is_empty() {
             self.mod_local_enums.insert(raw_name, eidx);
         }
@@ -921,14 +975,14 @@ impl<'a> PodParser<'a> {
             self.table.cold.set_repr(ColdReprTarget::Enum(eidx), repr);
             total_slots = self.compute_enum_total_slots(repr, &variants, total_slots);
         }
-        self.table.enums.push(EnumDef {
+        self.table.enums[eidx] = EnumDef {
             name,
             name_span: name_tok.span,
             variants,
             max_payload_slots,
             total_slots,
             span: Span::new(kw.span.start, rb.span.end),
-        });
+        };
     }
 }
 

@@ -50,20 +50,59 @@ pub(super) fn synthesize_marker_impl(
     TokenStream::from_source(&src)
 }
 
+fn push_clone_expr(src: &str, ty_src: &str, is_ref: bool) -> String {
+    let t = ty_src.trim();
+    if let Some(rest) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        let la = if is_ref { src.to_string() } else { format!("&{}", src) };
+        let elem_clone = push_clone_expr("__ea", rest, true);
+        return format!(
+            "{{ let __va = {}; let mut __out: {} = Vec::new(); let mut __i: usize = 0usize; while __i < __va.len() {{ let __ea = &__va[__i]; __out.push({}); __i += 1usize; }} __out }}",
+            la, t, elem_clone
+        );
+    }
+    if let Some(rest) = t.strip_prefix("BTreeMap<").and_then(|s| s.strip_suffix('>')) {
+        if let Some(kv) = split_top_level_comma(rest) {
+            if kv.len() == 2 {
+                let la = if is_ref { src.to_string() } else { format!("&{}", src) };
+                let kc = push_clone_expr("__k", kv[0], true);
+                let vc = push_clone_expr("__v", kv[1], true);
+                return format!(
+                    "{{ let __ma = {}; let mut __out: {} = BTreeMap::new(); for (__k, __v) in __ma.iter() {{ __out.insert({}, {}); }} __out }}",
+                    la, t, kc, vc
+                );
+            }
+        }
+    }
+    if let Some(elems) = split_top_level_tuple_elems(t) {
+        let items: Vec<String> = elems
+            .iter()
+            .enumerate()
+            .map(|(i, ety)| push_clone_expr(&format!("{}.{}", src, i), ety, false))
+            .collect();
+        return format!("({})", items.join(", "));
+    }
+    format!("{}.clone()", src)
+}
+
 pub(super) fn synthesize_clone_impl(info: &DerivedItemInfo) -> Result<TokenStream, MacroError> {
-    let body = if !info.is_enum {
+    let body = if info.is_union {
+        "*self".to_string()
+    } else if !info.is_enum {
         if info.is_unit_struct {
             info.name.clone()
         } else if info.is_tuple_struct {
-            let args: Vec<String> = (0..info.struct_fields.len())
-                .map(|i| format!("self.{}.clone()", i))
+            let args: Vec<String> = info
+                .struct_fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| push_clone_expr(&format!("self.{}", i), &f.ty_src, false))
                 .collect();
             format!("{}({})", info.name, args.join(", "))
         } else {
             let inits: Vec<String> = info
                 .struct_fields
                 .iter()
-                .map(|f| format!("{}: self.{}.clone()", f.ident, f.ident))
+                .map(|f| format!("{}: {}", f.ident, push_clone_expr(&format!("self.{}", f.ident), &f.ty_src, false)))
                 .collect();
             format!("Self {{ {} }}", inits.join(", "))
         }
@@ -80,8 +119,12 @@ pub(super) fn synthesize_clone_impl(info: &DerivedItemInfo) -> Result<TokenStrea
                     ));
                 }
                 DerivedVariantKind::Tuple(fields) => {
-                    let binds: Vec<String> = (0..fields.len()).map(|i| format!("__v{}", i)).collect();
-                    let clones: Vec<String> = binds.iter().map(|b| format!("{}.clone()", b)).collect();
+                    let binds: Vec<String> = (0..fields.len()).map(|i| format!("ref __v{}", i)).collect();
+                    let clones: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| push_clone_expr(&format!("__v{}", i), &f.ty_src, true))
+                        .collect();
                     s.push_str(&format!(
                         "    {}::{}({}) => {}::{}({}),\n",
                         info.name,
@@ -93,10 +136,10 @@ pub(super) fn synthesize_clone_impl(info: &DerivedItemInfo) -> Result<TokenStrea
                     ));
                 }
                 DerivedVariantKind::Struct(fields) => {
-                    let binds: Vec<String> = fields.iter().map(|f| f.ident.clone()).collect();
+                    let binds: Vec<String> = fields.iter().map(|f| format!("{}: ref __v_{}", f.ident, f.ident)).collect();
                     let inits: Vec<String> = fields
                         .iter()
-                        .map(|f| format!("{}: {}.clone()", f.ident, f.ident))
+                        .map(|f| format!("{}: {}", f.ident, push_clone_expr(&format!("__v_{}", f.ident), &f.ty_src, true)))
                         .collect();
                     s.push_str(&format!(
                         "    {}::{} {{ {} }} => {}::{} {{ {} }},\n",
@@ -172,6 +215,78 @@ pub(super) fn synthesize_default_impl(info: &DerivedItemInfo) -> Result<TokenStr
     TokenStream::from_source(&src)
 }
 
+fn split_top_level_comma(inner: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let p = inner[start..idx].trim();
+                if !p.is_empty() {
+                    parts.push(p);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn split_top_level_tuple_elems(ty_src: &str) -> Option<Vec<&str>> {
+    let t = ty_src.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return None;
+    }
+    split_top_level_comma(&t[1..t.len() - 1])
+}
+
+fn push_eq_cmp_expr(lhs: &str, rhs: &str, ty_src: &str, is_ref: bool) -> String {
+    let t = ty_src.trim();
+    if let Some(rest) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        let la = if is_ref { lhs.to_string() } else { format!("&{}", lhs) };
+        let lb = if is_ref { rhs.to_string() } else { format!("&{}", rhs) };
+        let elem_cmp = push_eq_cmp_expr("__ea", "__eb", rest, true);
+        return format!(
+            "({{ let __va = {}; let __vb = {}; if __va.len() != __vb.len() {{ false }} else {{ let mut __i: usize = 0usize; let mut __ok: bool = true; while __i < __va.len() {{ let __ea = &__va[__i]; let __eb = &__vb[__i]; if !({}) {{ __ok = false; break; }} __i += 1usize; }} __ok }} }})",
+            la, lb, elem_cmp
+        );
+    }
+    if let Some(rest) = t.strip_prefix("BTreeMap<").and_then(|s| s.strip_suffix('>')) {
+        if let Some(kv) = split_top_level_comma(rest) {
+            if kv.len() == 2 {
+                let la = if is_ref { lhs.to_string() } else { format!("&{}", lhs) };
+                let lb = if is_ref { rhs.to_string() } else { format!("&{}", rhs) };
+                let val_cmp = push_eq_cmp_expr("__va", "__vb", kv[1], true);
+                return format!(
+                    "({{ let __ma = {}; let __mb = {}; if __ma.len() != __mb.len() {{ false }} else {{ let mut __ok: bool = true; for (__k, __va) in __ma.iter() {{ match __mb.get(__k) {{ Some(__vb) => {{ if !({}) {{ __ok = false; break; }} }}, None => {{ __ok = false; break; }} }} }} __ok }} }})",
+                    la, lb, val_cmp
+                );
+            }
+        }
+    }
+    if let Some(elems) = split_top_level_tuple_elems(t) {
+        let mut cmps = Vec::with_capacity(elems.len());
+        for (i, ety) in elems.iter().enumerate() {
+            cmps.push(push_eq_cmp_expr(
+                &format!("{}.{}", lhs, i),
+                &format!("{}.{}", rhs, i),
+                ety,
+                false,
+            ));
+        }
+        return format!("({})", cmps.join(" && "));
+    }
+    format!("({} == {})", lhs, rhs)
+}
+
 pub(super) fn synthesize_partial_eq_impl(info: &DerivedItemInfo) -> Result<TokenStream, MacroError> {
     let body = if !info.is_enum {
         if info.struct_fields.is_empty() {
@@ -183,7 +298,12 @@ pub(super) fn synthesize_partial_eq_impl(info: &DerivedItemInfo) -> Result<Token
                 .enumerate()
                 .map(|(i, f)| {
                     let acc = struct_field_access(info, i, f);
-                    format!("self.{} == __other.{}", acc, acc)
+                    push_eq_cmp_expr(
+                        &format!("self.{}", acc),
+                        &format!("__other.{}", acc),
+                        &f.ty_src,
+                        false,
+                    )
                 })
                 .collect();
             cmps.join(" && ")
@@ -205,7 +325,18 @@ pub(super) fn synthesize_partial_eq_impl(info: &DerivedItemInfo) -> Result<Token
                 DerivedVariantKind::Tuple(fields) => {
                     let a_binds: Vec<String> = (0..fields.len()).map(|i| format!("ref __a{}", i)).collect();
                     let b_binds: Vec<String> = (0..fields.len()).map(|i| format!("ref __b{}", i)).collect();
-                    let cmps: Vec<String> = (0..fields.len()).map(|i| format!("__a{} == __b{}", i, i)).collect();
+                    let cmps: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            push_eq_cmp_expr(
+                                &format!("__a{}", i),
+                                &format!("__b{}", i),
+                                &f.ty_src,
+                                true,
+                            )
+                        })
+                        .collect();
                     let cond = if cmps.is_empty() {
                         "true".to_string()
                     } else {
@@ -234,7 +365,14 @@ pub(super) fn synthesize_partial_eq_impl(info: &DerivedItemInfo) -> Result<Token
                         .collect();
                     let cmps: Vec<String> = fields
                         .iter()
-                        .map(|f| format!("__a_{} == __b_{}", f.ident, f.ident))
+                        .map(|f| {
+                            push_eq_cmp_expr(
+                                &format!("__a_{}", f.ident),
+                                &format!("__b_{}", f.ident),
+                                &f.ty_src,
+                                true,
+                            )
+                        })
                         .collect();
                     let cond = if cmps.is_empty() {
                         "true".to_string()
@@ -464,6 +602,12 @@ pub(super) fn synthesize_builtin_derive(
     call_site_span: crate::core::Span,
 ) -> Result<TokenStream, MacroError> {
     let info = parse_derived_item_info(decoded_item)?;
+    if info.is_union && !matches!(derive_name, "Copy" | "Clone") {
+        return Err(MacroError::new(
+            format!("`#[derive({})]` is not supported on `union` items", derive_name),
+            call_site_span,
+        ));
+    }
     match derive_name {
         "Serialize" => synthesize_serialize_impl(&info, trait_ctx),
         "Deserialize" => synthesize_deserialize_impl(&info, trait_ctx),

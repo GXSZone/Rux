@@ -6,7 +6,9 @@ pub(in crate::mir) mod a3_meta;
 mod infer;
 mod infer_agg;
 mod infer_b2;
+mod infer_enum;
 pub(in crate::mir) use infer_b2::AsyncLowerState;
+pub(in crate::mir) use infer_enum::fn_self_prefix;
 
 use crate::core::cold_meta::UnionDef;
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, FunctionDef, StmtView, StructDef};
@@ -32,18 +34,6 @@ pub(in crate::mir) fn strip_ptr_callee_prefix(cname: &str) -> Option<&str> {
         .or_else(|| cname.strip_prefix("ptr::"))
 }
 
-pub(in crate::mir) fn fn_self_prefix(table: &AstTable, func: &FunctionDef) -> Option<String> {
-    if let Some(sidx) = func.receiver_struct {
-        if let Some(sdef) = table.structs.get(sidx) {
-            return Some(table.symbols.resolve(sdef.name).to_string());
-        }
-    }
-    table
-        .symbols
-        .resolve(func.name)
-        .rsplit_once("::")
-        .map(|(pfx, _)| pfx.to_string())
-}
 use super::rt::{
     resolve_map_layout as help_resolve_map_layout, HashMapBuilder, MapEmitOp, MapLayout,
     MirEmitView, RtEmitOp,
@@ -79,6 +69,7 @@ pub(in crate::mir) struct InlineRetTarget {
     pub(in crate::mir) exit_label: u16,
     pub(in crate::mir) dest_agg: Option<(u16, TypeId)>,
     pub(in crate::mir) float_ret: Option<(u16, bool)>,
+    pub(in crate::mir) fn_ptr: usize,
 }
 
 pub(in crate::mir) enum InlineBoundParam {
@@ -150,8 +141,11 @@ pub(in crate::mir) struct FnLowerer<'a> {
     pub(in crate::mir) var_scope_depths: HashMap<SymbolId, usize>,
     pub(in crate::mir) var_drop_flags: HashMap<(SymbolId, u16, u16), u16>,
     pub(in crate::mir) active_drop_slots: HashSet<(u16, usize)>,
+    pub(in crate::mir) active_drop_structs: HashSet<usize>,
     pub(in crate::mir) stmt_temp_drop_frames: Vec<Vec<(u16, DropResource)>>,
     pub(in crate::mir) inline_ret_stack: Vec<InlineRetTarget>,
+    pub(in crate::mir) root_fn_ptr: usize,
+    pub(in crate::mir) recursive_inline_count: u16,
     pub(in crate::mir) async_ctx: Option<infer_b2::AsyncLowerState>,
     pub(in crate::mir) catch_unwind_reachable: bool,
     pub(in crate::mir) tls_key_slots: HashMap<String, u16>,

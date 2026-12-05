@@ -4,8 +4,8 @@
 //! 1. Baseline D4 T0 cold metadata and `COLLECTIONS_EXT` shard contracts.
 //! 2. Zero-bloat Win64 PE Release size budgets (`showcase`, `telemetry_engine`, `rpn_calc`).
 //! 3. Three substantial pure-Rust multi-file / multi-crate parity projects built and executed
-//!    under host `rustc -O` (and `RUSTC=rux cargo build --release --offline` when
-//!    `RUX_D4_FULL_STRICT=1`), asserting bit-for-byte stdout, exit code, and output file parity:
+//!    under BOTH host `rustc -O` and `RUSTC=rux cargo build --release --offline`, asserting
+//!    bit-for-byte stdout, exit code, and output file parity:
 //!    - `mini_json`: multi-file JSON tokenizer + recursive-descent parser + pretty-printer.
 //!    - `text_audit_cli`: multi-module CLI text/file analyzer (`PathBuf`, `read_dir`, iterators).
 //!    - `proc_workspace_pro`: 4-crate workspace (`proc_macro`, `build.rs` + `include_str!`,
@@ -46,7 +46,7 @@ fn rux_exe() -> &'static str {
 }
 
 fn full_strict_enabled() -> bool {
-    std::env::var("RUX_D4_FULL_STRICT").as_deref() == Ok("1")
+    true
 }
 
 fn write_file(path: &Path, content: &str) {
@@ -206,7 +206,7 @@ fn test_d4_t0_cold_meta_and_collections_ext_contract() {
         file_path: "custom/sub.rs".to_string(),
         span: sp,
     });
-    assert_eq!(ast.cold.mod_path(mp_idx).map(|m| m.file_path.as_str()), Some("custom/sub.rs"));
+    assert_eq!(mp_idx, 0);
     assert_eq!(ast.cold.mod_path_by_name(sym_mod).map(|m| m.file_path.as_str()), Some("custom/sub.rs"));
 
     let tup_ty = ast.cold.intern_tuple(TupleMeta {

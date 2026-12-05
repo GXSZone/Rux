@@ -34,6 +34,20 @@ impl<'a> FnLowerer<'a> {
             })
             .collect()
     }
+    pub(in crate::mir::lower) fn can_inline_callee(
+        &self,
+        ctable: &AstTable,
+        func: &FunctionDef,
+    ) -> bool {
+        if self.inline_ret_stack.len() >= 8 || self.is_async_poll_fn_def(ctable, func) {
+            return false;
+        }
+        let fptr = func as *const FunctionDef as usize;
+        let is_rec =
+            fptr == self.root_fn_ptr || self.inline_ret_stack.iter().any(|t| t.fn_ptr == fptr);
+        !is_rec || (self.recursive_inline_count < 8 && self.insts.len() < 4_096)
+    }
+
     pub(in crate::mir::lower) fn lower_inline_fn_call(
         &mut self,
         callee_table: &'a AstTable,
@@ -541,11 +555,16 @@ impl<'a> FnLowerer<'a> {
         }
 
         let exit_label = self.alloc_label();
+        let fptr = func as *const FunctionDef as usize;
+        if fptr == self.root_fn_ptr || self.inline_ret_stack.iter().any(|t| t.fn_ptr == fptr) {
+            self.recursive_inline_count = self.recursive_inline_count.saturating_add(1);
+        }
         self.inline_ret_stack.push(InlineRetTarget {
             ret_reg,
             exit_label,
             dest_agg,
             float_ret,
+            fn_ptr: fptr,
         });
 
         let tail_agg_expr_opt = if dest_agg.is_some() && func.stmt_len > 0 {

@@ -320,3 +320,189 @@ pub(in crate::syntax) fn eval_cfg_macro_tokens(
     }
     (res.unwrap_or(false), end_pos)
 }
+
+/// Top-level external `mod <name>;` declaration discovered in a Rust source file.
+#[derive(Debug, Clone)]
+pub struct ExternalModDecl {
+    pub name: String,
+    pub vis_prefix: String,
+    pub path_override: Option<String>,
+    pub cfg_disabled: bool,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+fn skip_balanced_delims(tokens: &[Token], cursor: &mut usize) {
+    let open = tokens.get(*cursor).map(|t| t.kind);
+    let close = match open {
+        Some(TokenKind::LParen) => TokenKind::RParen,
+        Some(TokenKind::LBracket) => TokenKind::RBracket,
+        Some(TokenKind::LBrace) => TokenKind::LBrace,
+        _ => return,
+    };
+    let close = if close == TokenKind::LBrace { TokenKind::RBrace } else { close };
+    let open = open.unwrap();
+    *cursor += 1;
+    let mut depth = 1usize;
+    while *cursor < tokens.len() && depth > 0 {
+        let kind = tokens[*cursor].kind;
+        *cursor += 1;
+        if kind == open {
+            depth += 1;
+        } else if kind == close {
+            depth -= 1;
+        } else if kind == TokenKind::Eof {
+            break;
+        }
+    }
+}
+
+fn skip_non_mod_item(tokens: &[Token], cursor: &mut usize) {
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    while *cursor < tokens.len() {
+        let kind = tokens[*cursor].kind;
+        *cursor += 1;
+        match kind {
+            TokenKind::Eof => break,
+            TokenKind::LParen => paren += 1,
+            TokenKind::RParen => paren = paren.saturating_sub(1),
+            TokenKind::LBracket => brack += 1,
+            TokenKind::RBracket => brack = brack.saturating_sub(1),
+            TokenKind::LBrace if paren == 0 && brack == 0 => {
+                *cursor -= 1;
+                skip_balanced_delims(tokens, cursor);
+                break;
+            }
+            TokenKind::Semi if paren == 0 && brack == 0 => break,
+            _ => {}
+        }
+    }
+}
+
+/// Scans top-level items in `source` for external `mod <name>;` declarations,
+/// evaluating `#[cfg(...)]`, `#[cfg_attr(..., path = "...")]`, and `#[path = "..."]`.
+pub fn collect_external_mod_decls(source: &str, cfg_env: &CfgEnv) -> Vec<ExternalModDecl> {
+    let tokens = crate::syntax::lexer::SwarLexer::tokenize(source);
+    let empty_table = AstTable::default();
+    let view = CfgTokenView {
+        source,
+        tokens: &tokens,
+        token_lexemes: None,
+        cfg_env,
+        table: &empty_table,
+    };
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < tokens.len() && tokens[cursor].kind != TokenKind::Eof {
+        if tokens[cursor].kind == TokenKind::Semi {
+            cursor += 1;
+            continue;
+        }
+        let mut decl_start: Option<usize> = None;
+        let mut path_override: Option<String> = None;
+        let mut cfg_disabled = false;
+
+        while cursor < tokens.len() && tokens[cursor].kind == TokenKind::Hash {
+            if tokens.get(cursor + 1).is_some_and(|t| t.kind == TokenKind::Bang) {
+                cursor += 2;
+                if tokens.get(cursor).is_some_and(|t| t.kind == TokenKind::LBracket) {
+                    skip_balanced_delims(&tokens, &mut cursor);
+                }
+                decl_start = None;
+                path_override = None;
+                cfg_disabled = false;
+                continue;
+            }
+            if decl_start.is_none() {
+                decl_start = Some(tokens[cursor].span.start as usize);
+            }
+            cursor += 1;
+            if tokens.get(cursor).is_none_or(|t| t.kind != TokenKind::LBracket) {
+                continue;
+            }
+            let attr_end = {
+                let mut probe = cursor;
+                skip_balanced_delims(&tokens, &mut probe);
+                probe
+            };
+            cursor += 1; // `[`
+            if cursor < attr_end {
+                let name = view.lex_at(cursor);
+                if name == "path"
+                    && cursor + 2 < attr_end
+                    && tokens[cursor + 1].kind == TokenKind::Eq
+                    && tokens[cursor + 2].kind == TokenKind::StrLit
+                {
+                    let val = crate::syntax::lexer::unescape_rust_str(
+                        view.lex_at(cursor + 2),
+                    );
+                    path_override = Some(val);
+                } else if name == "cfg" && tokens.get(cursor + 1).is_some_and(|t| t.kind == TokenKind::LParen) {
+                    let mut pcur = cursor + 2;
+                    let (res, _) = eval_cfg_attr_tokens(&view, &mut pcur, CfgEvalMode::Strict);
+                    if res == Some(false) {
+                        cfg_disabled = true;
+                    }
+                } else if name == "cfg_attr"
+                    && tokens.get(cursor + 1).is_some_and(|t| t.kind == TokenKind::LParen)
+                {
+                    let mut pcur = cursor + 2;
+                    let (enabled, _) = eval_cfg_attr_guard(&view, &mut pcur, CfgEvalMode::Strict);
+                    if enabled
+                        && pcur + 2 < attr_end
+                        && view.lex_at(pcur) == "path"
+                        && tokens[pcur + 1].kind == TokenKind::Eq
+                        && tokens[pcur + 2].kind == TokenKind::StrLit
+                    {
+                        let val = crate::syntax::lexer::unescape_rust_str(
+                            view.lex_at(pcur + 2),
+                        );
+                        path_override = Some(val);
+                    }
+                }
+            }
+            cursor = attr_end;
+        }
+
+        if cursor >= tokens.len() || tokens[cursor].kind == TokenKind::Eof {
+            break;
+        }
+
+        let vis_start = tokens[cursor].span.start as usize;
+        let mut vis_end = vis_start;
+        if tokens[cursor].kind == TokenKind::KwPub {
+            vis_end = tokens[cursor].span.end as usize;
+            cursor += 1;
+            if tokens.get(cursor).is_some_and(|t| t.kind == TokenKind::LParen) {
+                skip_balanced_delims(&tokens, &mut cursor);
+                vis_end = tokens[cursor.saturating_sub(1)].span.end as usize;
+            }
+        }
+
+        if tokens.get(cursor).is_some_and(|t| t.kind == TokenKind::KwMod)
+            && tokens.get(cursor + 1).is_some_and(|t| t.kind == TokenKind::Ident)
+            && tokens.get(cursor + 2).is_some_and(|t| t.kind == TokenKind::Semi)
+        {
+            let name = view.lex_at(cursor + 1).to_string();
+            let span_start = decl_start.unwrap_or(vis_start);
+            let span_end = tokens[cursor + 2].span.end as usize;
+            let vis_prefix = source[vis_start..vis_end].trim().to_string();
+            out.push(ExternalModDecl {
+                name,
+                vis_prefix,
+                path_override,
+                cfg_disabled,
+                span_start,
+                span_end,
+            });
+            cursor += 3;
+            continue;
+        }
+
+        skip_non_mod_item(&tokens, &mut cursor);
+    }
+
+    out
+}

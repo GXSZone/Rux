@@ -57,8 +57,13 @@ pub fn prepare_extern_mono_ast(
     let mut work = downstream.clone();
     let alias_map = build_alias_map(&work);
     let upstream_qual_names = registry.collect_upstream_fn_names();
-    work.functions
-        .retain(|f| !upstream_qual_names.contains(work.symbols.resolve(f.name)));
+    let upstream_syms: std::collections::HashSet<SymbolId> = work
+        .functions
+        .iter()
+        .filter(|f| upstream_qual_names.contains(work.symbols.resolve(f.name)))
+        .map(|f| f.name)
+        .collect();
+    work.retain_functions(|f| !upstream_syms.contains(&f.name));
 
     let mut collector = CallWalkCtx {
         alias_map: &alias_map,

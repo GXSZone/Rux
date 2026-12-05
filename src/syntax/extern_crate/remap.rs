@@ -317,16 +317,17 @@ impl<'a> CrateAstRemapper<'a> {
                 .imported_trait_impls
                 .push((self.crate_name.to_string(), def));
         }
-        let mut next_impl_idx = self.dst.trait_impls.len().max(
+        const EXTERN_IMPL_IDX_BASE: u32 = 0x4000_0000;
+        let mut next_impl_idx = EXTERN_IMPL_IDX_BASE.max(
             self.dst
                 .cold
                 .pools()
                 .trait_impl_exts
                 .iter()
-                .map(|e| e.impl_idx as usize + 1)
+                .map(|e| e.impl_idx.saturating_add(1))
                 .max()
-                .unwrap_or(0),
-        ) as u32;
+                .unwrap_or(EXTERN_IMPL_IDX_BASE),
+        );
         for imp_ext in self.up_cold.pools().trait_impl_exts.to_vec() {
             let raw_tr = up_sym_str(self.blob, imp_ext.trait_name);
             let raw_tg = up_sym_str(self.blob, imp_ext.target_name);

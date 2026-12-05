@@ -107,6 +107,7 @@ fn scan_expr_has_dyn_str_source(
                 cname,
                 "String::new"
                     | "String::from"
+                    | "String::clone"
                     | "to_string"
                     | "__rux_fs_read_to_string"
                     | "__rux_cli_arg"

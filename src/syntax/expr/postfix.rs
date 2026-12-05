@@ -637,16 +637,31 @@ impl<'a> PodParser<'a> {
                         if mname == "iter"
                             && method_targs.is_empty()
                             && self.peek_n(1).kind == TokenKind::RParen
+                        {
+                            if let Some(bt_res) = self.try_lower_btreeset_iter_chain(expr) {
+                                expr = bt_res;
+                                continue;
+                            }
+                        }
+
+                        if matches!(mname.as_str(), "iter" | "enumerate")
+                            && method_targs.is_empty()
+                            && self.peek_n(1).kind == TokenKind::RParen
                             && (self.is_vec_expr(expr)
                                 || self.is_slice_expr(expr)
                                 || self.is_array_expr(expr).is_some())
                         {
-                            if let Some(fused) = self.try_parse_fused_iter_chain(expr) {
+                            let starts_enumerated = mname == "enumerate";
+                            if let Some(fused) =
+                                self.try_parse_fused_iter_chain(expr, starts_enumerated)
+                            {
                                 expr = fused;
                                 continue;
                             }
                             if self.allow_for_iter {
-                                if let Some(coll) = self.parse_for_iter_chain_pending(expr) {
+                                if let Some(coll) =
+                                    self.parse_for_iter_chain_pending(expr, starts_enumerated)
+                                {
                                     return coll;
                                 }
                             }
@@ -718,10 +733,36 @@ impl<'a> PodParser<'a> {
                             } else {
                                 Vec::new()
                             }
+                        } else if mname == "map_err" {
+                            let err_ty_opt = self.resolve_expr_type(expr).and_then(|t| {
+                                let TypeKind::Enum(eidx) = t.strip_ref().classify() else {
+                                    return None;
+                                };
+                                let ed = self.table.enums.get(eidx)?;
+                                ed.variants
+                                    .iter()
+                                    .find(|v| self.table.symbols.resolve(v.name) == "Err")
+                                    .and_then(|v| v.payload_types.first().copied())
+                            });
+                            if let Some(et) = err_ty_opt {
+                                let fptr_ty = self.table.cold.intern_fn_ptr(
+                                    crate::core::cold_meta::FnPtrSig {
+                                        param_types: vec![et],
+                                        return_ty: TypeId::UNKNOWN,
+                                        is_unsafe: false,
+                                        hrtb_lifetimes: Vec::new(),
+                                        span: self.span_of(expr),
+                                    },
+                                );
+                                vec![fptr_ty]
+                            } else {
+                                Vec::new()
+                            }
                         } else {
                             Vec::new()
                         };
-                        let (args, rp_end) = self.parse_paren_args_with_expected(&expected_params);
+                        let (mut args, rp_end) = self.parse_paren_args_with_expected(&expected_params);
+                        self.coerce_args_for_expected_params(&mut args, &expected_params);
                         let sp = Span::new(self.span_of(expr).start, rp_end);
 
                         if mname == "cast" && args.is_empty() {
@@ -939,7 +980,8 @@ impl<'a> PodParser<'a> {
                                 .fn_ptr_sig(sig_idx)
                                 .map(|s| s.param_types.clone())
                                 .unwrap_or_default();
-                            let (args, rp_end) = self.parse_paren_args_with_expected(&expected);
+                            let (mut args, rp_end) = self.parse_paren_args_with_expected(&expected);
+                            self.coerce_args_for_expected_params(&mut args, &expected);
                             let sp = Span::new(self.span_of(expr).start, rp_end);
                             let (list_start, arg_count) = self.table.pod.push_expr_list(&args);
                             expr = self.table.pod.push_expr(

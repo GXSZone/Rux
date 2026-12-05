@@ -379,6 +379,11 @@ pub(in crate::sema) fn check_value_against_expected(
                 .map(|rk| TypeId::ref_of_elem(act_ty, rk))
                 .unwrap_or(act_ty)
         }
+        Some(ExprView::Call { callee, .. })
+            if table.symbols.resolve(callee) == "__elem_borrow" && !act_ty.is_explicit_ref() =>
+        {
+            TypeId::ref_of_elem(act_ty, BorrowKind::Shared)
+        }
         _ => act_ty,
     };
     let allow_ref_downgrade = context == "assignment";

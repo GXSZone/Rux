@@ -1,6 +1,7 @@
 //! Built-in dynamic String, slice, Vec, and OS intrinsic MIR lowering methods
 //! for [crate::mir::fn_ctx::FnLowerer].
 
+mod fmt_ext;
 mod map;
 mod sys_bridge;
 
@@ -220,6 +221,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(dst) = self.try_lower_std_rt_call(callee_name, args, dest_base) {
             return Some(dst);
         }
+        if let Some(dst) = self.try_lower_fmt_spec_builtin(callee_name, args) {
+            return Some(dst);
+        }
         match callee_name {
             "__rux_push_int" if args.len() >= 2 => {
                 let (dest_slot, writeback) =
@@ -259,13 +263,21 @@ impl<'a> FnLowerer<'a> {
                 self.free_temp_str(tmp);
                 Some(ret)
             }
-            "__rux_str_starts_with" if args.len() >= 2 => {
+            "__rux_str_starts_with" | "__rux_str_ends_with" if args.len() >= 2 => {
                 let (s_src, s_tmp) = self.prepare_str_input(args[0]);
                 let (p_src, p_tmp) = self.prepare_str_input(args[1]);
-                let res = self.emit_rt(RtEmitOp::StrStartsWith {
-                    src: s_src,
-                    prefix: p_src,
-                });
+                let op = if callee_name == "__rux_str_ends_with" {
+                    RtEmitOp::StrEndsWith {
+                        src: s_src,
+                        suffix: p_src,
+                    }
+                } else {
+                    RtEmitOp::StrStartsWith {
+                        src: s_src,
+                        prefix: p_src,
+                    }
+                };
+                let res = self.emit_rt(op);
                 self.free_temp_str(s_tmp);
                 self.free_temp_str(p_tmp);
                 Some(res)

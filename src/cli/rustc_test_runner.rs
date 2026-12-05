@@ -16,7 +16,7 @@ use rux::service::{
     encode_rmeta_artifact, pack_rlib_archive, RmetaBuildInput, EDITION_2021,
 };
 use rux::syntax::extern_crate::{
-    expand_source_with_externs_in_dir, inject_extern_crate_items, render_extern_type_predecls,
+    expand_source_with_externs_in_dir, parse_module_with_externs_and_cfg_tokens,
     ExternCrateTable,
 };
 use rux::syntax::PodParser;
@@ -634,19 +634,13 @@ fn read_package_name(project_root: &Path) -> Option<String> {
     None
 }
 
-fn resolve_submodule_path(base_dir: &Path, entry_stem: Option<&str>, mod_name: &str) -> Option<PathBuf> {
-    let direct = base_dir.join(format!("{mod_name}.rs"));
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = base_dir.join(mod_name).join("mod.rs");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    entry_stem
-        .filter(|s| !matches!(*s, "main" | "lib" | "mod"))
-        .map(|s| base_dir.join(s).join(format!("{mod_name}.rs")))
-        .filter(|p| p.is_file())
+fn resolve_submodule_path(
+    base_dir: &Path,
+    entry_stem: Option<&str>,
+    mod_name: &str,
+    path_override: Option<&str>,
+) -> Option<PathBuf> {
+    super::mod_flatten::resolve_rust_submodule(base_dir, entry_stem, mod_name, path_override)
 }
 
 fn parse_and_sema_unit(
@@ -661,20 +655,17 @@ fn parse_and_sema_unit(
     let parse_src = if externs.is_empty() {
         raw_src.clone()
     } else {
-        let expanded = expand_source_with_externs_in_dir(&raw_src, externs, base_dir)
-            .map_err(|e| DiagnosticRenderer::render_syntax(&disp, &raw_src, e.message(), e.span()))?;
-        let pre = render_extern_type_predecls(externs);
-        if pre.is_empty() { expanded } else { format!("{pre}\n{expanded}") }
+        expand_source_with_externs_in_dir(&raw_src, externs, base_dir)
+            .map_err(|e| DiagnosticRenderer::render_syntax(&disp, &raw_src, e.message(), e.span()))?
     };
-    let mut table = PodParser::parse_module_with_cfg(&parse_src, cfg_env).map_err(|errs| {
-        errs.iter()
-            .map(|e| DiagnosticRenderer::render_syntax(&disp, &parse_src, &e.message, e.span))
-            .collect::<Vec<_>>()
-            .join("")
-    })?;
-    if !externs.is_empty() {
-        let _ = inject_extern_crate_items(externs, &mut table);
-    }
+    let (mut table, _) =
+        parse_module_with_externs_and_cfg_tokens(&parse_src, None, Some(cfg_env), externs)
+            .map_err(|errs| {
+                errs.iter()
+                    .map(|e| DiagnosticRenderer::render_syntax(&disp, &parse_src, &e.message, e.span))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })?;
     table.cold.apply_crate_attr(CrateAttrOp::RlibCrate(is_rlib));
     populate_ast_view_masks(&mut table);
     let report = if externs.is_empty() {
@@ -725,24 +716,16 @@ fn compile_single_test_binary(
     if let Some(stem) = entry_stem {
         visited.insert(stem.to_string());
     }
-    let mut queue: Vec<String> = entry_table
-        .imports
-        .iter()
-        .map(|imp| entry_table.symbols.resolve(imp.module_name).to_string())
-        .collect();
+    let mut queue = Vec::new();
+    super::mod_flatten::collect_submod_imports(&entry_table, &visited, &mut queue);
     let mut extra_mods: Vec<(String, AstTable)> = Vec::new();
-    while let Some(mod_name) = queue.pop() {
+    while let Some((mod_name, path_ov)) = queue.pop() {
         if externs.get(&mod_name).is_some() || !visited.insert(mod_name.clone()) {
             continue;
         }
-        if let Some(sub_path) = resolve_submodule_path(base_dir, entry_stem, &mod_name) {
+        if let Some(sub_path) = resolve_submodule_path(base_dir, entry_stem, &mod_name, path_ov.as_deref()) {
             let (_, sub_table) = parse_and_sema_unit(&sub_path, &cfg_env, &externs, false)?;
-            for imp in &sub_table.imports {
-                let dep = sub_table.symbols.resolve(imp.module_name).to_string();
-                if !visited.contains(&dep) {
-                    queue.push(dep);
-                }
-            }
+            super::mod_flatten::collect_submod_imports(&sub_table, &visited, &mut queue);
             extra_mods.push((mod_name, sub_table));
         }
     }

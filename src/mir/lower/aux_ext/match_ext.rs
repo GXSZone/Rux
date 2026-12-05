@@ -10,7 +10,8 @@ use crate::mir::agg_help::{
 };
 use crate::mir::drop_lower::{emit_set_drop_flag, DropScopeTracker};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin, SavedSymBinding};
-use crate::mir::ir::{MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp};
+use crate::mir::ir::{MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp};
+use crate::mir::rt::{RtEmitOp, StrSource};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
@@ -210,6 +211,47 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn deref_agg_pat_val(&mut self, val: PatVal, fallback_ty: TypeId) -> (u16, u32, TypeId, bool) {
+        let (mut base_slot, mut base_off, mut ty, mut is_borrowed) =
+            self.materialize_agg_pat_val(val, fallback_ty);
+        for _ in 0..8 {
+            if ty.borrow_kind() != Some(BorrowKind::Mutable)
+                || ty.is_dyn_fat_ptr()
+                || ty.strip_one_ref().is_slice()
+                || is_str_like_ty(ty)
+            {
+                break;
+            }
+            let bare = self.resolve_mir_ty(ty.strip_one_ref());
+            let ptr_r = self.alloc_reg();
+            self.insts.push(MirInst::StackLoad64 {
+                dst: ptr_r,
+                base_slot: base_slot + (base_off / 4) as u16,
+                index_reg: 0,
+                has_index: false,
+            });
+            let ptr_slot = self.alloc_agg(2);
+            self.insts.push(MirInst::StackStore64 {
+                base_slot: ptr_slot,
+                index_reg: 0,
+                has_index: false,
+                src: ptr_r,
+            });
+            let slots = self.agg_type_slots(bare).max(1);
+            let tmp = self.alloc_agg(slots);
+            self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                dst_slot: tmp,
+                ptr_slot,
+                slot_count: slots,
+            }));
+            base_slot = tmp;
+            base_off = 0;
+            ty = bare;
+            is_borrowed = true;
+        }
+        (base_slot, base_off, ty, is_borrowed)
+    }
+
     fn emit_pat_match(
         &mut self,
         pat: &MatchPatKind,
@@ -238,6 +280,63 @@ impl<'a> FnLowerer<'a> {
                 let (lhs, ty) = self.pat_val_scalar_reg(val);
                 self.emit_pat_cmp_imm(lhs, ty, BinaryOp::Eq, i64::from(*b), fail_lbl);
             }
+            MatchPatKind::StrLit(lit_sym) => {
+                let (mut base_slot, mut base_off, mut ty, _) =
+                    self.materialize_agg_pat_val(val, TypeId::STR);
+                if !is_str_like_ty(ty)
+                    && ty.borrow_kind() == Some(BorrowKind::Mutable)
+                    && is_str_like_ty(ty.strip_one_ref())
+                {
+                    let bare = self.resolve_mir_ty(ty.strip_one_ref());
+                    let ptr_r = self.alloc_reg();
+                    self.insts.push(MirInst::StackLoad64 {
+                        dst: ptr_r,
+                        base_slot: base_slot + (base_off / 4) as u16,
+                        index_reg: 0,
+                        has_index: false,
+                    });
+                    let ptr_slot = self.alloc_agg(2);
+                    self.insts.push(MirInst::StackStore64 {
+                        base_slot: ptr_slot,
+                        index_reg: 0,
+                        has_index: false,
+                        src: ptr_r,
+                    });
+                    let tmp = self.alloc_agg(4);
+                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                        dst_slot: tmp,
+                        ptr_slot,
+                        slot_count: 4,
+                    }));
+                    base_slot = tmp;
+                    base_off = 0;
+                    ty = bare;
+                }
+                let _ = ty;
+                let str_slot = if base_off == 0 {
+                    base_slot
+                } else {
+                    let tmp = self.alloc_agg(4);
+                    let w_off = (base_off / 4) as u16;
+                    self.copy_agg_slots(base_slot + w_off, tmp, 4);
+                    tmp
+                };
+                let sidx = self.intern_str(self.table.symbols.resolve(*lit_sym));
+                let lit_slot = self.alloc_agg(4);
+                self.insts.push(MirInst::VecOp(MirVecOp::InitStaticStr {
+                    base_slot: lit_slot,
+                    str_idx: sidx,
+                }));
+                let eq_r = self.emit_rt(RtEmitOp::StrEq {
+                    lhs: StrSource::DynStringSlot(str_slot),
+                    rhs: StrSource::DynStringSlot(lit_slot),
+                    is_ne: false,
+                });
+                self.insts.push(MirInst::JumpIfZero {
+                    cond_reg: eq_r,
+                    target_label: fail_lbl,
+                });
+            }
             MatchPatKind::Range { start, end, inclusive } => {
                 self.emit_pat_range_cmp(val, *start, *end, *inclusive, fail_lbl);
             }
@@ -245,7 +344,7 @@ impl<'a> FnLowerer<'a> {
                 if subpats.is_empty() {
                     return;
                 }
-                let (base_slot, base_off, ty, is_borrowed) = self.materialize_agg_pat_val(val, TypeId::UNKNOWN);
+                let (base_slot, base_off, ty, is_borrowed) = self.deref_agg_pat_val(val, TypeId::UNKNOWN);
                 let child_borrowed = is_borrowed || ty.is_explicit_ref();
                 if let Some(layout) = ty
                     .strip_ref()
@@ -275,7 +374,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             MatchPatKind::Variant { enum_name, variant_name, subpats } => {
-                let (base_slot, base_off, ty, is_borrowed) = self.materialize_agg_pat_val(val, TypeId::I32);
+                let (base_slot, base_off, ty, is_borrowed) = self.deref_agg_pat_val(val, TypeId::I32);
                 let (expected_disc, payload_tys, is_ph) = self
                     .resolve_pat_enum_variant(ty, *enum_name, *variant_name)
                     .unwrap_or((0, Vec::new(), false));
@@ -420,24 +519,33 @@ impl<'a> FnLowerer<'a> {
                     self.dyn_slice_vars.insert(b.sym);
                 }
                 if bind_borrowed {
-                    let (src_slot, src_off, _, _) = self.materialize_agg_pat_val(b.val, pty);
+                    let is_narrow_ref = pty.borrow_kind() == Some(BorrowKind::Mutable)
+                        && !pty.is_dyn_fat_ptr()
+                        && !pty.strip_one_ref().is_slice()
+                        && !is_str_like_ty(pty);
+                    let (src_slot, src_off, eff_ty, _) = if is_narrow_ref {
+                        self.deref_agg_pat_val(b.val, pty)
+                    } else {
+                        self.materialize_agg_pat_val(b.val, pty)
+                    };
+                    let eff_slots = self.vec_elem_stride(eff_ty).max(1);
                     let view_slot = if src_off == 0 {
                         src_slot
                     } else if src_off.is_multiple_of(4) {
                         src_slot + (src_off / 4) as u16
                     } else {
-                        let tmp = self.alloc_agg(pslots);
+                        let tmp = self.alloc_agg(eff_slots);
                         let (ptr_slot, _, _) = self.pat_val_to_indirect_ptr(b.val);
                         self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
                             dst_slot: tmp,
                             ptr_slot,
-                            slot_count: pslots,
+                            slot_count: eff_slots,
                         }));
                         tmp
                     };
                     self.ref_agg_vars.insert(b.sym);
-                    self.agg_vars.insert(b.sym, (view_slot, pty));
-                    self.agg_var_slots.insert(b.sym, pslots);
+                    self.agg_vars.insert(b.sym, (view_slot, eff_ty));
+                    self.agg_var_slots.insert(b.sym, eff_slots);
                 } else {
                     let bind_slot = self.alloc_agg(pslots);
                     let is_copy = self.is_type_copy_mir(pty);

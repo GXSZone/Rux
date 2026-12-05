@@ -2,7 +2,7 @@
 //! for [super::super::super::fn_ctx::FnLowerer].
 
 use crate::core::pod_ast::{ExprView, StmtView};
-use crate::core::{ExprId, StmtId, SymbolId, TypeId, TypeKind};
+use crate::core::{BinaryOp, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, resolve_agg_root_and_rel_offset};
 use crate::mir::agg_help::resolve_tuple_layout;
 use crate::mir::b2_meta::{
@@ -11,7 +11,7 @@ use crate::mir::b2_meta::{
 };
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::FnLowerer;
-use crate::mir::ir::MirInst;
+use crate::mir::ir::{MirInst, MirVecOp};
 use std::collections::HashSet;
 
 impl<'a> FnLowerer<'a> {
@@ -131,9 +131,26 @@ impl<'a> FnLowerer<'a> {
                     tok_slot,
                 );
             }
-            DropResource::PageBuffer { .. } | DropResource::VecWithDrop { .. } => {
+            DropResource::PageBuffer { .. } => {
                 self.drop_tracker
                     .register_at_depth(target_depth, sym, res, 4, None);
+            }
+            DropResource::VecWithDrop {
+                base_slot,
+                elem_stride,
+                ..
+            } => {
+                let sname = self.table.symbols.resolve(sym);
+                let effective = if sname.starts_with("__for_owned_v") || sname.starts_with("for_owned_v") {
+                    DropResource::PageBuffer {
+                        base_slot,
+                        elem_bytes: elem_stride.max(1) * 4,
+                    }
+                } else {
+                    res
+                };
+                self.drop_tracker
+                    .register_at_depth(target_depth, sym, effective, 4, None);
             }
             DropResource::HashMap { .. } => {
                 self.drop_tracker
@@ -232,6 +249,19 @@ impl<'a> FnLowerer<'a> {
         ty: TypeId,
         depth: usize,
     ) -> Option<DropResource> {
+        let mut seen_structs = Vec::new();
+        let mut seen_enums = Vec::new();
+        self.drop_resource_for_ty_inner(base_slot, ty, depth, &mut seen_structs, &mut seen_enums)
+    }
+
+    fn drop_resource_for_ty_inner(
+        &self,
+        base_slot: u16,
+        ty: TypeId,
+        depth: usize,
+        seen_structs: &mut Vec<usize>,
+        seen_enums: &mut Vec<usize>,
+    ) -> Option<DropResource> {
         let ty = self.resolve_mir_ty(ty);
         if depth >= 16 || ty.is_explicit_ref() {
             return None;
@@ -247,10 +277,12 @@ impl<'a> FnLowerer<'a> {
                 let has_droppable = layout.elems.iter().any(|e| {
                     !e.ty.is_explicit_ref()
                         && self
-                            .drop_resource_for_ty_depth(
+                            .drop_resource_for_ty_inner(
                                 base_slot + e.slot_index,
                                 e.ty,
                                 depth + 1,
+                                seen_structs,
+                                seen_enums,
                             )
                             .is_some()
                 });
@@ -271,10 +303,12 @@ impl<'a> FnLowerer<'a> {
                     !closure_capture_is_borrowed(self.table, cidx, fi)
                         && !self.struct_field_skips_drop(sidx, fi, f.ty)
                         && self
-                            .drop_resource_for_ty_depth(
+                            .drop_resource_for_ty_inner(
                                 base_slot + f.slot_index as u16,
                                 f.ty,
                                 depth + 1,
+                                seen_structs,
+                                seen_enums,
                             )
                             .is_some()
                 });
@@ -298,7 +332,10 @@ impl<'a> FnLowerer<'a> {
                 });
             }
             let stride = self.vec_elem_stride(elem_ty);
-            if self.drop_resource_for_ty_depth(0, elem_ty, depth + 1).is_some() {
+            if self
+                .drop_resource_for_ty_inner(0, elem_ty, depth + 1, seen_structs, seen_enums)
+                .is_some()
+            {
                 return Some(DropResource::VecWithDrop {
                     base_slot,
                     elem_ty,
@@ -325,7 +362,10 @@ impl<'a> FnLowerer<'a> {
             });
         }
         if let TypeKind::Array(elem_ty, len) = ty.classify() {
-            if self.drop_resource_for_ty_depth(0, elem_ty, depth + 1).is_some() {
+            if self
+                .drop_resource_for_ty_inner(0, elem_ty, depth + 1, seen_structs, seen_enums)
+                .is_some()
+            {
                 return Some(DropResource::ArrayElems {
                     base_slot,
                     len: len as u16,
@@ -368,16 +408,23 @@ impl<'a> FnLowerer<'a> {
             if let Some(sp_res) = self.std_smart_ptr_drop_resource(base_slot, sidx) {
                 return Some(sp_res);
             }
+            if seen_structs.contains(&sidx) {
+                return None;
+            }
+            seen_structs.push(sidx);
             let has_droppable_field = sdef.fields.iter().enumerate().any(|(fi, f)| {
                 !self.struct_field_skips_drop(sidx, fi, f.ty)
                     && self
-                        .drop_resource_for_ty_depth(
+                        .drop_resource_for_ty_inner(
                             base_slot + f.slot_index as u16,
                             f.ty,
                             depth + 1,
+                            seen_structs,
+                            seen_enums,
                         )
                         .is_some()
             });
+            seen_structs.pop();
             if has_droppable_field {
                 return Some(DropResource::StructFields {
                     base_slot,
@@ -386,12 +433,24 @@ impl<'a> FnLowerer<'a> {
             }
         }
         if let TypeKind::Enum(eidx) = ty.classify() {
+            if seen_enums.contains(&eidx) {
+                return None;
+            }
             let edef = self.table.enums.get(eidx)?;
+            seen_enums.push(eidx);
             let has_droppable_payload = edef.variants.iter().any(|v| {
-                v.payload_types
-                    .iter()
-                    .any(|&pty| self.drop_resource_for_ty_depth(0, pty, depth + 1).is_some())
+                v.payload_types.iter().any(|&pty| {
+                    self.drop_resource_for_ty_inner(
+                        0,
+                        pty,
+                        depth + 1,
+                        seen_structs,
+                        seen_enums,
+                    )
+                    .is_some()
+                })
             });
+            seen_enums.pop();
             if has_droppable_payload {
                 return Some(DropResource::EnumVariants {
                     tag_slot: base_slot,
@@ -400,6 +459,154 @@ impl<'a> FnLowerer<'a> {
             }
         }
         None
+    }
+
+    pub(super) fn emit_drop_enum_variants(
+        &mut self,
+        tag_slot: u16,
+        enum_idx: usize,
+        depth: usize,
+        active_structs: &mut Vec<usize>,
+        active_enums: &mut Vec<usize>,
+    ) {
+        if active_enums.contains(&enum_idx) {
+            return;
+        }
+        let Some(edef) = self.table.enums.get(enum_idx) else {
+            return;
+        };
+        active_enums.push(enum_idx);
+        let mut droppable_variants: Vec<(i32, Vec<(u16, TypeId)>)> = Vec::new();
+        for v in &edef.variants {
+            let mut off = 1u16;
+            let mut fields = Vec::new();
+            for &pty in &v.payload_types {
+                let fslots = self.vec_elem_stride(pty);
+                if self.drop_resource_for_ty_depth(0, pty, depth + 1).is_some() {
+                    fields.push((off, pty));
+                }
+                off = off.saturating_add(fslots);
+            }
+            if !fields.is_empty() {
+                droppable_variants.push((v.discriminant, fields));
+            }
+        }
+        if droppable_variants.is_empty() {
+            active_enums.pop();
+            return;
+        }
+        let tag_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: tag_r,
+            base_slot: tag_slot,
+            index_reg: 0,
+            has_index: false,
+        });
+        let done_lbl = self.alloc_label();
+        for (discr, fields) in droppable_variants {
+            let next_lbl = self.alloc_label();
+            let exp_r = self.alloc_reg();
+            self.insts
+                .push(MirInst::LoadImm { dst: exp_r, imm: discr });
+            let eq_r = self.alloc_reg();
+            self.insts.push(MirInst::BinOp {
+                op: BinaryOp::Eq,
+                dst: eq_r,
+                lhs: tag_r,
+                rhs: exp_r,
+            });
+            self.insts.push(MirInst::JumpIfZero {
+                cond_reg: eq_r,
+                target_label: next_lbl,
+            });
+            for (foff, fty) in fields {
+                if let Some(fres) =
+                    self.drop_resource_for_ty_depth(tag_slot + foff, fty, depth + 1)
+                {
+                    self.emit_drop_resource_inner(fres, depth + 1, active_structs, active_enums);
+                }
+            }
+            self.insts.push(MirInst::Jump(done_lbl));
+            self.insts.push(MirInst::Label(next_lbl));
+        }
+        self.insts.push(MirInst::Label(done_lbl));
+        active_enums.pop();
+    }
+
+    pub(super) fn emit_drop_vec_elements_inner(
+        &mut self,
+        base_slot: u16,
+        elem_ty: TypeId,
+        elem_stride: u16,
+        depth: usize,
+        active_structs: &mut Vec<usize>,
+        active_enums: &mut Vec<usize>,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let len_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad {
+            dst: len_r,
+            base_slot: base_slot + 2,
+            index_reg: 0,
+            has_index: false,
+        });
+        let zero_r = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: zero_r, imm: 0 });
+        let one_r = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: one_r, imm: 1 });
+        let l_head = self.alloc_label();
+        let l_done = self.alloc_label();
+        let has_elems = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Gt,
+            dst: has_elems,
+            lhs: len_r,
+            rhs: zero_r,
+        });
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: has_elems,
+            target_label: l_done,
+        });
+        let idx_r = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: idx_r, imm: 0 });
+        let stride = elem_stride.max(1);
+        let tmp_elem = self.alloc_agg(stride);
+        self.insts.push(MirInst::Label(l_head));
+        let cond_r = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Lt,
+            dst: cond_r,
+            lhs: idx_r,
+            rhs: len_r,
+        });
+        self.insts.push(MirInst::JumpIfZero {
+            cond_reg: cond_r,
+            target_label: l_done,
+        });
+        self.insts.push(MirInst::VecOp(MirVecOp::GetSlots {
+            dst_slot: tmp_elem,
+            base_slot,
+            index_reg: idx_r,
+            stride_slots: stride,
+        }));
+        if let Some(elem_res) = self.drop_resource_for_ty_depth(tmp_elem, elem_ty, depth + 1) {
+            self.emit_drop_resource_inner(elem_res, depth + 1, active_structs, active_enums);
+        }
+        let next_idx = self.alloc_reg();
+        self.insts.push(MirInst::BinOp {
+            op: BinaryOp::Add,
+            dst: next_idx,
+            lhs: idx_r,
+            rhs: one_r,
+        });
+        self.insts.push(MirInst::MoveReg {
+            dst: idx_r,
+            src: next_idx,
+        });
+        self.insts.push(MirInst::Jump(l_head));
+        self.insts.push(MirInst::Label(l_done));
     }
 
     pub(in crate::mir) fn register_var_drops_with_flags(

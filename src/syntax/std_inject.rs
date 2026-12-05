@@ -206,7 +206,14 @@ pub(in crate::syntax) fn scan_std_requirements(
                     {
                         has_slice_iter_ext = true;
                         mask.insert(StdModuleMask::CORE_ALLOC);
-                    } else if !local_types.iter().any(|n| n == lx) {
+                    } else if i > 0
+                    && tokens[i - 1].kind == TokenKind::Dot
+                    && (is_slice_str_iter_ext_method(lx)
+                        || matches!(lx, "trim" | "starts_with" | "ends_with"))
+                {
+                    has_slice_iter_ext = true;
+                    mask.insert(StdModuleMask::CORE_ALLOC);
+                } else if !local_types.iter().any(|n| n == lx) {
                         let next_kind = tokens.get(i + 1).map(|t| t.kind);
                         classify_unqualified_std_ident(
                             lx,
@@ -217,6 +224,13 @@ pub(in crate::syntax) fn scan_std_requirements(
                             &mut has_slice_iter_ext,
                         );
                     }
+                } else if i > 0
+                    && tokens[i - 1].kind == TokenKind::Dot
+                    && (is_slice_str_iter_ext_method(lx)
+                        || matches!(lx, "trim" | "starts_with" | "ends_with"))
+                {
+                    has_slice_iter_ext = true;
+                    mask.insert(StdModuleMask::CORE_ALLOC);
                 } else if !local_types.iter().any(|n| n == lx) {
                     let next_kind = tokens.get(i + 1).map(|t| t.kind);
                     classify_unqualified_std_ident(

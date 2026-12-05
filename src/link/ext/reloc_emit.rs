@@ -291,10 +291,14 @@ fn prepare_unit(
             let slot_off = rodata.len();
             rodata.extend_from_slice(&0i64.to_le_bytes());
             if let Some(fn_name) = slot_fn {
-                if target != TargetTriple::X86_64Linux {
-                    return Err(format!("Relocatable vtable `{}` unsupported on `{}`", vt.symbol_name, target.as_str()));
+                match target {
+                    TargetTriple::X86_64Linux | TargetTriple::X86_64Windows => {
+                        relocs.push(IrReloc { bucket: SecBucket::Rodata, offset: slot_off, kind: IrRelocKind::DataPc64, target: lookup_fn(fn_name), addend: (slot_off - vt_off) as i64 });
+                    }
+                    _ => {
+                        return Err(format!("Relocatable vtable `{}` unsupported on `{}`", vt.symbol_name, target.as_str()));
+                    }
                 }
-                relocs.push(IrReloc { bucket: SecBucket::Rodata, offset: slot_off, kind: IrRelocKind::DataPc64, target: lookup_fn(fn_name), addend: (slot_off - vt_off) as i64 });
             }
         }
         if !vt.symbol_name.is_empty() {
@@ -552,6 +556,10 @@ fn emit_coff_x86_64(unit: &PreparedRelocUnit) -> Result<Vec<u8>, String> {
             IrRelocKind::DataAbs64 => {
                 if add != 0 { sections[si].data[rel.offset..rel.offset + 8].copy_from_slice(&(add as u64).to_le_bytes()); }
                 sections[si].relocs.push((rel.offset as u32, sym_idx, 0x0001)); // IMAGE_REL_AMD64_ADDR64
+            }
+            IrRelocKind::DataPc64 => {
+                if add != 0 { sections[si].data[rel.offset..rel.offset + 8].copy_from_slice(&(add as u64).to_le_bytes()); }
+                sections[si].relocs.push((rel.offset as u32, sym_idx, 0x0018)); // IMAGE_REL_AMD64_PC64
             }
             _ => return Err(format!("Unsupported COFF reloc for `{}` (svh=0x{:016x})", unit.crate_name, unit.svh)),
         }

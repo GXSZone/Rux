@@ -9,42 +9,12 @@ use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId};
 use std::collections::HashMap;
 
+pub(in crate::syntax) use crate::syntax::lexer::unescape_rust_str;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::syntax) enum FormatPiece {
     Literal(String),
     Placeholder,
-}
-
-/// Unescapes standard Rust string (`"..."`) and byte-string (`b"..."`) literals.
-pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
-    let trimmed = raw.strip_prefix('b').unwrap_or(raw);
-    let inner = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('0') => out.push('\0'),
-                Some(o) => {
-                    out.push('\\');
-                    out.push(o);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Evaluates a compile-time `const` 64-bit integer POD expression against already-bound constants.

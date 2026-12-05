@@ -602,8 +602,12 @@ pub(in crate::mir) fn call_exprs_pass_agg(
 }
 
 fn extract_vec_elem_ty(table: &AstTable, ty: TypeId) -> TypeId {
-    match resolve_mir_type(table, ty).classify() {
-        TypeKind::Vec(elem) => resolve_mir_type(table, elem),
+    let bare = resolve_mir_type(table, ty).strip_ref();
+    if let Some(elem) = bare.slice_elem_ty() {
+        return resolve_mir_type(table, elem);
+    }
+    match bare.classify() {
+        TypeKind::Vec(elem) | TypeKind::Array(elem, _) => resolve_mir_type(table, elem),
         _ => TypeId::I32,
     }
 }

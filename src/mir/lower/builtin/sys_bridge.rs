@@ -11,6 +11,24 @@ use crate::mir::ir::{
 use crate::mir::rt::RtEmitOp;
 
 impl<'a> FnLowerer<'a> {
+    pub(super) fn emit_push_byte_imm(&mut self, dest_slot: u16, b: u8) {
+        let br = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm {
+            dst: br,
+            imm: b as i32,
+        });
+        self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
+            base_slot: dest_slot,
+            byte_reg: br,
+        }));
+    }
+
+    pub(super) fn emit_push_lit_str_bytes(&mut self, dest_slot: u16, s: &str) {
+        for &b in s.as_bytes() {
+            self.emit_push_byte_imm(dest_slot, b);
+        }
+    }
+
     #[inline]
     fn float_const_bits(val: f64, is_f64: bool) -> u64 {
         if is_f64 {
@@ -645,6 +663,25 @@ impl<'a> FnLowerer<'a> {
 
     /// Emits `PrintInt` for `value`, handling unsigned 32-bit values `>= 2^31` via `UDiv`/`URem` by 10.
     pub(in crate::mir::lower) fn emit_print_int_for_expr(&mut self, value: ExprId, vr: u16, newline: bool) {
+        if self
+            .infer_expr_scalar_ty(value, 0)
+            .is_some_and(|t| t.strip_ref() == TypeId::BOOL)
+        {
+            let l_false = self.alloc_label();
+            let l_done = self.alloc_label();
+            self.insts.push(MirInst::JumpIfZero {
+                cond_reg: vr,
+                target_label: l_false,
+            });
+            let t_idx = self.intern_str("true");
+            self.insts.push(MirInst::PrintStr { str_idx: t_idx, newline });
+            self.insts.push(MirInst::Jump(l_done));
+            self.insts.push(MirInst::Label(l_false));
+            let f_idx = self.intern_str("false");
+            self.insts.push(MirInst::PrintStr { str_idx: f_idx, newline });
+            self.insts.push(MirInst::Label(l_done));
+            return;
+        }
         if let Some(int64_ty) = self
             .infer_expr_scalar_ty(value, 0)
             .map(|t| t.strip_ref())
@@ -715,6 +752,23 @@ impl<'a> FnLowerer<'a> {
         val_reg: u16,
         buf_slot: u16,
     ) {
+        if self
+            .infer_expr_scalar_ty(val_expr, 0)
+            .is_some_and(|t| t.strip_ref() == TypeId::BOOL)
+        {
+            let l_false = self.alloc_label();
+            let l_done = self.alloc_label();
+            self.insts.push(MirInst::JumpIfZero {
+                cond_reg: val_reg,
+                target_label: l_false,
+            });
+            self.emit_push_lit_str_bytes(dest_slot, "true");
+            self.insts.push(MirInst::Jump(l_done));
+            self.insts.push(MirInst::Label(l_false));
+            self.emit_push_lit_str_bytes(dest_slot, "false");
+            self.insts.push(MirInst::Label(l_done));
+            return;
+        }
         let is_wide_unsigned = self
             .infer_expr_scalar_ty(val_expr, 0)
             .map(|t| t.strip_ref())

@@ -7,7 +7,10 @@
 use super::super::diag::SemaReport;
 use super::compat::{describe_type, infer_concrete_ty, parse_tuple_field_index, SemaBorrowEnv};
 use super::elem_compat::is_placeholder_enum_name;
-use super::pattern::check_match_exhaustiveness;
+use super::pattern::{
+    check_match_exhaustiveness, emit_enum_non_exhaustive_diag, emit_scalar_non_exhaustive_diag,
+    emit_unknown_enum_variant_diag, resolve_enum_for_match,
+};
 use crate::core::cold_meta::{LetElseMeta, MatchArmExtMeta, MatchPatKind, TupleMeta};
 use crate::core::pod_ast::{AstTable, EnumDef, ExprView, MatchArm};
 use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
@@ -152,6 +155,7 @@ pub(in crate::sema) fn collect_match_pat_bindings(
         | MatchPatKind::IntLit(_)
         | MatchPatKind::CharLit(_)
         | MatchPatKind::BoolLit(_)
+        | MatchPatKind::StrLit(_)
         | MatchPatKind::Range { .. } => {}
         MatchPatKind::Tuple(subpats) => {
             let elem_tys: Option<&[TypeId]> = base_ty
@@ -240,6 +244,21 @@ pub(in crate::sema) fn check_match_pat_against_type(
                     "E0308",
                     format!(
                         "Mismatched pattern type: expected `{}`, found `bool`",
+                        describe_type(table, scrut_ty)
+                    ),
+                    span,
+                );
+            }
+        }
+        MatchPatKind::StrLit(_) => {
+            if is_concrete_type(base_ty)
+                && base_ty != TypeId::STR
+                && base_ty != TypeId::STRING
+            {
+                report.push_simple(
+                    "E0308",
+                    format!(
+                        "Mismatched pattern type: expected `{}`, found `&str`",
                         describe_type(table, scrut_ty)
                     ),
                     span,
@@ -424,15 +443,21 @@ fn check_variant_pat_against_type(
     if enum_name != SymbolId::NONE {
         let ed_name = table.symbols.resolve(edef.name);
         let pat_ename = table.symbols.resolve(enum_name);
+        let ed_short = ed_name.rsplit("::").next().unwrap_or(ed_name);
+        let pat_short = pat_ename.rsplit("::").next().unwrap_or(pat_ename);
         let is_opt_pair = (ed_name == "Option" || ed_name.starts_with("__Option_"))
-            && (pat_ename == "Option" || pat_ename.starts_with("__Option_"));
+            && (pat_short == "Option" || pat_short.starts_with("__Option_"));
         let is_res_pair = (ed_name == "Result" || ed_name.starts_with("__Result_"))
-            && (pat_ename == "Result" || pat_ename.starts_with("__Result_"));
+            && (pat_short == "Result" || pat_short.starts_with("__Result_"));
+        let is_mono_pair = ed_short == pat_short
+            || ed_short.starts_with(&format!("{}__", pat_short))
+            || pat_short.starts_with(&format!("{}__", ed_short));
         if edef.name != enum_name
             && ed_name != pat_ename
             && !ed_name.ends_with(&format!("::{}", pat_ename))
             && !is_opt_pair
             && !is_res_pair
+            && !is_mono_pair
         {
             report.push_simple(
                 "E0308",
@@ -451,15 +476,7 @@ fn check_variant_pat_against_type(
         .iter()
         .find(|v| v.name == variant_name || table.symbols.resolve(v.name) == vname)
     else {
-        report.push_simple(
-            "E0599",
-            format!(
-                "Unknown variant `{}` for enum `{}`",
-                vname,
-                table.symbols.resolve(edef.name)
-            ),
-            span,
-        );
+        emit_unknown_enum_variant_diag(table, edef, vname, span, report);
         return;
     };
     if subpats.len() != vdef.payload_types.len() {
@@ -544,6 +561,44 @@ pub(in crate::sema) fn check_extended_match(
     }
 
     if is_extended_match_exhaustive(table, var_enums, scrutinee, eff_scrut, arms, &ext_arms) {
+        return;
+    }
+    let enum_idx_opt = if let TypeKind::Enum(idx) = eff_scrut.strip_ref().classify() {
+        Some(idx)
+    } else {
+        resolve_enum_for_match(table, var_enums, scrutinee, Some(eff_scrut), arms)
+    };
+    if let Some(eidx) = enum_idx_opt {
+        let mut covered = HashSet::new();
+        for (arm, ext_opt) in arms.iter().zip(ext_arms.iter()) {
+            match ext_opt {
+                Some(ext) if ext.guard.is_none() => {
+                    let mut alts = Vec::new();
+                    flatten_or_pats(&ext.pat, &mut alts);
+                    for p in alts {
+                        if let MatchPatKind::Variant {
+                            variant_name,
+                            subpats,
+                            ..
+                        } = p
+                        {
+                            if subpats.iter().all(pat_is_irrefutable) {
+                                covered.insert(table.symbols.resolve(*variant_name).to_string());
+                            }
+                        }
+                    }
+                }
+                None if arm.variant_name != SymbolId::NONE => {
+                    covered.insert(table.symbols.resolve(arm.variant_name).to_string());
+                }
+                _ => {}
+            }
+        }
+        if emit_enum_non_exhaustive_diag(table, eidx, &covered, span, report) {
+            return;
+        }
+    } else if eff_scrut.strip_ref().is_integer() {
+        emit_scalar_non_exhaustive_diag(span, report);
         return;
     }
     report.push_simple(

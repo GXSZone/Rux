@@ -61,6 +61,7 @@ impl<'a> PodParser<'a> {
             | MatchPatKind::IntLit(_)
             | MatchPatKind::CharLit(_)
             | MatchPatKind::BoolLit(_)
+            | MatchPatKind::StrLit(_)
             | MatchPatKind::Range { .. } => {}
             MatchPatKind::Binding(sym) => {
                 if *sym == SymbolId::NONE {
@@ -128,7 +129,9 @@ impl<'a> PodParser<'a> {
                                 if let Some(vdef) =
                                     edef.variants.iter().find(|v| v.name == *variant_name)
                                 {
-                                    let bor = exp.is_explicit_ref();
+                                    let bor = exp.is_explicit_ref()
+                                        || (scrutinee != ExprId::NONE
+                                            && self.expr_is_borrowed_scrutinee(scrutinee));
                                     sub_infos = vdef
                                         .payload_types
                                         .iter()

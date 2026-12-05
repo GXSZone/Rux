@@ -443,6 +443,16 @@ pub(super) fn check_d4_std_trait_goal(
     }
 }
 
+fn canonical_d4_type_prefix(prefix: &str) -> &str {
+    if let Some(rest) = prefix.strip_prefix("__") {
+        rest.split('_').next().unwrap_or(prefix)
+    } else if let Some((left, _)) = prefix.split_once("__") {
+        left
+    } else {
+        prefix
+    }
+}
+
 /// Returns `true` when `cname` is a Wave D4 `std` container, filesystem/env/process, slice, str, or Iterator method.
 pub(in crate::sema) fn is_d4_std_callee(cname: &str) -> bool {
     let short = strip_std_prefix(cname);
@@ -493,7 +503,8 @@ pub(in crate::sema) fn is_d4_std_callee(cname: &str) -> bool {
         return true;
     }
 
-    let prefix = canon.split("::").next().unwrap_or(canon);
+    let raw_prefix = canon.split("::").next().unwrap_or(canon);
+    let prefix = canonical_d4_type_prefix(raw_prefix);
     let method = canon.rsplit("::").next().unwrap_or("");
     if matches!(
         prefix,
@@ -543,6 +554,7 @@ pub(in crate::sema) fn is_d4_std_callee(cname: &str) -> bool {
                 | "first"
                 | "last"
                 | "get"
+                | "clone"
         ) | (
             "String",
             "lines"
@@ -557,6 +569,40 @@ pub(in crate::sema) fn is_d4_std_callee(cname: &str) -> bool {
                 | "starts_with"
                 | "ends_with"
                 | "parse"
+                | "clone"
+        ) | (
+            "HashMap",
+            "keys" | "values" | "iter" | "iter_mut" | "clone"
+        ) | (
+            "Option",
+            "is_some"
+                | "is_none"
+                | "unwrap"
+                | "unwrap_or"
+                | "unwrap_or_default"
+                | "copied"
+                | "cloned"
+                | "map"
+                | "and_then"
+                | "ok_or"
+                | "as_ref"
+                | "clone"
+        ) | (
+            "Result",
+            "is_ok"
+                | "is_err"
+                | "unwrap"
+                | "unwrap_or"
+                | "unwrap_or_default"
+                | "map"
+                | "map_err"
+                | "ok"
+                | "err"
+                | "clone"
+        ) | (
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize",
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
+                | "clone"
         ) | (
             _,
             "enumerate"
@@ -573,66 +619,43 @@ pub(in crate::sema) fn is_d4_std_callee(cname: &str) -> bool {
 pub(in crate::sema) fn is_d4_mutating_callee(cname: &str) -> bool {
     let short = strip_std_prefix(cname);
     let canon = strip_d4_submod(short);
+    let (raw_pfx, method) = canon.split_once("::").unwrap_or((canon, ""));
+    let base_pfx = canonical_d4_type_prefix(raw_pfx);
     matches!(
-        canon,
-        "BTreeMap::insert"
-            | "BTreeMap::remove"
-            | "BTreeMap::clear"
-            | "BTreeMap::get_mut"
-            | "BTreeSet::insert"
-            | "BTreeSet::remove"
-            | "BTreeSet::clear"
-            | "VecDeque::push_back"
-            | "VecDeque::push_front"
-            | "VecDeque::pop_back"
-            | "VecDeque::pop_front"
-            | "VecDeque::clear"
-            | "VecDeque::front_mut"
-            | "VecDeque::back_mut"
-            | "VecDeque::make_contiguous"
-            | "PathBuf::push"
-            | "PathBuf::pop"
-            | "PathBuf::set_extension"
-            | "slice::sort"
-            | "slice::sort_by"
-            | "slice::sort_by_key"
-            | "slice::sort_unstable"
-            | "slice::reverse"
-            | "slice::swap"
-            | "Slice::sort"
-            | "Slice::sort_by"
-            | "Slice::sort_by_key"
-            | "Slice::sort_unstable"
-            | "Slice::reverse"
-            | "Slice::swap"
-            | "Vec::sort"
-            | "Vec::sort_by"
-            | "Vec::sort_by_key"
-            | "Vec::sort_unstable"
-            | "Vec::reverse"
-            | "Vec::swap"
-            | "Array::sort"
-            | "Array::sort_by"
-            | "Array::sort_by_key"
-            | "Array::reverse"
-            | "Array::swap"
-            | "Command::arg"
-            | "Command::args"
-            | "Command::env"
-            | "Command::envs"
-            | "Command::current_dir"
-            | "Command::stdin"
-            | "Command::stdout"
-            | "Command::stderr"
-            | "Command::output"
-            | "Command::status"
-            | "Command::spawn"
-            | "Child::wait"
-            | "Child::kill"
-            | "Child::wait_with_output"
-            | "ReadDir::next"
-            | "Vars::next"
-            | "Iterator::next"
+        (base_pfx, method),
+        (
+            "BTreeMap",
+            "insert" | "remove" | "clear" | "get_mut"
+        ) | (
+            "BTreeSet",
+            "insert" | "remove" | "clear"
+        ) | (
+            "VecDeque",
+            "push_back"
+                | "push_front"
+                | "pop_back"
+                | "pop_front"
+                | "clear"
+                | "front_mut"
+                | "back_mut"
+                | "make_contiguous"
+        ) | (
+            "PathBuf",
+            "push" | "pop" | "set_extension"
+        ) | (
+            "slice" | "Slice" | "Vec" | "Array",
+            "sort" | "sort_by" | "sort_by_key" | "sort_unstable" | "reverse" | "swap"
+        ) | (
+            "Command",
+            "arg" | "args" | "env" | "envs" | "current_dir" | "stdin" | "stdout" | "stderr"
+                | "output" | "status" | "spawn"
+        ) | (
+            "Child",
+            "wait" | "kill" | "wait_with_output"
+        ) | (
+            "ReadDir" | "Vars" | "Iterator",
+            "next"
+        )
     )
 }
 
@@ -640,33 +663,39 @@ pub(in crate::sema) fn is_d4_mutating_callee(cname: &str) -> bool {
 pub(in crate::sema) fn is_d4_shared_borrow_callee(cname: &str) -> bool {
     let short = strip_std_prefix(cname);
     let canon = strip_d4_submod(short);
+    let (raw_pfx, method) = canon.split_once("::").unwrap_or((canon, ""));
+    let base_pfx = canonical_d4_type_prefix(raw_pfx);
     matches!(
-        canon,
-        "BTreeMap::get"
-            | "VecDeque::front"
-            | "VecDeque::back"
-            | "VecDeque::get"
-            | "PathBuf::as_path"
-            | "Path::as_str"
-            | "Path::file_name"
-            | "Path::extension"
-            | "Path::parent"
-            | "slice::first"
-            | "slice::last"
-            | "slice::get"
-            | "slice::windows"
-            | "slice::chunks"
-            | "slice::split"
-            | "str::lines"
-            | "str::split"
-            | "str::strip_prefix"
-            | "str::strip_suffix"
-            | "str::chars"
-            | "String::lines"
-            | "String::split"
-            | "String::strip_prefix"
-            | "String::strip_suffix"
-            | "String::chars"
+        (base_pfx, method),
+        (
+            "BTreeMap",
+            "get" | "iter" | "keys" | "values"
+        ) | (
+            "BTreeSet",
+            "iter"
+        ) | (
+            "HashMap",
+            "get" | "iter" | "keys" | "values"
+        ) | (
+            "Vec",
+            "get" | "first" | "last" | "iter"
+        ) | (
+            "VecDeque",
+            "front" | "back" | "get" | "iter"
+        ) | (
+            "PathBuf",
+            "as_path" | "to_str" | "file_name" | "extension" | "parent"
+        ) | (
+            "Path",
+            "as_str" | "file_name" | "extension" | "parent" | "to_str"
+        ) | (
+            "slice",
+            "first" | "last" | "get" | "windows" | "chunks" | "split" | "iter"
+        ) | (
+            "str" | "String",
+            "lines" | "split" | "strip_prefix" | "strip_suffix" | "chars" | "trim" | "as_str"
+                | "as_bytes"
+        )
     )
 }
 

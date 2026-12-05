@@ -818,7 +818,8 @@ impl<'a> FnLowerer<'a> {
                 );
             }
 
-            if (raw_pty.borrow_kind() == Some(BorrowKind::Mutable) || param_is_mut_borrow)
+            if !raw_pty.is_dyn_fat_ptr()
+                && (raw_pty.borrow_kind() == Some(BorrowKind::Mutable) || param_is_mut_borrow)
                 && !self.is_agg_ty(strip_mut_ref_target(raw_pty))
             {
                 let bare_pty = strip_mut_ref_target(raw_pty);

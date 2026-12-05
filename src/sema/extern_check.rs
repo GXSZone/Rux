@@ -297,9 +297,18 @@ pub(super) fn check_extern_fn_call(
     }
 
     for (arg_idx, (&exp_ty, &arg_eid)) in decl.params.iter().zip(args.iter()).enumerate() {
+        let owner_prefix = cname.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
+        let owner_is_type = !owner_prefix.is_empty()
+            && (table.structs.iter().any(|s| {
+                let sn = table.symbols.resolve(s.name);
+                sn == owner_prefix || sn.rsplit("::").next() == Some(owner_prefix)
+            }) || table.enums.iter().any(|e| {
+                let en = table.symbols.resolve(e.name);
+                en == owner_prefix || en.rsplit("::").next() == Some(owner_prefix)
+            }));
         let is_rust_method_autoref = arg_idx == 0
             && decl.abi == crate::core::ext_meta::ExternAbi::Rust
-            && cname.contains("::")
+            && owner_is_type
             && exp_ty.is_explicit_ref()
             && !exp_ty.is_dyn_fat_ptr()
             && !matches!(

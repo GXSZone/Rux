@@ -56,7 +56,26 @@ impl<'a> PodParser<'a> {
         out.extend(self.pending_stmts.drain(..));
 
         if let Some(chain) = self.pending_for_iter.take() {
-            if self.peek().kind == TokenKind::LBrace {
+            if self.peek().kind == TokenKind::LBrace
+            && self.try_emit_for_btree_iter(
+                kw.span,
+                var_span,
+                tuple_pat,
+                single_sym,
+                start_or_coll,
+                out,
+            )
+        {
+            return;
+        }
+
+        if self.peek().kind == TokenKind::LBrace
+            && self.try_emit_for_read_dir(kw.span, var_span, single_sym, start_or_coll, out)
+        {
+            return;
+        }
+
+        if self.peek().kind == TokenKind::LBrace {
                 let mut stages: Vec<IterStage> = chain
                     .stages_raw
                     .iter()
@@ -164,12 +183,34 @@ impl<'a> PodParser<'a> {
             }
         }
 
-        if self.peek().kind == TokenKind::LBrace && self.is_map_expr(start_or_coll) {
-            let (key_ty, val_ty) = match self.resolve_expr_type(start_or_coll).map(|t| t.classify()) {
+        let map_iter_override = match self.table.pod.expr_node(start_or_coll).map(|(v, _)| v) {
+            Some(ExprView::Call {
+                callee,
+                list_start,
+                arg_count,
+            }) if arg_count == 1
+                && matches!(
+                    self.table.symbols.resolve(callee),
+                    "HashMap::keys" | "HashMap::values"
+                ) =>
+            {
+                let cname = self.table.symbols.resolve(callee);
+                let map_expr = self.table.pod.expr_list(list_start, arg_count)[0];
+                Some((map_expr, cname == "HashMap::values"))
+            }
+            _ => None,
+        };
+        if self.peek().kind == TokenKind::LBrace
+            && (map_iter_override.is_some() || self.is_map_expr(start_or_coll))
+        {
+            let (map_target, values_only) = map_iter_override
+                .map(|(m, vo)| (m, Some(vo)))
+                .unwrap_or((start_or_coll, None));
+            let (key_ty, val_ty) = match self.resolve_expr_type(map_target).map(|t| t.strip_ref().classify()) {
                 Some(TypeKind::Map(k, v)) => (k, v),
                 _ => (TypeId::I32, TypeId::I32),
             };
-            let map_sym = match self.table.pod.expr_node(start_or_coll).map(|(v, _)| v) {
+            let map_sym = match self.table.pod.expr_node(map_target).map(|(v, _)| v) {
                 Some(ExprView::Var(s) | ExprView::Borrow { target: s, .. }) => s,
                 _ => {
                     let tmp = self.fresh_synth_sym("for_map");
@@ -178,16 +219,18 @@ impl<'a> PodParser<'a> {
                             name: tmp,
                             mutable: false,
                             ty: TypeId::map_of(key_ty, val_ty),
-                            init: start_or_coll,
+                            init: map_target,
                         },
                         var_span,
                     ));
                     tmp
                 }
             };
-            let (k_sym, v_sym) = match tuple_pat {
-                Some((k, v)) => (k, v),
-                None => (single_sym, SymbolId::NONE),
+            let (k_sym, v_sym) = match (values_only, tuple_pat) {
+                (Some(false), _) => (single_sym, SymbolId::NONE),
+                (Some(true), _) => (SymbolId::NONE, single_sym),
+                (None, Some((k, v))) => (k, v),
+                (None, None) => (single_sym, SymbolId::NONE),
             };
             let mut saved = Vec::new();
             if k_sym != SymbolId::NONE {
@@ -220,6 +263,25 @@ impl<'a> PodParser<'a> {
                 },
                 out,
             );
+            return;
+        }
+
+        if self.peek().kind == TokenKind::LBrace
+            && self.try_emit_for_btree_iter(
+                kw.span,
+                var_span,
+                tuple_pat,
+                single_sym,
+                start_or_coll,
+                out,
+            )
+        {
+            return;
+        }
+
+        if self.peek().kind == TokenKind::LBrace
+            && self.try_emit_for_read_dir(kw.span, var_span, single_sym, start_or_coll, out)
+        {
             return;
         }
 
@@ -287,6 +349,121 @@ impl<'a> PodParser<'a> {
                 IterSourceKind::Vec(elem_ty)
             };
             let var_borrowed = !is_slice && !self.is_copy_type_syntax(elem_ty);
+            if tuple_pat.is_none() && !is_slice && arr_info.is_none() && var_borrowed {
+                let is_borrowed_coll = matches!(
+                    self.table.pod.expr_node(start_or_coll).map(|(v, _)| v),
+                    Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. })
+                ) || self.ref_params.contains(&coll_sym);
+                if !is_borrowed_coll {
+                    let owned_sym = self.fresh_synth_sym("for_owned_v");
+                    out.push((
+                        StmtView::Let {
+                            name: owned_sym,
+                            mutable: true,
+                            ty: TypeId::vec_of(elem_ty),
+                            init: start_or_coll,
+                        },
+                        var_span,
+                    ));
+                    let saved =
+                        vec![self.save_and_bind_iter_var_borrowed(var_sym, elem_ty, false)];
+                    let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
+                    self.restore_iter_var_bindings(saved);
+                    super::for_ext::emit_for_owned_vec_loop(
+                        &mut self.table,
+                        owned_sym,
+                        elem_ty,
+                        var_sym,
+                        idx_sym,
+                        cur_sym,
+                        end_sym,
+                        user_body,
+                        var_span,
+                        Span::new(kw.span.start, blk_span.end),
+                        out,
+                    );
+                    return;
+                }
+            }
+            if let Some((a_sym, b_sym)) = tuple_pat {
+                let eff_item = self.fresh_synth_sym("for_tup");
+                let mut saved = vec![self.save_and_bind_iter_var_borrowed(
+                    eff_item,
+                    elem_ty,
+                    var_borrowed,
+                )];
+                let sub_tys: Vec<TypeId> = elem_ty
+                    .strip_ref()
+                    .tuple_idx()
+                    .and_then(|tidx| self.table.cold.tuple_meta(tidx))
+                    .map(|m| m.elem_types.clone())
+                    .unwrap_or_default();
+                let mut proj_stmts: Vec<(StmtView, Span)> = Vec::new();
+                for (sub_i, sub_sym) in [(0usize, a_sym), (1usize, b_sym)] {
+                    if sub_sym == SymbolId::NONE {
+                        continue;
+                    }
+                    let sub_ty = sub_tys.get(sub_i).copied().unwrap_or(TypeId::I32);
+                    let sub_non_copy = !self.is_copy_type_syntax(sub_ty);
+                    let take_ref = var_borrowed && sub_non_copy && !sub_ty.is_explicit_ref();
+                    let f_sym = self.table.symbols.intern(&format!("_{}", sub_i));
+                    let init_e = if take_ref {
+                        self.table.pod.push_expr(
+                            ExprView::BorrowField {
+                                kind: crate::core::BorrowKind::Shared,
+                                base: eff_item,
+                                field: f_sym,
+                            },
+                            var_span,
+                        )
+                    } else {
+                        let base_v = self.table.pod.push_expr(ExprView::Var(eff_item), var_span);
+                        self.table.pod.push_expr(
+                            ExprView::FieldAccess {
+                                base: base_v,
+                                field: f_sym,
+                            },
+                            var_span,
+                        )
+                    };
+                    let bind_ty = if take_ref {
+                        TypeId::ref_of_elem(sub_ty, crate::core::BorrowKind::Shared)
+                    } else {
+                        sub_ty
+                    };
+                    saved.push(self.save_and_bind_iter_var_borrowed(
+                        sub_sym,
+                        sub_ty,
+                        take_ref || sub_ty.is_explicit_ref(),
+                    ));
+                    proj_stmts.push((
+                        StmtView::Let {
+                            name: sub_sym,
+                            mutable: false,
+                            ty: bind_ty,
+                            init: init_e,
+                        },
+                        var_span,
+                    ));
+                }
+                let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
+                self.restore_iter_var_bindings(saved);
+                proj_stmts.append(&mut user_body);
+                emit_for_collection_loop(
+                    &mut self.table,
+                    coll_sym,
+                    source_kind,
+                    eff_item,
+                    idx_sym,
+                    cur_sym,
+                    end_sym,
+                    proj_stmts,
+                    var_span,
+                    Span::new(kw.span.start, blk_span.end),
+                    out,
+                );
+                return;
+            }
             let saved = vec![self.save_and_bind_iter_var_borrowed(var_sym, elem_ty, var_borrowed)];
             let (user_body, blk_span) = self.parse_non_tail_stmt_vec();
             self.restore_iter_var_bindings(saved);
@@ -510,23 +687,12 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::KwLet {
             self.advance();
             let pat_start = self.peek().span.start;
-            let (parsed_enum_sym, var_sym, binds, b_cnt, mut_mask, ref_mask) =
-                self.parse_enum_pattern();
+            let raw_parsed = self.parse_match_pat_kind(ExprId::NONE, None);
             self.expect(TokenKind::Eq, "`=`");
             let scrut_expr = self.parse_expr(0);
             out.extend(self.pending_stmts.drain(..));
-            let enum_sym = self.resolve_scrutinee_concrete_enum(scrut_expr, parsed_enum_sym);
-            let bind_infos =
-                self.infer_arm_binding_types(scrut_expr, enum_sym, var_sym, b_cnt as usize);
-            let mut saved_if_bind = Vec::new();
-            for bi in 0..(b_cnt as usize).min(binds.len()) {
-                if binds[bi] != SymbolId::NONE {
-                    let (pat_ty, is_bor) = bind_infos.get(bi).copied().unwrap_or((TypeId::I32, false));
-                    let is_ref_bind = (ref_mask & (1u8 << bi)) != 0;
-                    let bor = (is_bor || is_ref_bind) && !self.is_copy_type_syntax(pat_ty);
-                    saved_if_bind.push(self.save_and_bind_iter_var_borrowed(binds[bi], pat_ty, bor));
-                }
-            }
+            let parsed = self.finalize_if_let_match_pat(raw_parsed, scrut_expr);
+            let saved_if_bind = self.bind_pattern_vars_scoped(&parsed.bindings);
             let saved_scope = self.save_lexical_scope();
             let (then_items, then_span, then_has_tail) = self.parse_non_tail_stmt_vec_tail();
             self.restore_lexical_scope(saved_scope);
@@ -557,15 +723,23 @@ impl<'a> PodParser<'a> {
             } else {
                 self.table.pod.push_expr(ExprView::IntLit(0), then_span)
             };
+            let arm_span = Span::new(pat_start, then_span.end);
+            self.table.cold.push_match_arm_ext(
+                crate::core::cold_meta::MatchArmExtMeta {
+                    arm_span,
+                    guard: None,
+                    pat: parsed.kind,
+                },
+            );
             let arms = [
                 MatchArm {
-                    enum_name: enum_sym,
-                    variant_name: var_sym,
-                    is_wildcard: false,
-                    bindings: binds,
-                    binding_count: b_cnt,
+                    enum_name: parsed.legacy_enum_name,
+                    variant_name: parsed.legacy_variant_name,
+                    is_wildcard: parsed.legacy_is_wildcard,
+                    bindings: parsed.legacy_bindings,
+                    binding_count: parsed.legacy_binding_count,
                     body: then_body,
-                    span: Span::new(pat_start, then_span.end),
+                    span: arm_span,
                 },
                 MatchArm {
                     enum_name: SymbolId::NONE,
@@ -580,7 +754,11 @@ impl<'a> PodParser<'a> {
             let (arm_start, arm_count) = self
                 .table
                 .pod
-                .push_match_arms_with_muts_and_refs(&arms, &[mut_mask, 0], &[ref_mask, 0]);
+                .push_match_arms_with_muts_and_refs(
+                    &arms,
+                    &[parsed.legacy_mut_mask, 0],
+                    &[parsed.legacy_ref_mask, 0],
+                );
             let full_sp = Span::new(kw.span.start, end_pos);
             let match_e = self.table.pod.push_expr(
                 ExprView::Match {

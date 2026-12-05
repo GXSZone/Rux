@@ -844,7 +844,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 if self.inline_ret_stack.len() < 8 {
                     if let Some((ctable, cprefix, f)) = self.resolve_ast_callee(callee) {
-                        if !self.is_async_poll_fn_def(ctable, f) {
+                        if self.can_inline_callee(ctable, f) {
                             let eff_ret = fn_effective_return_ty(ctable, f);
                             let inline_agg_ret = if eff_ret == TypeId::MUT_REF_I32 {
                                 Some((TypeId::MUT_REF_I32, 2))

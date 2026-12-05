@@ -17,6 +17,7 @@ pub(in crate::mir) enum RtEmitOp {
     StrTrimToDyn { src: StrSource, dest_slot: u16 },
     CopyStrRangeToDyn { src: StrSource, start_reg: u16, end_reg: u16, dest_slot: u16 },
     StrStartsWith { src: StrSource, prefix: StrSource },
+    StrEndsWith { src: StrSource, suffix: StrSource },
     StrEq { lhs: StrSource, rhs: StrSource, is_ne: bool },
     StrParseI32 { src: StrSource, dst_res_slot: u16 },
     SubslicePack { br: u16, sr: u16, er: u16 },
@@ -60,8 +61,9 @@ impl<'a> MirEmitView<'a> {
                 self.emit_copy_str_range_to_dyn(src, start_reg, end_reg, dest_slot);
                 0
             }
-            RtEmitOp::StrStartsWith { src, prefix } => self.emit_str_cmp(src, prefix, false, false),
-            RtEmitOp::StrEq { lhs, rhs, is_ne } => self.emit_str_cmp(lhs, rhs, true, is_ne),
+            RtEmitOp::StrStartsWith { src, prefix } => self.emit_str_cmp(src, prefix, false, false, false),
+            RtEmitOp::StrEndsWith { src, suffix } => self.emit_str_cmp(src, suffix, false, false, true),
+            RtEmitOp::StrEq { lhs, rhs, is_ne } => self.emit_str_cmp(lhs, rhs, true, is_ne, false),
             RtEmitOp::StrParseI32 { src, dst_res_slot } => self.emit_str_parse_i32(src, dst_res_slot),
             RtEmitOp::SubslicePack { br, sr, er } => self.emit_subslice_pack(br, sr, er),
             RtEmitOp::StringAppend { dest_slot, is_lit, src_id, len_reg } => {
@@ -431,6 +433,7 @@ impl<'a> MirEmitView<'a> {
         prefix: StrSource,
         exact_len: bool,
         invert: bool,
+        from_end: bool,
     ) -> u16 {
         let s_len = self.emit_str_len(src);
         let p_len = self.emit_str_len(prefix);
@@ -451,6 +454,7 @@ impl<'a> MirEmitView<'a> {
             cond_reg: len_ok,
             target_label: l_done,
         });
+        let start_off = from_end.then(|| self.bin(BinaryOp::Sub, s_len, p_len));
 
         self.insts.push(MirInst::Label(l_loop));
         let more = self.bin(BinaryOp::Lt, idx, p_len);
@@ -458,7 +462,11 @@ impl<'a> MirEmitView<'a> {
             cond_reg: more,
             target_label: l_match,
         });
-        let sb = self.emit_str_byte(src, idx);
+        let src_pos = match start_off {
+            Some(off) => self.bin(BinaryOp::Add, off, idx),
+            None => idx,
+        };
+        let sb = self.emit_str_byte(src, src_pos);
         let pb = self.emit_str_byte(prefix, idx);
         let eq = self.bin(BinaryOp::Eq, sb, pb);
         self.insts.push(MirInst::JumpIfZero {

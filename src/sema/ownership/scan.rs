@@ -747,13 +747,65 @@ pub(super) fn check_param_owned_non_copy(
             return Some(false);
         }
         func.params.get(arg_idx)?.1
-    } else {
-        let ext_fn = find_extern_fn_decl_for_ownership(table, callee)?;
+    } else if let Some(ext_fn) = find_extern_fn_decl_for_ownership(table, callee) {
         let &pty = ext_fn.params.get(arg_idx)?;
         if pty.is_explicit_ref() {
             return Some(false);
         }
         pty
+    } else {
+        if arg_idx == 0 {
+            let cname = table.symbols.resolve(callee);
+            if super::super::trait_sys::is_d4_shared_borrow_callee(cname)
+                || super::super::trait_sys::is_d4_mutating_callee(cname)
+                || cname.rsplit("::").next().is_some_and(|m| {
+                    matches!(
+                        m,
+                        "clone"
+                            | "len"
+                            | "is_empty"
+                            | "capacity"
+                            | "contains"
+                            | "contains_key"
+                            | "get"
+                            | "first"
+                            | "last"
+                            | "iter"
+                            | "iter_mut"
+                            | "keys"
+                            | "values"
+                            | "as_str"
+                            | "as_bytes"
+                            | "as_ptr"
+                            | "as_mut_ptr"
+                            | "as_path"
+                            | "exists"
+                            | "is_file"
+                            | "is_dir"
+                            | "to_str"
+                            | "to_string_lossy"
+                            | "file_name"
+                            | "extension"
+                            | "parent"
+                            | "join"
+                            | "metadata"
+                            | "path"
+                            | "starts_with"
+                            | "ends_with"
+                            | "trim"
+                            | "lines"
+                            | "chars"
+                            | "split"
+                            | "replace"
+                            | "strip_prefix"
+                            | "strip_suffix"
+                    )
+                })
+            {
+                return Some(false);
+            }
+        }
+        return None;
     };
     if is_borrowed_or_copy_special(param_ty) {
         return Some(false);

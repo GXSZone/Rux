@@ -584,6 +584,31 @@ impl AstTable {
         self.fn_ret_borrows[fn_idx] = borrow;
     }
 
+    /// Retains functions matching `keep_fn` and remaps all `fn_idx`-indexed metadata tables.
+    pub fn retain_functions<F>(&mut self, mut keep_fn: F)
+    where
+        F: FnMut(&FunctionDef) -> bool,
+    {
+        let keep: Vec<bool> = self.functions.iter().map(&mut keep_fn).collect();
+        if keep.iter().all(|&k| k) {
+            return;
+        }
+        let mut old_to_new = vec![None; keep.len()];
+        let mut next_idx = 0usize;
+        for (old_idx, &kept) in keep.iter().enumerate() {
+            if kept {
+                old_to_new[old_idx] = Some(next_idx);
+                next_idx += 1;
+            }
+        }
+        crate::core::cold::retain_vec_by_mask(&mut self.functions, &keep);
+        crate::core::cold::retain_vec_by_mask(&mut self.fn_attrs, &keep);
+        crate::core::cold::retain_vec_by_mask(&mut self.fn_param_borrows, &keep);
+        crate::core::cold::retain_vec_by_mask(&mut self.fn_param_muts, &keep);
+        crate::core::cold::retain_vec_by_mask(&mut self.fn_ret_borrows, &keep);
+        self.cold.remap_fn_indices(&keep, &old_to_new);
+    }
+
     #[inline]
     pub fn struct_has_drop(&self, struct_idx: usize) -> bool {
         self.struct_has_drop.get(struct_idx).copied().unwrap_or(false)

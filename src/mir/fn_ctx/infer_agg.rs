@@ -255,32 +255,8 @@ impl<'a> FnLowerer<'a> {
                         .last()
                         .and_then(|&e| self.infer_expr_agg_info_masked(e, masked, depth + 1));
                 }
-                if matches!(cname, "Vec::new" | "Vec::with_capacity") {
-                    return Some((TypeId::VEC_I32, 4));
-                }
-                if matches!(cname, "HashMap::new" | "HashMap::with_capacity") {
-                    return Some((TypeId::map_of(TypeId::I32, TypeId::I32), 6));
-                }
-                if matches!(cname, "String::new" | "String::from" | "to_string" | "__rux_cli_arg") {
-                    return Some((TypeId::STRING, 4));
-                }
-                if cname == "__rux_fs_read_to_string" {
-                    let eidx = self.find_builtin_enum_idx("__Result_String_i32", "Result");
-                    return Some((TypeId::enum_type(eidx), 5));
-                }
-                if cname == "__rux_fs_read" {
-                    let eidx = self.find_builtin_enum_idx("__Result_Vec_u8_i32", "Result");
-                    return Some((TypeId::enum_type(eidx), 5));
-                }
-                if cname == "String::as_str" {
-                    return Some((TypeId::STR, 4));
-                }
-                if cname == "String::as_bytes" {
-                    return Some((TypeId::BYTES, 4));
-                }
-                if cname == "__rux_str_parse_i32" {
-                    let eidx = self.find_builtin_enum_idx("Result", "__Result_");
-                    return Some((TypeId::enum_type(eidx), 2));
+                if let Some(res) = self.infer_fixed_builtin_agg_ty(cname) {
+                    return Some(res);
                 }
                 if cname == "__rux_str_trim" {
                     let exprs = self.table.pod.expr_list(list_start, arg_count);
@@ -321,6 +297,29 @@ impl<'a> FnLowerer<'a> {
                         .unwrap_or(1);
                     let eidx = self.find_builtin_enum_idx("Option", "__Option_");
                     return Some((TypeId::enum_type(eidx), 1 + stride));
+                }
+                if matches!(cname, "Vec::get" | "Vec::first" | "Vec::last") {
+                    let exprs = self.table.pod.expr_list(list_start, arg_count);
+                    let elem_ty = exprs
+                        .first()
+                        .map(|&e| self.resolve_vec_slot_and_elem(e).1)
+                        .unwrap_or(TypeId::I32);
+                    let ref_ty = TypeId::ref_of_elem(elem_ty, crate::core::BorrowKind::Shared);
+                    let eidx = self
+                        .table
+                        .enums
+                        .iter()
+                        .position(|ed| {
+                            crate::mir::agg_help::is_option_enum_name(
+                                self.table.symbols.resolve(ed.name),
+                            ) && ed.variants.iter().any(|v| {
+                                self.table.symbols.resolve(v.name) == "Some"
+                                    && v.payload_types.first().copied() == Some(ref_ty)
+                            })
+                        })
+                        .map(|i| i as u32)
+                        .unwrap_or_else(|| self.find_builtin_enum_idx("Option", "__Option_"));
+                    return Some((TypeId::enum_type(eidx), 1 + self.vec_elem_stride(ref_ty)));
                 }
                 if matches!(cname, "HashMap::insert" | "HashMap::get" | "HashMap::remove") {
                     let exprs = self.table.pod.expr_list(list_start, arg_count);
@@ -565,113 +564,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(in crate::mir) fn infer_expr_is_borrowed_agg(&self, expr_id: ExprId) -> bool {
-        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
-            return false;
-        };
-        match view {
-            ExprView::Var(sym) => self.ref_agg_vars.contains(&sym),
-            ExprView::Borrow { .. } | ExprView::BorrowField { .. } => true,
-            ExprView::Deref(inner) => self.infer_expr_is_borrowed_agg(inner),
-            ExprView::FieldAccess { base, .. } => {
-                if let Some((rsym, roff)) = crate::mir::agg_help::resolve_agg_root_and_rel_offset(
-                    self.table,
-                    self.all_modules,
-                    &self.agg_vars,
-                    expr_id,
-                ) {
-                    if let Some((_, rty)) =
-                        resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, expr_id)
-                    {
-                        if self.borrowed_struct_fields.contains(&(rsym, roff, rty)) {
-                            return true;
-                        }
-                    }
-                }
-                if crate::mir::agg_help::resolve_field_path_struct_borrow(
-                    self.table,
-                    self.all_modules,
-                    &self.agg_vars,
-                    expr_id,
-                ) {
-                    return true;
-                }
-                self.infer_expr_is_borrowed_agg(base)
-            }
-            ExprView::SliceIndex { base, .. } => {
-                self.infer_expr_agg_info(base).is_some_and(|(t, _)| match t.classify() {
-                    TypeKind::Vec(e) | TypeKind::Array(e, _) => e.is_explicit_ref(),
-                    _ => false,
-                }) || self.infer_expr_is_borrowed_agg(base)
-            }
-            ExprView::ArrayIndex { base, .. } => {
-                self.ref_agg_vars.contains(&base)
-                    || self.agg_vars.get(&base).is_some_and(|&(_, t)| match t.classify() {
-                        TypeKind::Vec(e) | TypeKind::Array(e, _) => e.is_explicit_ref(),
-                        _ => false,
-                    })
-            }
-            ExprView::Call { callee, .. } => matches!(
-                self.table.symbols.resolve(callee),
-                "HashMap::get"
-                    | "HashMap::index"
-                    | "__rux_hashmap_slot_key"
-                    | "__rux_hashmap_slot_val"
-                    | "__elem_borrow"
-                    | "String::as_str"
-                    | "String::as_bytes"
-            ),
-            ExprView::Match {
-                scrutinee,
-                arm_start,
-                arm_count,
-            } => {
-                let scrut_borrowed = self.infer_expr_is_borrowed_agg(scrutinee);
-                let arms = self.table.pod.match_arms(arm_start, arm_count);
-                arms.iter().any(|arm| {
-                    if self.infer_expr_is_borrowed_agg(arm.body) {
-                        return true;
-                    }
-                    if scrut_borrowed {
-                        if let Some(bs) = self.unwrap_block_tail_var(arm.body) {
-                            let cnt = (arm.binding_count as usize).min(arm.bindings.len());
-                            return arm.bindings[..cnt].iter().any(|&b| b != SymbolId::NONE && b == bs);
-                        }
-                    }
-                    false
-                })
-            }
-            ExprView::If {
-                then_expr,
-                else_expr,
-                has_else,
-                ..
-            } => {
-                self.infer_expr_is_borrowed_agg(then_expr)
-                    || (has_else
-                        && else_expr != ExprId::NONE
-                        && self.infer_expr_is_borrowed_agg(else_expr))
-            }
-            ExprView::Block {
-                stmt_start,
-                stmt_len,
-                tail,
-            } => {
-                if tail == ExprId::NONE {
-                    return false;
-                }
-                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
-                    if let Some((_, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym) {
-                        return self.infer_expr_is_borrowed_agg(linit);
-                    }
-                }
-                self.infer_expr_is_borrowed_agg(tail)
-            }
-            ExprView::UnsafeBlock(inner) => self.infer_expr_is_borrowed_agg(inner),
-            _ => false,
-        }
-    }
-
+    /// Infers the payload type carried by an `Option`/`Result` initializer expression.
     pub(in crate::mir) fn infer_init_enum_payload_ty(&self, expr_id: ExprId) -> Option<TypeId> {
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
@@ -691,6 +584,11 @@ impl<'a> FnLowerer<'a> {
                     self.resolve_map_layout(first).map(|l| l.val_ty)
                 } else if cname == "Vec::pop" {
                     Some(self.resolve_vec_slot_and_elem(first).1)
+                } else if matches!(cname, "Vec::get" | "Vec::first" | "Vec::last") {
+                    Some(TypeId::ref_of_elem(
+                        self.resolve_vec_slot_and_elem(first).1,
+                        crate::core::BorrowKind::Shared,
+                    ))
                 } else {
                     None
                 }
@@ -1089,6 +987,113 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.is_slice_handle_expr(tail)
             }
+            _ => false,
+        }
+    }
+
+    pub(in crate::mir) fn infer_expr_is_borrowed_agg(&self, expr_id: ExprId) -> bool {
+        let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
+            return false;
+        };
+        match view {
+            ExprView::Var(sym) => self.ref_agg_vars.contains(&sym),
+            ExprView::Borrow { .. } | ExprView::BorrowField { .. } => true,
+            ExprView::Deref(inner) => self.infer_expr_is_borrowed_agg(inner),
+            ExprView::FieldAccess { base, .. } => {
+                if let Some((rsym, roff)) = crate::mir::agg_help::resolve_agg_root_and_rel_offset(
+                    self.table,
+                    self.all_modules,
+                    &self.agg_vars,
+                    expr_id,
+                ) {
+                    if let Some((_, rty)) =
+                        resolve_nested_agg_slot(self.table, self.all_modules, &self.agg_vars, expr_id)
+                    {
+                        if self.borrowed_struct_fields.contains(&(rsym, roff, rty)) {
+                            return true;
+                        }
+                    }
+                }
+                if crate::mir::agg_help::resolve_field_path_struct_borrow(
+                    self.table,
+                    self.all_modules,
+                    &self.agg_vars,
+                    expr_id,
+                ) {
+                    return true;
+                }
+                self.infer_expr_is_borrowed_agg(base)
+            }
+            ExprView::SliceIndex { base, .. } => {
+                self.infer_expr_agg_info(base).is_some_and(|(t, _)| match t.classify() {
+                    TypeKind::Vec(e) | TypeKind::Array(e, _) => e.is_explicit_ref(),
+                    _ => false,
+                }) || self.infer_expr_is_borrowed_agg(base)
+            }
+            ExprView::ArrayIndex { base, .. } => {
+                self.ref_agg_vars.contains(&base)
+                    || self.agg_vars.get(&base).is_some_and(|&(_, t)| match t.classify() {
+                        TypeKind::Vec(e) | TypeKind::Array(e, _) => e.is_explicit_ref(),
+                        _ => false,
+                    })
+            }
+            ExprView::Call { callee, .. } => matches!(
+                self.table.symbols.resolve(callee),
+                "HashMap::get"
+                    | "HashMap::index"
+                    | "__rux_hashmap_slot_key"
+                    | "__rux_hashmap_slot_val"
+                    | "__elem_borrow"
+                    | "String::as_str"
+                    | "String::as_bytes"
+            ),
+            ExprView::Match {
+                scrutinee,
+                arm_start,
+                arm_count,
+            } => {
+                let scrut_borrowed = self.infer_expr_is_borrowed_agg(scrutinee);
+                let arms = self.table.pod.match_arms(arm_start, arm_count);
+                arms.iter().any(|arm| {
+                    if self.infer_expr_is_borrowed_agg(arm.body) {
+                        return true;
+                    }
+                    if scrut_borrowed {
+                        if let Some(bs) = self.unwrap_block_tail_var(arm.body) {
+                            let cnt = (arm.binding_count as usize).min(arm.bindings.len());
+                            return arm.bindings[..cnt].iter().any(|&b| b != SymbolId::NONE && b == bs);
+                        }
+                    }
+                    false
+                })
+            }
+            ExprView::If {
+                then_expr,
+                else_expr,
+                has_else,
+                ..
+            } => {
+                self.infer_expr_is_borrowed_agg(then_expr)
+                    || (has_else
+                        && else_expr != ExprId::NONE
+                        && self.infer_expr_is_borrowed_agg(else_expr))
+            }
+            ExprView::Block {
+                stmt_start,
+                stmt_len,
+                tail,
+            } => {
+                if tail == ExprId::NONE {
+                    return false;
+                }
+                if let Some((ExprView::Var(sym), _)) = self.table.pod.expr_node(tail) {
+                    if let Some((_, linit)) = self.find_block_let_init(stmt_start, stmt_len, sym) {
+                        return self.infer_expr_is_borrowed_agg(linit);
+                    }
+                }
+                self.infer_expr_is_borrowed_agg(tail)
+            }
+            ExprView::UnsafeBlock(inner) => self.infer_expr_is_borrowed_agg(inner),
             _ => false,
         }
     }

@@ -815,6 +815,10 @@ impl AstColdMeta {
                 out.push(4);
                 out.push(u8::from(*b));
             }
+            MatchPatKind::StrLit(sym) => {
+                out.push(9);
+                Self::push_u32(out, sym.0);
+            }
             MatchPatKind::Range { start, end, inclusive } => {
                 out.push(5);
                 out.extend_from_slice(&start.to_le_bytes());

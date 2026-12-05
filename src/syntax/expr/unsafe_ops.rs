@@ -184,6 +184,23 @@ impl<'a> PodParser<'a> {
         full_name: &str,
         explicit_targs: &[String],
     ) -> Vec<TypeId> {
+        if matches!(
+            full_name,
+            "__rux_fs_read_to_string"
+                | "__rux_fs_read"
+                | "std::fs::read_to_string"
+                | "std::fs::read"
+                | "std::fs::create_dir_all"
+                | "std::fs::remove_file"
+                | "std::fs::remove_dir_all"
+                | "std::fs::File::open"
+                | "std::fs::File::create"
+        ) {
+            return vec![TypeId::STR];
+        }
+        if matches!(full_name, "__rux_fs_write" | "std::fs::write") {
+            return vec![TypeId::STR, TypeId::STR];
+        }
         if Self::is_transmute_path(full_name) && explicit_targs.len() >= 2 {
             let src = explicit_targs[0].trim();
             if !src.is_empty() && src != "_" {

@@ -103,6 +103,8 @@ pub struct AstColdMeta {
     inline_imports: Vec<crate::core::pod_ast::ImportDecl>,
     /// Out-of-line extended `match` arm patterns and guards (`arm_span` keyed).
     match_arm_exts: Vec<MatchArmExtMeta>,
+    /// Exported `&str` constant definitions `(qual_name, utf8_value)` for cross-crate metadata.
+    str_const_pool: Vec<(SymbolId, String)>,
     /// Out-of-line `let ... else { ... }` statement descriptors indexed by `StmtView::LetElse(idx)`.
     let_elses: Vec<LetElseMeta>,
     /// Out-of-line `#[path = "..."]` module file overrides.
@@ -114,6 +116,15 @@ fn set_vec_slot<T: Clone>(vec: &mut Vec<T>, idx: usize, default: T, val: T) {
         vec.resize(idx + 1, default);
     }
     vec[idx] = val;
+}
+
+pub(in crate::core) fn retain_vec_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
+    let mut idx = 0usize;
+    vec.retain(|_| {
+        let kept = keep.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        kept
+    });
 }
 
 impl AstColdMeta {
@@ -422,7 +433,22 @@ impl AstColdMeta {
         self.match_arm_exts.iter().find(|m| m.arm_span == arm_span)
     }
 
+    /// Allocates two non-colliding synthetic match arm spans for desugared option/result combinators.
+    pub fn alloc_synthetic_arm_spans(&self, base: Span) -> (Span, Span) {
+        let salt = self.match_arm_exts.len() as u32;
+        let mut arm0_sp = Span::new(base.start, base.start.saturating_add(salt + 1));
+        while self.match_arm_ext_by_span(arm0_sp).is_some() {
+            arm0_sp = Span::new(arm0_sp.start, arm0_sp.end.saturating_add(1));
+        }
+        let mut arm1_sp = Span::new(arm0_sp.end, arm0_sp.end.saturating_add(1));
+        while self.match_arm_ext_by_span(arm1_sp).is_some() {
+            arm1_sp = Span::new(arm1_sp.start, arm1_sp.end.saturating_add(1));
+        }
+        (arm0_sp, arm1_sp)
+    }
+
     /// Returns all extended `match` arm descriptors.
+    #[cfg(test)]
     #[inline]
     pub fn match_arm_exts(&self) -> &[MatchArmExtMeta] {
         &self.match_arm_exts
@@ -443,12 +469,14 @@ impl AstColdMeta {
     }
 
     /// Returns a mutable `let-else` descriptor by `StmtView::LetElse(idx)`.
+    #[cfg(test)]
     #[inline]
     pub fn let_else_mut(&mut self, idx: u32) -> Option<&mut LetElseMeta> {
         self.let_elses.get_mut(idx as usize)
     }
 
     /// Returns all `let-else` descriptors.
+    #[cfg(test)]
     #[inline]
     pub fn let_elses(&self) -> &[LetElseMeta] {
         &self.let_elses
@@ -466,12 +494,6 @@ impl AstColdMeta {
         idx
     }
 
-    /// Resolves a module path override by pool index.
-    #[inline]
-    pub fn mod_path(&self, idx: u32) -> Option<&ModPathMeta> {
-        self.mod_paths.get(idx as usize)
-    }
-
     /// Resolves a `#[path = "..."]` override for `mod_name`, if registered.
     #[inline]
     pub fn mod_path_by_name(&self, mod_name: SymbolId) -> Option<&ModPathMeta> {
@@ -479,9 +501,83 @@ impl AstColdMeta {
     }
 
     /// Returns all `#[path = "..."]` module descriptors.
+    #[cfg(test)]
     #[inline]
     pub fn mod_paths(&self) -> &[ModPathMeta] {
         &self.mod_paths
+    }
+
+    /// Clears `unused_imports` span tracking for inline imports matching `item`.
+    pub fn clear_inline_import_span(&mut self, item: SymbolId) {
+        for imp in &mut self.inline_imports {
+            if imp.item_name == Some(item) {
+                imp.span = Span::default();
+            }
+        }
+    }
+
+    /// Registers or updates an exported `&str` constant value for cross-crate propagation.
+    pub fn push_const_str(&mut self, name: SymbolId, value: String) {
+        if let Some(pos) = self.str_const_pool.iter().position(|(s, _)| *s == name) {
+            self.str_const_pool[pos].1 = value;
+        } else {
+            self.str_const_pool.push((name, value));
+        }
+    }
+
+    /// Iterates over all recorded `&str` constant definitions `(qual_name, utf8_value)`.
+    #[inline]
+    pub fn for_each_str_const(&self, mut f: impl FnMut(SymbolId, &str)) {
+        for (sym, val) in &self.str_const_pool {
+            f(*sym, val);
+        }
+    }
+
+    /// Remaps all `fn_idx`-indexed cold metadata tables after pruning functions.
+    pub(in crate::core) fn remap_fn_indices(
+        &mut self,
+        keep: &[bool],
+        old_to_new: &[Option<usize>],
+    ) {
+        retain_vec_by_mask(&mut self.fn_is_unsafe, keep);
+        retain_vec_by_mask(&mut self.fn_inline_hints, keep);
+        retain_vec_by_mask(&mut self.fn_is_cold, keep);
+        retain_vec_by_mask(&mut self.fn_is_intrinsic, keep);
+        retain_vec_by_mask(&mut self.fn_test_attrs, keep);
+        retain_vec_by_mask(&mut self.fn_lint_attrs, keep);
+
+        let remap_u32 = |old: u32| -> Option<u32> {
+            old_to_new
+                .get(old as usize)
+                .copied()
+                .flatten()
+                .map(|new_idx| new_idx as u32)
+        };
+        let remap_opt = |opt: &mut Option<u32>| {
+            *opt = (*opt).and_then(remap_u32);
+        };
+
+        self.fn_trait_bounds.retain_mut(|fb| {
+            let Some(new_idx) = remap_u32(fb.fn_idx) else {
+                return false;
+            };
+            fb.fn_idx = new_idx;
+            true
+        });
+        for am in &mut self.async_machines {
+            remap_opt(&mut am.fn_idx);
+            remap_opt(&mut am.poll_fn_idx);
+        }
+        for pm in &mut self.proc_macro_defs {
+            remap_opt(&mut pm.fn_idx);
+        }
+        self.ext.fn_exports.retain_mut(|exp| {
+            let Some(new_idx) = remap_u32(exp.fn_idx) else {
+                return false;
+            };
+            exp.fn_idx = new_idx;
+            true
+        });
     }
 }
 

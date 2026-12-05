@@ -26,9 +26,10 @@ use crate::core::{TypeId, TypeKind};
 use crate::syntax::macro_exp::proc_bridge::ProcMacroEntry;
 use crate::syntax::macro_exp::tt::MacroError;
 use crate::syntax::macro_exp::MacroExpander;
+use crate::syntax::lexer::Token;
 use crate::syntax::parser::state::ParseError;
 use crate::syntax::PodParser;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Registers all `#[macro_export] macro_rules!` and `ProcMacroMeta` descriptors from `externs`.
 pub fn register_extern_macros(
@@ -125,6 +126,13 @@ pub fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
             .iter()
             .filter(|c| !is_implicit_std_item_name(up_sym_str(&entry.blob, c.name)))
             .collect();
+        let mut str_consts: HashMap<String, String> = HashMap::new();
+        entry.cold.for_each_str_const(|s, v| {
+            let full = up_sym_str(&entry.blob, s);
+            if !is_implicit_std_item_name(full) {
+                str_consts.insert(full.to_string(), v.to_string());
+            }
+        });
         let generic_templates: Vec<_> = entry
             .cold
             .pools()
@@ -136,6 +144,7 @@ pub fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
             && enums.is_empty()
             && traits.is_empty()
             && constants.is_empty()
+            && str_consts.is_empty()
             && generic_templates.is_empty()
         {
             continue;
@@ -183,12 +192,22 @@ pub fn render_extern_type_predecls(externs: &ExternCrateTable) -> String {
                 .unwrap_or("T");
             out.push_str(&format!("  pub trait {} {{}}\n", short));
         }
+        let mut emitted_consts = HashSet::new();
         for c in constants {
-            let short = up_sym_str(&entry.blob, c.name)
-                .rsplit("::")
-                .next()
-                .unwrap_or("C");
-            out.push_str(&format!("  pub const {}: i32 = {};\n", short, c.value));
+            let full = up_sym_str(&entry.blob, c.name);
+            let short = full.rsplit("::").next().unwrap_or("C");
+            emitted_consts.insert(full.to_string());
+            if let Some(sval) = str_consts.get(full) {
+                out.push_str(&format!("  pub const {}: &str = {:?};\n", short, sval));
+            } else {
+                out.push_str(&format!("  pub const {}: i32 = {};\n", short, c.value));
+            }
+        }
+        for (full, sval) in &str_consts {
+            if !emitted_consts.contains(full) {
+                let short = full.rsplit("::").next().unwrap_or("C");
+                out.push_str(&format!("  pub const {}: &str = {:?};\n", short, sval));
+            }
         }
         for gt in generic_templates {
             if gt.is_copy {
@@ -297,6 +316,41 @@ fn format_upstream_type(blob: &CrateMetadataBlob, cold: &AstColdMeta, ty: TypeId
     }
 }
 
+/// Parses downstream `source` with optional pre-expanded tokens, `cfg_env`, and
+/// pre-injected `--extern` upstream types and signatures before parsing body items.
+pub fn parse_module_with_externs_and_cfg_tokens(
+    source: &str,
+    expanded: Option<(Vec<Token>, Vec<String>)>,
+    cfg_env: Option<&crate::core::ext_meta::CfgEnv>,
+    externs: &ExternCrateTable,
+) -> Result<(AstTable, InjectedExternState), Vec<ParseError>> {
+    if externs.is_empty() {
+        let table = PodParser::parse_module_with_pre_and_hook(
+            source,
+            expanded,
+            cfg_env,
+            |p| p.install_extern_parse_hooks(),
+            None,
+            |_| {},
+        )?;
+        return Ok((table, InjectedExternState::default()));
+    }
+    let pre = render_extern_type_predecls(externs);
+    let mut ext_state = None;
+    let mut table = PodParser::parse_module_with_pre_and_hook(
+        source,
+        expanded,
+        cfg_env,
+        |p| p.install_extern_parse_hooks(),
+        Some(&pre),
+        |tbl| {
+            ext_state = Some(inject_extern_crate_items(externs, tbl));
+        },
+    )?;
+    dyn_coerce::coerce_extern_dyn_calls(&mut table);
+    Ok((table, ext_state.unwrap_or_default()))
+}
+
 /// Parses downstream `source` with all `--extern` macros expanded and upstream items injected.
 pub fn parse_module_with_externs(
     source: &str,
@@ -308,15 +362,5 @@ pub fn parse_module_with_externs(
             span: err.span(),
         }]
     })?;
-    let pre = render_extern_type_predecls(externs);
-    let combined = if pre.is_empty() {
-        expanded
-    } else {
-        format!("{}\n{}", pre, expanded)
-    };
-    let mut table = PodParser::parse_module_with_extern_setup(&combined, None, |p| {
-        p.install_extern_parse_hooks()
-    })?;
-    let state = inject_extern_crate_items(externs, &mut table);
-    Ok((table, state))
+    parse_module_with_externs_and_cfg_tokens(&expanded, None, None, externs)
 }

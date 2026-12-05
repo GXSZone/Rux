@@ -163,7 +163,7 @@ pub(in crate::core) fn read_borrow_opt(r: &mut BinR<'_>) -> Result<Option<Borrow
     }
 }
 
-pub(in crate::core) fn write_repr(w: &mut BinW, repr: ReprSpec) {
+fn write_repr(w: &mut BinW, repr: ReprSpec) {
     w.u8(match repr.kind {
         ReprKind::Rust => 0,
         ReprKind::C => 1,
@@ -186,7 +186,7 @@ pub(in crate::core) fn write_repr(w: &mut BinW, repr: ReprSpec) {
     });
 }
 
-pub(in crate::core) fn read_repr(r: &mut BinR<'_>) -> Result<ReprSpec, String> {
+fn read_repr(r: &mut BinR<'_>) -> Result<ReprSpec, String> {
     let kind = match r.u8()? {
         0 => ReprKind::Rust,
         1 => ReprKind::C,
@@ -477,6 +477,177 @@ fn decode_ext_meta(r: &mut BinR<'_>) -> Result<AstExtMeta, String> {
 }
 
 impl AstColdMeta {
+fn write_unions(w: &mut BinW, unions: &[UnionDef]) {
+    w.slice(unions, |w, u| {
+        w.u32(u.name.0);
+        w.span(u.name_span);
+        w.slice(&u.fields, |w, f| {
+            w.u32(f.name.0);
+            w.u32(f.ty.0);
+            w.u32(f.offset_bytes);
+            w.u32(f.slot_index);
+            w.span(f.span);
+        });
+        w.u32(u.size_bytes);
+        w.u32(u.align_bytes);
+        w.u32(u.total_slots);
+        write_repr(w, u.repr);
+        w.span(u.span);
+    });
+}
+
+fn write_lang_items(w: &mut BinW, lang_items: &HashMap<LangItem, SymbolId>) {
+    let mut langs: Vec<_> = lang_items.iter().collect();
+    langs.sort_by_key(|(k, _)| k.as_u8());
+    w.u32(langs.len() as u32);
+    for (k, &s) in langs {
+        w.u8(k.as_u8());
+        w.u32(s.0);
+    }
+}
+
+fn write_trait_exts(w: &mut BinW, trait_exts: &[TraitDefExt]) {
+    w.slice(trait_exts, |w, t| {
+        w.u32(t.trait_idx);
+        w.u32(t.name.0);
+        w.slice(&t.generic_params, write_gen_param);
+        w.slice(&t.super_traits, write_trait_bound);
+        w.slice(&t.where_clauses, write_where_pred);
+        write_assoc_types(w, &t.assoc_types);
+        w.slice(&t.methods, |w, m| {
+            w.u32(m.name.0);
+            w.slice(&m.generic_params, write_gen_param);
+            write_borrow_opt(w, m.receiver_borrow);
+            w.bool(m.takes_self_value);
+            w.slice(&m.param_names, |w, s| w.u32(s.0));
+            w.slice(&m.param_types, |w, t| w.u32(t.0));
+            w.u32(m.return_ty.0);
+            w.slice(&m.where_clauses, write_where_pred);
+            w.bool(m.default_body_tokens.is_some());
+            if let Some(toks) = &m.default_body_tokens {
+                w.str(toks);
+            }
+            w.bool(m.is_unsafe);
+            w.span(m.span);
+        });
+        w.bool(t.is_unsafe);
+        w.bool(t.is_auto);
+        w.span(t.span);
+    });
+}
+
+fn write_trait_impl_exts(w: &mut BinW, trait_impl_exts: &[TraitImplExt]) {
+    w.slice(trait_impl_exts, |w, ti| {
+        w.u32(ti.impl_idx);
+        w.u32(ti.trait_name.0);
+        w.slice(&ti.trait_args, |w, t| w.u32(t.0));
+        w.u32(ti.target_ty.0);
+        w.u32(ti.target_name.0);
+        w.slice(&ti.generic_params, write_gen_param);
+        w.slice(&ti.where_clauses, write_where_pred);
+        write_assoc_types(w, &ti.assoc_types);
+        w.bool(ti.is_negative);
+        w.bool(ti.is_unsafe);
+        w.span(ti.span);
+    });
+}
+
+fn read_unions(r: &mut BinR<'_>) -> Result<Vec<UnionDef>, String> {
+    r.vec(|r| {
+        Ok(UnionDef {
+            name: SymbolId(r.u32()?),
+            name_span: r.span()?,
+            fields: r.vec(|r| {
+                Ok(StructFieldDef {
+                    name: SymbolId(r.u32()?),
+                    ty: TypeId(r.u32()?),
+                    offset_bytes: r.u32()?,
+                    slot_index: r.u32()?,
+                    span: r.span()?,
+                })
+            })?,
+            size_bytes: r.u32()?,
+            align_bytes: r.u32()?,
+            total_slots: r.u32()?,
+            repr: read_repr(r)?,
+            span: r.span()?,
+        })
+    })
+}
+
+fn read_lang_items(r: &mut BinR<'_>) -> Result<HashMap<LangItem, SymbolId>, String> {
+    let lang_len = r.u32()? as usize;
+    let mut map = HashMap::with_capacity(lang_len);
+    for _ in 0..lang_len {
+        let item = lang_item_from_u8(r.u8()?)?;
+        map.insert(item, SymbolId(r.u32()?));
+    }
+    Ok(map)
+}
+
+fn read_trait_exts(r: &mut BinR<'_>) -> Result<Vec<TraitDefExt>, String> {
+    r.vec(|r| {
+        Ok(TraitDefExt {
+            trait_idx: r.u32()?,
+            name: SymbolId(r.u32()?),
+            generic_params: r.vec(read_gen_param)?,
+            super_traits: r.vec(read_trait_bound)?,
+            where_clauses: r.vec(read_where_pred)?,
+            assoc_types: read_assoc_types(r)?,
+            methods: r.vec(|r| {
+                Ok(TraitMethodSig {
+                    name: SymbolId(r.u32()?),
+                    generic_params: r.vec(read_gen_param)?,
+                    receiver_borrow: read_borrow_opt(r)?,
+                    takes_self_value: r.bool()?,
+                    param_names: r.vec(|r| Ok(SymbolId(r.u32()?)))?,
+                    param_types: r.vec(|r| Ok(TypeId(r.u32()?)))?,
+                    return_ty: TypeId(r.u32()?),
+                    where_clauses: r.vec(read_where_pred)?,
+                    default_body_tokens: if r.bool()? { Some(r.str()?) } else { None },
+                    is_unsafe: r.bool()?,
+                    span: r.span()?,
+                })
+            })?,
+            is_unsafe: r.bool()?,
+            is_auto: r.bool()?,
+            span: r.span()?,
+        })
+    })
+}
+
+fn read_trait_impl_exts(r: &mut BinR<'_>) -> Result<Vec<TraitImplExt>, String> {
+    r.vec(|r| {
+        Ok(TraitImplExt {
+            impl_idx: r.u32()?,
+            trait_name: SymbolId(r.u32()?),
+            trait_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
+            target_ty: TypeId(r.u32()?),
+            target_name: SymbolId(r.u32()?),
+            generic_params: r.vec(read_gen_param)?,
+            where_clauses: r.vec(read_where_pred)?,
+            assoc_types: read_assoc_types(r)?,
+            is_negative: r.bool()?,
+            is_unsafe: r.bool()?,
+            span: r.span()?,
+        })
+    })
+}
+
+fn read_assoc_projs(r: &mut BinR<'_>) -> Result<Vec<AssocProjMeta>, String> {
+    r.vec(|r| {
+        Ok(AssocProjMeta {
+            self_ty: TypeId(r.u32()?),
+            trait_name: r.opt_u32()?.map(SymbolId),
+            trait_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
+            assoc_name: SymbolId(r.u32()?),
+            gat_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
+            resolved_ty: r.opt_u32()?.map(TypeId),
+            span: r.span()?,
+        })
+    })
+}
+
     /// Losslessly encodes this [`AstColdMeta`] snapshot into `.rmeta` binary bytes.
     pub fn encode_snapshot(&self) -> Vec<u8> {
         let mut w = BinW::new();
@@ -484,75 +655,16 @@ impl AstColdMeta {
         w.slice(&self.attr_blobs, |w, &v| w.u64(v));
         w.slice(&self.struct_reprs, |w, &r| write_repr(w, r));
         w.slice(&self.enum_reprs, |w, &r| write_repr(w, r));
-        w.slice(&self.unions, |w, u| {
-            w.u32(u.name.0);
-            w.span(u.name_span);
-            w.slice(&u.fields, |w, f| {
-                w.u32(f.name.0);
-                w.u32(f.ty.0);
-                w.u32(f.offset_bytes);
-                w.u32(f.slot_index);
-                w.span(f.span);
-            });
-            w.u32(u.size_bytes);
-            w.u32(u.align_bytes);
-            w.u32(u.total_slots);
-            write_repr(w, u.repr);
-            w.span(u.span);
-        });
+        Self::write_unions(&mut w, &self.unions);
         w.slice(&self.fn_is_unsafe, |w, &b| w.bool(b));
         w.u8(self.crate_flags);
         w.slice(&self.features, |w, f| w.str(f));
-        let mut langs: Vec<_> = self.lang_items.iter().collect();
-        langs.sort_by_key(|(k, _)| k.as_u8());
-        w.u32(langs.len() as u32);
-        for (k, &s) in langs {
-            w.u8(k.as_u8());
-            w.u32(s.0);
-        }
+        Self::write_lang_items(&mut w, &self.lang_items);
         w.slice(&self.fn_inline_hints, |w, &h| w.u8(h.as_u8()));
         w.slice(&self.fn_is_cold, |w, &b| w.bool(b));
         w.slice(&self.fn_is_intrinsic, |w, &b| w.bool(b));
-        w.slice(&self.trait_exts, |w, t| {
-            w.u32(t.trait_idx);
-            w.u32(t.name.0);
-            w.slice(&t.generic_params, write_gen_param);
-            w.slice(&t.super_traits, write_trait_bound);
-            w.slice(&t.where_clauses, write_where_pred);
-            write_assoc_types(w, &t.assoc_types);
-            w.slice(&t.methods, |w, m| {
-                w.u32(m.name.0);
-                w.slice(&m.generic_params, write_gen_param);
-                write_borrow_opt(w, m.receiver_borrow);
-                w.bool(m.takes_self_value);
-                w.slice(&m.param_names, |w, s| w.u32(s.0));
-                w.slice(&m.param_types, |w, t| w.u32(t.0));
-                w.u32(m.return_ty.0);
-                w.slice(&m.where_clauses, write_where_pred);
-                w.bool(m.default_body_tokens.is_some());
-                if let Some(toks) = &m.default_body_tokens {
-                    w.str(toks);
-                }
-                w.bool(m.is_unsafe);
-                w.span(m.span);
-            });
-            w.bool(t.is_unsafe);
-            w.bool(t.is_auto);
-            w.span(t.span);
-        });
-        w.slice(&self.trait_impl_exts, |w, ti| {
-            w.u32(ti.impl_idx);
-            w.u32(ti.trait_name.0);
-            w.slice(&ti.trait_args, |w, t| w.u32(t.0));
-            w.u32(ti.target_ty.0);
-            w.u32(ti.target_name.0);
-            w.slice(&ti.generic_params, write_gen_param);
-            w.slice(&ti.where_clauses, write_where_pred);
-            write_assoc_types(w, &ti.assoc_types);
-            w.bool(ti.is_negative);
-            w.bool(ti.is_unsafe);
-            w.span(ti.span);
-        });
+        Self::write_trait_exts(&mut w, &self.trait_exts);
+        Self::write_trait_impl_exts(&mut w, &self.trait_impl_exts);
         w.slice(&self.assoc_projs, |w, ap| {
             w.u32(ap.self_ty.0);
             w.opt_u32(ap.trait_name.map(|s| s.0));
@@ -698,6 +810,10 @@ impl AstColdMeta {
                 });
             });
         });
+        w.slice(&self.str_const_pool, |w, (s, v)| {
+            w.u32(s.0);
+            w.str(v);
+        });
         w.buf
     }
 
@@ -709,35 +825,11 @@ impl AstColdMeta {
         cold.attr_blobs = r.vec(|r| r.u64())?;
         cold.struct_reprs = r.vec(read_repr)?;
         cold.enum_reprs = r.vec(read_repr)?;
-        cold.unions = r.vec(|r| {
-            Ok(UnionDef {
-                name: SymbolId(r.u32()?),
-                name_span: r.span()?,
-                fields: r.vec(|r| {
-                    Ok(StructFieldDef {
-                        name: SymbolId(r.u32()?),
-                        ty: TypeId(r.u32()?),
-                        offset_bytes: r.u32()?,
-                        slot_index: r.u32()?,
-                        span: r.span()?,
-                    })
-                })?,
-                size_bytes: r.u32()?,
-                align_bytes: r.u32()?,
-                total_slots: r.u32()?,
-                repr: read_repr(r)?,
-                span: r.span()?,
-            })
-        })?;
+        cold.unions = Self::read_unions(&mut r)?;
         cold.fn_is_unsafe = r.vec(|r| r.bool())?;
         cold.crate_flags = r.u8()?;
         cold.features = r.vec(|r| r.str())?;
-        let lang_len = r.u32()? as usize;
-        cold.lang_items = HashMap::with_capacity(lang_len);
-        for _ in 0..lang_len {
-            let item = lang_item_from_u8(r.u8()?)?;
-            cold.lang_items.insert(item, SymbolId(r.u32()?));
-        }
+        cold.lang_items = Self::read_lang_items(&mut r)?;
         cold.fn_inline_hints = r.vec(|r| match r.u8()? {
             0 => Ok(InlineHint::None),
             1 => Ok(InlineHint::Always),
@@ -746,60 +838,9 @@ impl AstColdMeta {
         })?;
         cold.fn_is_cold = r.vec(|r| r.bool())?;
         cold.fn_is_intrinsic = r.vec(|r| r.bool())?;
-        cold.trait_exts = r.vec(|r| {
-            Ok(TraitDefExt {
-                trait_idx: r.u32()?,
-                name: SymbolId(r.u32()?),
-                generic_params: r.vec(read_gen_param)?,
-                super_traits: r.vec(read_trait_bound)?,
-                where_clauses: r.vec(read_where_pred)?,
-                assoc_types: read_assoc_types(r)?,
-                methods: r.vec(|r| {
-                    Ok(TraitMethodSig {
-                        name: SymbolId(r.u32()?),
-                        generic_params: r.vec(read_gen_param)?,
-                        receiver_borrow: read_borrow_opt(r)?,
-                        takes_self_value: r.bool()?,
-                        param_names: r.vec(|r| Ok(SymbolId(r.u32()?)))?,
-                        param_types: r.vec(|r| Ok(TypeId(r.u32()?)))?,
-                        return_ty: TypeId(r.u32()?),
-                        where_clauses: r.vec(read_where_pred)?,
-                        default_body_tokens: if r.bool()? { Some(r.str()?) } else { None },
-                        is_unsafe: r.bool()?,
-                        span: r.span()?,
-                    })
-                })?,
-                is_unsafe: r.bool()?,
-                is_auto: r.bool()?,
-                span: r.span()?,
-            })
-        })?;
-        cold.trait_impl_exts = r.vec(|r| {
-            Ok(TraitImplExt {
-                impl_idx: r.u32()?,
-                trait_name: SymbolId(r.u32()?),
-                trait_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
-                target_ty: TypeId(r.u32()?),
-                target_name: SymbolId(r.u32()?),
-                generic_params: r.vec(read_gen_param)?,
-                where_clauses: r.vec(read_where_pred)?,
-                assoc_types: read_assoc_types(r)?,
-                is_negative: r.bool()?,
-                is_unsafe: r.bool()?,
-                span: r.span()?,
-            })
-        })?;
-        cold.assoc_projs = r.vec(|r| {
-            Ok(AssocProjMeta {
-                self_ty: TypeId(r.u32()?),
-                trait_name: r.opt_u32()?.map(SymbolId),
-                trait_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
-                assoc_name: SymbolId(r.u32()?),
-                gat_args: r.vec(|r| Ok(TypeId(r.u32()?)))?,
-                resolved_ty: r.opt_u32()?.map(TypeId),
-                span: r.span()?,
-            })
-        })?;
+        cold.trait_exts = Self::read_trait_exts(&mut r)?;
+        cold.trait_impl_exts = Self::read_trait_impl_exts(&mut r)?;
+        cold.assoc_projs = Self::read_assoc_projs(&mut r)?;
         cold.fn_trait_bounds = r.vec(|r| {
             Ok(FnTraitBoundsMeta {
                 fn_idx: r.u32()?,
@@ -974,6 +1015,9 @@ impl AstColdMeta {
                     })?,
                 })
             })?;
+        }
+        if r.remaining() > 0 {
+            cold.str_const_pool = r.vec(|r| Ok((SymbolId(r.u32()?), r.str()?)))?;
         }
         Ok(cold)
     }

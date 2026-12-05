@@ -254,7 +254,7 @@ fn infer_scan_expr_ty(
                     .last()
                     .and_then(|&e| infer_scan_expr_ty(table, all_modules, e, let_types, depth + 1));
             }
-            if matches!(cname, "String::new" | "String::from" | "to_string") {
+            if matches!(cname, "String::new" | "String::from" | "String::clone" | "to_string") {
                 return Some(TypeId::STRING);
             }
             if cname == "String::as_str" {
@@ -385,6 +385,7 @@ fn expr_may_be_dyn_str(
                 cname,
                 "String::new"
                     | "String::from"
+                    | "String::clone"
                     | "to_string"
                     | "__rux_fs_read_to_string"
                     | "__rux_cli_arg"

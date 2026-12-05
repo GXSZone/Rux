@@ -176,6 +176,33 @@ impl<'a> SwarLexer<'a> {
         }
     }
 
+    fn try_scan_raw_string(&mut self, mut cur: usize) -> bool {
+        let mut hashes = 0usize;
+        while cur < self.src.len() && self.src[cur] == b'#' {
+            hashes += 1;
+            cur += 1;
+        }
+        if cur >= self.src.len() || self.src[cur] != b'"' {
+            return false;
+        }
+        cur += 1;
+        while cur < self.src.len() {
+            if self.src[cur] == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && cur + 1 + matched < self.src.len() && self.src[cur + 1 + matched] == b'#' {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    self.pos = cur + 1 + hashes;
+                    return true;
+                }
+            }
+            cur += 1;
+        }
+        self.pos = self.src.len();
+        true
+    }
+
     fn scan_quoted_string(&mut self) {
         while self.pos < self.src.len() {
             let c = self.src[self.pos];
@@ -378,11 +405,14 @@ impl<'a> SwarLexer<'a> {
         let b = self.src[start];
         self.pos += 1;
 
-        // Detect `b"..."` byte-string literals and `b'c'` single-byte integer literals first.
+        // Detect `b"..."`, `br#*"..."#*`, `b'c'`, and `r#*"..."#*` string/byte literals first.
         if b == b'b' && self.pos < self.src.len() {
             if self.src[self.pos] == b'"' {
                 self.pos += 1;
                 self.scan_quoted_string();
+                return Token::new(TokenKind::ByteStrLit, Span::new(start as u32, self.pos as u32));
+            }
+            if self.src[self.pos] == b'r' && self.try_scan_raw_string(self.pos + 1) {
                 return Token::new(TokenKind::ByteStrLit, Span::new(start as u32, self.pos as u32));
             }
             if self.src[self.pos] == b'\'' {
@@ -393,6 +423,9 @@ impl<'a> SwarLexer<'a> {
                     Span::new(start as u32, self.pos as u32),
                 );
             }
+        }
+        if b == b'r' && self.try_scan_raw_string(self.pos) {
+            return Token::new(TokenKind::StrLit, Span::new(start as u32, self.pos as u32));
         }
 
         let kind = match b {
@@ -741,4 +774,48 @@ mod tests {
             ]
         );
     }
+}
+
+/// Unescapes standard Rust string (`"..."`), raw string (`r#"..."#`), and byte-string (`b"..."`/`br#"..."#`) literals.
+pub(in crate::syntax) fn unescape_rust_str(raw: &str) -> String {
+    let trimmed = raw.strip_prefix('b').unwrap_or(raw);
+    if let Some(after_r) = trimmed.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &after_r[hashes..];
+        if after_hashes.starts_with('"') && after_hashes.len() >= 2 + hashes {
+            let content_end = after_hashes.len() - 1 - hashes;
+            if after_hashes[content_end..].starts_with('"')
+                && after_hashes[content_end + 1..].bytes().all(|b| b == b'#')
+            {
+                return after_hashes[1..content_end].to_string();
+            }
+        }
+    }
+    let inner = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('0') => out.push('\0'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }

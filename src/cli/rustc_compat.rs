@@ -14,7 +14,7 @@ use rux::core::rmeta::{decode_cold_meta_snapshot, mangle_crate_pub_symbol, Exter
 use rux::core::{OptLevel, TargetTriple};
 use rux::emit::{emit_shared_library, write_binary_to_file};
 use rux::link::ext::{ExtExportSpec, ExtInput, ExtLinkOptions};
-use rux::link::{emit_relocatable_object_with_externs, StaticLinker};
+use rux::link::{emit_relocatable_object_with_externs, link_vtables_from_mir, StaticLinker};
 use rux::mir::{
     prepare_extern_mono_ast, ExternCrateRegistry, MirExternImport, MirLowerer, MirModule,
 };
@@ -29,14 +29,13 @@ use rux::service::{
     RmetaBuildInput, EDITION_2015, EDITION_2018, EDITION_2021, EDITION_2024,
 };
 use rux::syntax::extern_crate::{
-    expand_source_with_externs_in_dir, inject_extern_crate_items, render_extern_type_predecls,
+    expand_source_with_externs_in_dir, parse_module_with_externs_and_cfg_tokens,
     ExternCrateTable,
 };
 use rux::syntax::macro_exp::{
     expand_source_tokens_scoped_with_proc_macros, proc_bridge::ProcMacroEntry,
     take_last_macro_env_log,
 };
-use rux::syntax::PodParser;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -401,16 +400,14 @@ fn parse_source_with_externs_and_cfg(
     let _ = take_last_macro_env_log();
     let masked_src = mask_proc_macro_crate_uses(src, &resolved.pm_crates);
 
-    let combined_buf: String;
+    let parse_buf: String;
     let parse_src: &str = if externs.is_empty() {
         &masked_src
     } else {
-        let expanded = expand_source_with_externs_in_dir(&masked_src, externs, base_dir)
+        parse_buf = expand_source_with_externs_in_dir(&masked_src, externs, base_dir)
             .map_err(|err| macro_err_failure(inv, &file_disp, src, err.message(), err.span()))?;
         record_macro_env_deps(take_last_macro_env_log().accessed_files, dep_paths);
-        let pre = render_extern_type_predecls(externs);
-        combined_buf = if pre.is_empty() { expanded } else { format!("{}\n{}", pre, expanded) };
-        &combined_buf
+        &parse_buf
     };
 
     let pre_expanded = match expand_source_tokens_scoped_with_proc_macros(parse_src, base_dir, &resolved.proc_macros) {
@@ -425,12 +422,13 @@ fn parse_source_with_externs_and_cfg(
         Err(err) => return Err(macro_err_failure(inv, &file_disp, parse_src, err.message(), err.span())),
     };
 
-    let parse_res = PodParser::parse_module_with_cfg_tokens(parse_src, pre_expanded, cfg_env).map(|mut table| {
-        if !externs.is_empty() {
-            let _ = inject_extern_crate_items(externs, &mut table);
-        }
-        table
-    });
+    let parse_res = parse_module_with_externs_and_cfg_tokens(
+        parse_src,
+        pre_expanded,
+        Some(cfg_env),
+        externs,
+    )
+    .map(|(table, _)| table);
 
     parse_res.map_err(|errs| {
         let lines: Vec<String> = errs
@@ -447,19 +445,13 @@ fn parse_source_with_externs_and_cfg(
     })
 }
 
-fn resolve_rust_submodule(base_dir: &Path, entry_stem: Option<&str>, mod_name: &str) -> Option<PathBuf> {
-    let direct = base_dir.join(format!("{}.rs", mod_name));
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = base_dir.join(mod_name).join("mod.rs");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    entry_stem
-        .filter(|s| !matches!(*s, "main" | "lib" | "mod"))
-        .map(|s| base_dir.join(s).join(format!("{}.rs", mod_name)))
-        .filter(|p| p.is_file())
+fn resolve_rust_submodule(
+    base_dir: &Path,
+    entry_stem: Option<&str>,
+    mod_name: &str,
+    path_override: Option<&str>,
+) -> Option<PathBuf> {
+    super::mod_flatten::resolve_rust_submodule(base_dir, entry_stem, mod_name, path_override)
 }
 
 fn run_sema_and_check(
@@ -663,9 +655,10 @@ fn compile_relocatable_obj_bytes(
     opt: OptLevel,
 ) -> Result<Vec<u8>, String> {
     let objects = StaticLinker::compile_module_objects(mir_mod, target, opt);
+    let vtables = link_vtables_from_mir(&mir_mod.vtables);
     let pub_syms = collect_exported_fn_symbols(entry_table, crate_name, svh);
     emit_relocatable_object_with_externs(
-        target, crate_name, svh, &objects, &[], &pub_syms, &mir_mod.extern_imports,
+        target, crate_name, svh, &objects, &vtables, &pub_syms, &mir_mod.extern_imports,
     )
 }
 
@@ -695,7 +688,21 @@ pub(super) fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), Co
     let raw_entry_src = fs::read_to_string(input_path)
         .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", entry_disp, e)))?;
     dep_paths.push(input_path.clone());
-    let entry_src = if primary_ct == CrateType::ProcMacro { augment_proc_macro_source(&raw_entry_src) } else { raw_entry_src };
+    let flattened_entry_src = if debug_opts.is_enabled() && !inv.test_mode {
+        raw_entry_src
+    } else {
+        super::mod_flatten::flatten_crate_source(
+            input_path,
+            &raw_entry_src,
+            &cfg_env,
+            &mut dep_paths,
+        )
+    };
+    let entry_src = if primary_ct == CrateType::ProcMacro {
+        augment_proc_macro_source(&flattened_entry_src)
+    } else {
+        flattened_entry_src
+    };
     let macro_rules = extract_exported_macro_rules(&entry_src);
     let is_linkable_lib = !inv.test_mode && inv.crate_types.iter().any(|ct| {
         matches!(ct, CrateType::Rlib | CrateType::Lib | CrateType::Staticlib | CrateType::Dylib | CrateType::Cdylib)
@@ -709,23 +716,19 @@ pub(super) fn execute_compile_invocation(inv: &RustcInvocation) -> Result<(), Co
     if let Some(stem) = entry_stem {
         visited.insert(stem.to_string());
     }
-    let mut queue: Vec<String> = entry_table.imports.iter().map(|imp| entry_table.symbols.resolve(imp.module_name).to_string()).collect();
+    let mut queue = Vec::new();
+    super::mod_flatten::collect_submod_imports(&entry_table, &visited, &mut queue);
     let mut extra_modules: Vec<(String, PathBuf, String, AstTable)> = Vec::new();
-    while let Some(mod_name) = queue.pop() {
+    while let Some((mod_name, path_ov)) = queue.pop() {
         if externs.get(&mod_name).is_some() || resolved_ext.pm_crates.contains(&mod_name) || !visited.insert(mod_name.clone()) {
             continue;
         }
-        if let Some(sub_path) = resolve_rust_submodule(base_dir, entry_stem, &mod_name) {
+        if let Some(sub_path) = resolve_rust_submodule(base_dir, entry_stem, &mod_name, path_ov.as_deref()) {
             let sub_src = fs::read_to_string(&sub_path)
                 .map_err(|e| CompileFailure::single(inv, None, &format!("couldn't read `{}`: {}", sub_path.display(), e)))?;
             dep_paths.push(sub_path.clone());
             let sub_table = load_and_check_module(inv, &sub_path, &sub_src, &resolved_ext, &cfg_env, is_linkable_lib, &mut dep_paths)?;
-            for imp in &sub_table.imports {
-                let dep = sub_table.symbols.resolve(imp.module_name).to_string();
-                if !visited.contains(&dep) {
-                    queue.push(dep);
-                }
-            }
+            super::mod_flatten::collect_submod_imports(&sub_table, &visited, &mut queue);
             extra_modules.push((mod_name, sub_path, sub_src, sub_table));
         }
     }

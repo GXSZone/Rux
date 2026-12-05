@@ -189,6 +189,7 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) errors: Vec<ParseError>,
     pub(in crate::syntax) const_values: HashMap<SymbolId, i32>,
     pub(in crate::syntax) const_int64_values: HashMap<SymbolId, (u64, TypeId)>,
+    pub(in crate::syntax) const_str_values: HashMap<SymbolId, String>,
     pub(in crate::syntax) std_fn_aliases: HashMap<String, &'static str>,
     pub(in crate::syntax) use_aliases: HashMap<String, String>,
     pub(in crate::syntax) inline_mods: HashSet<String>,
@@ -312,6 +313,7 @@ impl<'a> PodParser<'a> {
             errors: Vec::new(),
             const_values: HashMap::new(),
             const_int64_values: HashMap::new(),
+            const_str_values: HashMap::new(),
             std_fn_aliases: HashMap::new(),
             use_aliases: HashMap::new(),
             inline_mods: HashSet::new(),
@@ -431,6 +433,7 @@ impl<'a> PodParser<'a> {
         sub.table = std::mem::take(&mut self.table);
         sub.const_values = self.const_values.clone();
         sub.const_int64_values = self.const_int64_values.clone();
+        sub.const_str_values = self.const_str_values.clone();
         sub.std_fn_aliases = self.std_fn_aliases.clone();
         sub.use_aliases = self.use_aliases.clone();
         sub.inline_mods = self.inline_mods.clone();

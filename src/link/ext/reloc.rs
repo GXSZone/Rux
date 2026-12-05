@@ -349,7 +349,10 @@ pub(crate) fn apply_ext_static_reloc(
             if patch_off + 8 > buf.len() {
                 return Err(format!("PC64 reloc at {} out of bounds", patch_off));
             }
-            let val = s.wrapping_add(addend).wrapping_sub(p);
+            let val = s
+                .wrapping_add(addend)
+                .wrapping_add(implicit_i64()?)
+                .wrapping_sub(p);
             buf[patch_off..patch_off + 8].copy_from_slice(&(val as u64).to_le_bytes());
             Ok(())
         }

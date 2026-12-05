@@ -476,6 +476,18 @@ fn parse_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sp
 }
 
 fn unescape_rust_string(raw: &str, span: Span) -> Result<String, MacroError> {
+    if let Some(after_r) = raw.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &after_r[hashes..];
+        if after_hashes.starts_with('"') && after_hashes.len() >= 2 + hashes {
+            let content_end = after_hashes.len() - 1 - hashes;
+            if after_hashes[content_end..].starts_with('"')
+                && after_hashes[content_end + 1..].bytes().all(|b| b == b'#')
+            {
+                return Ok(after_hashes[1..content_end].to_string());
+            }
+        }
+    }
     if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
         return Err(MacroError::new("invalid string literal", span));
     }

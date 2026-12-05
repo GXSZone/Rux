@@ -4,6 +4,7 @@
 //! `sugar`, `state`, `parser`, `ty`, `expr`, `control`, and `lvalue` (never referencing `items` upward).
 
 mod control;
+mod for_ext;
 mod let_else;
 mod lvalue;
 
@@ -32,6 +33,20 @@ impl<'a> PodParser<'a> {
         let expr = self.parse_expr(0);
         self.expected_int_ty = prev_exp_int;
         let semi = self.expect(TokenKind::Semi, "`;`");
+        if const_ty.strip_ref() == TypeId::STR {
+            if let Some((ExprView::StrLit(str_sym), _)) = self.table.pod.expr_node(expr) {
+                let s_val = self.table.symbols.resolve(str_sym).to_string();
+                self.const_str_values.insert(short_sym, s_val.clone());
+                self.const_str_values.insert(qual_sym, s_val.clone());
+                self.table.cold.push_const_str(qual_sym, s_val);
+                self.table.constants.push(ConstDef {
+                    name: qual_sym,
+                    value: 0,
+                    span: Span::new(kw.span.start, semi.span.end),
+                });
+                return;
+            }
+        }
         if Self::is_64bit_int_ty(const_ty) {
             let bits = eval_const_expr64(
                 &self.table,
@@ -194,6 +209,26 @@ impl<'a> PodParser<'a> {
             let (parsed_ty, parsed_borrow) = self.parse_type_with_borrow();
             ty = parsed_ty;
             let_borrow = parsed_borrow;
+        }
+        if self.peek().kind == TokenKind::Semi {
+            let semi = self.advance();
+            let eff_ty = if ty != TypeId::UNKNOWN { ty } else { TypeId::I32 };
+            let init_expr = self.table.pod.push_expr(ExprView::IntLit(0), semi.span);
+            if let Some(bk) = let_borrow {
+                self.ref_params.insert(name);
+                self.ref_param_kinds.insert(name, bk);
+            }
+            let reg_ty = self.register_let_binding_types(name, eff_ty, init_expr);
+            out.push((
+                StmtView::Let {
+                    name,
+                    mutable: true,
+                    ty: reg_ty,
+                    init: init_expr,
+                },
+                Span::new(kw.span.start, semi.span.end),
+            ));
+            return;
         }
         self.expect(TokenKind::Eq, "`=`");
 
@@ -475,6 +510,17 @@ impl<'a> PodParser<'a> {
                     .iter()
                     .find(|f| f.name == callee)
                     .map(|f| f.return_ty)
+                    .or_else(|| {
+                        self.table
+                            .cold
+                            .pools()
+                            .ext
+                            .view()
+                            .extern_fns
+                            .iter()
+                            .find(|ef| ef.local_name == callee)
+                            .map(|ef| ef.return_ty)
+                    })
                 {
                     if ret_ty != TypeId::UNKNOWN && ret_ty != TypeId::UNIT {
                         ty = ret_ty;

@@ -416,7 +416,14 @@ impl<'a> PodParser<'a> {
                     "atomic::store" | "atomic::fence" | "atomic::compiler_fence" => {
                         Some(TypeId::UNIT)
                     }
-                    "__rux_str_starts_with" => Some(TypeId::BOOL),
+                    "__rux_str_starts_with" | "__rux_str_ends_with" => Some(TypeId::BOOL),
+                    "String::clone" => Some(TypeId::STRING),
+                    "String::chars" | "str::chars" | "std::str::chars" => {
+                        Some(TypeId::vec_of(TypeId::CHAR))
+                    }
+                    "String::lines" | "str::lines" | "std::str::lines" => {
+                        Some(TypeId::vec_of(TypeId::STRING))
+                    }
                     "__rux_str_trim" => {
                         if arg_count >= 1 {
                             let arg0 = self.table.pod.expr_list(list_start, arg_count)[0];
@@ -465,10 +472,30 @@ impl<'a> PodParser<'a> {
                         let recv = self.table.pod.expr_list(list_start, arg_count)[0];
                         if let Some(TypeKind::Vec(elem_ty)) = self
                             .resolve_expr_type_inner(recv, overrides, depth + 1)
-                            .map(|t| t.classify())
+                            .map(|t| t.strip_ref().classify())
                         {
                             if elem_ty != TypeId::I32 && elem_ty != TypeId::UNKNOWN {
                                 let name_str = format!("__Option_{}", self.format_type_mangle(elem_ty));
+                                if let Some((i, _)) = self.lookup_enum_by_name(&name_str) {
+                                    return Some(TypeId::enum_type(i as u32));
+                                }
+                            }
+                        }
+                        self.lookup_enum_by_name("Option")
+                            .map(|(i, _)| TypeId::enum_type(i as u32))
+                    }
+                    "Vec::get" | "Vec::first" | "Vec::last" if arg_count >= 1 => {
+                        let recv = self.table.pod.expr_list(list_start, arg_count)[0];
+                        if let Some(rty) = self.resolve_expr_type_inner(recv, overrides, depth + 1) {
+                            let bare = rty.strip_ref();
+                            let elem_opt = bare.slice_elem_ty().or_else(|| match bare.classify() {
+                                TypeKind::Vec(e) | TypeKind::Array(e, _) => Some(e),
+                                _ => None,
+                            });
+                            if let Some(elem_ty) = elem_opt.filter(|&e| e != TypeId::UNKNOWN) {
+                                let ref_ty = TypeId::ref_of_elem(elem_ty, BorrowKind::Shared);
+                                let name_str =
+                                    format!("__Option_{}", self.format_type_mangle(ref_ty));
                                 if let Some((i, _)) = self.lookup_enum_by_name(&name_str) {
                                     return Some(TypeId::enum_type(i as u32));
                                 }
@@ -798,56 +825,6 @@ impl<'a> PodParser<'a> {
         None
     }
 
-    pub(in crate::syntax) fn record_match_hint_from_arm_types(
-        &mut self,
-        match_expr: ExprId,
-        arm_hints: &[(ExprId, Option<TypeId>)],
-    ) {
-        let mut fallback: Option<TypeId> = None;
-        for &(body, ty_opt) in arm_hints {
-            if let Some(ty) = ty_opt {
-                if ty != TypeId::UNKNOWN && ty != TypeId::UNIT {
-                    let is_dummy_zero = matches!(
-                        self.table.pod.expr_node(body).map(|(v, _)| v),
-                        Some(ExprView::IntLit(0))
-                    );
-                    if !is_dummy_zero || ty != TypeId::I32 {
-                        self.match_type_hints.insert(match_expr, ty);
-                        return;
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(ty);
-                    }
-                }
-            }
-        }
-        if let Some(fb) = fallback {
-            self.match_type_hints.insert(match_expr, fb);
-        }
-    }
-
-    pub(in crate::syntax) fn infer_expr_struct_idx(&self, expr: ExprId) -> Option<usize> {
-        let ty = self.resolve_expr_type(expr)?;
-        if let Some(cidx) = ty.strip_ref().closure_idx() {
-            return self
-                .table
-                .cold
-                .closure_meta(cidx)
-                .and_then(|m| m.env_struct_idx);
-        }
-        if let Some(midx) = ty.strip_ref().future_sm_idx() {
-            return self
-                .table
-                .cold
-                .async_machine_meta(midx)
-                .and_then(|m| m.state_struct_idx);
-        }
-        match ty.classify() {
-            TypeKind::Struct(sidx) => Some(sidx),
-            _ => None,
-        }
-    }
-
     pub(in crate::syntax) fn infer_expr_type_hint(&self, expr: ExprId) -> TypeId {
         self.resolve_expr_type(expr).unwrap_or(TypeId::I32)
     }
@@ -1020,11 +997,19 @@ impl<'a> PodParser<'a> {
                         let rty = self.resolve_expr_type(recv)?;
                         match cname {
                             "Vec::pop" => {
-                                if let TypeKind::Vec(elem) = rty.classify() {
+                                if let TypeKind::Vec(elem) = rty.strip_ref().classify() {
                                     Some((elem, false))
                                 } else {
                                     None
                                 }
+                            }
+                            "Vec::get" | "Vec::first" | "Vec::last" => {
+                                let bare = rty.strip_ref();
+                                let elem_opt = bare.slice_elem_ty().or_else(|| match bare.classify() {
+                                    TypeKind::Vec(elem) | TypeKind::Array(elem, _) => Some(elem),
+                                    _ => None,
+                                });
+                                elem_opt.map(|elem| (TypeId::ref_of_elem(elem, BorrowKind::Shared), true))
                             }
                             "HashMap::get" => {
                                 if let TypeKind::Map(_, vty) = rty.classify() {
@@ -1072,7 +1057,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(super) fn expr_is_borrowed_scrutinee(&self, expr: ExprId) -> bool {
+    pub(in crate::syntax) fn expr_is_borrowed_scrutinee(&self, expr: ExprId) -> bool {
         match self.table.pod.expr_node(expr).map(|(v, _)| v) {
             Some(ExprView::Borrow { .. } | ExprView::BorrowField { .. }) => true,
             Some(ExprView::Var(s)) => self.ref_params.contains(&s),

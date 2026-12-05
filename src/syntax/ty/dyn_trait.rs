@@ -5,13 +5,13 @@
 //! `parser`, and `state`.
 
 use crate::core::cold_meta::{
-    DynCallMeta, DynTraitSpec, TraitDefExt, TraitExtKey, TraitMethodSig, VTableMeta,
+    DynTraitSpec, TraitDefExt, TraitExtKey, TraitMethodSig, VTableMeta,
 };
 use crate::core::pod_ast::{ExprView, FnAttrFlags, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::state::{ParseError, PodParser};
 
-fn strip_trait_short(name: &str) -> &str {
+pub(super) fn strip_trait_short(name: &str) -> &str {
     name.rsplit_once("::").map(|(_, s)| s).unwrap_or(name)
 }
 
@@ -131,7 +131,7 @@ impl<'a> PodParser<'a> {
         )
     }
 
-    fn resolve_dyn_trait_ext(&self, trait_name: SymbolId) -> Option<&TraitDefExt> {
+    pub(super) fn resolve_dyn_trait_ext(&self, trait_name: SymbolId) -> Option<&TraitDefExt> {
         if let Some(ext) = self.table.cold.find_trait_ext(TraitExtKey::Name(trait_name)) {
             return Some(ext);
         }
@@ -142,7 +142,7 @@ impl<'a> PodParser<'a> {
         })
     }
 
-    fn substitute_dyn_sig_ty(&self, ty: TypeId, spec: &DynTraitSpec) -> TypeId {
+    pub(super) fn substitute_dyn_sig_ty(&self, ty: TypeId, spec: &DynTraitSpec) -> TypeId {
         if let Some((inner, mutable)) = ty.strip_one_raw_ptr() {
             let sub = self.substitute_dyn_sig_ty(inner, spec);
             return if sub == inner {
@@ -261,6 +261,19 @@ impl<'a> PodParser<'a> {
                     let drop_sym = self.table.symbols.intern(&drop_name);
                     if self.table.functions.iter().any(|f| f.name == drop_sym) {
                         return Some(drop_sym);
+                    }
+                    if let Some(ext_link) = self
+                        .table
+                        .cold
+                        .pools()
+                        .ext
+                        .view()
+                        .extern_fns
+                        .iter()
+                        .find(|ef| ef.local_name == drop_sym)
+                        .map(|ef| ef.link_name.clone())
+                    {
+                        return Some(self.table.symbols.intern(&ext_link));
                     }
                 }
             }
@@ -480,39 +493,80 @@ impl<'a> PodParser<'a> {
             .map(|c| c.target_prefix.clone())
             .unwrap_or_else(|| self.concrete_ty_to_prefix(concrete_ty));
 
-        let trait_methods: Vec<TraitMethodSig> = self
-            .resolve_dyn_trait_ext(spec.trait_name)
-            .map(|ext| ext.methods.clone())
-            .unwrap_or_default();
-
         let use_direct_agg = self.is_agg_vtable_self_ty(concrete_ty);
-        let mut method_fn_names = Vec::with_capacity(trait_methods.len());
-        for m_sig in &trait_methods {
-            let mname = self.table.symbols.resolve(m_sig.name).to_string();
-            let _ = self.ensure_trait_default_method_monomorphized(&target_prefix, &mname);
-            let full_name = format!("{}::{}", target_prefix, mname);
-            let full_sym = self.table.symbols.intern(&full_name);
-            let fn_exists = self.table.functions.iter().any(|f| f.name == full_sym);
-            if fn_exists {
-                if use_direct_agg {
-                    method_fn_names.push(full_sym);
+        let mut method_fn_names = Vec::new();
+        let closure_idx_opt = concrete_ty.closure_idx().or_else(|| {
+            if let TypeKind::Struct(sidx) = concrete_ty.classify() {
+                self.closure_env_by_struct.get(&sidx).map(|&(cidx, _, _)| cidx)
+            } else {
+                None
+            }
+        });
+        if let Some(cidx) = closure_idx_opt {
+            if matches!(trait_short.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                if let Some(cm) = self.table.cold.closure_meta(cidx) {
+                    let target_fn = match trait_short.as_str() {
+                        "Fn" => cm.call_fn_name,
+                        "FnMut" => cm.call_mut_fn_name,
+                        _ => cm.call_once_fn_name,
+                    };
+                    if target_fn != SymbolId::NONE {
+                        method_fn_names.push(target_fn);
+                    }
+                }
+            }
+        }
+        if method_fn_names.is_empty() {
+            let trait_methods: Vec<TraitMethodSig> = self
+                .resolve_dyn_trait_ext(spec.trait_name)
+                .map(|ext| ext.methods.clone())
+                .unwrap_or_default();
+
+            method_fn_names.reserve(trait_methods.len());
+            for m_sig in &trait_methods {
+                let mname = self.table.symbols.resolve(m_sig.name).to_string();
+                let _ = self.ensure_trait_default_method_monomorphized(&target_prefix, &mname);
+                let full_name = format!("{}::{}", target_prefix, mname);
+                let full_sym = self.table.symbols.intern(&full_name);
+                let fn_exists_local = self.table.functions.iter().any(|f| f.name == full_sym);
+                let ext_link_name = if fn_exists_local {
+                    None
                 } else {
-                    let resolved_params: Vec<TypeId> = m_sig
-                        .param_types
+                    self.table
+                        .cold
+                        .pools()
+                        .ext
+                        .view()
+                        .extern_fns
                         .iter()
-                        .map(|&pt| self.substitute_dyn_sig_ty(pt, &spec))
-                        .collect();
-                    let resolved_ret = self.substitute_dyn_sig_ty(m_sig.return_ty, &spec);
-                    let thunk_sym = self.synthesize_scalar_vtable_method_thunk(
-                        concrete_ty,
-                        spec.trait_name,
-                        full_sym,
-                        m_sig,
-                        &resolved_params,
-                        resolved_ret,
-                        sp,
-                    );
-                    method_fn_names.push(thunk_sym);
+                        .find(|ef| ef.local_name == full_sym)
+                        .map(|ef| ef.link_name.clone())
+                };
+                if fn_exists_local || ext_link_name.is_some() {
+                    if use_direct_agg {
+                        let target_sym = match ext_link_name {
+                            Some(link) => self.table.symbols.intern(&link),
+                            None => full_sym,
+                        };
+                        method_fn_names.push(target_sym);
+                    } else {
+                        let resolved_params: Vec<TypeId> = m_sig
+                            .param_types
+                            .iter()
+                            .map(|&pt| self.substitute_dyn_sig_ty(pt, &spec))
+                            .collect();
+                        let resolved_ret = self.substitute_dyn_sig_ty(m_sig.return_ty, &spec);
+                        let thunk_sym = self.synthesize_scalar_vtable_method_thunk(
+                            concrete_ty,
+                            spec.trait_name,
+                            full_sym,
+                            m_sig,
+                            &resolved_params,
+                            resolved_ret,
+                            sp,
+                        );
+                        method_fn_names.push(thunk_sym);
+                    }
                 }
             }
         }
@@ -538,6 +592,40 @@ impl<'a> PodParser<'a> {
         })
     }
 
+    pub(super) fn unwrap_box_dyn_trait_syntax(&self, ty: TypeId) -> Option<TypeId> {
+        let TypeKind::Struct(sidx) = ty.strip_ref().classify() else {
+            return None;
+        };
+        let sd = self.table.structs.get(sidx)?;
+        let sn = self.table.symbols.resolve(sd.name);
+        let short = sn.rsplit("::").next().unwrap_or(sn);
+        if !(short == "Box" || short.starts_with("Box__") || short.starts_with("Box<")) {
+            return None;
+        }
+        sd.fields
+            .first()
+            .and_then(|f| f.ty.strip_one_raw_ptr())
+            .map(|(pt, _)| pt)
+            .filter(|pt| pt.is_dyn_trait())
+    }
+
+    fn unwrap_box_concrete_syntax(&self, ty: TypeId) -> Option<TypeId> {
+        let TypeKind::Struct(sidx) = ty.strip_ref().classify() else {
+            return None;
+        };
+        let sd = self.table.structs.get(sidx)?;
+        let sn = self.table.symbols.resolve(sd.name);
+        let short = sn.rsplit("::").next().unwrap_or(sn);
+        if !(short == "Box" || short.starts_with("Box__") || short.starts_with("Box<")) {
+            return None;
+        }
+        sd.fields
+            .first()
+            .and_then(|f| f.ty.strip_one_raw_ptr())
+            .map(|(pt, _)| pt)
+            .filter(|pt| !pt.is_dyn_trait())
+    }
+
     /// Coerces an expression (or composite literal elements) when an expected type requires
     /// concrete-to-`dyn Trait` unsizing.
     pub(in crate::syntax) fn coerce_expr_for_expected_ty(
@@ -549,8 +637,73 @@ impl<'a> PodParser<'a> {
         if expr == ExprId::NONE || expected_ty == TypeId::UNKNOWN {
             return expr;
         }
-        if expected_ty.is_dyn_fat_ptr() {
+        if expected_ty.is_dyn_fat_ptr() || self.unwrap_box_dyn_trait_syntax(expected_ty).is_some() {
             return self.coerce_expr_to_dyn(expr, expected_ty, sp);
+        }
+        if expected_ty.strip_ref() == TypeId::STR {
+            if let Some(act_ty) = self.resolve_expr_type(expr) {
+                if let TypeKind::Struct(sidx) = act_ty.strip_ref().classify() {
+                    if let Some(sname) = self
+                        .table
+                        .structs
+                        .get(sidx)
+                        .map(|s| self.table.symbols.resolve(s.name).to_string())
+                    {
+                        let short = sname.rsplit("::").next().unwrap_or(&sname);
+                        if matches!(short, "Path" | "PathBuf") {
+                            return self.push_recv_call(
+                                &format!("{}::as_str", sname),
+                                expr,
+                                &[],
+                                sp,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let TypeKind::Vec(elem_ty) = expected_ty.strip_ref().classify() {
+            if let Some((ExprView::ArrayLit { list_start, list_len }, node_sp)) =
+                self.table.pod.expr_node(expr)
+            {
+                let elems = self.table.pod.expr_list(list_start, list_len).to_vec();
+                let tmp_sym = self.fresh_synth_sym("slice_vec");
+                self.vec_vars.insert(tmp_sym, elem_ty);
+                let new_callee = self.table.symbols.intern("Vec::new");
+                let init_call = self.table.pod.push_expr(
+                    ExprView::Call {
+                        callee: new_callee,
+                        list_start: 0,
+                        arg_count: 0,
+                    },
+                    node_sp,
+                );
+                self.pending_stmts.push((
+                    crate::core::pod_ast::StmtView::Let {
+                        name: tmp_sym,
+                        mutable: true,
+                        ty: TypeId::vec_of(elem_ty),
+                        init: init_call,
+                    },
+                    node_sp,
+                ));
+                for el in elems {
+                    let eff_el = self.coerce_expr_for_expected_ty(el, elem_ty, self.span_of(el));
+                    self.pending_stmts.push(crate::syntax::sugar::emit_vec_push_stmt(
+                        &mut self.table,
+                        tmp_sym,
+                        eff_el,
+                        node_sp,
+                    ));
+                }
+                if let Some(bk) = expected_ty.borrow_kind() {
+                    return self
+                        .table
+                        .pod
+                        .push_expr(ExprView::Borrow { kind: bk, target: tmp_sym }, sp);
+                }
+                return self.table.pod.push_expr(ExprView::Var(tmp_sym), sp);
+            }
         }
         if let TypeKind::Array(elem_ty, _) = expected_ty.classify() {
             if elem_ty.is_dyn_fat_ptr() {
@@ -632,6 +785,18 @@ impl<'a> PodParser<'a> {
         expr
     }
 
+    pub(in crate::syntax) fn coerce_args_for_expected_params(
+        &mut self,
+        args: &mut [ExprId],
+        expected_params: &[TypeId],
+    ) {
+        for (arg, &exp_ty) in args.iter_mut().zip(expected_params.iter()) {
+            if exp_ty != TypeId::UNKNOWN {
+                *arg = self.coerce_expr_for_expected_ty(*arg, exp_ty, self.span_of(*arg));
+            }
+        }
+    }
+
     /// Coerces an expression to a target `dyn Trait` fat-pointer type when applicable,
     /// recursively handling `if`, block, and `unsafe` control-flow wrappers.
     pub(in crate::syntax) fn coerce_expr_to_dyn(
@@ -640,10 +805,17 @@ impl<'a> PodParser<'a> {
         target_ty: TypeId,
         sp: Span,
     ) -> ExprId {
-        if expr == ExprId::NONE || !target_ty.is_dyn_fat_ptr() {
+        if expr == ExprId::NONE
+            || (!target_ty.is_dyn_fat_ptr()
+                && self.unwrap_box_dyn_trait_syntax(target_ty).is_none())
+        {
             return expr;
         }
-        let (target_dyn_ty, target_is_mut) = if target_ty.is_explicit_ref() {
+        let (target_dyn_ty, target_is_mut) = if let Some(dyn_inner) =
+            self.unwrap_box_dyn_trait_syntax(target_ty)
+        {
+            (dyn_inner, true)
+        } else if target_ty.is_explicit_ref() {
             (
                 target_ty.strip_one_ref(),
                 target_ty.borrow_kind() == Some(BorrowKind::Mutable),
@@ -764,6 +936,9 @@ impl<'a> PodParser<'a> {
         }
 
         let concrete_ty = match src_ty {
+            Some(st) if self.unwrap_box_concrete_syntax(st).is_some() => {
+                self.unwrap_box_concrete_syntax(st).unwrap_or(st)
+            }
             Some(st) if st.is_raw_ptr() => {
                 st.strip_one_raw_ptr().map(|(inner, _)| inner).unwrap_or(st)
             }
@@ -787,126 +962,6 @@ impl<'a> PodParser<'a> {
                 expr,
                 vtable_spec_idx,
                 is_mut: target_is_mut,
-            },
-            sp,
-        )
-    }
-
-    /// Resolves expected explicit argument types when calling `mname` on a `dyn Trait` fat pointer.
-    pub(in crate::syntax) fn dyn_call_expected_params(
-        &self,
-        recv_ty: TypeId,
-        mname: &str,
-    ) -> Option<Vec<TypeId>> {
-        let dyn_ty = if recv_ty.is_explicit_ref() {
-            recv_ty.strip_one_ref()
-        } else if let Some((inner, _)) = recv_ty.strip_one_raw_ptr() {
-            inner
-        } else {
-            return None;
-        };
-        let dyn_spec_idx = dyn_ty.dyn_trait_idx()?;
-        let spec = self.table.cold.pools().dyn_traits.get(dyn_spec_idx as usize)?;
-        let trait_ext = self.resolve_dyn_trait_ext(spec.trait_name)?;
-        let m_sig = trait_ext
-            .methods
-            .iter()
-            .find(|m| self.table.symbols.resolve(m.name) == mname)?;
-        Some(
-            m_sig
-                .param_types
-                .iter()
-                .map(|&pt| self.substitute_dyn_sig_ty(pt, spec))
-                .collect(),
-        )
-    }
-
-    /// Lowers a method call on `&dyn Trait` / `&mut dyn Trait` (or raw dyn pointer) into `ExprView::DynCall`.
-    pub(in crate::syntax) fn lower_dyn_method_call(
-        &mut self,
-        receiver: ExprId,
-        recv_ty: TypeId,
-        mname: &str,
-        args: &[ExprId],
-        sp: Span,
-    ) -> ExprId {
-        let dyn_ty = if recv_ty.is_explicit_ref() {
-            recv_ty.strip_one_ref()
-        } else {
-            recv_ty.strip_one_raw_ptr().map(|(i, _)| i).unwrap_or(recv_ty)
-        };
-        let m_sym = self.table.symbols.intern(mname);
-        let (trait_name, method_slot, receiver_borrow, param_types, return_ty) = if let Some(spec) =
-            dyn_ty
-                .dyn_trait_idx()
-                .and_then(|idx| self.table.cold.pools().dyn_traits.get(idx as usize))
-                .cloned()
-        {
-            if let Some(trait_ext) = self.resolve_dyn_trait_ext(spec.trait_name) {
-                if let Some((slot, m_sig)) = trait_ext
-                    .methods
-                    .iter()
-                    .enumerate()
-                    .find(|(_, m)| self.table.symbols.resolve(m.name) == mname)
-                {
-                    let params = m_sig
-                        .param_types
-                        .iter()
-                        .map(|&pt| self.substitute_dyn_sig_ty(pt, &spec))
-                        .collect();
-                    let ret = self.substitute_dyn_sig_ty(m_sig.return_ty, &spec);
-                    (
-                        spec.trait_name,
-                        slot as u16,
-                        m_sig.receiver_borrow.unwrap_or(BorrowKind::Shared),
-                        params,
-                        ret,
-                    )
-                } else {
-                    (
-                        spec.trait_name,
-                        u16::MAX,
-                        BorrowKind::Shared,
-                        Vec::new(),
-                        TypeId::UNKNOWN,
-                    )
-                }
-            } else {
-                (
-                    spec.trait_name,
-                    u16::MAX,
-                    BorrowKind::Shared,
-                    Vec::new(),
-                    TypeId::UNKNOWN,
-                )
-            }
-        } else {
-            (
-                SymbolId::NONE,
-                u16::MAX,
-                BorrowKind::Shared,
-                Vec::new(),
-                TypeId::UNKNOWN,
-            )
-        };
-
-        let dyn_call_idx = self.table.cold.push_dyn_call(DynCallMeta {
-            dyn_ty,
-            trait_name,
-            method_name: m_sym,
-            method_slot,
-            receiver_borrow,
-            param_types,
-            return_ty,
-            span: sp,
-        });
-        let (list_start, arg_count) = self.table.pod.push_expr_list(args);
-        self.table.pod.push_expr(
-            ExprView::DynCall {
-                dyn_call_idx,
-                receiver,
-                list_start,
-                arg_count,
             },
             sp,
         )

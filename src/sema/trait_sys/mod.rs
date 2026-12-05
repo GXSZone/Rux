@@ -439,39 +439,31 @@ pub(super) fn collect_normalized_impls(table: &AstTable) -> Vec<NormalizedImpl<'
         }
     }
 
-    let mut extra_idx = table.trait_impls.len() as u32;
-    let mut misses = 0u32;
-    while misses < 16 {
-        if let Some(ext) = table.cold.pools().trait_impl_exts.iter().find(|i| i.impl_idx == extra_idx) {
-            misses = 0;
-            if !covered_ext_indices.contains(&ext.impl_idx) {
-                covered_ext_indices.insert(ext.impl_idx);
-                let target_ty = if ext.target_ty != TypeId::UNKNOWN {
-                    ext.target_ty
-                } else {
-                    resolve_named_type(table, ext.target_name)
-                };
-                let is_imported_from_extern = table.imports.iter().any(|imp| {
+    for ext in table.cold.pools().trait_impl_exts {
+        if covered_ext_indices.insert(ext.impl_idx) {
+            let target_ty = if ext.target_ty != TypeId::UNKNOWN {
+                ext.target_ty
+            } else {
+                resolve_named_type(table, ext.target_name)
+            };
+            let is_imported_from_extern = ext.impl_idx >= 0x4000_0000
+                || table.imports.iter().any(|imp| {
                     imp.item_name == Some(ext.trait_name) || imp.item_name == Some(ext.target_name)
                 });
-                out.push(NormalizedImpl {
-                    trait_name: ext.trait_name,
-                    trait_args: ext.trait_args.clone(),
-                    target_ty,
-                    target_name: ext.target_name,
-                    generic_params: &ext.generic_params,
-                    where_clauses: &ext.where_clauses,
-                    assoc_types: &ext.assoc_types,
-                    implemented_methods: &[],
-                    is_negative: ext.is_negative,
-                    is_imported_from_extern,
-                    span: ext.span,
-                });
-            }
-        } else {
-            misses += 1;
+            out.push(NormalizedImpl {
+                trait_name: ext.trait_name,
+                trait_args: ext.trait_args.clone(),
+                target_ty,
+                target_name: ext.target_name,
+                generic_params: &ext.generic_params,
+                where_clauses: &ext.where_clauses,
+                assoc_types: &ext.assoc_types,
+                implemented_methods: &[],
+                is_negative: ext.is_negative,
+                is_imported_from_extern,
+                span: ext.span,
+            });
         }
-        extra_idx += 1;
     }
 
     out

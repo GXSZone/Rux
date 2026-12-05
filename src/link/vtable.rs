@@ -7,7 +7,7 @@ use crate::mir::MirVTable;
 use std::collections::HashMap;
 
 /// Converts `MirModule::vtables` into linker-ready [`LinkVTable`] carriers.
-pub(super) fn link_vtables_from_mir(mir_vtables: &[MirVTable]) -> Vec<LinkVTable> {
+pub fn link_vtables_from_mir(mir_vtables: &[MirVTable]) -> Vec<LinkVTable> {
     mir_vtables
         .iter()
         .map(|vt| LinkVTable {

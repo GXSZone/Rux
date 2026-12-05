@@ -82,6 +82,16 @@ impl MirOptimizer {
         debug_meta: Option<&mut crate::core::debug_info::MirFnDebugMeta>,
     ) -> (Vec<MirInst>, MirOptStats) {
         let mut stats = MirOptStats { raw_inst_count: mir.len(), ..Default::default() };
+        if mir.len() > 12_000 {
+            let mut cur = mir.to_vec();
+            cur = pass_canonical_renumber_with_pools(
+                &cur,
+                inline_asms.as_deref_mut(),
+                call_args_pool,
+            );
+            stats.opt_inst_count = cur.len();
+            return (cur, stats);
+        }
         let mut cur = super::slot_promo::pass_promote_loop_scalar_slots(mir, call_args_pool, ptr_offsets);
         let mut prev = Vec::with_capacity(cur.len() + 16);
         let mut scratch = Vec::with_capacity(cur.len() + 16);

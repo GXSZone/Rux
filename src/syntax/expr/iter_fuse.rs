@@ -3,6 +3,7 @@
 //! Boundary invariant: depends strictly one-way on `crate::core` and `crate::syntax::sugar`
 //! (zero cyclic imports upward into `parser`, `expr`, `stmt`, or `items`).
 
+use super::iter_ext::wrap_filter_map_some_match;
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::sugar::{build_elem_borrow_expr, emit_for_range_loop, emit_vec_push_stmt};
@@ -23,6 +24,16 @@ pub(in crate::syntax) enum IterStage {
     BindEnumIdx { idx_sym: SymbolId },
     Filter { elem_sym: SymbolId, pred_expr: ExprId },
     Map { elem_sym: SymbolId, map_expr: ExprId, out_ty: TypeId },
+    FilterMap {
+        closure_init: ExprId,
+        call_fn: SymbolId,
+        env_ty: TypeId,
+        tuple_ty: TypeId,
+        out_enum_ty: TypeId,
+        out_elem_ty: TypeId,
+        is_enumerated: bool,
+        use_mut_env: bool,
+    },
 }
 
 /// Terminal consumer ending a fused iterator chain (`fold`, `sum`, `count`, `collect`).
@@ -92,14 +103,40 @@ pub(in crate::syntax) struct ForHashMapLoopSpec {
 }
 
 fn is_elem_non_copy(table: &AstTable, ty: TypeId) -> bool {
-    if ty == TypeId::STRING || matches!(ty.classify(), TypeKind::Vec(_) | TypeKind::Map(_, _)) {
+    is_elem_non_copy_depth(table, ty, 0)
+}
+
+fn is_elem_non_copy_depth(table: &AstTable, ty: TypeId, depth: usize) -> bool {
+    if depth >= 12 {
+        return false;
+    }
+    let bare = ty.strip_ref();
+    if bare == TypeId::STRING || matches!(bare.classify(), TypeKind::Vec(_) | TypeKind::Map(_, _))
+    {
         return true;
     }
-    if let TypeKind::Struct(sidx) = ty.classify() {
-        return table.struct_has_drop(sidx)
-            || !table.structs.get(sidx).map(|s| s.is_copy).unwrap_or(true);
+    if let Some(tidx) = bare.tuple_idx() {
+        return table.cold.tuple_meta(tidx).is_some_and(|m| {
+            !m.is_copy
+                || m.elem_types
+                    .iter()
+                    .any(|&e| is_elem_non_copy_depth(table, e, depth + 1))
+        });
     }
-    false
+    match bare.classify() {
+        TypeKind::Struct(sidx) => {
+            table.struct_has_drop(sidx)
+                || !table.structs.get(sidx).map(|s| s.is_copy).unwrap_or(true)
+        }
+        TypeKind::Enum(eidx) => table.enums.get(eidx).is_some_and(|ed| {
+            ed.variants.iter().any(|v| {
+                v.payload_types
+                    .iter()
+                    .any(|&pt| is_elem_non_copy_depth(table, pt, depth + 1))
+            })
+        }),
+        _ => false,
+    }
 }
 
 fn make_stage_elem_init(
@@ -241,7 +278,17 @@ fn wrap_iter_stages_body(
         IterSourceKind::Slice => TypeId::I32,
         IterSourceKind::Vec(ty) | IterSourceKind::Array(ty, _) => ty,
     };
-    let mut frames: Vec<(Vec<(StmtView, Span)>, ExprId)> = Vec::new();
+    enum IterWrapFrame {
+        Filter(ExprId),
+        FilterMapSome {
+            opt_sym: SymbolId,
+            opt_enum_sym: SymbolId,
+            some_sym: SymbolId,
+            val_sym: SymbolId,
+        },
+    }
+
+    let mut frames: Vec<(Vec<(StmtView, Span)>, IterWrapFrame)> = Vec::new();
     let mut cur_stmts: Vec<(StmtView, Span)> = Vec::new();
     let mut active_sym = init_item_sym;
     let mut active_ty = elem_ty;
@@ -250,7 +297,7 @@ fn wrap_iter_stages_body(
     let mut seen_filter = false;
     let mut active_enum_sym: Option<SymbolId> = None;
 
-    for &stage in stages {
+    for (stage_idx, &stage) in stages.iter().enumerate() {
         match stage {
             IterStage::Copied => {}
             IterStage::Enumerate { idx_sym } => {
@@ -350,7 +397,7 @@ fn wrap_iter_stages_body(
                     active_sym = elem_sym;
                 }
                 seen_filter = true;
-                frames.push((std::mem::take(&mut cur_stmts), pred_expr));
+                frames.push((std::mem::take(&mut cur_stmts), IterWrapFrame::Filter(pred_expr)));
             }
             IterStage::Map {
                 elem_sym,
@@ -389,24 +436,170 @@ fn wrap_iter_stages_body(
                 active_ty = out_ty;
                 is_borrowed_elem = false;
             }
+            IterStage::FilterMap {
+                closure_init,
+                call_fn,
+                env_ty,
+                tuple_ty,
+                out_enum_ty,
+                out_elem_ty,
+                is_enumerated,
+                use_mut_env,
+            } => {
+                let env_sym = table
+                    .symbols
+                    .intern(&format!("__fm_env_{}_{}", loop_idx_sym.0, stage_idx));
+                pre_loop_stmts.push((
+                    StmtView::Let {
+                        name: env_sym,
+                        mutable: use_mut_env,
+                        ty: env_ty,
+                        init: closure_init,
+                    },
+                    sp,
+                ));
+                let elem_e = make_stage_elem_init(
+                    table,
+                    coll_sym,
+                    loop_idx_sym,
+                    active_sym,
+                    is_borrowed_elem,
+                    sp,
+                );
+                let arg_e = if is_enumerated {
+                    let idx_raw = match active_enum_sym {
+                        Some(s) => table.pod.push_expr(ExprView::Var(s), sp),
+                        None => table.pod.push_expr(ExprView::Var(loop_idx_sym), sp),
+                    };
+                    let idx_usize = table.pod.push_expr(
+                        ExprView::Cast {
+                            expr: idx_raw,
+                            ty: TypeId::USIZE,
+                        },
+                        sp,
+                    );
+                    let (tls, tlc) = table.pod.push_expr_list(&[idx_usize, elem_e]);
+                    let tup_lit = table.pod.push_expr(
+                        ExprView::TupleLit {
+                            list_start: tls,
+                            list_len: tlc,
+                        },
+                        sp,
+                    );
+                    let arg_sym = table
+                        .symbols
+                        .intern(&format!("__fm_arg_{}_{}", loop_idx_sym.0, stage_idx));
+                    cur_stmts.push((
+                        StmtView::Let {
+                            name: arg_sym,
+                            mutable: false,
+                            ty: tuple_ty,
+                            init: tup_lit,
+                        },
+                        sp,
+                    ));
+                    table.pod.push_expr(ExprView::Var(arg_sym), sp)
+                } else {
+                    elem_e
+                };
+                let env_ref = table.pod.push_expr(
+                    ExprView::Borrow {
+                        kind: if use_mut_env {
+                            BorrowKind::Mutable
+                        } else {
+                            BorrowKind::Shared
+                        },
+                        target: env_sym,
+                    },
+                    sp,
+                );
+                let (cls, clc) = table.pod.push_expr_list(&[env_ref, arg_e]);
+                let opt_call = table.pod.push_expr(
+                    ExprView::Call {
+                        callee: call_fn,
+                        list_start: cls,
+                        arg_count: clc,
+                    },
+                    sp,
+                );
+                let opt_sym = table
+                    .symbols
+                    .intern(&format!("__fm_opt_{}_{}", loop_idx_sym.0, stage_idx));
+                cur_stmts.push((
+                    StmtView::Let {
+                        name: opt_sym,
+                        mutable: false,
+                        ty: out_enum_ty,
+                        init: opt_call,
+                    },
+                    sp,
+                ));
+                let opt_enum_sym = match out_enum_ty.strip_ref().classify() {
+                    TypeKind::Enum(eidx) => table
+                        .enums
+                        .get(eidx)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| table.symbols.intern("Option")),
+                    _ => table.symbols.intern("Option"),
+                };
+                let some_sym = table.symbols.intern("Some");
+                let val_sym = table
+                    .symbols
+                    .intern(&format!("__fm_val_{}_{}", loop_idx_sym.0, stage_idx));
+                frames.push((
+                    std::mem::take(&mut cur_stmts),
+                    IterWrapFrame::FilterMapSome {
+                        opt_sym,
+                        opt_enum_sym,
+                        some_sym,
+                        val_sym,
+                    },
+                ));
+                active_sym = val_sym;
+                active_ty = out_elem_ty;
+                is_borrowed_elem = false;
+                seen_filter = true;
+            }
         }
     }
 
     let tail = make_tail(table, active_sym, active_ty, is_borrowed_elem);
     cur_stmts.extend(tail);
 
-    while let Some((mut outer, pred)) = frames.pop() {
-        let (then_start, then_len_u32) = table.pod.push_stmts(&cur_stmts);
-        outer.push((
-            StmtView::IfStmt {
-                cond: pred,
-                then_start,
-                then_len: then_len_u32 as u16,
-                else_len: 0,
-            },
-            sp,
-        ));
-        cur_stmts = outer;
+    while let Some((mut outer, frame)) = frames.pop() {
+        match frame {
+            IterWrapFrame::Filter(pred) => {
+                let (then_start, then_len_u32) = table.pod.push_stmts(&cur_stmts);
+                outer.push((
+                    StmtView::IfStmt {
+                        cond: pred,
+                        then_start,
+                        then_len: then_len_u32 as u16,
+                        else_len: 0,
+                    },
+                    sp,
+                ));
+                cur_stmts = outer;
+            }
+            IterWrapFrame::FilterMapSome {
+                opt_sym,
+                opt_enum_sym,
+                some_sym,
+                val_sym,
+            } => {
+                wrap_filter_map_some_match(
+                    table,
+                    opt_sym,
+                    opt_enum_sym,
+                    some_sym,
+                    val_sym,
+                    &cur_stmts,
+                    &mut outer,
+                    sp,
+                );
+                cur_stmts = outer;
+            }
+        }
     }
 
     cur_stmts

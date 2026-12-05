@@ -32,6 +32,19 @@ fn qualify_vtable_fn_name(
     module_prefix: Option<&str>,
     sym: SymbolId,
 ) -> String {
+    if !table.functions.iter().any(|f| f.name == sym) {
+        if let Some(ef) = table
+            .cold
+            .pools()
+            .ext
+            .view()
+            .extern_fns
+            .iter()
+            .find(|ef| ef.local_name == sym)
+        {
+            return ef.link_name.clone();
+        }
+    }
     let raw = table.symbols.resolve(sym);
     if let Some(pfx) = module_prefix.filter(|p| !p.is_empty()) {
         if !raw.contains("::")

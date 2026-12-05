@@ -326,17 +326,29 @@ impl<'a> PodParser<'a> {
         &mut self,
         mut cur_elem_ty: TypeId,
         is_slice: bool,
+        starts_enumerated: bool,
     ) -> (Vec<IterStage>, TypeId, Option<SymbolId>, bool) {
         let mut stages = Vec::new();
         let mut last_enum_idx: Option<SymbolId> = None;
+        if starts_enumerated {
+            let idx_sym = self.fresh_synth_sym("enum_idx");
+            last_enum_idx = Some(idx_sym);
+            stages.push(IterStage::Enumerate { idx_sym });
+        }
         let mut is_borrowed_elem = !is_slice && !self.is_copy_type_syntax(cur_elem_ty);
 
         while self.peek().kind == TokenKind::Dot && self.peek_n(1).kind == TokenKind::Ident {
             let mname = self.peek_n_lex(1);
-            if !matches!(mname, "copied" | "cloned" | "enumerate" | "filter" | "map") {
+            if !matches!(
+                mname,
+                "copied" | "cloned" | "enumerate" | "filter" | "map" | "filter_map"
+            ) {
                 break;
             }
             let method = mname.to_string();
+            let method_saved_cursor = self.cursor;
+            let method_saved_err = self.errors.len();
+            let method_saved_pending = self.pending_stmts.len();
             self.advance(); // `.`
             self.advance(); // method
             if self.peek().kind == TokenKind::ColonColon && self.peek_n(1).kind == TokenKind::Lt {
@@ -394,10 +406,88 @@ impl<'a> PodParser<'a> {
                     }
                     self.restore_iter_var_bindings(saved);
                 }
+                "filter_map" => {
+                    let arg_elem_ty = if is_borrowed_elem && !cur_elem_ty.is_explicit_ref() {
+                        TypeId::ref_of_elem(cur_elem_ty, BorrowKind::Shared)
+                    } else {
+                        cur_elem_ty
+                    };
+                    let is_enumerated = last_enum_idx.is_some();
+                    let (tuple_ty, exp_params) = if is_enumerated {
+                        let t_ty = self.intern_tuple_type(
+                            vec![TypeId::USIZE, arg_elem_ty],
+                            self.peek().span,
+                        );
+                        (t_ty, vec![t_ty])
+                    } else {
+                        (TypeId::UNIT, vec![arg_elem_ty])
+                    };
+                    let prev_sig = self.expected_fn_sig.take();
+                    let prev_last_closure = self.last_closure_expr.take();
+                    self.expected_fn_sig = Some((exp_params, TypeId::UNKNOWN));
+                    let parse_expr = self.parse_expr_hook;
+                    let closure_init = parse_expr(self, 0);
+                    self.expected_fn_sig = prev_sig;
+                    let closure_bind = self.last_closure_expr.take();
+                    self.last_closure_expr = prev_last_closure;
+                    self.expect(TokenKind::RParen, "`)`");
+                    let Some((_, binding)) = closure_bind else {
+                        self.cursor = method_saved_cursor;
+                        self.errors.truncate(method_saved_err);
+                        self.pending_stmts.truncate(method_saved_pending);
+                        break;
+                    };
+                    let Some(meta) = self.table.cold.closure_meta(binding.closure_idx).cloned()
+                    else {
+                        self.cursor = method_saved_cursor;
+                        self.errors.truncate(method_saved_err);
+                        self.pending_stmts.truncate(method_saved_pending);
+                        break;
+                    };
+                    let env_ty = meta
+                        .env_struct_idx
+                        .map(|sidx| TypeId::struct_type(sidx as u32))
+                        .unwrap_or(TypeId::I32);
+                    let out_enum_ty = meta.return_ty;
+                    let out_elem_ty = self
+                        .extract_option_some_payload(out_enum_ty)
+                        .unwrap_or(TypeId::I32);
+                    let (call_fn, use_mut_env) = if meta.call_fn_name != SymbolId::NONE {
+                        (meta.call_fn_name, false)
+                    } else if meta.call_mut_fn_name != SymbolId::NONE {
+                        (meta.call_mut_fn_name, true)
+                    } else {
+                        (meta.call_once_fn_name, false)
+                    };
+                    stages.push(IterStage::FilterMap {
+                        closure_init,
+                        call_fn,
+                        env_ty,
+                        tuple_ty,
+                        out_enum_ty,
+                        out_elem_ty,
+                        is_enumerated,
+                        use_mut_env,
+                    });
+                    cur_elem_ty = out_elem_ty;
+                    is_borrowed_elem = false;
+                }
                 _ => break,
             }
         }
         (stages, cur_elem_ty, last_enum_idx, is_borrowed_elem)
+    }
+
+    fn extract_option_some_payload(&self, opt_ty: TypeId) -> Option<TypeId> {
+        let TypeKind::Enum(eidx) = opt_ty.strip_ref().classify() else {
+            return None;
+        };
+        let edef = self.table.enums.get(eidx)?;
+        edef.variants
+            .iter()
+            .find(|v| self.table.symbols.resolve(v.name) == "Some")
+            .and_then(|v| v.payload_types.first().copied())
+            .filter(|&t| t != TypeId::UNKNOWN)
     }
 
     fn resolve_collect_elem_type(&mut self, targs: &[String], fallback: TypeId) -> TypeId {
@@ -428,8 +518,17 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    pub(in crate::syntax) fn parse_for_iter_chain_pending(&mut self, expr: ExprId) -> Option<ExprId> {
-        let source_kind = self.resolve_iter_source_kind(expr)?;
+    pub(in crate::syntax) fn parse_for_iter_chain_pending(
+        &mut self,
+        expr: ExprId,
+        starts_enumerated: bool,
+    ) -> Option<ExprId> {
+        let saved_cursor = self.cursor;
+        let saved_err_len = self.errors.len();
+        let saved_pending_len = self.pending_stmts.len();
+        let Some(source_kind) = self.resolve_iter_source_kind(expr) else {
+            return None;
+        };
         self.expect(TokenKind::LParen, "`(`");
         self.expect(TokenKind::RParen, "`)`");
         let (is_slice, init_elem_ty, array_len) = match source_kind {
@@ -438,7 +537,16 @@ impl<'a> PodParser<'a> {
             IterSourceKind::Array(et, n) => (false, et, Some(n)),
         };
         let (stages, out_elem_ty, enum_idx_sym, _is_borrowed) =
-            self.parse_iter_chain_stages(init_elem_ty, is_slice);
+            self.parse_iter_chain_stages(init_elem_ty, is_slice, starts_enumerated);
+        if stages
+            .iter()
+            .any(|st| matches!(st, IterStage::FilterMap { .. }))
+        {
+            self.cursor = saved_cursor;
+            self.errors.truncate(saved_err_len);
+            self.pending_stmts.truncate(saved_pending_len);
+            return None;
+        }
         let stages_raw = stages
             .into_iter()
             .map(|st| match st {
@@ -453,6 +561,7 @@ impl<'a> PodParser<'a> {
                     out_ty,
                 } => (3u8, elem_sym, map_expr, out_ty),
                 IterStage::BindEnumIdx { idx_sym } => (4u8, idx_sym, ExprId::NONE, TypeId::I32),
+                IterStage::FilterMap { .. } => unreachable!(),
             })
             .collect();
         self.pending_for_iter = Some(PendingForIterChain {
@@ -466,12 +575,16 @@ impl<'a> PodParser<'a> {
         Some(expr)
     }
 
-    pub(in crate::syntax) fn try_parse_fused_iter_chain(&mut self, coll_expr: ExprId) -> Option<ExprId> {
+    pub(in crate::syntax) fn try_parse_fused_iter_chain(
+        &mut self,
+        coll_expr: ExprId,
+        starts_enumerated: bool,
+    ) -> Option<ExprId> {
         let saved_cursor = self.cursor;
         let saved_err_len = self.errors.len();
         let saved_pending_len = self.pending_stmts.len();
 
-        // Consume `()` after `.iter`
+        // Consume `()` after `.iter` or `.enumerate`
         self.expect(TokenKind::LParen, "`(`");
         self.expect(TokenKind::RParen, "`)`");
 
@@ -487,7 +600,7 @@ impl<'a> PodParser<'a> {
             IterSourceKind::Vec(ty) | IterSourceKind::Array(ty, _) => (false, ty),
         };
         let (mut stages, cur_elem_ty, last_enum_idx, is_borrowed_elem) =
-            self.parse_iter_chain_stages(init_elem_ty, is_slice);
+            self.parse_iter_chain_stages(init_elem_ty, is_slice, starts_enumerated);
 
         if self.peek().kind != TokenKind::Dot || self.peek_n(1).kind != TokenKind::Ident {
             self.cursor = saved_cursor;

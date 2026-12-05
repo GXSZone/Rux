@@ -48,6 +48,7 @@ const IMAGE_REL_AMD64_REL32_4: u16 = 0x0008;
 const IMAGE_REL_AMD64_REL32_5: u16 = 0x0009;
 const IMAGE_REL_AMD64_SECTION: u16 = 0x000A;
 const IMAGE_REL_AMD64_SECREL: u16 = 0x000B;
+const IMAGE_REL_AMD64_PC64: u16 = 0x0018;
 
 // ARM64 relocation types
 const IMAGE_REL_ARM64_ABSOLUTE: u16 = 0x0000;
@@ -149,6 +150,7 @@ fn map_coff_reloc_kind(arch: ExtObjectArch, raw_type: u16) -> Result<Option<ExtR
             IMAGE_REL_AMD64_REL32_5 => Ok(Some(ExtRelocKind::X64CoffRel32 { adjust: 5 })),
             IMAGE_REL_AMD64_SECTION => Ok(Some(ExtRelocKind::CoffSectionIdx)),
             IMAGE_REL_AMD64_SECREL => Ok(Some(ExtRelocKind::CoffSecRel32)),
+            IMAGE_REL_AMD64_PC64 => Ok(Some(ExtRelocKind::Pc64)),
             other => Err(format!("Unsupported COFF AMD64 relocation type 0x{:04X}", other)),
         },
         ExtObjectArch::AArch64 => match raw_type {

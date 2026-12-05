@@ -154,7 +154,7 @@ pub(super) fn check_call_expr(
         }
     }
     if !view_masks.has_external_sig(table, callee) {
-        verify_call_target(table, callee, sp, report);
+        verify_call_target(table, callee, call_args.len(), sp, report);
     }
     if !builtin {
         if let Some(f) = table.functions.iter().find(|f| f.name == callee) {

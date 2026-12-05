@@ -335,7 +335,7 @@ pub(in crate::syntax) fn build_short_circuit_expr(
 ) -> ExprId {
     let rhs = ensure_bool_pod_expr(table, raw_rhs);
     if is_or {
-        let one = table.pod.push_expr(ExprView::IntLit(1), op_span);
+        let one = table.pod.push_expr(ExprView::BoolLit(true), op_span);
         table.pod.push_expr(
             ExprView::If {
                 cond: lhs,
@@ -346,7 +346,7 @@ pub(in crate::syntax) fn build_short_circuit_expr(
             full_span,
         )
     } else {
-        let zero = table.pod.push_expr(ExprView::IntLit(0), op_span);
+        let zero = table.pod.push_expr(ExprView::BoolLit(false), op_span);
         table.pod.push_expr(
             ExprView::If {
                 cond: lhs,
