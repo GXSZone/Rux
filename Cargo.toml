@@ -105,6 +105,14 @@ path = "tests/phase_d/cargo_test_protocol_test.rs"
 name = "real_world_crates_test"
 path = "tests/phase_d/real_world_crates_test.rs"
 
+[[test]]
+name = "self_hosting_bootstrap_test"
+path = "tests/phase_d/self_hosting_bootstrap_test.rs"
+
+[[test]]
+name = "phase_d_signoff_test"
+path = "tests/phase_d/phase_d_signoff_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1
