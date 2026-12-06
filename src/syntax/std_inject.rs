@@ -162,6 +162,9 @@ pub(in crate::syntax) fn scan_std_requirements(
                     if sub1 == "fs" && matches!(sub2, "read_dir" | "DirEntry" | "ReadDir") {
                         has_os_ext = true;
                     }
+                    if sub1 == "fs" && sub2 == "write" && !is_literal_fs_write_call(tokens, i + 4) {
+                        inject_mask.insert(StdModuleMask::IO_FS);
+                    }
                     classify_std_path_deps(sub1, sub2, &mut mask, &mut inject_mask);
                     // Handle grouped imports such as `use std::fs::{File, OpenOptions};`
                     if tokens.get(i + 3).is_some_and(|t| t.kind == TokenKind::ColonColon)
@@ -183,7 +186,8 @@ pub(in crate::syntax) fn scan_std_requirements(
                     .is_some_and(|t| t.kind == TokenKind::ColonColon)
                 {
                     let sub = tokens.get(i + 2).map(|_| lex_at(i + 2)).unwrap_or("");
-                    if lx == "fs" && imported_fs && !sub.is_empty() && !is_legacy_builtin_fs_item(sub) {
+                    let is_rt_fs_write = sub == "write" && !is_literal_fs_write_call(tokens, i + 2);
+                    if lx == "fs" && imported_fs && !sub.is_empty() && (!is_legacy_builtin_fs_item(sub) || is_rt_fs_write) {
                         inject_mask.insert(StdModuleMask::IO_FS);
                         if matches!(sub, "read_dir" | "DirEntry" | "ReadDir") {
                             has_os_ext = true;
@@ -321,6 +325,14 @@ fn classify_macro_std_deps(
     }
 }
 
+fn is_literal_fs_write_call(tokens: &[Token], ident_idx: usize) -> bool {
+    tokens.get(ident_idx + 1).is_some_and(|t| t.kind == TokenKind::LParen)
+        && tokens.get(ident_idx + 2).is_some_and(|t| t.kind == TokenKind::StrLit)
+        && tokens.get(ident_idx + 3).is_some_and(|t| t.kind == TokenKind::Comma)
+        && tokens.get(ident_idx + 4).is_some_and(|t| t.kind == TokenKind::StrLit)
+        && tokens.get(ident_idx + 5).is_some_and(|t| t.kind == TokenKind::RParen)
+}
+
 fn is_legacy_builtin_fs_item(sub2: &str) -> bool {
     matches!(sub2, "read" | "write" | "read_to_string" | "metadata_len")
 }
@@ -331,6 +343,7 @@ fn is_slice_str_iter_ext_method(name: &str) -> bool {
         "lines"
             | "split"
             | "strip_prefix"
+            | "strip_suffix"
             | "contains"
             | "replace"
             | "chars"
@@ -678,7 +691,7 @@ fn glob_items_for_std_module(module_path: &str) -> &'static [&'static str] {
         "std::boxed" => &["Box"],
         "std::rc" => &["Rc", "RcBox"],
         "std::alloc" => &["alloc", "alloc_zeroed", "realloc", "dealloc"],
-        "std::collections" => &["HashMap", "BTreeMap", "BTreeSet", "VecDeque"],
+        "std::collections" => &["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque"],
         "std::sync::mpsc" => &["Sender", "Receiver", "ChannelState", "ChannelPair", "channel"],
         "std::net" => &[
             "TcpListener",
@@ -703,11 +716,12 @@ impl<'a> PodParser<'a> {
     pub(in crate::syntax) fn expand_path_prefix_for_call(&self, segs: &[String]) -> String {
         let joined_raw = segs.join("::");
         if segs.len() < 2 {
-            return joined_raw;
+            return self.resolve_reexport_path(&joined_raw);
         }
         let tail = segs[1..].join("::");
         if let Some(prefix_alias) = self.use_aliases.get(&segs[0]) {
-            return format!("{}::{}", prefix_alias, tail);
+            let expanded = format!("{}::{}", prefix_alias, tail);
+            return self.resolve_reexport_path(&expanded);
         }
         let resolved_head = self
             .lookup_struct_by_name(&segs[0])
@@ -721,9 +735,17 @@ impl<'a> PodParser<'a> {
                     .map(|(_, udef)| self.table.symbols.resolve(udef.name))
             });
         if let Some(head) = resolved_head {
-            format!("{}::{}", head, tail)
+            let expanded = format!("{}::{}", head, tail);
+            self.resolve_reexport_path(&expanded)
+        } else if !self.mod_stack.is_empty() {
+            let sub_mod = self.qualify_in_mod(&segs[0]);
+            if self.inline_mods.contains(&sub_mod) || self.pub_reexports.contains_key(&sub_mod) {
+                let expanded = format!("{}::{}", sub_mod, tail);
+                return self.resolve_reexport_path(&expanded);
+            }
+            self.resolve_reexport_path(&joined_raw)
         } else {
-            joined_raw
+            self.resolve_reexport_path(&joined_raw)
         }
     }
 

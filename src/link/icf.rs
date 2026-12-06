@@ -124,7 +124,9 @@ pub(super) fn fold_and_layout_objects_with_vtables(
             let mut changed = false;
             let mut icf_buckets: HashMap<u64, Vec<(usize, Vec<CanonicalReloc>)>> = HashMap::new();
             for idx in 0..objects.len() {
-                if rep_of[idx] != Some(idx) {
+                if rep_of[idx] != Some(idx)
+                    || is_non_foldable_identity_symbol(&objects[idx].symbol_name)
+                {
                     continue;
                 }
                 let Some(canon_relocs) = canonicalize_relocs(idx, objects, &rep_of) else {
@@ -566,6 +568,17 @@ fn resolve_user_fn_index(
     }
 
     None
+}
+
+/// Returns `true` for per-static/TLS storage or key anchor symbols whose distinct
+/// addresses carry semantic identity and must never be folded by ICF.
+#[inline]
+fn is_non_foldable_identity_symbol(name: &str) -> bool {
+    name.starts_with("__rux_static_data::")
+        || name.starts_with("__rux_static_box_init::")
+        || name.starts_with("__rux_static_get::")
+        || name.starts_with("__rux_tls_init_box_")
+        || name.ends_with("::__rux_tls_init")
 }
 
 #[inline]

@@ -40,21 +40,6 @@ pub(in crate::syntax) fn primitive_type_by_name(name: &str) -> Option<TypeId> {
 }
 
 impl<'a> PodParser<'a> {
-    pub(in crate::syntax) fn skip_angle_args(&mut self) {
-        if self.peek().kind == TokenKind::Lt {
-            self.advance();
-            let mut depth = 1usize;
-            while !self.is_eof() && depth > 0 {
-                match self.advance().kind {
-                    TokenKind::Lt => depth += 1,
-                    TokenKind::Gt => depth -= 1,
-                    TokenKind::Shr => depth = depth.saturating_sub(2),
-                    _ => {}
-                }
-            }
-        }
-    }
-
     fn consume_gt_token(&mut self) {
         if self.pending_close_gt {
             self.pending_close_gt = false;
@@ -762,7 +747,7 @@ impl<'a> PodParser<'a> {
                     let proj_ty = self.table.cold.intern_assoc_proj(AssocProjMeta {
                         self_ty: ctx.target_ty,
                         trait_name: trait_sym,
-                        trait_args: Vec::new(),
+                        trait_args: ctx.trait_args.clone(),
                         assoc_name: assoc_sym,
                         gat_args,
                         resolved_ty,
@@ -878,6 +863,7 @@ impl<'a> PodParser<'a> {
         } else if let Some(al) = self.use_aliases.get(&raw_ty) {
             raw_ty = al.clone();
         }
+        raw_ty = self.resolve_reexport_path(&raw_ty);
         if let Some(&ty) = self.type_aliases.get(&raw_ty).or_else(|| {
             let qual = self.qualify_in_mod(&raw_ty);
             self.type_aliases.get(&qual)

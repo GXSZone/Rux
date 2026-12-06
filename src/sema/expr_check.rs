@@ -28,7 +28,7 @@ use super::types::{
 use super::view_mask::ViewMaskIndex;
 use crate::core::cold_meta::AsmDir;
 use crate::core::pod_ast::{AstTable, ExprView};
-use crate::core::{ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 
 #[derive(Clone, Copy)]
 pub(super) struct ExprCheckCtx {
@@ -658,6 +658,10 @@ pub(super) fn check_expr_ctx(
                 checker.query(table, BorrowQuery::ExprIsBorrowedPlace(scrutinee)),
                 BorrowQueryResult::Bool(true)
             );
+            let scrut_is_mut = matches!(
+                checker.query(table, BorrowQuery::ExprBorrowedKind(scrutinee, 0)),
+                BorrowQueryResult::Borrow(Some(BorrowKind::Mutable))
+            );
             let scrut_is_deref = matches!(
                 table.pod.expr_node(scrutinee).map(|(v, _)| v),
                 Some(ExprView::Deref(_))
@@ -727,6 +731,7 @@ pub(super) fn check_expr_ctx(
                         scrut_ty,
                         payload_info,
                         is_borrowed_scrut: scrut_is_ref,
+                        scrut_is_mut,
                     },
                     report,
                 ) {
@@ -858,13 +863,17 @@ pub(super) fn check_expr_ctx(
                         );
                     }
                 }
-                arm_snaps.push(match checker.flow(FlowOp::SnapshotBranch) {
-                    FlowResult::Snapshot(s) => s,
-                    _ => unreachable!(),
-                });
+                if !super::ownership::expr_diverges(table, arm.body, 0) {
+                    arm_snaps.push(match checker.flow(FlowOp::SnapshotBranch) {
+                        FlowResult::Snapshot(s) => s,
+                        _ => unreachable!(),
+                    });
+                }
             }
             if !arm_snaps.is_empty() {
                 checker.flow(FlowOp::MergeBranches(&arm_snaps));
+            } else {
+                checker.flow(FlowOp::RestoreBranch(&snap_before));
             }
         }
         ExprView::If {
@@ -915,9 +924,22 @@ pub(super) fn check_expr_ctx(
                     _ => unreachable!(),
                 }
             } else {
-                snap_before
+                snap_before.clone()
             };
-            checker.flow(FlowOp::MergeBranches(&[snap_then, snap_else]));
+            let then_div = super::ownership::expr_diverges(table, then_expr, 0);
+            let else_div = has_else && super::ownership::expr_diverges(table, else_expr, 0);
+            let mut live_if = Vec::with_capacity(2);
+            if !then_div {
+                live_if.push(snap_then);
+            }
+            if !else_div {
+                live_if.push(snap_else);
+            }
+            if !live_if.is_empty() {
+                checker.flow(FlowOp::MergeBranches(&live_if));
+            } else {
+                checker.flow(FlowOp::RestoreBranch(&snap_before));
+            }
         }
         ExprView::InlineAsm(asm_idx) => {
             if let Some(spec) = table.cold.inline_asm(asm_idx).cloned() {

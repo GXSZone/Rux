@@ -50,6 +50,23 @@ pub mod std {
             Some(&s[pb.len()..sb.len()])
         }
 
+        pub fn strip_suffix(s: &str, pat: &str) -> Option<&str> {
+            let sb = s.as_bytes();
+            let pb = pat.as_bytes();
+            if pb.len() > sb.len() {
+                return None;
+            }
+            let off: usize = sb.len() - pb.len();
+            let mut i: usize = 0usize;
+            while i < pb.len() {
+                if sb[off + i] != pb[i] {
+                    return None;
+                }
+                i += 1usize;
+            }
+            Some(&s[0usize..off])
+        }
+
         pub fn lines(s: &str) -> Vec<String> {
             let mut out: Vec<String> = Vec::new();
             let sb = s.as_bytes();
@@ -486,6 +503,8 @@ pub mod str {
     #[inline]
     pub fn strip_prefix(s: &str, pat: &str) -> Option<&str> { std::str::strip_prefix(s, pat) }
     #[inline]
+    pub fn strip_suffix(s: &str, pat: &str) -> Option<&str> { std::str::strip_suffix(s, pat) }
+    #[inline]
     pub fn lines(s: &str) -> Vec<String> { std::str::lines(s) }
     #[inline]
     pub fn split(s: &str, pat: &str) -> Vec<String> { std::str::split(s, pat) }
@@ -500,6 +519,8 @@ pub mod String {
     pub fn contains(s: &String, pat: &str) -> bool { std::str::contains(s.as_str(), pat) }
     #[inline]
     pub fn strip_prefix(s: &String, pat: &str) -> Option<&str> { std::str::strip_prefix(s.as_str(), pat) }
+    #[inline]
+    pub fn strip_suffix(s: &String, pat: &str) -> Option<&str> { std::str::strip_suffix(s.as_str(), pat) }
     #[inline]
     pub fn lines(s: &String) -> Vec<String> { std::str::lines(s.as_str()) }
     #[inline]

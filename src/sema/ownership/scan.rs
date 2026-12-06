@@ -54,7 +54,7 @@ pub(in crate::sema) fn is_builtin_callee(cname: &str) -> bool {
                 | "Vec::new" | "Vec::with_capacity" | "Vec::push" | "Vec::pop"
                 | "Vec::extend_from_slice" | "Vec::extend" | "Vec::sort" | "Vec::sort_by" | "Vec::sort_by_key"
                 | "Vec::retain" | "Vec::dedup" | "Vec::reverse" | "Vec::truncate" | "Vec::reserve" | "Vec::resize"
-                | "Vec::len" | "Vec::is_empty" | "Vec::capacity" | "Vec::clear"
+                | "Vec::len" | "Vec::is_empty" | "Vec::capacity" | "Vec::clear" | "Vec::set_len"
                 | "Vec::as_ptr" | "Vec::as_mut_ptr" | "Vec::as_slice" | "Vec::as_mut_slice"
                 | "Vec::iter" | "Vec::iter_mut" | "Vec::first" | "Vec::last" | "Vec::get" | "Vec::get_mut"
                 | "u8::from" | "u16::from" | "u32::from" | "u64::from" | "usize::from"
@@ -525,7 +525,7 @@ fn scan_expr(
     }
 }
 
-fn expr_diverges(table: &AstTable, expr_id: ExprId, depth: usize) -> bool {
+pub(in crate::sema) fn expr_diverges(table: &AstTable, expr_id: ExprId, depth: usize) -> bool {
     if expr_id == ExprId::NONE || depth >= 16 {
         return false;
     }

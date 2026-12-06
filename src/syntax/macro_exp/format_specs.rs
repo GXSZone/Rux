@@ -104,11 +104,14 @@ pub(in crate::syntax) enum FormatPieceSpec {
     },
 }
 
-/// Parses a Rust format template string into literal runs and typed `{...}` placeholders,
-/// supporting `{}`, `{:?}`, `{:#?}`, `{:x}`, `{:X}`, `{:#x}`, `{:#X}`, `{:b}`, `{:o}`,
-/// `{:p}`, `{:.N}`, `{:0W}`, `{:>W}`, `{:<W}`, `{:^W}`, positional `{0}`, named `{name}`,
+/// Parses a Rust format template string into literal runs, typed `{...}` placeholders,
+/// and optional dynamic width selectors (`width$`, `0$`, `$`), supporting `{}`, `{:?}`,
+/// `{:#?}`, `{:x}`, `{:X}`, `{:#x}`, `{:#X}`, `{:b}`, `{:o}`, `{:p}`, `{:.N}`, `{:0W}`,
+/// `{:>W}`, `{:<W}`, `{:^W}`, `{:width$}`, `{:>width$}`, positional `{0}`, named `{name}`,
 /// and `{{`/`}}`.
-pub(in crate::syntax) fn parse_format_template(fmt: &str) -> Vec<FormatPieceSpec> {
+pub(in crate::syntax) fn parse_format_template_with_dyn(
+    fmt: &str,
+) -> Vec<(FormatPieceSpec, Option<FormatSelector>)> {
     let mut pieces = Vec::new();
     let mut cur_lit = String::new();
     let mut chars = fmt.chars().peekable();
@@ -121,7 +124,7 @@ pub(in crate::syntax) fn parse_format_template(fmt: &str) -> Vec<FormatPieceSpec
                 continue;
             }
             if !cur_lit.is_empty() {
-                pieces.push(FormatPieceSpec::Literal(std::mem::take(&mut cur_lit)));
+                pieces.push((FormatPieceSpec::Literal(std::mem::take(&mut cur_lit)), None));
             }
             let mut inside = String::new();
             for inner in chars.by_ref() {
@@ -142,12 +145,20 @@ pub(in crate::syntax) fn parse_format_template(fmt: &str) -> Vec<FormatPieceSpec
     }
 
     if !cur_lit.is_empty() {
-        pieces.push(FormatPieceSpec::Literal(cur_lit));
+        pieces.push((FormatPieceSpec::Literal(cur_lit), None));
     }
     pieces
 }
 
-fn parse_placeholder_inner(inside: &str) -> FormatPieceSpec {
+/// Parses a Rust format template string into literal runs and typed `{...}` placeholders.
+pub(in crate::syntax) fn parse_format_template(fmt: &str) -> Vec<FormatPieceSpec> {
+    parse_format_template_with_dyn(fmt)
+        .into_iter()
+        .map(|(piece, _)| piece)
+        .collect()
+}
+
+fn parse_placeholder_inner(inside: &str) -> (FormatPieceSpec, Option<FormatSelector>) {
     let (arg_part, spec_part) = match inside.split_once(':') {
         Some((a, s)) => (a.trim(), Some(s)),
         None => (inside.trim(), None),
@@ -159,13 +170,18 @@ fn parse_placeholder_inner(inside: &str) -> FormatPieceSpec {
     } else {
         FormatSelector::Named(arg_part.to_string())
     };
-    let spec = spec_part.map(parse_format_spec).unwrap_or_default();
-    FormatPieceSpec::Placeholder { selector, spec }
+    let (spec, width_selector) = spec_part
+        .map(parse_format_spec_with_dyn)
+        .unwrap_or_else(|| (FormatSpec::default(), None));
+    (FormatPieceSpec::Placeholder { selector, spec }, width_selector)
 }
 
-/// Parses the specification part after `:` inside `{...}` (e.g. `02X`, `>6`, `<8`, `#?`, `.2`).
-pub(in crate::syntax) fn parse_format_spec(raw: &str) -> FormatSpec {
+/// Parses the specification part after `:` inside `{...}`, returning optional dynamic width selector.
+pub(in crate::syntax) fn parse_format_spec_with_dyn(
+    raw: &str,
+) -> (FormatSpec, Option<FormatSelector>) {
     let mut spec = FormatSpec::default();
+    let mut width_selector = None;
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0usize;
 
@@ -197,7 +213,7 @@ pub(in crate::syntax) fn parse_format_spec(raw: &str) -> FormatSpec {
         i += 1;
     }
 
-    // Optional width
+    // Optional width: static digits or dynamic `$` / `<pos>$` / `<name>$`
     let mut w_val = 0usize;
     let mut has_w = false;
     while i < chars.len() && chars[i].is_ascii_digit() {
@@ -205,8 +221,26 @@ pub(in crate::syntax) fn parse_format_spec(raw: &str) -> FormatSpec {
         w_val = w_val * 10 + (chars[i] as usize - '0' as usize);
         i += 1;
     }
-    if has_w {
+    if i < chars.len() && chars[i] == '$' {
+        i += 1;
+        width_selector = Some(if has_w {
+            FormatSelector::Positional(w_val)
+        } else {
+            FormatSelector::Next
+        });
+    } else if has_w {
         spec.width = Some(w_val);
+    } else if i < chars.len() && (chars[i].is_ascii_alphabetic() || chars[i] == '_') {
+        let start = i;
+        let mut j = i;
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '$' {
+            let name: String = chars[start..j].iter().collect();
+            width_selector = Some(FormatSelector::Named(name));
+            i = j + 1;
+        }
     }
 
     // Optional `.N` precision
@@ -255,7 +289,7 @@ pub(in crate::syntax) fn parse_format_spec(raw: &str) -> FormatSpec {
         };
     }
 
-    spec
+    (spec, width_selector)
 }
 
 impl<'a> PodParser<'a> {
@@ -483,11 +517,12 @@ impl<'a> PodParser<'a> {
         expr: ExprId,
         is_str: bool,
         spec: FormatSpec,
+        width_expr: Option<ExprId>,
         fmt_span: Span,
         full_sp: Span,
         out: &mut Vec<(StmtView, Span)>,
     ) {
-        if !spec.needs_padding() {
+        if !spec.needs_padding() && width_expr.is_none() {
             self.emit_unpadded_placeholder_to_buf(
                 buf_sym,
                 push_str_sym,
@@ -565,7 +600,17 @@ impl<'a> PodParser<'a> {
             },
             fmt_span,
         );
-        let w_lit = self.table.pod.push_expr(ExprView::IntLit(width), fmt_span);
+        let w_lit = if let Some(we) = width_expr {
+            self.table.pod.push_expr(
+                ExprView::Cast {
+                    expr: we,
+                    ty: TypeId::I32,
+                },
+                fmt_span,
+            )
+        } else {
+            self.table.pod.push_expr(ExprView::IntLit(width), fmt_span)
+        };
         let pad_expr = self.table.pod.push_expr(
             ExprView::Binary {
                 op: BinaryOp::Sub,

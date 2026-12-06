@@ -5,6 +5,7 @@
 
 mod control;
 mod for_ext;
+mod iter_emit;
 mod let_else;
 mod lvalue;
 
@@ -27,7 +28,13 @@ impl<'a> PodParser<'a> {
                 .intern(&format!("{}::{}", ctx.target_name, raw_name))
         });
         let qual_name = if let Some(ref ctx) = self.current_impl {
-            self.qualify_in_mod(&format!("{}::{}", ctx.target_name, raw_name))
+            let full = format!("{}::{}", ctx.target_name, raw_name);
+            let mod_pfx = (!self.mod_stack.is_empty()).then(|| format!("{}::", self.mod_stack.join("::")));
+            if mod_pfx.as_ref().is_some_and(|p| full.starts_with(p)) {
+                full
+            } else {
+                self.qualify_in_mod(&full)
+            }
         } else {
             self.qualify_in_mod(&raw_name)
         };
@@ -80,6 +87,24 @@ impl<'a> PodParser<'a> {
             self.table.constants.push(ConstDef {
                 name: qual_sym,
                 value: bits as i32,
+                span: Span::new(kw.span.start, semi.span.end),
+            });
+            return;
+        }
+        if const_ty != TypeId::UNKNOWN
+            && !const_ty.is_integer()
+            && const_ty != TypeId::BOOL
+            && const_ty != TypeId::CHAR
+            && const_ty.strip_ref() != TypeId::STR
+        {
+            self.const_exprs.insert(short_sym, expr);
+            self.const_exprs.insert(qual_sym, expr);
+            if let Some(isym) = impl_qual_sym {
+                self.const_exprs.insert(isym, expr);
+            }
+            self.table.constants.push(ConstDef {
+                name: qual_sym,
+                value: 0,
                 span: Span::new(kw.span.start, semi.span.end),
             });
             return;
@@ -522,8 +547,10 @@ impl<'a> PodParser<'a> {
             _ => None,
         };
         self.expected_int_ty = match ty.classify() {
-            TypeKind::Primitive(_) if Self::is_64bit_int_ty(ty) => Some(ty),
-            TypeKind::Array(elem, _) | TypeKind::Vec(elem) if Self::is_64bit_int_ty(elem) => {
+            TypeKind::Primitive(_) if Self::is_64bit_int_ty(ty) || ty == TypeId::U32 => Some(ty),
+            TypeKind::Array(elem, _) | TypeKind::Vec(elem)
+                if Self::is_64bit_int_ty(elem) || elem == TypeId::U32 =>
+            {
                 Some(elem)
             }
             _ => None,
@@ -549,7 +576,12 @@ impl<'a> PodParser<'a> {
         }
         out.extend(self.pending_stmts.drain(..));
 
-        if ty == TypeId::UNKNOWN {
+        if ty == TypeId::UNKNOWN
+            && self
+                .resolve_expr_type(init)
+                .filter(|&t| t != TypeId::UNKNOWN && t != TypeId::UNIT)
+                .is_none()
+        {
             if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(init) {
                 if let Some(ret_ty) = self
                     .table
@@ -756,7 +788,7 @@ impl<'a> PodParser<'a> {
         (items, sp)
     }
 
-    pub(super) fn parse_stmt_vec_tail(&mut self) -> (Vec<(StmtView, Span)>, Span, bool) {
+    pub(in crate::syntax) fn parse_stmt_vec_tail(&mut self) -> (Vec<(StmtView, Span)>, Span, bool) {
         let lb = self.expect(TokenKind::LBrace, "`{`");
         let saved_pending = std::mem::take(&mut self.pending_stmts);
         let mut items = Vec::new();
@@ -770,6 +802,20 @@ impl<'a> PodParser<'a> {
         for (st, _) in items.iter_mut().rev() {
             if let StmtView::Let { name, ty, init, .. } = st {
                 if seen_shadow.insert(*name) {
+                    if let Some((ExprView::Call { callee, .. }, init_sp)) = self.table.pod.expr_node(*init) {
+                        if self.table.symbols.resolve(callee) == "std::collections::HashSet::new" {
+                            if let Some(&sidx) = self.local_structs.get(name) {
+                                let sname = self.table.symbols.resolve(self.table.structs[sidx].name).to_string();
+                                *ty = TypeId::struct_type(sidx as u32);
+                                let new_cal = self.table.symbols.intern(&format!("{}::new", sname));
+                                *init = self.table.pod.push_expr(
+                                    ExprView::Call { callee: new_cal, list_start: 0, arg_count: 0 },
+                                    init_sp,
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     if *ty == TypeId::VEC_I32 {
                         let is_new_vec = matches!(
                             self.table.pod.expr_node(*init).map(|(v, _)| v),
@@ -797,6 +843,41 @@ impl<'a> PodParser<'a> {
                         } else if let Some(&refined_ty) = self.scalar_var_types.get(name) {
                             if refined_ty != TypeId::UNKNOWN && refined_ty != *ty {
                                 *ty = refined_ty;
+                            }
+                        }
+                    } else if self.inferred_let_vars.contains(name) {
+                        if let (TypeKind::Enum(cur_eidx), Some(&refined_ty)) =
+                            (ty.classify(), self.scalar_var_types.get(name))
+                        {
+                            let cur_is_bare = matches!(
+                                self.table.symbols.resolve(self.table.enums[cur_eidx].name),
+                                "Option" | "Result" | "Poll"
+                            );
+                            if cur_is_bare && refined_ty != TypeId::UNKNOWN && refined_ty != *ty {
+                                *ty = refined_ty;
+                                if let TypeKind::Enum(new_eidx) = refined_ty.classify() {
+                                    let new_enum_name = self.table.enums[new_eidx].name;
+                                    if let Some((
+                                        ExprView::EnumInit {
+                                            variant,
+                                            list_start,
+                                            payload_len: 0,
+                                            ..
+                                        },
+                                        init_sp,
+                                    )) = self.table.pod.expr_node(*init)
+                                    {
+                                        *init = self.table.pod.push_expr(
+                                            ExprView::EnumInit {
+                                                enum_name: new_enum_name,
+                                                variant,
+                                                list_start,
+                                                payload_len: 0,
+                                            },
+                                            init_sp,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

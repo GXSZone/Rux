@@ -7,6 +7,10 @@ mod infer;
 mod infer_agg;
 mod infer_b2;
 mod infer_enum;
+pub(in crate::mir) use infer::{
+    is_char_from_u32_name, is_char_replacement_name, is_reverse_new_name,
+    parse_from_str_radix_spec, radix_result_enum_name,
+};
 pub(in crate::mir) use infer_b2::AsyncLowerState;
 pub(in crate::mir) use infer_enum::fn_self_prefix;
 

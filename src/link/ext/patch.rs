@@ -12,7 +12,7 @@ use crate::core::{IsaKind, TargetTriple};
 use crate::isa::{ObjectCode, RelocTarget};
 use crate::link::runtime::{align_buf, SynthesizedRuntime};
 use crate::link::vtable::resolve_user_fn;
-use crate::link::{DynImportGroup, DynImportPatch, DynImportPatchKind};
+use crate::link::{DynImportGroup, DynImportPatch, DynImportPatchKind, RwDataReloc};
 use crate::mir::MirExternImport;
 use std::collections::HashMap;
 
@@ -177,6 +177,8 @@ pub(in crate::link) fn patch_all_ext_relocs(
     emitted_offsets: &[Option<usize>],
     code: &mut Vec<u8>,
     rw_data: &mut Vec<u8>,
+    rw_vbase: usize,
+    bss_size: usize,
     symbol_offsets: &HashMap<String, usize>,
     ext_sym_table: &HashMap<String, ResolvedExtSym>,
     import_entries: &HashMap<String, ExtImportEntry>,
@@ -190,10 +192,12 @@ pub(in crate::link) fn patch_all_ext_relocs(
     rux_data_placed: &[Vec<PlacedSection>],
     ext_objects: &[ExtObject],
     ext_sec_placed: &[Vec<Option<PlacedSection>>],
-) -> Result<Vec<DynImportGroup>, String> {
+) -> Result<(Vec<DynImportGroup>, Vec<RwDataReloc>), String> {
     let isa = target.isa();
     let mut dyn_groups: Vec<DynImportGroup> = Vec::new();
     let mut dyn_thunks: HashMap<(String, String), usize> = HashMap::new();
+    let mut rw_relocs: Vec<RwDataReloc> = Vec::new();
+    let has_rw_or_bss = !rw_data.is_empty() || bss_size > 0;
 
     for (fn_idx, maybe_base) in emitted_offsets.iter().copied().enumerate() {
         let Some(fn_base) = maybe_base else {
@@ -225,6 +229,17 @@ pub(in crate::link) fn patch_all_ext_relocs(
                         })?;
                     let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
                     patch_pc_rel_addr(code, isa, fn_base + load_rel, target_off)?;
+                    if has_rw_or_bss && target_off >= rw_vbase {
+                        let kind = match isa {
+                            IsaKind::X86_64 => DynImportPatchKind::X64RipDisp32,
+                            IsaKind::AArch64 => DynImportPatchKind::AArch64AdrpLdr,
+                        };
+                        rw_relocs.push(RwDataReloc {
+                            patch_offset_in_code: fn_base + load_rel,
+                            rw_offset: target_off - rw_vbase,
+                            kind,
+                        });
+                    }
                 }
                 RelocTarget::DynImport { group_idx, sym_idx } => {
                     let Some(imp_meta) = extern_imports.get(*sym_idx as usize) else {
@@ -331,6 +346,17 @@ pub(in crate::link) fn patch_all_ext_relocs(
                         })?;
                     let load_rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
                     patch_pc_rel_addr(code, isa, fn_base + load_rel, target_off)?;
+                    if has_rw_or_bss && target_off >= rw_vbase {
+                        let kind = match isa {
+                            IsaKind::X86_64 => DynImportPatchKind::X64RipDisp32,
+                            IsaKind::AArch64 => DynImportPatchKind::AArch64AdrpLdr,
+                        };
+                        rw_relocs.push(RwDataReloc {
+                            patch_offset_in_code: fn_base + load_rel,
+                            rw_offset: target_off - rw_vbase,
+                            kind,
+                        });
+                    }
                 }
                 RelocTarget::ImageBaseAddr => {
                     let rel = reloc.addr_load_offset.unwrap_or(reloc.call_offset);
@@ -701,5 +727,5 @@ pub(in crate::link) fn patch_all_ext_relocs(
         }
     }
 
-    Ok(dyn_groups)
+    Ok((dyn_groups, rw_relocs))
 }

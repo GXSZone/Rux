@@ -13,43 +13,14 @@ impl<'a> PodParser<'a> {
         let prev_in_expr_block = self.in_expr_block;
         self.in_expr_block = true;
         let saved_scope = self.save_lexical_scope();
-        let block_hook = self.parse_stmt_block;
-        let (mut stmts, blk_sp) = block_hook(self);
+        let (stmts, blk_sp, has_tail) = if let Some(h) = self.parse_stmt_vec_tail_hook {
+            h(self)
+        } else {
+            (Vec::new(), self.peek().span, false)
+        };
         self.restore_lexical_scope(saved_scope);
         self.in_expr_block = prev_in_expr_block;
-        let expr = if stmts.is_empty() {
-            self.table.pod.push_expr(ExprView::IntLit(0), blk_sp)
-        } else if stmts.len() == 1 {
-            if let StmtView::Expr(e) = stmts[0].0 {
-                e
-            } else {
-                let (stmt_start, stmt_len) = self.table.pod.push_stmts(&stmts);
-                self.table.pod.push_expr(
-                    ExprView::Block {
-                        stmt_start,
-                        stmt_len: stmt_len as u16,
-                        tail: ExprId::NONE,
-                    },
-                    blk_sp,
-                )
-            }
-        } else {
-            let tail = if let Some((StmtView::Expr(tail_e), _)) = stmts.last().copied() {
-                stmts.pop();
-                tail_e
-            } else {
-                ExprId::NONE
-            };
-            let (stmt_start, stmt_len) = self.table.pod.push_stmts(&stmts);
-            self.table.pod.push_expr(
-                ExprView::Block {
-                    stmt_start,
-                    stmt_len: stmt_len as u16,
-                    tail,
-                },
-                blk_sp,
-            )
-        };
+        let expr = self.stmts_to_brace_block_expr(stmts, blk_sp, has_tail);
         (expr, blk_sp.end)
     }
 
@@ -230,7 +201,7 @@ impl<'a> PodParser<'a> {
                 self.advance();
             }
 
-            let arm_span = Span::new(pat_start, arm_end);
+            let arm_span = self.alloc_unique_arm_span(pat_start, arm_end);
             self.table.cold.push_match_arm_ext(MatchArmExtMeta {
                 arm_span,
                 guard,
@@ -322,6 +293,17 @@ impl<'a> PodParser<'a> {
         {
             for it in &mut items {
                 *it = self.retype_unsuffixed_float_to_f32(*it);
+            }
+        } else if prev_exp_int == Some(TypeId::U32) {
+            for it in &mut items {
+                if let Some((ExprView::Int64Lit { pool_idx, .. }, sp)) = self.table.pod.expr_node(*it) {
+                    if let Some(bits) = self.table.cold.const64_bits(crate::core::cold_meta::Const64Kind::Int, pool_idx) {
+                        if bits <= u32::MAX as u64 {
+                            let inner = self.table.pod.push_expr(ExprView::IntLit(bits as i32), sp);
+                            *it = self.table.pod.push_expr(ExprView::Cast { expr: inner, ty: TypeId::U32 }, sp);
+                        }
+                    }
+                }
             }
         } else if let Some(t64) = items
             .iter()
@@ -578,13 +560,28 @@ impl<'a> PodParser<'a> {
 
         let explicit_return_ty = if self.peek().kind == TokenKind::Arrow {
             self.advance();
-            Some(self.parse_elem_type_preserving_borrow())
+            let prev_ret_pos = self.in_return_type_pos;
+            self.in_return_type_pos = true;
+            let ty = self.parse_elem_type_preserving_borrow();
+            self.in_return_type_pos = prev_ret_pos;
+            Some(ty)
         } else {
             expected_sig
                 .as_ref()
                 .map(|(_, exp_ret)| *exp_ret)
                 .filter(|ty| *ty != TypeId::UNKNOWN)
         };
+
+        let prev_return_ty = self.current_return_ty;
+        let prev_fn_name = self.current_fn_name.take();
+        let prev_fn_params = std::mem::take(&mut self.current_fn_params);
+        let prev_exp_struct = self.expected_struct_name.take();
+        let prev_exp_float = self.expected_float_ty.take();
+        let prev_exp_int = self.expected_int_ty.take();
+        let prev_exp_atomic = self.expected_atomic_ty.take();
+        let prev_exp_ptr = self.expected_ptr_ty.take();
+        let prev_exp_transmute = self.expected_transmute_ty.take();
+        self.current_return_ty = explicit_return_ty.unwrap_or(TypeId::UNKNOWN);
 
         let saved_pending = std::mem::take(&mut self.pending_stmts);
         let (mut body_stmts, end_pos) = if self.peek().kind == TokenKind::LBrace {
@@ -612,6 +609,15 @@ impl<'a> PodParser<'a> {
         let return_ty =
             explicit_return_ty.unwrap_or_else(|| self.infer_closure_return_ty(&body_stmts));
         self.restore_scope(scope_snap);
+        self.current_return_ty = prev_return_ty;
+        self.current_fn_name = prev_fn_name;
+        self.current_fn_params = prev_fn_params;
+        self.expected_struct_name = prev_exp_struct;
+        self.expected_float_ty = prev_exp_float;
+        self.expected_int_ty = prev_exp_int;
+        self.expected_atomic_ty = prev_exp_atomic;
+        self.expected_ptr_ty = prev_exp_ptr;
+        self.expected_transmute_ty = prev_exp_transmute;
 
         let cid = self.synth_counter;
         self.synth_counter += 1;

@@ -93,6 +93,7 @@ fn token_kind_tag(kind: TokenKind) -> u8 {
         TokenKind::ShrEq => 74, TokenKind::Eq => 75, TokenKind::EqEq => 76, TokenKind::BangEq => 77,
         TokenKind::Lt => 78, TokenKind::LtEq => 79, TokenKind::Gt => 80, TokenKind::GtEq => 81,
         TokenKind::Bang => 82, TokenKind::Question => 83, TokenKind::Hash => 84, TokenKind::Eof => 85,
+        TokenKind::Lifetime => 86,
     }
 }
 
@@ -217,20 +218,28 @@ fn generate_stage1_driver_source(manifest_dir: &Path) -> String {
     out.push_str("        Enum(usize), Union(usize), Vec(TypeId), Map(TypeId, TypeId),\n");
     out.push_str("        RawPtr { inner: TypeId, mutable: bool },\n");
     out.push_str("    }\n");
-    out.push_str(TYPE_ID_IMPL_SNIPPET);
     out.push_str(CORE_BASE_TYPES_SNIPPET);
-    out.push_str(COLD_META_SHIM_SNIPPET);
-    out.push_str("    pub use cold as cold_meta;\n\n");
+    let types_p = path_for_attr(&core_dir.join("types.rs"));
+    out.push_str(&format!("    #[path = \"{}\"]\n    mod types;\n", types_p));
+    out.push_str(TYPE_ID_IMPL_SNIPPET);
 
     for (mod_name, file_name, is_pub) in [
         ("hash", "hash.rs", true),
         ("ext_meta", "ext_meta.rs", true),
         ("layout", "layout.rs", true),
         ("c_abi", "c_abi.rs", true),
+    ] {
+        let p = path_for_attr(&core_dir.join(file_name));
+        let vis = if is_pub { "pub " } else { "" };
+        out.push_str(&format!("    #[path = \"{}\"]\n    {}mod {};\n", p, vis, mod_name));
+    }
+    out.push_str(COLD_META_SHIM_SNIPPET);
+    out.push_str("    pub use cold as cold_meta;\n\n");
+
+    for (mod_name, file_name, is_pub) in [
         ("pod_ast", "pod_ast.rs", true),
         ("pod_pool", "pod_pool.rs", true),
         ("pod_hash", "pod_hash.rs", false),
-        ("types", "types.rs", false),
     ] {
         let p = path_for_attr(&core_dir.join(file_name));
         let vis = if is_pub { "pub " } else { "" };
@@ -671,6 +680,7 @@ fn token_kind_tag(kind: TokenKind) -> u8 {
         TokenKind::ShrEq => 74, TokenKind::Eq => 75, TokenKind::EqEq => 76, TokenKind::BangEq => 77,
         TokenKind::Lt => 78, TokenKind::LtEq => 79, TokenKind::Gt => 80, TokenKind::GtEq => 81,
         TokenKind::Bang => 82, TokenKind::Question => 83, TokenKind::Hash => 84, TokenKind::Eof => 85,
+        TokenKind::Lifetime => 86,
     }
 }
 
@@ -750,7 +760,8 @@ fn main() {
 
     let raw_ruxast = fs::read(ruxast_path).expect("read stage0 ruxast");
     validate_ruxast_bytes(&raw_ruxast).expect("validate stage0 ruxast");
-    let decoded_pool = PodPool::decode_ruxast_full_snapshot(&raw_ruxast).expect("decode stage0 ruxast");
+    let decoded_pool = PodPool::decode_ruxast_full_snapshot(&raw_ruxast)
+        .expect("decode stage0 ruxast");
     let roundtrip_ruxast = decoded_pool.encode_ruxast_snapshot();
 
     let synth_ast = build_synthetic_ast(&src, &tokens);
@@ -918,7 +929,8 @@ fn test_sh1_stage0_compiles_real_rux_core_and_lexer_bit_exact() {
             .expect("run rux_stage1_core");
         assert!(
             run_out.status.success(),
-            "rux_stage1_core failed on `{rel_sample}`:\nstdout:\n{}\nstderr:\n{}",
+            "rux_stage1_core failed on `{rel_sample}` (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            run_out.status.code(),
             String::from_utf8_lossy(&run_out.stdout),
             String::from_utf8_lossy(&run_out.stderr)
         );

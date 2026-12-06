@@ -252,8 +252,8 @@ pub(in crate::sema) fn check_match_pat_against_type(
         }
         MatchPatKind::StrLit(_) => {
             if is_concrete_type(base_ty)
-                && base_ty != TypeId::STR
-                && base_ty != TypeId::STRING
+                && !matches!(base_ty, TypeId::STR | TypeId::STRING | TypeId::BYTES)
+                && base_ty.slice_elem_ty() != Some(TypeId::U8)
             {
                 report.push_simple(
                     "E0308",
@@ -580,31 +580,7 @@ pub(in crate::sema) fn check_extended_match(
         resolve_enum_for_match(table, var_enums, scrutinee, Some(eff_scrut), arms)
     };
     if let Some(eidx) = enum_idx_opt {
-        let mut covered = HashSet::new();
-        for (arm, ext_opt) in arms.iter().zip(ext_arms.iter()) {
-            match ext_opt {
-                Some(ext) if ext.guard.is_none() => {
-                    let mut alts = Vec::new();
-                    flatten_or_pats(&ext.pat, &mut alts);
-                    for p in alts {
-                        if let MatchPatKind::Variant {
-                            variant_name,
-                            subpats,
-                            ..
-                        } = p
-                        {
-                            if subpats.iter().all(pat_is_irrefutable) {
-                                covered.insert(table.symbols.resolve(*variant_name).to_string());
-                            }
-                        }
-                    }
-                }
-                None if arm.variant_name != SymbolId::NONE => {
-                    covered.insert(table.symbols.resolve(arm.variant_name).to_string());
-                }
-                _ => {}
-            }
-        }
+        let covered = covered_enum_variants_ext(table, eidx, arms, &ext_arms);
         if emit_enum_non_exhaustive_diag(table, eidx, &covered, span, report) {
             return;
         }
@@ -635,6 +611,57 @@ fn flatten_or_pats<'a>(pat: &'a MatchPatKind, out: &mut Vec<&'a MatchPatKind>) {
         }
         other => out.push(other),
     }
+}
+
+fn covered_enum_variants_ext(
+    table: &AstTable,
+    enum_idx: usize,
+    arms: &[MatchArm],
+    ext_arms: &[Option<MatchArmExtMeta>],
+) -> HashSet<String> {
+    let mut covered = HashSet::new();
+    let mut variant_rows: HashMap<String, Vec<Vec<MatchPatKind>>> = HashMap::new();
+    for (arm, ext_opt) in arms.iter().zip(ext_arms.iter()) {
+        match ext_opt {
+            Some(ext) if ext.guard.is_none() => {
+                let mut alts = Vec::new();
+                flatten_or_pats(&ext.pat, &mut alts);
+                for p in alts {
+                    if let MatchPatKind::Variant { variant_name, subpats, .. } = p {
+                        let vn = table.symbols.resolve(*variant_name).to_string();
+                        if subpats.iter().all(pat_is_irrefutable) {
+                            covered.insert(vn);
+                        } else {
+                            variant_rows.entry(vn).or_default().push(subpats.clone());
+                        }
+                    }
+                }
+            }
+            None if arm.variant_name != SymbolId::NONE => {
+                covered.insert(table.symbols.resolve(arm.variant_name).to_string());
+            }
+            _ => {}
+        }
+    }
+    if let Some(edef) = table.enums.get(enum_idx) {
+        for vdef in &edef.variants {
+            let vn = table.symbols.resolve(vdef.name);
+            if covered.contains(vn) {
+                continue;
+            }
+            if let Some(rows_owned) = variant_rows.get(vn) {
+                let rows: Vec<&[MatchPatKind]> = rows_owned
+                    .iter()
+                    .filter(|r| r.len() == vdef.payload_types.len())
+                    .map(|r| r.as_slice())
+                    .collect();
+                if !rows.is_empty() && tuple_rows_exhaustive(table, &rows, &vdef.payload_types) {
+                    covered.insert(vn.to_string());
+                }
+            }
+        }
+    }
+    covered
 }
 
 fn pat_is_irrefutable(pat: &MatchPatKind) -> bool {
@@ -709,24 +736,10 @@ fn is_extended_match_exhaustive(
     };
     if let Some(eidx) = enum_idx_opt {
         if let Some(edef) = table.enums.get(eidx) {
-            let mut covered: HashSet<String> = legacy_covered_variants
-                .into_iter()
-                .map(|s| table.symbols.resolve(s).to_string())
-                .collect();
-            for p in unguarded_pats {
+            let covered = covered_enum_variants_ext(table, eidx, arms, ext_arms);
+            for p in &unguarded_pats {
                 if pat_is_irrefutable(p) {
                     return true;
-                }
-                if let MatchPatKind::Variant {
-                    variant_name,
-                    subpats,
-                    ..
-                } = p
-                {
-                    let vn = table.symbols.resolve(*variant_name);
-                    if subpats.iter().all(pat_is_irrefutable) {
-                        covered.insert(vn.to_string());
-                    }
                 }
             }
             return edef

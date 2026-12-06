@@ -861,6 +861,10 @@ pub(super) fn check_mut_receiver_path(
                 checker.query(table, BorrowQuery::ExprIsBorrowedPlace(scrutinee)),
                 BorrowQueryResult::Bool(true)
             );
+            let scrut_is_mut = matches!(
+                checker.query(table, BorrowQuery::ExprBorrowedKind(scrutinee, 0)),
+                BorrowQueryResult::Borrow(Some(BorrowKind::Mutable))
+            );
             let snap_before = match checker.flow(FlowOp::SnapshotBranch) {
                 FlowResult::Snapshot(s) => s,
                 _ => unreachable!(),
@@ -880,6 +884,7 @@ pub(super) fn check_mut_receiver_path(
                         scrut_ty,
                         payload_info,
                         is_borrowed_scrut: scrut_is_ref,
+                        scrut_is_mut,
                     },
                     report,
                 ) {

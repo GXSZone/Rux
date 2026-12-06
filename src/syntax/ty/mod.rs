@@ -15,3 +15,4 @@ pub(in crate::syntax) mod trait_bounds;
 mod trait_parse;
 
 pub(in crate::syntax) use parse_type::primitive_type_by_name;
+pub(in crate::syntax) use trait_parse::extract_fn_trait_bound_srcs;

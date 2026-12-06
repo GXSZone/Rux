@@ -174,19 +174,17 @@ fn resolve_rust_submodule(
     super::mod_flatten::resolve_rust_submodule(base_dir, entry_stem, mod_name, path_override)
 }
 
-fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, SemaReport, u64) {
-    let disp = path.display().to_string();
-    let src = fs::read_to_string(path).unwrap_or_else(|e| die(&format!("Read `{}`: {}", disp, e)));
+fn parse_and_sema_source(disp: &str, src: &str, cfg_env: Option<&CfgEnv>) -> (AstTable, SemaReport, u64) {
     let src_hash = fnv1a_64(src.as_bytes());
     let parsed = match cfg_env {
-        Some(env) => PodParser::parse_module_with_cfg(&src, env),
-        None => PodParser::parse_module(&src),
+        Some(env) => PodParser::parse_module_with_cfg(src, env),
+        None => PodParser::parse_module(src),
     };
     let mut table = parsed.unwrap_or_else(|errs| {
         for err in &errs {
             eprint!(
                 "{}",
-                DiagnosticRenderer::render_syntax(&disp, &src, &err.message, err.span)
+                DiagnosticRenderer::render_syntax(disp, src, &err.message, err.span)
             );
         }
         std::process::exit(1);
@@ -194,12 +192,18 @@ fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, Sema
     populate_ast_view_masks(&mut table);
     let report = SemaAnalyzer::analyze(&table);
     for d in &report.diagnostics {
-        eprint!("{}", DiagnosticRenderer::render_sema(&disp, &src, d));
+        eprint!("{}", DiagnosticRenderer::render_sema(disp, src, d));
     }
     if !report.is_ok() {
         std::process::exit(1);
     }
     (table, report, src_hash)
+}
+
+fn parse_and_sema_file(path: &Path, cfg_env: Option<&CfgEnv>) -> (AstTable, SemaReport, u64) {
+    let disp = path.display().to_string();
+    let src = fs::read_to_string(path).unwrap_or_else(|e| die(&format!("Read `{}`: {}", disp, e)));
+    parse_and_sema_source(&disp, &src, cfg_env)
 }
 
 pub fn load_project(entry_path: &str) -> LoadedProject {
@@ -212,8 +216,16 @@ pub fn load_project_for_target(entry_path: &str, target: TargetTriple) -> Loaded
     let root = resolve_entry_rs_path(entry_path);
     let base_dir = root.parent().unwrap_or_else(|| Path::new("."));
     let entry_stem = root.file_stem().and_then(|s| s.to_str());
-    let (entry_table, entry_report, entry_source_hash) =
-        parse_and_sema_file(&root, cross_cfg.as_ref());
+    let disp = root.display().to_string();
+    let raw_src = fs::read_to_string(&root).unwrap_or_else(|e| die(&format!("Read `{}`: {}", disp, e)));
+    let (entry_table, entry_report, entry_source_hash) = if super::mod_flatten::needs_crate_flattening(&raw_src) {
+        let host_cfg = CfgEnv::new(target);
+        let mut dep_paths = Vec::new();
+        let flat_src = super::mod_flatten::flatten_crate_source(&root, &raw_src, &host_cfg, &mut dep_paths);
+        parse_and_sema_source(&disp, &flat_src, Some(&host_cfg))
+    } else {
+        parse_and_sema_source(&disp, &raw_src, cross_cfg.as_ref())
+    };
     let entry_rel_path = relative_display_path(&project_root, &root);
 
     let mut visited = HashSet::new();

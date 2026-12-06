@@ -4,7 +4,7 @@
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::resolve_nested_agg_slot;
-use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
+use crate::mir::agg_help::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use crate::mir::fn_ctx::a3_meta::{extract_ordering_mir, parse_atomic_callee_mir};
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
 use crate::mir::ir::{AtomicOrdering, MirAtomicOp, MirInst, MirPtrOp};

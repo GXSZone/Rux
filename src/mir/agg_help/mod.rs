@@ -5,10 +5,10 @@
 mod layout;
 
 pub(in crate::mir) use layout::{
-    agg_type_slots, elem_stride, is_str_like_ty, resolve_composite_field_layout, resolve_mir_type,
-    resolve_struct_field_layout, resolve_struct_field_slot, resolve_tuple_layout,
-    resolve_type_layout_mir, strip_mut_ref_target, subword_array_elem_bytes,
-    ty_byte_width_and_signed, ty_is_agg, CompositeFieldLayout,
+    agg_type_slots, elem_stride, is_str_like_ty, resolve_composite_field_layout,
+    resolve_composite_field_layout_d5, resolve_mir_type, resolve_struct_field_layout,
+    resolve_struct_field_slot, resolve_tuple_layout, resolve_type_layout_mir, strip_mut_ref_target,
+    subword_array_elem_bytes, ty_byte_width_and_signed, ty_is_agg, CompositeFieldLayout,
 };
 
 use self::layout::resolve_type_layout_mir_depth;
@@ -76,12 +76,18 @@ pub(in crate::mir) fn resolve_nested_agg_slot(
 
 #[inline]
 pub(in crate::mir) fn is_option_enum_name(name: &str) -> bool {
-    name == "Option" || name.starts_with("__Option_")
+    matches!(
+        name,
+        "Option" | "std::option::Option" | "core::option::Option"
+    ) || name.starts_with("__Option_")
 }
 
 #[inline]
 pub(in crate::mir) fn is_result_enum_name(name: &str) -> bool {
-    name == "Result" || name.starts_with("__Result_")
+    matches!(
+        name,
+        "Result" | "std::result::Result" | "core::result::Result"
+    ) || name.starts_with("__Result_")
 }
 
 pub(in crate::mir) fn resolve_agg_path_with_ancestors(
@@ -335,6 +341,89 @@ fn resolve_qualified_module_callee<'a>(
     None
 }
 
+fn resolve_scoped_callee_in_table<'a>(
+    table: &'a AstTable,
+    module_prefix: Option<&'a str>,
+    all_modules: &'a [(String, AstTable)],
+    raw: &str,
+    qualified: &str,
+    self_prefix: Option<&str>,
+) -> Option<(&'a AstTable, Option<&'a str>, &'a FunctionDef)> {
+    let mut stripped = qualified
+        .strip_prefix("crate::")
+        .or_else(|| qualified.strip_prefix("self::"))
+        .unwrap_or(qualified);
+    if stripped != raw {
+        if let Some(found) = find_fn_by_exact_str(table, module_prefix, all_modules, stripped) {
+            return Some(found);
+        }
+    }
+    let mut super_hops = 0usize;
+    while let Some(rest) = stripped.strip_prefix("super::") {
+        super_hops += 1;
+        stripped = rest;
+    }
+    let is_unqualified_extern = !raw.contains("::")
+        && (table
+            .cold
+            .pools()
+            .ext
+            .view()
+            .extern_fns
+            .iter()
+            .any(|ef| table.symbols.resolve(ef.local_name) == raw)
+            || all_modules.iter().any(|(_, m)| {
+                m.cold
+                    .pools()
+                    .ext
+                    .view()
+                    .extern_fns
+                    .iter()
+                    .any(|ef| m.symbols.resolve(ef.local_name) == raw)
+            }));
+    let eff_self = if is_unqualified_extern { None } else { self_prefix };
+    for seed in [eff_self, module_prefix].into_iter().flatten() {
+        let mut cur = seed;
+        for _ in 0..super_hops {
+            let Some((parent, _)) = cur.rsplit_once("::") else {
+                cur = "";
+                break;
+            };
+            cur = parent;
+        }
+        while !cur.is_empty() {
+            let cand = format!("{cur}::{stripped}");
+            if let Some(found) = find_fn_by_exact_str(table, module_prefix, all_modules, &cand) {
+                return Some(found);
+            }
+            let Some((parent, _)) = cur.rsplit_once("::") else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    None
+}
+
+/// Formats the canonical symbol name of a resolved callee, prepending `cprefix` when non-empty.
+#[inline]
+pub(in crate::mir) fn format_resolved_callee_symbol(
+    ctable: &AstTable,
+    cprefix: Option<&str>,
+    f: &FunctionDef,
+    fallback: &str,
+) -> String {
+    let fname = ctable.symbols.resolve(f.name);
+    if fname.is_empty() {
+        return fallback.to_string();
+    }
+    if let Some(pfx) = cprefix.filter(|p| !p.is_empty() && !fname.starts_with(p)) {
+        format!("{pfx}::{fname}")
+    } else {
+        fname.to_string()
+    }
+}
+
 pub(in crate::mir) fn resolve_ast_callee_with_self<'a>(
     table: &'a AstTable,
     module_prefix: Option<&'a str>,
@@ -359,10 +448,20 @@ pub(in crate::mir) fn resolve_ast_callee_with_self<'a>(
             return Some(found);
         }
     }
+    let qualified = import_aliases.get(raw).map(|s| s.as_str()).unwrap_or(raw);
+    if let Some(found) = resolve_scoped_callee_in_table(
+        table,
+        module_prefix,
+        all_modules,
+        raw,
+        qualified,
+        self_prefix,
+    ) {
+        return Some(found);
+    }
     if all_modules.is_empty() {
         return None;
     }
-    let qualified = import_aliases.get(raw).map(|s| s.as_str()).unwrap_or(raw);
     resolve_qualified_module_callee(all_modules, qualified)
 }
 
@@ -393,7 +492,9 @@ fn map_callee_ref_agg_type(
         return None;
     }
     let wrapped = TypeId::ref_of_elem(mapped_bare, bk);
-    let slots = if bk == BorrowKind::Mutable {
+    let slots = if bk == BorrowKind::Mutable
+        || (bk == BorrowKind::Shared && ty_needs_ref_identity(local_table, mapped_bare, 0))
+    {
         2
     } else {
         elem_stride(local_table, wrapped)
@@ -688,4 +789,14 @@ pub(in crate::mir) fn ty_needs_ref_identity(
         TypeKind::Array(elem, _) => ty_needs_ref_identity(table, elem, depth + 1),
         _ => false,
     }
+}
+
+/// Returns `true` when `ty` must be lowered/returned as a 2-slot pointer to preserve
+/// pointee address (`&mut T`, or `&T` where `T` requires reference identity).
+pub(in crate::mir) fn ty_is_ref_ptr_slot(table: &AstTable, ty: TypeId) -> bool {
+    let ty = resolve_mir_type(table, ty);
+    !ty.is_dyn_fat_ptr()
+        && (ty.borrow_kind() == Some(BorrowKind::Mutable)
+            || (ty.borrow_kind() == Some(BorrowKind::Shared)
+                && ty_needs_ref_identity(table, ty, 0)))
 }

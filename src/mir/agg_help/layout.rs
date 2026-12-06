@@ -193,7 +193,14 @@ fn resolve_struct_type_layout(
     };
     LayoutEngine::compute_struct_layout(repr, &inputs, opts)
         .ok()
-        .map(|c| (c.size_bytes, c.align_bytes))
+        .map(|c| {
+            let eff_sz = if repr == crate::core::layout::ReprSpec::of(ReprKind::Rust) {
+                c.size_bytes.max(sdef.size_bytes)
+            } else {
+                c.size_bytes
+            };
+            (eff_sz, c.align_bytes)
+        })
 }
 
 fn resolve_union_type_layout(
@@ -615,7 +622,7 @@ pub(in crate::mir) fn agg_type_slots(table: &AstTable, ty: TypeId) -> u16 {
     if let Some(slots) = b2_meta::b3_dyn_fat_ptr_slots(ty) {
         return slots;
     }
-    if ty.borrow_kind() == Some(BorrowKind::Mutable) {
+    if super::ty_is_ref_ptr_slot(table, ty) {
         return 2;
     }
     if matches!(ty.classify(), TypeKind::Vec(_)) || is_str_like_ty(ty) {
@@ -665,7 +672,7 @@ pub(in crate::mir) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
     if let Some(slots) = b2_meta::b3_dyn_fat_ptr_slots(elem_ty) {
         return slots;
     }
-    if elem_ty.borrow_kind() == Some(BorrowKind::Mutable) {
+    if super::ty_is_ref_ptr_slot(table, elem_ty) {
         return 2;
     }
     if let Some(slots) = b2_meta::b2_type_slots_with(table, elem_ty, &mut |t, ety, d| {
@@ -677,4 +684,38 @@ pub(in crate::mir) fn elem_stride(table: &AstTable, elem_ty: TypeId) -> u16 {
         return if w == 8 { 2 } else { 1 };
     }
     elem_compound_stride(table, elem_ty)
+}
+
+pub(in crate::mir) fn resolve_composite_field_layout_d5(
+    table: &AstTable,
+    all_modules: &[(String, AstTable)],
+    sty: TypeId,
+    field: SymbolId,
+) -> CompositeFieldLayout {
+    let fname = table.symbols.resolve(field);
+    if !fname.is_empty() && fname.bytes().all(|b| b.is_ascii_digit()) {
+        let bare = resolve_mir_type(table, sty).strip_ref();
+        if let TypeKind::Struct(sidx) = bare.classify() {
+            if let Some(sdef) = table.structs.get(sidx) {
+                let has_exact = sdef
+                    .fields
+                    .iter()
+                    .any(|f| table.symbols.resolve(f.name) == fname);
+                if !has_exact {
+                    if let Ok(idx) = fname.parse::<usize>() {
+                        let underscore_name = format!("_{idx}");
+                        if let Some(f) = sdef
+                            .fields
+                            .iter()
+                            .find(|f| table.symbols.resolve(f.name) == underscore_name)
+                            .or_else(|| sdef.fields.get(idx))
+                        {
+                            return resolve_composite_field_layout(table, all_modules, sty, f.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolve_composite_field_layout(table, all_modules, sty, field)
 }

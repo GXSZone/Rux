@@ -1,107 +1,16 @@
 //! Wave D5 MIR built-in lowering (`char::from_u32`, `u64::from_str_radix`,
 //! `String::push(char)`, `String::write_str`/`write_char`, `__rux_write_fmt`, `Reverse::new`).
 
-use crate::core::pod_ast::ExprView;
-use crate::core::{BinaryOp, ExprId, TypeId, TypeKind};
-use crate::mir::agg_help::{is_str_like_ty, resolve_struct_field_layout};
-use crate::mir::fn_ctx::FnLowerer;
+use crate::core::{BinaryOp, ExprId, TypeId};
+use crate::mir::fn_ctx::{
+    is_char_from_u32_name, is_reverse_new_name, parse_from_str_radix_spec, radix_result_enum_name,
+    FnLowerer,
+};
 use crate::mir::ir::{MirInst, MirVecOp};
-
-fn strip_num_prefix(cname: &str) -> &str {
-    cname
-        .strip_prefix("core::num::")
-        .or_else(|| cname.strip_prefix("std::num::"))
-        .unwrap_or(cname)
-}
-
-pub(in crate::mir::lower) fn parse_from_str_radix_spec(cname: &str) -> Option<(u8, bool)> {
-    let bare = strip_num_prefix(cname);
-    match bare {
-        "u8::from_str_radix" => Some((8, false)),
-        "i8::from_str_radix" => Some((8, true)),
-        "u16::from_str_radix" => Some((16, false)),
-        "i16::from_str_radix" => Some((16, true)),
-        "u32::from_str_radix" => Some((32, false)),
-        "i32::from_str_radix" => Some((32, true)),
-        "u64::from_str_radix" => Some((64, false)),
-        "i64::from_str_radix" => Some((64, true)),
-        "usize::from_str_radix" => Some((64, false)),
-        "isize::from_str_radix" => Some((64, true)),
-        _ => None,
-    }
-}
-
-pub(in crate::mir::lower) fn is_char_from_u32_name(cname: &str) -> bool {
-    matches!(
-        cname,
-        "char::from_u32" | "core::char::from_u32" | "std::char::from_u32"
-    )
-}
-
-pub(in crate::mir::lower) fn is_char_replacement_name(name: &str) -> bool {
-    matches!(
-        name,
-        "char::REPLACEMENT_CHARACTER"
-            | "core::char::REPLACEMENT_CHARACTER"
-            | "std::char::REPLACEMENT_CHARACTER"
-    )
-}
-
-pub(in crate::mir::lower) fn is_reverse_new_name(cname: &str) -> bool {
-    matches!(
-        cname,
-        "Reverse::new" | "std::cmp::Reverse::new" | "core::cmp::Reverse::new" | "Reverse"
-    )
-}
+use crate::mir::rt::RtEmitOp;
 
 impl<'a> FnLowerer<'a> {
-    pub(in crate::mir::lower) fn find_option_enum_meta(&self) -> (u32, i32, i32) {
-        for (i, edef) in self.table.enums.iter().enumerate() {
-            let nm = self.table.symbols.resolve(edef.name);
-            let short = nm.rsplit("::").next().unwrap_or(nm);
-            if short == "Option" || short.starts_with("__Option_") || short.starts_with("Option__") {
-                let some_d = edef
-                    .variants
-                    .iter()
-                    .find(|v| self.table.symbols.resolve(v.name) == "Some")
-                    .map(|v| v.discriminant);
-                let none_d = edef
-                    .variants
-                    .iter()
-                    .find(|v| self.table.symbols.resolve(v.name) == "None")
-                    .map(|v| v.discriminant);
-                if let (Some(sd), Some(nd)) = (some_d, none_d) {
-                    return (i as u32, sd, nd);
-                }
-            }
-        }
-        (0, 1, 0)
-    }
-
-    pub(in crate::mir::lower) fn find_result_enum_meta(&self) -> (u32, i32, i32) {
-        for (i, edef) in self.table.enums.iter().enumerate() {
-            let nm = self.table.symbols.resolve(edef.name);
-            let short = nm.rsplit("::").next().unwrap_or(nm);
-            if short == "Result" || short.starts_with("__Result_") || short.starts_with("Result__") {
-                let ok_d = edef
-                    .variants
-                    .iter()
-                    .find(|v| self.table.symbols.resolve(v.name) == "Ok")
-                    .map(|v| v.discriminant);
-                let err_d = edef
-                    .variants
-                    .iter()
-                    .find(|v| self.table.symbols.resolve(v.name) == "Err")
-                    .map(|v| v.discriminant);
-                if let (Some(od), Some(ed)) = (ok_d, err_d) {
-                    return (i as u32, od, ed);
-                }
-            }
-        }
-        (0, 1, 0)
-    }
-
-    fn emit_write_result_ok_zero(&mut self, dest_base: Option<u16>) -> u16 {
+    pub(in crate::mir::lower) fn emit_write_result_ok_zero(&mut self, dest_base: Option<u16>) -> u16 {
         let (_, ok_disc, _) = self.find_result_enum_meta();
         let tr = self.alloc_reg();
         self.insts.push(MirInst::LoadImm {
@@ -129,136 +38,8 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn imm32(&mut self, v: i32) -> u16 {
-        let r = self.alloc_reg();
-        self.insts.push(MirInst::LoadImm { dst: r, imm: v });
-        r
-    }
-
-    fn imm64(&mut self, v: u64) -> u16 {
-        let r = self.alloc_reg();
-        self.insts.push(MirInst::LoadImm64 {
-            dst: r,
-            lo: v as u32,
-            hi: (v >> 32) as u32,
-        });
-        r
-    }
-
-    fn bin32(&mut self, op: BinaryOp, lhs: u16, rhs: u16) -> u16 {
-        let dst = self.alloc_reg();
-        self.insts.push(MirInst::BinOp { op, dst, lhs, rhs });
-        dst
-    }
-
-    fn bin64(&mut self, op: BinaryOp, lhs: u16, rhs: u16) -> u16 {
-        let dst = self.alloc_reg();
-        self.insts.push(MirInst::BinOp64 { op, dst, lhs, rhs });
-        dst
-    }
-
-    pub(in crate::mir::lower) fn emit_push_utf8_char(&mut self, base_slot: u16, ch_reg: u16) {
-        let c80 = self.imm32(0x80);
-        let c800 = self.imm32(0x800);
-        let c10000 = self.imm32(0x10000);
-        let c3f = self.imm32(0x3F);
-        let c1f = self.imm32(0x1F);
-        let c0f = self.imm32(0x0F);
-        let c07 = self.imm32(0x07);
-        let cc0 = self.imm32(0xC0);
-        let ce0 = self.imm32(0xE0);
-        let cf0 = self.imm32(0xF0);
-        let c6 = self.imm32(6);
-        let c12 = self.imm32(12);
-        let c18 = self.imm32(18);
-        let c0 = self.imm32(0);
-
-        let l_chk2 = self.alloc_label();
-        let l_chk3 = self.alloc_label();
-        let l_4 = self.alloc_label();
-        let l_done = self.alloc_label();
-
-        // Treat negative u32 (invalid >= 0x80000000) as non-ASCII by checking >= 0 && < 0x80.
-        let non_neg = self.bin32(BinaryOp::Ge, ch_reg, c0);
-        let lt_80 = self.bin32(BinaryOp::Lt, ch_reg, c80);
-        let is_1 = self.bin32(BinaryOp::BitAnd, non_neg, lt_80);
-        self.insts.push(MirInst::JumpIfZero {
-            cond_reg: is_1,
-            target_label: l_chk2,
-        });
-        self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-            base_slot,
-            byte_reg: ch_reg,
-        }));
-        self.insts.push(MirInst::Jump(l_done));
-
-        self.insts.push(MirInst::Label(l_chk2));
-        let lt_800 = self.bin32(BinaryOp::Lt, ch_reg, c800);
-        let is_2 = self.bin32(BinaryOp::BitAnd, non_neg, lt_800);
-        self.insts.push(MirInst::JumpIfZero {
-            cond_reg: is_2,
-            target_label: l_chk3,
-        });
-        let s6 = self.bin32(BinaryOp::Shr, ch_reg, c6);
-        let m1 = self.bin32(BinaryOp::BitAnd, s6, c1f);
-        let b1 = self.bin32(BinaryOp::BitOr, cc0, m1);
-        let m2 = self.bin32(BinaryOp::BitAnd, ch_reg, c3f);
-        let b2 = self.bin32(BinaryOp::BitOr, c80, m2);
-        for b in [b1, b2] {
-            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-                base_slot,
-                byte_reg: b,
-            }));
-        }
-        self.insts.push(MirInst::Jump(l_done));
-
-        self.insts.push(MirInst::Label(l_chk3));
-        let lt_10000 = self.bin32(BinaryOp::Lt, ch_reg, c10000);
-        let is_3 = self.bin32(BinaryOp::BitAnd, non_neg, lt_10000);
-        self.insts.push(MirInst::JumpIfZero {
-            cond_reg: is_3,
-            target_label: l_4,
-        });
-        let s12 = self.bin32(BinaryOp::Shr, ch_reg, c12);
-        let m31 = self.bin32(BinaryOp::BitAnd, s12, c0f);
-        let b31 = self.bin32(BinaryOp::BitOr, ce0, m31);
-        let s6_3 = self.bin32(BinaryOp::Shr, ch_reg, c6);
-        let m32 = self.bin32(BinaryOp::BitAnd, s6_3, c3f);
-        let b32 = self.bin32(BinaryOp::BitOr, c80, m32);
-        let m33 = self.bin32(BinaryOp::BitAnd, ch_reg, c3f);
-        let b33 = self.bin32(BinaryOp::BitOr, c80, m33);
-        for b in [b31, b32, b33] {
-            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-                base_slot,
-                byte_reg: b,
-            }));
-        }
-        self.insts.push(MirInst::Jump(l_done));
-
-        self.insts.push(MirInst::Label(l_4));
-        let s18 = self.bin32(BinaryOp::Shr, ch_reg, c18);
-        let m41 = self.bin32(BinaryOp::BitAnd, s18, c07);
-        let b41 = self.bin32(BinaryOp::BitOr, cf0, m41);
-        let s12_4 = self.bin32(BinaryOp::Shr, ch_reg, c12);
-        let m42 = self.bin32(BinaryOp::BitAnd, s12_4, c3f);
-        let b42 = self.bin32(BinaryOp::BitOr, c80, m42);
-        let s6_4 = self.bin32(BinaryOp::Shr, ch_reg, c6);
-        let m43 = self.bin32(BinaryOp::BitAnd, s6_4, c3f);
-        let b43 = self.bin32(BinaryOp::BitOr, c80, m43);
-        let m44 = self.bin32(BinaryOp::BitAnd, ch_reg, c3f);
-        let b44 = self.bin32(BinaryOp::BitOr, c80, m44);
-        for b in [b41, b42, b43, b44] {
-            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-                base_slot,
-                byte_reg: b,
-            }));
-        }
-
-        self.insts.push(MirInst::Label(l_done));
-    }
-
     fn lower_char_from_u32(&mut self, arg: ExprId, dest_base: Option<u16>) -> u16 {
-        let (_, some_disc, none_disc) = self.find_option_enum_meta();
+        let (_, some_disc, none_disc) = self.find_named_option_meta("__Option_char");
         let val_reg = (self.eval_expr_cb)(self, arg);
         let c0 = self.imm32(0);
         let c_max = self.imm32(0x10_FFFF);
@@ -326,12 +107,14 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_from_str_radix(
         &mut self,
+        callee_name: &str,
         args: &[ExprId],
         bits: u8,
         signed: bool,
         dest_base: Option<u16>,
     ) -> u16 {
-        let (_, ok_disc, err_disc) = self.find_result_enum_meta();
+        let (_, ok_disc, err_disc) = radix_result_enum_name(callee_name)
+            .map_or_else(|| self.find_result_enum_meta(), |rn| self.find_named_result_meta(rn));
         let (src, tmp) = self.prepare_str_input(args[0]);
         let radix32 = (self.eval_expr_cb)(self, args[1]);
         let len_r = self.emit_str_src_len(src);
@@ -650,100 +433,6 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_write_fmt_call(
-        &mut self,
-        args: &[ExprId],
-        dest_base: Option<u16>,
-    ) -> Option<u16> {
-        if args.len() < 2 {
-            return None;
-        }
-        // 1. Mutable String target (including &mut String).
-        if let Some((dest_slot, ty, wb)) = self.resolve_mut_agg_target(args[0]) {
-            let bare = ty.strip_ref();
-            if is_str_like_ty(bare) {
-                if !self.append_str_arg_with_arr(dest_slot, args[1]) {
-                    self.lower_string_push_str(dest_slot, args[1]);
-                }
-                if let Some(w) = wb {
-                    self.emit_indirect_or_elem_writeback(&w);
-                }
-                return Some(self.emit_write_result_ok_zero(dest_base));
-            }
-            // 2. Struct target (e.g. fmt::Formatter or custom fmt::Write impl).
-            if let TypeKind::Struct(sidx) = bare.classify() {
-                let sname = self.table.symbols.resolve(self.table.structs[sidx].name).to_string();
-                let short_sname = sname.rsplit("::").next().unwrap_or(&sname);
-                let write_fn = self
-                    .table
-                    .functions
-                    .iter()
-                    .find(|f| {
-                        let fnm = self.table.symbols.resolve(f.name);
-                        fnm == format!("{sname}::write_str")
-                            || fnm == format!("{short_sname}::write_str")
-                            || (fnm.ends_with("::write_str")
-                                && f.receiver_struct == Some(sidx))
-                    })
-                    .map(|f| f.name);
-                if let Some(fn_sym) = write_fn {
-                    let fn_cname = self.table.symbols.resolve(fn_sym).to_string();
-                    let dest_agg = dest_base.map(|db| {
-                        let (eidx, _, _) = self.find_result_enum_meta();
-                        (db, TypeId::enum_type(eidx))
-                    });
-                    if let Some((ctable, cprefix, fdef)) = self.resolve_ast_callee(fn_sym) {
-                        if self.can_inline_callee(ctable, fdef) {
-                            let r = self.lower_inline_fn_call(
-                                ctable,
-                                cprefix,
-                                fdef,
-                                args,
-                                dest_agg,
-                            );
-                            if let Some(w) = wb {
-                                self.emit_indirect_or_elem_writeback(&w);
-                            }
-                            return Some(r);
-                        }
-                    }
-                    let r = self.lower_noninline_call(&fn_cname, fn_sym, args, dest_base);
-                    if let Some(w) = wb {
-                        self.emit_indirect_or_elem_writeback(&w);
-                    }
-                    return Some(r);
-                }
-                // Fallback for Formatter-like struct with `buf: String` when method was pruned.
-                let buf_sym_opt = self.table.structs.get(sidx).and_then(|sd| {
-                    sd.fields
-                        .iter()
-                        .find(|f| self.table.symbols.resolve(f.name) == "buf")
-                        .map(|f| f.name)
-                });
-                if let Some(buf_sym) = buf_sym_opt {
-                    let (fslot, fty) =
-                        resolve_struct_field_layout(self.table, self.all_modules, bare, buf_sym);
-                    if is_str_like_ty(fty.strip_ref()) {
-                        let bslot = dest_slot + fslot;
-                        if !self.append_str_arg_with_arr(bslot, args[1]) {
-                            self.lower_string_push_str(bslot, args[1]);
-                        }
-                        if let Some(w) = wb {
-                            self.emit_indirect_or_elem_writeback(&w);
-                        }
-                        return Some(self.emit_write_result_ok_zero(dest_base));
-                    }
-                }
-            }
-        }
-        // Direct String fallback if resolve_mut_agg_target didn't match.
-        let dest_slot = self.resolve_vec_slot(args[0]);
-        if !self.append_str_arg_with_arr(dest_slot, args[1]) {
-            self.lower_string_push_str(dest_slot, args[1]);
-        }
-        Some(self.emit_write_result_ok_zero(dest_base))
-    }
-
     pub(in crate::mir::lower) fn try_lower_d5_builtin_call(
         &mut self,
         callee_name: &str,
@@ -753,9 +442,12 @@ impl<'a> FnLowerer<'a> {
         if is_char_from_u32_name(callee_name) && !args.is_empty() {
             return Some(self.lower_char_from_u32(args[0], dest_base));
         }
+        if callee_name == "__rux_eprint" && !args.is_empty() {
+            return Some(self.lower_eprint_call(args));
+        }
         if let Some((bits, signed)) = parse_from_str_radix_spec(callee_name) {
             if args.len() >= 2 {
-                return Some(self.lower_from_str_radix(args, bits, signed, dest_base));
+                return Some(self.lower_from_str_radix(callee_name, args, bits, signed, dest_base));
             }
         }
         if callee_name == "String::push" && args.len() >= 2 {
@@ -801,9 +493,6 @@ impl<'a> FnLowerer<'a> {
             }
             return Some(self.emit_write_result_ok_zero(dest_base));
         }
-        if callee_name == "__rux_write_fmt" {
-            return self.lower_write_fmt_call(args, dest_base);
-        }
         if is_reverse_new_name(callee_name) && !args.is_empty() {
             if let Some(db) = dest_base {
                 if let Some((inner_ty, _)) = self.infer_d5_or_base_agg_info(args[0]) {
@@ -816,118 +505,69 @@ impl<'a> FnLowerer<'a> {
                 return Some(0);
             }
         }
+        if callee_name == "__rux_str_repeat_char" && args.len() >= 2 {
+            return Some(self.lower_str_repeat_char(args, dest_base));
+        }
+        if callee_name == "__rux_str_is_char_boundary" && args.len() >= 2 {
+            return Some(self.lower_str_is_char_boundary(args));
+        }
+        if callee_name == "__rux_f64_is_finite" && !args.is_empty() {
+            return Some(self.lower_f64_is_finite(args[0]));
+        }
+        if callee_name == "__rux_f64_fract" && !args.is_empty() {
+            return Some(self.lower_f64_fract(args[0]));
+        }
+        if callee_name == "__rux_f64_to_string" && !args.is_empty() {
+            return Some(self.lower_f64_to_string(args[0], dest_base));
+        }
+        if callee_name == "__rux_vec_swap_remove" && args.len() >= 2 {
+            return Some(self.lower_vec_swap_remove(args, dest_base));
+        }
+        if callee_name == "__rux_vec_swap" && args.len() >= 3 {
+            return Some(self.lower_vec_swap(args));
+        }
+        if callee_name == "__rux_ptr_eq" && args.len() >= 2 {
+            let r0 = (self.eval_expr_cb)(self, args[0]);
+            let r1 = (self.eval_expr_cb)(self, args[1]);
+            return Some(self.bin64(BinaryOp::Eq, r0, r1));
+        }
+        if callee_name == "__rux_vec_pop_front_char" && !args.is_empty() {
+            return Some(self.lower_vec_pop_front_char(args));
+        }
+        if callee_name == "__rux_str_parse_f64" && !args.is_empty() {
+            return Some(self.lower_str_parse_float(args[0], true, dest_base));
+        }
+        if callee_name == "__rux_str_parse_f32" && !args.is_empty() {
+            return Some(self.lower_str_parse_float(args[0], false, dest_base));
+        }
+        if callee_name == "Vec::set_len" && args.len() >= 2 {
+            let (bslot, writeback) =
+                if let Some((slot, _, wb)) = self.resolve_mut_agg_target(args[0]) {
+                    (slot, wb)
+                } else {
+                    (self.resolve_vec_slot(args[0]), None)
+                };
+            let new_len_r = (self.eval_expr_cb)(self, args[1]);
+            self.insts.push(MirInst::StackStore {
+                base_slot: bslot + 2,
+                index_reg: 0,
+                has_index: false,
+                src: new_len_r,
+            });
+            if let Some(wb) = writeback {
+                self.emit_indirect_or_elem_writeback(&wb);
+            }
+            return Some(new_len_r);
+        }
+        if callee_name == "__rux_int_to_string" && !args.is_empty() {
+            let slot = dest_base.unwrap_or_else(|| self.alloc_agg(4));
+            self.insts.push(MirInst::VecOp(MirVecOp::Init { base_slot: slot }));
+            let val_r = (self.eval_expr_cb)(self, args[0]);
+            let buf_slot = self.alloc_agg(12);
+            self.emit_rt(RtEmitOp::PushInt { dest_slot: slot, val_reg: val_r, buf_slot });
+            return Some(if dest_base.is_some() { 0 } else { slot });
+        }
         None
     }
 
-    pub(in crate::mir::lower) fn emit_string_push_byte_or_char(
-        &mut self,
-        base_slot: u16,
-        arg: ExprId,
-        val_reg: u16,
-    ) {
-        if self
-            .infer_expr_scalar_ty(arg, 0)
-            .is_some_and(|t| t.strip_ref() == TypeId::CHAR)
-        {
-            self.emit_push_utf8_char(base_slot, val_reg);
-        } else {
-            self.insts.push(MirInst::VecOp(MirVecOp::PushByte {
-                base_slot,
-                byte_reg: val_reg,
-            }));
-        }
-    }
-
-    pub(in crate::mir::lower) fn infer_d5_or_base_enum_payload_ty(
-        &self,
-        eid: ExprId,
-    ) -> Option<TypeId> {
-        if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(eid) {
-            let cname = self.table.symbols.resolve(callee);
-            if is_char_from_u32_name(cname) {
-                return Some(TypeId::CHAR);
-            }
-            if let Some((bits, signed)) = parse_from_str_radix_spec(cname) {
-                let ty = match (bits, signed) {
-                    (8, false) => TypeId::U8,
-                    (8, true) => TypeId::I8,
-                    (16, false) => TypeId::U16,
-                    (16, true) => TypeId::I16,
-                    (32, false) => TypeId::U32,
-                    (32, true) => TypeId::I32,
-                    (64, false) => TypeId::U64,
-                    (_, true) => TypeId::I64,
-                    _ => TypeId::U64,
-                };
-                return Some(ty);
-            }
-        }
-        self.infer_scrutinee_payload_agg_ty(eid)
-            .or_else(|| self.infer_init_enum_payload_ty(eid))
-    }
-
-    /// Supplements `infer_expr_agg_info` for D5 built-ins, unit/tuple structs,
-    /// and local static variables without touching frozen `src/mir/fn_ctx/`.
-    pub(in crate::mir::lower) fn infer_d5_or_base_agg_info(
-        &self,
-        expr_id: ExprId,
-    ) -> Option<(TypeId, u16)> {
-        if let Some(base) = self.infer_expr_agg_info(expr_id) {
-            return Some(base);
-        }
-        let view = self.table.pod.expr_node(expr_id).map(|(v, _)| v)?;
-        match view {
-            ExprView::Call { callee, .. } => {
-                let cname = self.table.symbols.resolve(callee);
-                if is_char_from_u32_name(cname) {
-                    let (eidx, _, _) = self.find_option_enum_meta();
-                    return Some((TypeId::enum_type(eidx), 2));
-                }
-                if let Some((bits, _)) = parse_from_str_radix_spec(cname) {
-                    let (eidx, _, _) = self.find_result_enum_meta();
-                    let slots = if bits == 64 { 3 } else { 2 };
-                    return Some((TypeId::enum_type(eidx), slots));
-                }
-                if matches!(
-                    cname,
-                    "__rux_write_fmt" | "String::write_str" | "String::write_char"
-                ) {
-                    let (eidx, _, _) = self.find_result_enum_meta();
-                    return Some((TypeId::enum_type(eidx), 2));
-                }
-                if self.resolve_ast_callee(callee).is_none() {
-                    if let Some((sidx, _)) = self.find_struct_by_name(callee) {
-                        let sty = TypeId::struct_type(sidx as u32);
-                        return Some((sty, self.agg_type_slots(sty).max(1)));
-                    }
-                    if let Some((eidx, _, _)) = self.resolve_enum_variant_call(cname) {
-                        let ety = TypeId::enum_type(eidx as u32);
-                        return Some((ety, self.agg_type_slots(ety).max(2)));
-                    }
-                }
-                None
-            }
-            ExprView::Var(sym) => {
-                if let Some(ty) = self.find_local_static_ty(sym) {
-                    if self.is_agg_ty(ty) {
-                        return Some((ty, self.agg_type_slots(ty).max(1)));
-                    }
-                }
-                if !self.var_regs.contains_key(&sym)
-                    && !self.agg_vars.contains_key(&sym)
-                    && !self.scalar_addr_slots.contains_key(&sym)
-                    && !self.mut_ptr_vars.contains_key(&sym)
-                {
-                    if let Some((sidx, sdef)) = self.find_struct_by_name(sym) {
-                        if sdef.fields.is_empty() {
-                            let sty = TypeId::struct_type(sidx as u32);
-                            return Some((sty, self.agg_type_slots(sty).max(1)));
-                        }
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
 }

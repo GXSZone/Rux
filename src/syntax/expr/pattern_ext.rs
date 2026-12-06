@@ -168,7 +168,7 @@ impl<'a> PodParser<'a> {
         if let Some(exp) = expected_ty {
             if let TypeKind::Enum(eidx) = exp.strip_ref().classify() {
                 if let Some(edef) = self.table.enums.get(eidx) {
-                    let ename = self.table.symbols.resolve(edef.name);
+                    let ename = strip_std_enum_prefix(self.table.symbols.resolve(edef.name));
                     if ename != "Option" && ename != "Result" {
                         if let Some(vdef) = edef.variants.iter().find(|v| v.name == variant_name) {
                             let bor = exp.is_explicit_ref()
@@ -339,7 +339,7 @@ impl<'a> PodParser<'a> {
             return MatchPatKind::BoolLit(b);
         }
 
-        if self.peek().kind == TokenKind::StrLit {
+        if matches!(self.peek().kind, TokenKind::StrLit | TokenKind::ByteStrLit) {
             let unescaped =
                 crate::syntax::macro_exp::builtin::legacy::unescape_rust_str(self.peek_lex());
             self.advance();
@@ -814,7 +814,7 @@ impl<'a> PodParser<'a> {
                 if let Some(exp) = expected_ty {
                     if let TypeKind::Enum(eidx) = exp.strip_ref().classify() {
                         if let Some(edef) = self.table.enums.get(eidx) {
-                            let ename = self.table.symbols.resolve(edef.name);
+                            let ename = strip_std_enum_prefix(self.table.symbols.resolve(edef.name));
                             if ename != "Option" && ename != "Result" {
                                 if let Some(vdef) =
                                     edef.variants.iter().find(|v| v.name == *variant_name)

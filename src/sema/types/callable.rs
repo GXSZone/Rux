@@ -573,6 +573,19 @@ fn expr_matches_expected_type(
         return true;
     }
     let view = table.pod.expr_node(actual_expr).map(|(v, _)| v);
+    if expected == TypeId::USIZE
+        && actual == TypeId::I32
+        && match view {
+            Some(ExprView::SliceLen(_)) => true,
+            Some(ExprView::Call { callee, .. }) => matches!(
+                table.symbols.resolve(callee),
+                "Vec::len" | "String::len" | "HashMap::len"
+            ),
+            _ => false,
+        }
+    {
+        return true;
+    }
     if expected.is_integer()
         && actual.is_integer()
         && (matches!(view, Some(ExprView::IntLit(_)))

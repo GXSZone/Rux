@@ -879,6 +879,12 @@ pub(in crate::link) fn link_objects_with_ext(
         }
     }
 
+    if target == TargetTriple::X86_64Windows && !rw_data.is_empty() && bss_size > 0 {
+        let aligned_rw = align_up(rw_data.len(), max_bss_align);
+        if aligned_rw > rw_data.len() {
+            rw_data.resize(aligned_rw, 0);
+        }
+    }
     let bss_vbase = align_up(rw_vbase + rw_data.len(), max_bss_align);
     for (o_idx, obj) in objects.iter().enumerate() {
         if emitted_offsets[o_idx].is_none() {
@@ -913,12 +919,14 @@ pub(in crate::link) fn link_objects_with_ext(
         &mut bss_size,
     )?;
 
-    let mut dyn_groups = patch_all_ext_relocs(
+    let (mut dyn_groups, rw_relocs) = patch_all_ext_relocs(
         target,
         objects,
         &emitted_offsets,
         &mut code,
         &mut rw_data,
+        rw_vbase,
+        bss_size,
         &symbol_offsets,
         &ext_sym_table,
         &import_entries,
@@ -980,6 +988,7 @@ pub(in crate::link) fn link_objects_with_ext(
         ext_dyn_imports: dyn_groups,
         rw_data,
         bss_size,
+        rw_relocs,
         exports,
         std_rt_mask, debug_info: None,
     })

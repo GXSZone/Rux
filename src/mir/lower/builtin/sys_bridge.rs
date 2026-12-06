@@ -832,47 +832,6 @@ impl<'a> FnLowerer<'a> {
         self.insts.push(MirInst::Label(l_done));
     }
 
-    /// Promotes signed `Div/Rem/Lt/Le/Gt/Ge/Shr` to unsigned variants when either operand is unsigned.
-    pub(in crate::mir) fn resolve_binop_unsigned(
-        &self,
-        op: BinaryOp,
-        lhs: ExprId,
-        rhs: ExprId,
-    ) -> BinaryOp {
-        let needs_check = matches!(
-            op,
-            BinaryOp::Div
-                | BinaryOp::Rem
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Shr
-        );
-        if !needs_check {
-            return op;
-        }
-        let lhs_unsigned = self
-            .infer_expr_scalar_ty(lhs, 0)
-            .is_some_and(|t| t.strip_ref().is_unsigned());
-        let rhs_unsigned = self
-            .infer_expr_scalar_ty(rhs, 0)
-            .is_some_and(|t| t.strip_ref().is_unsigned());
-        if !lhs_unsigned && !rhs_unsigned {
-            return op;
-        }
-        match op {
-            BinaryOp::Div => BinaryOp::UDiv,
-            BinaryOp::Rem => BinaryOp::URem,
-            BinaryOp::Lt => BinaryOp::ULt,
-            BinaryOp::Le => BinaryOp::ULe,
-            BinaryOp::Gt => BinaryOp::UGt,
-            BinaryOp::Ge => BinaryOp::UGe,
-            BinaryOp::Shr => BinaryOp::UShr,
-            other => other,
-        }
-    }
-
     fn prepare_path_slot(&mut self, arg_expr: ExprId) -> (u16, Option<u16>) {
         match self.table.pod.expr_node(arg_expr).map(|(v, _)| v) {
             Some(ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)) => {

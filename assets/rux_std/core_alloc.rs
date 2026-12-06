@@ -240,7 +240,7 @@ pub mod std {
 
     pub mod str {
         #[inline]
-        pub fn from_utf8(bytes: &[u8]) -> Result<i32, i32> {
+        pub fn from_utf8(bytes: &[u8]) -> Result<&str, i32> {
             let mut i: usize = 0usize;
             while i < bytes.len() {
                 if bytes[i] > 127u8 {
@@ -251,7 +251,7 @@ pub mod std {
                 }
                 i += 1usize;
             }
-            Ok(0)
+            unsafe { Ok(std::mem::transmute::<&[u8], &str>(bytes)) }
         }
 
         #[inline]
@@ -292,16 +292,6 @@ pub mod std {
                     precision: 0usize,
                     buf: String::new(),
                 }
-            }
-
-            pub fn write_str(&mut self, s: &str) -> Result<i32, Error> {
-                self.buf.push_str(s);
-                Ok(0)
-            }
-
-            pub fn write_char(&mut self, c: char) -> Result<i32, Error> {
-                self.buf.push(c);
-                Ok(0)
             }
 
             pub fn finish(self) -> String {

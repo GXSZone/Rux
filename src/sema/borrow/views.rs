@@ -226,8 +226,11 @@ impl BorrowChecker {
             if bsym == SymbolId::NONE {
                 continue;
             }
-            let eff_bk = bty.borrow_kind();
-            let eff_mut = mutable || eff_bk == Some(BorrowKind::Mutable);
+            let vbit = self.ensure_var_bit(bsym);
+            let prev_mut = self.mutable_vars.contains(vbit);
+            let prev_rk = self.ref_kinds.get(&bsym).copied();
+            let eff_bk = bty.borrow_kind().or(prev_rk);
+            let eff_mut = mutable || prev_mut || eff_bk == Some(BorrowKind::Mutable);
             self.declare_let(bsym, eff_mut, bty, None, None, span);
             if let Some(rk) = eff_bk {
                 self.ref_kinds.insert(bsym, rk);
@@ -244,6 +247,7 @@ impl BorrowChecker {
         scrut_ty: Option<TypeId>,
         payload_info: Option<(TypeId, bool)>,
         is_borrowed_scrut: bool,
+        scrut_is_mut: bool,
     ) -> [bool; MAX_MATCH_BINDINGS] {
         let mut non_copy_flags = [false; MAX_MATCH_BINDINGS];
         let edef_opt = scrut_ty
@@ -291,8 +295,11 @@ impl BorrowChecker {
                 let eff_bk = eff_ty.borrow_kind();
                 let is_bor_eff = is_bor || is_ref_bind || eff_bk.is_some();
                 self.declare_let(bsym, is_mut, eff_ty, None, None, arm.span);
+                let scrut_is_mut = scrut_is_mut
+                    || (is_borrowed_scrut
+                        && scrut_ty.and_then(|t| t.borrow_kind()) == Some(BorrowKind::Mutable));
                 if is_ref_bind || eff_bk.is_some() || (is_bor_eff && !is_type_copy(table, eff_ty)) {
-                    let rk = eff_bk.unwrap_or(if is_ref_bind && is_mut {
+                    let rk = eff_bk.unwrap_or(if (is_ref_bind && is_mut) || scrut_is_mut {
                         BorrowKind::Mutable
                     } else {
                         BorrowKind::Shared

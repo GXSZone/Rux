@@ -1,8 +1,8 @@
 //! Wave D5 frontend & sema self-hosting regression tests.
 
-use crate::core::pod_ast::ExprView;
-use crate::sema::SemaAnalyzer;
-use crate::syntax::{PodParser, SwarLexer, TokenKind};
+use rux::core::pod_ast::ExprView;
+use rux::sema::SemaAnalyzer;
+use rux::syntax::{PodParser, SwarLexer, TokenKind};
 
 #[test]
 fn test_d5_lexer_unicode_hex_escapes_lifetimes_and_bom() {
@@ -96,7 +96,7 @@ fn helper(arr: &[u32; 4], pairs: &[(i32, (u32, i32))], items: Vec<i32>) -> i32 {
         .any(|f| table.symbols.resolve(f.name).starts_with("__rux_static_init::")));
     let (ecnt, _, _) = table.pod.footprint();
     assert!((0..ecnt).any(|i| matches!(
-        table.pod.expr_node(crate::core::ExprId(i as u32)),
+        table.pod.expr_node(rux::core::ExprId(i as u32)),
         Some((ExprView::StructInit { .. }, _))
     )));
     let sema = SemaAnalyzer::analyze(&table);
@@ -115,17 +115,17 @@ fn test_d5_zero_bloat_minimal_sample_no_std_injection() {
 #[test]
 fn test_d5_sh1_real_sources_parse_cleanly() {
     let sh1_sources: &[(&str, &str)] = &[
-        ("src/core/hash.rs", include_str!("../../core/hash.rs")),
-        ("src/core/pod_ast.rs", include_str!("../../core/pod_ast.rs")),
-        ("src/core/pod_pool.rs", include_str!("../../core/pod_pool.rs")),
-        ("src/core/pod_hash.rs", include_str!("../../core/pod_hash.rs")),
-        ("src/core/layout.rs", include_str!("../../core/layout.rs")),
-        ("src/core/c_abi.rs", include_str!("../../core/c_abi.rs")),
-        ("src/core/ext_meta.rs", include_str!("../../core/ext_meta.rs")),
-        ("src/core/types.rs", include_str!("../../core/types.rs")),
-        ("src/syntax/lexer.rs", include_str!("../lexer.rs")),
-        ("src/sema/diag/diagnostic.rs", include_str!("../../sema/diag/diagnostic.rs")),
-        ("src/service/json.rs", include_str!("../../service/json.rs")),
+        ("src/core/hash.rs", include_str!("../../src/core/hash.rs")),
+        ("src/core/pod_ast.rs", include_str!("../../src/core/pod_ast.rs")),
+        ("src/core/pod_pool.rs", include_str!("../../src/core/pod_pool.rs")),
+        ("src/core/pod_hash.rs", include_str!("../../src/core/pod_hash.rs")),
+        ("src/core/layout.rs", include_str!("../../src/core/layout.rs")),
+        ("src/core/c_abi.rs", include_str!("../../src/core/c_abi.rs")),
+        ("src/core/ext_meta.rs", include_str!("../../src/core/ext_meta.rs")),
+        ("src/core/types.rs", include_str!("../../src/core/types.rs")),
+        ("src/syntax/lexer.rs", include_str!("../../src/syntax/lexer.rs")),
+        ("src/sema/diag/diagnostic.rs", include_str!("../../src/sema/diag/diagnostic.rs")),
+        ("src/service/json.rs", include_str!("../../src/service/json.rs")),
     ];
     for &(path, src) in sh1_sources {
         let res = PodParser::parse_module(src);

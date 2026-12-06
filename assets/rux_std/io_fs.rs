@@ -936,15 +936,27 @@ pub mod std {
             __rux_fs_read_to_string(path)
         }
 
+        #[cfg(windows)]
         pub fn write(path: &str, data: &str) -> i32 {
-            let mut f: File = match File::create(path) {
-                Result::Ok(file) => file,
-                Result::Err(_) => return -1,
+            let wbuf: Vec<u8> = encode_utf16_le_nul(path);
+            let h: usize = unsafe {
+                CreateFileW(wbuf.as_ptr() as *const u16, 0x40000000u32, 3u32, core::ptr::null_mut(), 2u32, 0x80u32, 0usize)
             };
-            match f.write_raw(data.as_ptr(), data.len() as usize) {
-                Result::Ok(n) => n as i32,
-                Result::Err(_) => -1,
-            }
+            if h == 0usize || h == 0xFFFFFFFFFFFFFFFFusize { return -1; }
+            let mut wr_n: u32 = 0u32;
+            let ok: i32 = unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, &mut wr_n as *mut u32, core::ptr::null_mut()) };
+            unsafe { CloseHandle(h); }
+            if ok == 0 { -1 } else { wr_n as i32 }
+        }
+
+        #[cfg(unix)]
+        pub fn write(path: &str, data: &str) -> i32 {
+            let cbuf: Vec<u8> = encode_cstr(path);
+            let fd: i32 = unsafe { open(cbuf.as_ptr(), 577i32, 420u32) };
+            if fd < 0 { return -1; }
+            let n: isize = unsafe { write(fd, data.as_ptr(), data.len()) };
+            unsafe { close(fd); }
+            if n < 0isize { -1 } else { n as i32 }
         }
 
         #[cfg(windows)]

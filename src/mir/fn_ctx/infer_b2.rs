@@ -49,20 +49,6 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn find_builtin_enum_idx(&self, primary: &str, mono_prefix: &str) -> u32 {
-        self.table
-            .enums
-            .iter()
-            .position(|e| self.table.symbols.resolve(e.name) == primary)
-            .or_else(|| {
-                self.table
-                    .enums
-                    .iter()
-                    .position(|e| self.table.symbols.resolve(e.name).starts_with(mono_prefix))
-            })
-            .unwrap_or(0) as u32
-    }
-
     pub(super) fn infer_tuple_lit_agg_info_with(
         &self,
         elem_tys: &[TypeId],
@@ -522,6 +508,47 @@ impl<'a> FnLowerer<'a> {
         });
         self.insts.push(MirInst::Jump(target_label));
         self.insts.push(MirInst::Label(skip_lbl));
+    }
+
+    /// Infers `*const T` / `*mut T` aggregate info for slice, `String`, `Vec`, and array `as_ptr` calls.
+    pub(super) fn infer_slice_vec_as_ptr_agg_info(
+        &self,
+        cname: &str,
+        recv_ty: Option<TypeId>,
+    ) -> Option<(TypeId, u16)> {
+        let is_mut = matches!(
+            cname,
+            "Vec::as_mut_ptr"
+                | "vec::Vec::as_mut_ptr"
+                | "Array::as_mut_ptr"
+                | "str::as_mut_ptr"
+        );
+        let is_const = matches!(
+            cname,
+            "Vec::as_ptr"
+                | "vec::Vec::as_ptr"
+                | "Array::as_ptr"
+                | "String::as_ptr"
+                | "string::String::as_ptr"
+                | "str::as_ptr"
+        );
+        if !is_mut && !is_const {
+            return None;
+        }
+        if matches!(
+            cname,
+            "String::as_ptr" | "string::String::as_ptr" | "str::as_ptr" | "str::as_mut_ptr"
+        ) {
+            return Some((TypeId::raw_ptr_of(TypeId::U8, is_mut), 2));
+        }
+        let elem = recv_ty
+            .map(|t| match t.strip_ref().classify() {
+                TypeKind::Vec(e) | TypeKind::Array(e, _) => e,
+                TypeKind::ArrayI32(_) => TypeId::I32,
+                _ => TypeId::U8,
+            })
+            .unwrap_or(TypeId::U8);
+        Some((TypeId::raw_ptr_of(elem, is_mut), 2))
     }
 }
 

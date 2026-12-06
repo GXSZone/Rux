@@ -8,34 +8,15 @@ use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
 use crate::mir::rt::{RtEmitOp, StrSource};
 
 impl<'a> FnLowerer<'a> {
-    pub(in crate::mir::lower) fn append_str_arg_with_arr(&mut self, dest_slot: u16, arg_expr: ExprId) -> bool {
-        if let Some((src_slot, sty)) = self.eval_temp_agg_borrowed_slot_arr(arg_expr) {
-            if is_str_like_ty(sty) {
-                let lreg = self.alloc_reg();
-                self.insts.push(MirInst::StackLoad {
-                    dst: lreg,
-                    base_slot: src_slot + 2,
-                    index_reg: 0,
-                    has_index: false,
-                });
-                self.emit_rt(RtEmitOp::StringAppend {
-                    dest_slot,
-                    is_lit: false,
-                    src_id: src_slot,
-                    len_reg: lreg,
-                });
-                return true;
-            }
-        }
-        false
-    }
-
     pub(in crate::mir::lower) fn try_lower_str_builtin_with_arr(
         &mut self,
         cname: &str,
         args: &[ExprId],
         dest_base: Option<u16>,
     ) -> Option<u16> {
+        if cname == "__rux_write_fmt" {
+            return self.lower_write_fmt_call(args, dest_base);
+        }
         let is_arr_str = |eid: ExprId| -> bool {
             matches!(
                 self.table.pod.expr_node(eid).map(|(v, _)| v),
@@ -200,9 +181,9 @@ impl<'a> FnLowerer<'a> {
                 if is_byte_arr {
                     let bp = self.alloc_agg(2);
                     self.emit_addr_of_slot(bp, slot);
-                    self.emit_offset_bytes(dest_base, bp, 0, sr, 1, false);
+                    self.emit_offset_bytes(dest_base, bp, 0, sr, 1, true);
                 } else {
-                    self.emit_offset_bytes(dest_base, slot, 0, sr, 1, false);
+                    self.emit_offset_bytes(dest_base, slot, 0, sr, 1, true);
                 }
                 self.insts.push(MirInst::StackStore {
                     base_slot: dest_base + 2,
@@ -319,6 +300,9 @@ impl<'a> FnLowerer<'a> {
         dest_base: u16,
         dest_ty: TypeId,
     ) -> Option<u16> {
+        if cname == "__rux_write_fmt" {
+            return self.lower_write_fmt_call(exprs, Some(dest_base));
+        }
         if matches!(cname, "Vec::new" | "String::new") {
             self.insts
                 .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
@@ -408,7 +392,16 @@ impl<'a> FnLowerer<'a> {
                 return Some(0);
             }
         }
-        if matches!(cname, "String::from" | "String::clone" | "to_string") {
+        if matches!(
+            cname,
+            "String::from"
+                | "String::clone"
+                | "to_string"
+                | "str::to_string"
+                | "String::to_string"
+                | "str::to_owned"
+                | "to_owned"
+        ) {
             self.insts
                 .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
             if let Some(&arg0) = exprs.first() {

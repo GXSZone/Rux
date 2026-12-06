@@ -1,6 +1,6 @@
 use crate::core::pod_ast::{AstTable, ExprView, StmtView};
 use crate::core::{BinaryOp, BorrowKind, Span, StmtId, TypeId};
-use crate::syntax::expr::iter_fuse::*;
+use crate::syntax::parser::iter_fuse::*;
 use crate::syntax::PodParser;
 
     #[test]
@@ -563,7 +563,7 @@ fn driver(b: &[u8]) -> i32 {
         // Verify non-Copy String collection iteration wraps element in `__elem_borrow`.
         let mut str_out = Vec::new();
         let var_s = table.symbols.intern("s");
-        emit_for_collection_loop(
+        emit_for_collection_loop_impl(
             &mut table,
             coll,
             IterSourceKind::Vec(TypeId::STRING),
@@ -575,6 +575,7 @@ fn driver(b: &[u8]) -> i32 {
             sp,
             sp,
             &mut str_out,
+            false,
         );
         let (sw, slen) = str_out.iter().find_map(|(s, _)| match *s {
             StmtView::While { body_start, body_len, .. } => Some((body_start, body_len)),

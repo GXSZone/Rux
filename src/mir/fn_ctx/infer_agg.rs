@@ -19,9 +19,7 @@ impl<'a> FnLowerer<'a> {
         let (view, _) = self.table.pod.expr_node(expr_id)?;
         match view {
             ExprView::Var(sym) | ExprView::Borrow { target: sym, .. } => {
-                if masked.contains(&sym) {
-                    return None;
-                }
+                if masked.contains(&sym) { return None; }
                 let &(_, ty) = self.agg_vars.get(&sym)?;
                 let slots = self
                     .agg_var_slots
@@ -31,9 +29,7 @@ impl<'a> FnLowerer<'a> {
                 Some((ty, slots))
             }
             ExprView::BorrowField { base, field, .. } => {
-                if masked.contains(&base) {
-                    return None;
-                }
+                if masked.contains(&base) { return None; }
                 let &(_, base_ty) = self.agg_vars.get(&base)?;
                 let layout =
                     resolve_composite_field_layout(self.table, self.all_modules, base_ty, field);
@@ -44,6 +40,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::Deref(inner) => {
+                if let Some((ExprView::ByteStrLit(sym), _)) = self.table.pod.expr_node(inner) {
+                    let ty = TypeId::array_of(TypeId::U8, self.table.symbols.resolve(sym).len() as u32);
+                    return Some((ty, self.agg_type_slots(ty)));
+                }
                 let (inner_ty, inner_slots) =
                     self.infer_expr_agg_info_masked(inner, masked, depth + 1)?;
                 if inner_ty.is_raw_ptr() {
@@ -171,9 +171,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::ArrayIndex { base, .. } => {
-                if masked.contains(&base) {
-                    return None;
-                }
+                if masked.contains(&base) { return None; }
                 let &(_, ty) = self.agg_vars.get(&base)?;
                 let elem = match ty.classify() {
                     TypeKind::Vec(e) | TypeKind::Array(e, _) => e,
@@ -255,9 +253,11 @@ impl<'a> FnLowerer<'a> {
                         .last()
                         .and_then(|&e| self.infer_expr_agg_info_masked(e, masked, depth + 1));
                 }
-                if let Some(res) = self.infer_fixed_builtin_agg_ty(cname) {
-                    return Some(res);
-                }
+                let ptr_recv_ty = self.table.pod.expr_list(list_start, arg_count).first().and_then(|&r| {
+                    self.infer_expr_agg_info_masked(r, masked, depth + 1).map(|(t, _)| t)
+                        .or_else(|| { let t = self.infer_any_expr_ty(r, depth + 1); (t != TypeId::UNKNOWN).then_some(t) })
+                });
+                if let Some(res) = self.infer_slice_vec_as_ptr_agg_info(cname, ptr_recv_ty).or_else(|| self.infer_fixed_builtin_agg_ty(cname)) { return Some(res); }
                 if cname == "__rux_str_trim" {
                     let exprs = self.table.pod.expr_list(list_start, arg_count);
                     if let Some(&arg0) = exprs.first() {

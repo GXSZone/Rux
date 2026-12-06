@@ -2,6 +2,70 @@
 
 use super::*;
 
+fn strip_num_prefix(cname: &str) -> &str {
+    cname
+        .strip_prefix("core::num::")
+        .or_else(|| cname.strip_prefix("std::num::"))
+        .unwrap_or(cname)
+}
+
+pub(in crate::mir) fn parse_from_str_radix_spec(cname: &str) -> Option<(u8, bool)> {
+    let bare = strip_num_prefix(cname);
+    match bare {
+        "u8::from_str_radix" => Some((8, false)),
+        "i8::from_str_radix" => Some((8, true)),
+        "u16::from_str_radix" => Some((16, false)),
+        "i16::from_str_radix" => Some((16, true)),
+        "u32::from_str_radix" => Some((32, false)),
+        "i32::from_str_radix" => Some((32, true)),
+        "u64::from_str_radix" => Some((64, false)),
+        "i64::from_str_radix" => Some((64, true)),
+        "usize::from_str_radix" => Some((64, false)),
+        "isize::from_str_radix" => Some((64, true)),
+        _ => None,
+    }
+}
+
+pub(in crate::mir) fn radix_result_enum_name(cname: &str) -> Option<&'static str> {
+    match strip_num_prefix(cname) {
+        "u8::from_str_radix" => Some("__Result_u8_i32"),
+        "i8::from_str_radix" => Some("__Result_i8_i32"),
+        "u16::from_str_radix" => Some("__Result_u16_i32"),
+        "i16::from_str_radix" => Some("__Result_i16_i32"),
+        "u32::from_str_radix" => Some("__Result_u32_i32"),
+        "i32::from_str_radix" => Some("__Result_i32_i32"),
+        "u64::from_str_radix" => Some("__Result_u64_i32"),
+        "i64::from_str_radix" => Some("__Result_i64_i32"),
+        "usize::from_str_radix" => Some("__Result_usize_i32"),
+        "isize::from_str_radix" => Some("__Result_isize_i32"),
+        _ => None,
+    }
+}
+
+pub(in crate::mir) fn is_char_from_u32_name(cname: &str) -> bool {
+    matches!(
+        cname,
+        "char::from_u32" | "core::char::from_u32" | "std::char::from_u32"
+    )
+}
+
+pub(in crate::mir) fn is_char_replacement_name(name: &str) -> bool {
+    matches!(
+        name,
+        "char::REPLACEMENT_CHARACTER"
+            | "core::char::REPLACEMENT_CHARACTER"
+            | "std::char::REPLACEMENT_CHARACTER"
+    )
+}
+
+pub(in crate::mir) fn is_reverse_new_name(cname: &str) -> bool {
+    matches!(
+        cname,
+        "Reverse::new" | "std::cmp::Reverse::new" | "core::cmp::Reverse::new" | "Reverse"
+    )
+}
+
+
 impl<'a> FnLowerer<'a> {
     pub(in crate::mir) fn expr_owns_temp_agg(&self, expr_id: ExprId) -> bool {
         let Some((view, _)) = self.table.pod.expr_node(expr_id) else {
@@ -509,5 +573,313 @@ impl<'a> FnLowerer<'a> {
             break;
         }
         eid
+    }
+
+    /// Promotes signed `Div/Rem/Lt/Le/Gt/Ge/Shr` to unsigned variants when either operand is unsigned.
+    pub(in crate::mir) fn resolve_binop_unsigned(
+        &self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> BinaryOp {
+        let needs_check = matches!(
+            op,
+            BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Shr
+        );
+        if !needs_check {
+            return op;
+        }
+        let lhs_unsigned = self
+            .infer_expr_scalar_ty(lhs, 0)
+            .is_some_and(|t| t.strip_ref().is_unsigned());
+        let rhs_unsigned = self
+            .infer_expr_scalar_ty(rhs, 0)
+            .is_some_and(|t| t.strip_ref().is_unsigned());
+        if !lhs_unsigned && !rhs_unsigned {
+            return op;
+        }
+        match op {
+            BinaryOp::Div => BinaryOp::UDiv,
+            BinaryOp::Rem => BinaryOp::URem,
+            BinaryOp::Lt => BinaryOp::ULt,
+            BinaryOp::Le => BinaryOp::ULe,
+            BinaryOp::Gt => BinaryOp::UGt,
+            BinaryOp::Ge => BinaryOp::UGe,
+            BinaryOp::Shr => BinaryOp::UShr,
+            other => other,
+        }
+    }
+
+    pub(in crate::mir) fn is_sym_locally_bound(&self, sym: SymbolId) -> bool {
+        self.var_regs.contains_key(&sym)
+            || self.agg_vars.contains_key(&sym)
+            || self.scalar_addr_slots.contains_key(&sym)
+            || self.mut_ptr_vars.contains_key(&sym)
+            || self.slice_vars.contains(&sym)
+            || self.ptr_origins.contains_key(&sym)
+    }
+
+
+    pub(in crate::mir) fn find_local_static_ty(&self, sym: SymbolId) -> Option<TypeId> {
+        if sym == SymbolId::NONE || self.is_sym_locally_bound(sym) {
+            return None;
+        }
+        let sname = self.table.symbols.resolve(sym);
+        for d in self.table.cold.pools().ext.view().extern_statics {
+            if let Some(qual) = d.link_name.strip_prefix("__rux_local_static::") {
+                if d.local_name == sym || self.table.symbols.resolve(d.local_name) == sname || qual == sname {
+                    return Some(self.resolve_mir_ty(d.ty));
+                }
+            }
+        }
+        for (mprefix, mtable) in self.all_modules {
+            for d in mtable.cold.pools().ext.view().extern_statics {
+                if let Some(qual) = d.link_name.strip_prefix("__rux_local_static::") {
+                    let decl_local = mtable.symbols.resolve(d.local_name);
+                    let qualified_local = if mprefix.is_empty() { decl_local.to_string() } else { format!("{mprefix}::{decl_local}") };
+                    if qual == sname || qualified_local == sname {
+                        return Some(resolve_mir_type(mtable, d.ty));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn resolve_enum_variant_call(
+        &self,
+        cname: &str,
+    ) -> Option<(usize, i32, Vec<TypeId>)> {
+        let (enum_part, var_part) = cname.rsplit_once("::")?;
+        let enum_short = enum_part.rsplit("::").next().unwrap_or(enum_part);
+        for (eidx, edef) in self.table.enums.iter().enumerate() {
+            let ename = self.table.symbols.resolve(edef.name);
+            let eshort = ename.rsplit("::").next().unwrap_or(ename);
+            if ename == enum_part || eshort == enum_short {
+                if let Some(v) = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == var_part)
+                {
+                    return Some((eidx, v.discriminant, v.payload_types.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::mir) fn find_option_enum_meta(&self) -> (u32, i32, i32) {
+        for (i, edef) in self.table.enums.iter().enumerate() {
+            let nm = self.table.symbols.resolve(edef.name);
+            let short = nm.rsplit("::").next().unwrap_or(nm);
+            if short == "Option" || short.starts_with("__Option_") || short.starts_with("Option__") {
+                let some_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Some")
+                    .map(|v| v.discriminant);
+                let none_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "None")
+                    .map(|v| v.discriminant);
+                if let (Some(sd), Some(nd)) = (some_d, none_d) {
+                    return (i as u32, sd, nd);
+                }
+            }
+        }
+        (0, 1, 0)
+    }
+
+
+    pub(in crate::mir) fn find_named_option_meta(&self, target: &str) -> (u32, i32, i32) {
+        for (i, edef) in self.table.enums.iter().enumerate() {
+            let nm = self.table.symbols.resolve(edef.name);
+            let short = nm.rsplit("::").next().unwrap_or(nm);
+            if short == target {
+                let some_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Some")
+                    .map(|v| v.discriminant);
+                let none_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "None")
+                    .map(|v| v.discriminant);
+                if let (Some(sd), Some(nd)) = (some_d, none_d) {
+                    return (i as u32, sd, nd);
+                }
+            }
+        }
+        self.find_option_enum_meta()
+    }
+
+    pub(in crate::mir) fn find_result_enum_meta(&self) -> (u32, i32, i32) {
+        for (i, edef) in self.table.enums.iter().enumerate() {
+            let nm = self.table.symbols.resolve(edef.name);
+            let short = nm.rsplit("::").next().unwrap_or(nm);
+            if short == "Result" || short.starts_with("__Result_") || short.starts_with("Result__") {
+                let ok_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Ok")
+                    .map(|v| v.discriminant);
+                let err_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Err")
+                    .map(|v| v.discriminant);
+                if let (Some(od), Some(ed)) = (ok_d, err_d) {
+                    return (i as u32, od, ed);
+                }
+            }
+        }
+        (0, 1, 0)
+    }
+
+
+    pub(in crate::mir) fn find_named_result_meta(&self, target: &str) -> (u32, i32, i32) {
+        for (i, edef) in self.table.enums.iter().enumerate() {
+            let nm = self.table.symbols.resolve(edef.name);
+            let short = nm.rsplit("::").next().unwrap_or(nm);
+            if short == target {
+                let ok_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Ok")
+                    .map(|v| v.discriminant);
+                let err_d = edef
+                    .variants
+                    .iter()
+                    .find(|v| self.table.symbols.resolve(v.name) == "Err")
+                    .map(|v| v.discriminant);
+                if let (Some(od), Some(ed)) = (ok_d, err_d) {
+                    return (i as u32, od, ed);
+                }
+            }
+        }
+        self.find_result_enum_meta()
+    }
+
+    /// Lowers `__rux_vec_pop_front_char(&mut Vec<char>)`: returns element 0 and shifts `[1..len]` left.
+
+    pub(in crate::mir) fn infer_d5_or_base_enum_payload_ty(
+        &self,
+        eid: ExprId,
+    ) -> Option<TypeId> {
+        if let Some((ExprView::Call { callee, .. }, _)) = self.table.pod.expr_node(eid) {
+            let cname = self.table.symbols.resolve(callee);
+            if is_char_from_u32_name(cname) {
+                return Some(TypeId::CHAR);
+            }
+            if let Some((bits, signed)) = parse_from_str_radix_spec(cname) {
+                let ty = match (bits, signed) {
+                    (8, false) => TypeId::U8,
+                    (8, true) => TypeId::I8,
+                    (16, false) => TypeId::U16,
+                    (16, true) => TypeId::I16,
+                    (32, false) => TypeId::U32,
+                    (32, true) => TypeId::I32,
+                    (64, false) => TypeId::U64,
+                    (_, true) => TypeId::I64,
+                    _ => TypeId::U64,
+                };
+                return Some(ty);
+            }
+        }
+        self.infer_scrutinee_payload_agg_ty(eid)
+            .or_else(|| self.infer_init_enum_payload_ty(eid))
+    }
+
+    /// Supplements `infer_expr_agg_info` for D5 built-ins, unit/tuple structs,
+    /// and local static variables without touching frozen `src/mir/fn_ctx/`.
+    pub(in crate::mir) fn infer_d5_or_base_agg_info(
+        &self,
+        expr_id: ExprId,
+    ) -> Option<(TypeId, u16)> {
+        if let Some(base) = self.infer_expr_agg_info(expr_id) {
+            return Some(base);
+        }
+        let view = self.table.pod.expr_node(expr_id).map(|(v, _)| v)?;
+        match view {
+            ExprView::Call { callee, list_start, arg_count } => {
+                let cname = self.table.symbols.resolve(callee);
+                if matches!(cname, "__rux_str_repeat_char" | "__rux_f64_to_string" | "__rux_int_to_string") {
+                    return Some((TypeId::STRING, 4));
+                }
+                if cname == "__rux_vec_swap_remove" {
+                    if let Some(&varg) = self.table.pod.expr_list(list_start, arg_count).first() {
+                        let ety = self.resolve_vec_slot_and_elem(varg).1;
+                        let stride = self.vec_elem_stride(ety);
+                        if self.is_agg_ty(ety) || stride > 1 {
+                            return Some((ety, stride));
+                        }
+                    }
+                    return None;
+                }
+                if matches!(cname, "__rux_str_parse_f64" | "__rux_str_parse_f32") {
+                    let is_f64 = cname == "__rux_str_parse_f64";
+                    let (eidx, _, _) = self.find_named_result_meta(if is_f64 { "__Result_f64_i32" } else { "__Result_f32_i32" });
+                    let slots = if is_f64 { 3 } else { 2 };
+                    return Some((TypeId::enum_type(eidx), slots));
+                }
+                if is_char_from_u32_name(cname) {
+                    let (eidx, _, _) = self.find_named_option_meta("__Option_char");
+                    return Some((TypeId::enum_type(eidx), 2));
+                }
+                if let Some((bits, _)) = parse_from_str_radix_spec(cname) {
+                    let (eidx, _, _) = radix_result_enum_name(cname)
+                        .map_or_else(|| self.find_result_enum_meta(), |rn| self.find_named_result_meta(rn));
+                    let slots = if bits == 64 { 3 } else { 2 };
+                    return Some((TypeId::enum_type(eidx), slots));
+                }
+                if matches!(
+                    cname,
+                    "__rux_write_fmt" | "String::write_str" | "String::write_char"
+                ) {
+                    let (eidx, _, _) = self.find_result_enum_meta();
+                    return Some((TypeId::enum_type(eidx), 2));
+                }
+                if self.resolve_ast_callee(callee).is_none() {
+                    if let Some((sidx, _)) = self.find_struct_by_name(callee) {
+                        let sty = TypeId::struct_type(sidx as u32);
+                        return Some((sty, self.agg_type_slots(sty).max(1)));
+                    }
+                    if let Some((eidx, _, _)) = self.resolve_enum_variant_call(cname) {
+                        let ety = TypeId::enum_type(eidx as u32);
+                        return Some((ety, self.agg_type_slots(ety).max(2)));
+                    }
+                }
+                None
+            }
+            ExprView::Var(sym) => {
+                if let Some(ty) = self.find_local_static_ty(sym) {
+                    if self.is_agg_ty(ty) {
+                        return Some((ty, self.agg_type_slots(ty).max(1)));
+                    }
+                }
+                if !self.var_regs.contains_key(&sym)
+                    && !self.agg_vars.contains_key(&sym)
+                    && !self.scalar_addr_slots.contains_key(&sym)
+                    && !self.mut_ptr_vars.contains_key(&sym)
+                {
+                    if let Some((sidx, sdef)) = self.find_struct_by_name(sym) {
+                        if sdef.fields.is_empty() {
+                            let sty = TypeId::struct_type(sidx as u32);
+                            return Some((sty, self.agg_type_slots(sty).max(1)));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }

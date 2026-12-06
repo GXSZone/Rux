@@ -854,7 +854,7 @@ mod tests {
             target: TargetTriple::AArch64MacOS, opt_level: OptLevel::O2, code, entry_offset: 0,
             has_console_io: false, has_sys_io: false, uses_cli_args: false, win64_iat_patches: Vec::new(),
             symbol_offsets: HashMap::new(), icf: IcfReport::default(), sections: ImageLayoutStats::default(),
-            ext_dyn_imports: Vec::new(), rw_data: Vec::new(), bss_size: 0, exports: Vec::new(), std_rt_mask: 0, debug_info: Some(debug_info),
+            ext_dyn_imports: Vec::new(), rw_data: Vec::new(), bss_size: 0, exports: Vec::new(), std_rt_mask: 0, rw_relocs: Vec::new(), debug_info: Some(debug_info),
         };
         if with_dyn {
             img.ext_dyn_imports = vec![DynImportGroup {
@@ -873,7 +873,7 @@ mod tests {
             target: TargetTriple::AArch64MacOS, opt_level: OptLevel::O2, code: vec![0xC0, 0x03, 0x5F, 0xD6], entry_offset: 0,
             has_console_io: false, has_sys_io: false, uses_cli_args: false, win64_iat_patches: Vec::new(),
             symbol_offsets: HashMap::new(), icf: IcfReport::default(), sections: ImageLayoutStats::default(),
-            ext_dyn_imports: Vec::new(), rw_data: Vec::new(), bss_size: 0, exports: Vec::new(), std_rt_mask: 0, debug_info: None,
+            ext_dyn_imports: Vec::new(), rw_data: Vec::new(), bss_size: 0, exports: Vec::new(), std_rt_mask: 0, rw_relocs: Vec::new(), debug_info: None,
         };
         assert!(MachOEmitter::is_static_fast_path(&img));
         let bin = MachOEmitter::emit(&img, 1, 2).unwrap();

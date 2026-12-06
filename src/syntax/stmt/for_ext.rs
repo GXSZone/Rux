@@ -11,6 +11,196 @@ fn strip_std_coll_short(sname: &str) -> &str {
 }
 
 impl<'a> PodParser<'a> {
+    pub(super) fn try_emit_for_chunks_exact(
+        &mut self,
+        kw_span: Span,
+        var_span: Span,
+        single_sym: SymbolId,
+        coll_expr: ExprId,
+        chunk_size: ExprId,
+        is_slice: bool,
+        elem_slice_ty: TypeId,
+        out: &mut Vec<(StmtView, Span)>,
+    ) -> bool {
+        let coll_sym = match self.table.pod.expr_node(coll_expr).map(|(v, _)| v) {
+            Some(ExprView::Var(s) | ExprView::Borrow { target: s, .. }) => s,
+            _ => {
+                let tmp = self.fresh_synth_sym("for_chk_src");
+                let cty = self.resolve_expr_type(coll_expr).unwrap_or(TypeId::VEC_I32);
+                out.push((StmtView::Let { name: tmp, mutable: false, ty: cty, init: coll_expr }, var_span));
+                tmp
+            }
+        };
+        let sz_sym = self.fresh_synth_sym("chk_sz");
+        out.push((StmtView::Let { name: sz_sym, mutable: false, ty: TypeId::USIZE, init: chunk_size }, var_span));
+        let coll_v = self.table.pod.push_expr(ExprView::Var(coll_sym), var_span);
+        let len_e = if is_slice {
+            self.table.pod.push_expr(ExprView::SliceLen(coll_v), var_span)
+        } else {
+            let lfn = self.table.symbols.intern("Vec::len");
+            let (ls, lc) = self.table.pod.push_expr_list(&[coll_v]);
+            self.table.pod.push_expr(ExprView::Call { callee: lfn, list_start: ls, arg_count: lc }, var_span)
+        };
+        let sz_v0 = self.table.pod.push_expr(ExprView::Var(sz_sym), var_span);
+        let n_chunks_e = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::UDiv, lhs: len_e, rhs: sz_v0 }, var_span);
+        let end_sym = self.fresh_synth_sym("chk_end");
+        out.push((StmtView::Let { name: end_sym, mutable: false, ty: TypeId::USIZE, init: n_chunks_e }, var_span));
+        let idx_sym = self.fresh_synth_sym("chk_i");
+        let z0 = self.table.pod.push_expr(ExprView::IntLit(0), var_span);
+        let z_u = self.table.pod.push_expr(ExprView::Cast { expr: z0, ty: TypeId::USIZE }, var_span);
+        out.push((StmtView::Let { name: idx_sym, mutable: true, ty: TypeId::USIZE, init: z_u }, var_span));
+
+        let saved = vec![self.save_and_bind_iter_var_borrowed(single_sym, elem_slice_ty, false)];
+        let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
+        self.restore_iter_var_bindings(saved);
+
+        let i_v1 = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+        let sz_v1 = self.table.pod.push_expr(ExprView::Var(sz_sym), var_span);
+        let start_e = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Mul, lhs: i_v1, rhs: sz_v1 }, var_span);
+        let start_sym = self.fresh_synth_sym("chk_s");
+        let st_let = (StmtView::Let { name: start_sym, mutable: false, ty: TypeId::USIZE, init: start_e }, var_span);
+        let sv1 = self.table.pod.push_expr(ExprView::Var(start_sym), var_span);
+        let sz_v2 = self.table.pod.push_expr(ExprView::Var(sz_sym), var_span);
+        let end_slice_e = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: sv1, rhs: sz_v2 }, var_span);
+        let c_b = self.table.pod.push_expr(ExprView::Var(coll_sym), var_span);
+        let sv2 = self.table.pod.push_expr(ExprView::Var(start_sym), var_span);
+        let sub_e = self.table.pod.push_expr(ExprView::SubSlice { base: c_b, start: sv2, end: end_slice_e }, var_span);
+        let bind_st = (StmtView::Let { name: single_sym, mutable: false, ty: elem_slice_ty, init: sub_e }, var_span);
+        let i_v2 = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+        let one_i = self.table.pod.push_expr(ExprView::IntLit(1), var_span);
+        let one_u = self.table.pod.push_expr(ExprView::Cast { expr: one_i, ty: TypeId::USIZE }, var_span);
+        let next_i = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: i_v2, rhs: one_u }, var_span);
+        let inc_st = (StmtView::Assign { target: idx_sym, value: next_i }, var_span);
+
+        let mut loop_body = vec![st_let, bind_st, inc_st];
+        loop_body.append(&mut user_body);
+        let (bs, bl) = self.table.pod.push_stmts(&loop_body);
+        let i_c = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+        let e_c = self.table.pod.push_expr(ExprView::Var(end_sym), var_span);
+        let cond = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::ULt, lhs: i_c, rhs: e_c }, var_span);
+        out.push((StmtView::While { cond, body_start: bs, body_len: bl }, Span::new(kw_span.start, blk_span.end)));
+        true
+    }
+
+    pub(super) fn try_emit_for_iter_mut_zip(
+        &mut self,
+        kw_span: Span,
+        var_span: Span,
+        tuple_pat: Option<(SymbolId, SymbolId)>,
+        lhs_expr: ExprId,
+        rhs_expr: ExprId,
+        out: &mut Vec<(StmtView, Span)>,
+    ) -> bool {
+        let Some((lhs_bind, rhs_bind)) = tuple_pat else {
+            return false;
+        };
+        let lhs_ty = self.resolve_expr_type(lhs_expr).unwrap_or(TypeId::VEC_I32);
+        let rhs_ty = self.resolve_expr_type(rhs_expr).unwrap_or(TypeId::VEC_I32);
+        let coll_info = |this: &PodParser<'_>, e: ExprId, ty: TypeId| -> (TypeId, Option<u32>, bool) {
+            let bare = ty.strip_ref();
+            match bare.classify() {
+                TypeKind::Vec(et) => (et, None, false),
+                TypeKind::Array(et, n) => (et, Some(n as u32), false),
+                TypeKind::ArrayI32(n) => (TypeId::I32, Some(n as u32), false),
+                _ => {
+                    if let Some((et, n)) = this.is_array_expr(e) {
+                        (et, Some(n), false)
+                    } else {
+                        (bare.slice_elem_ty().unwrap_or(TypeId::I32), None, true)
+                    }
+                }
+            }
+        };
+        let (lhs_elem_ty, lhs_arr_len, lhs_is_slice) = coll_info(self, lhs_expr, lhs_ty);
+        let (rhs_elem_ty, rhs_arr_len, rhs_is_slice) = coll_info(self, rhs_expr, rhs_ty);
+        let bind_coll = |this: &mut PodParser<'_>, e: ExprId, ty: TypeId, pfx: &str, out: &mut Vec<(StmtView, Span)>| {
+            match this.table.pod.expr_node(e).map(|(v, _)| v) {
+                Some(ExprView::Var(s) | ExprView::Borrow { target: s, .. }) => s,
+                _ => {
+                    let tmp = this.fresh_synth_sym(pfx);
+                    out.push((StmtView::Let { name: tmp, mutable: false, ty, init: e }, var_span));
+                    tmp
+                }
+            }
+        };
+        let lhs_sym = bind_coll(self, lhs_expr, lhs_ty, "zip_lhs", out);
+        let rhs_sym = bind_coll(self, rhs_expr, rhs_ty, "zip_rhs", out);
+        let len_of = |this: &mut PodParser<'_>, sym: SymbolId, arr: Option<u32>, sl: bool| {
+            if let Some(n) = arr {
+                this.table.pod.push_expr(ExprView::IntLit(n as i32), var_span)
+            } else {
+                let cv = this.table.pod.push_expr(ExprView::Var(sym), var_span);
+                let l = if sl {
+                    this.table.pod.push_expr(ExprView::SliceLen(cv), var_span)
+                } else {
+                    let lfn = this.table.symbols.intern("Vec::len");
+                    let (ls, lc) = this.table.pod.push_expr_list(&[cv]);
+                    this.table.pod.push_expr(ExprView::Call { callee: lfn, list_start: ls, arg_count: lc }, var_span)
+                };
+                this.table.pod.push_expr(ExprView::Cast { expr: l, ty: TypeId::I32 }, var_span)
+            }
+        };
+        let l_len = len_of(self, lhs_sym, lhs_arr_len, lhs_is_slice);
+        let r_len = len_of(self, rhs_sym, rhs_arr_len, rhs_is_slice);
+        let l_sym = self.fresh_synth_sym("zp_l");
+        let r_sym = self.fresh_synth_sym("zp_r");
+        out.push((StmtView::Let { name: l_sym, mutable: false, ty: TypeId::I32, init: l_len }, var_span));
+        out.push((StmtView::Let { name: r_sym, mutable: false, ty: TypeId::I32, init: r_len }, var_span));
+        let lv1 = self.table.pod.push_expr(ExprView::Var(l_sym), var_span);
+        let rv1 = self.table.pod.push_expr(ExprView::Var(r_sym), var_span);
+        let lv2 = self.table.pod.push_expr(ExprView::Var(l_sym), var_span);
+        let rv2 = self.table.pod.push_expr(ExprView::Var(r_sym), var_span);
+        let min_c = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Lt, lhs: lv1, rhs: rv1 }, var_span);
+        let min_e = self.table.pod.push_expr(ExprView::If { cond: min_c, then_expr: lv2, else_expr: rv2, has_else: true }, var_span);
+        let end_sym = self.fresh_synth_sym("zp_end");
+        out.push((StmtView::Let { name: end_sym, mutable: false, ty: TypeId::I32, init: min_e }, var_span));
+        let idx_sym = self.fresh_synth_sym("zp_i");
+        let zero = self.table.pod.push_expr(ExprView::IntLit(0), var_span);
+        out.push((StmtView::Let { name: idx_sym, mutable: true, ty: TypeId::I32, init: zero }, var_span));
+
+        let lhs_ref_ty = TypeId::ref_of_elem(lhs_elem_ty, BorrowKind::Mutable);
+        let mut saved = Vec::new();
+        if lhs_bind != SymbolId::NONE {
+            saved.push(self.save_and_bind_iter_var_borrowed(lhs_bind, lhs_ref_ty, true));
+        }
+        if rhs_bind != SymbolId::NONE {
+            let rhs_bor = !self.is_copy_type_syntax(rhs_elem_ty);
+            saved.push(self.save_and_bind_iter_var_borrowed(rhs_bind, rhs_elem_ty, rhs_bor));
+        }
+        let (mut user_body, blk_span) = self.parse_non_tail_stmt_vec();
+        self.restore_iter_var_bindings(saved);
+
+        let mut head = Vec::new();
+        if lhs_bind != SymbolId::NONE {
+            let iv = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+            let mut_ref = crate::syntax::sugar::build_elem_borrow_expr(&mut self.table, BorrowKind::Mutable, lhs_sym, iv, var_span);
+            head.push((StmtView::Let { name: lhs_bind, mutable: false, ty: lhs_ref_ty, init: mut_ref }, var_span));
+        }
+        if rhs_bind != SymbolId::NONE {
+            let iv = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+            let r_init = if !self.is_copy_type_syntax(rhs_elem_ty) {
+                crate::syntax::sugar::build_elem_borrow_expr(&mut self.table, BorrowKind::Shared, rhs_sym, iv, var_span)
+            } else if rhs_is_slice {
+                let rv = self.table.pod.push_expr(ExprView::Var(rhs_sym), var_span);
+                self.table.pod.push_expr(ExprView::SliceIndex { base: rv, index: iv }, var_span)
+            } else {
+                self.table.pod.push_expr(ExprView::ArrayIndex { base: rhs_sym, index: iv }, var_span)
+            };
+            head.push((StmtView::Let { name: rhs_bind, mutable: false, ty: rhs_elem_ty, init: r_init }, var_span));
+        }
+        let iv_inc = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+        let one = self.table.pod.push_expr(ExprView::IntLit(1), var_span);
+        let next_i = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Add, lhs: iv_inc, rhs: one }, var_span);
+        head.push((StmtView::Assign { target: idx_sym, value: next_i }, var_span));
+        head.append(&mut user_body);
+        let (bs, bl) = self.table.pod.push_stmts(&head);
+        let ic = self.table.pod.push_expr(ExprView::Var(idx_sym), var_span);
+        let ec = self.table.pod.push_expr(ExprView::Var(end_sym), var_span);
+        let cond = self.table.pod.push_expr(ExprView::Binary { op: BinaryOp::Lt, lhs: ic, rhs: ec }, var_span);
+        out.push((StmtView::While { cond, body_start: bs, body_len: bl }, Span::new(kw_span.start, blk_span.end)));
+        true
+    }
+
     pub(super) fn try_emit_for_btree_iter(
         &mut self,
         kw_span: Span,

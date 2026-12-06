@@ -1,127 +1,51 @@
-# Verification & Reproducible Benchmarks
+# Verification & Benchmarks
 
-[English](verification-and-benchmarks.md) | [简体中文](../zh-CN/verification-and-benchmarks.md)
+Rux validates correctness, memory safety, and zero-bloat size guarantees across layered integration suites and multi-lane differential fuzzing.
 
-Rux treats correctness and architectural discipline as executable test contracts rather than manual review checklists.
+## Structural & Axiom Guards
 
----
+- **Test Suite**: `cargo test --test axiom_guard_test -- --test-threads=1`
+- **Enforced Invariants**:
+  - Zero external crate dependencies in [Cargo.toml](../../Cargo.toml).
+  - Directory cleanliness (`<= 15` entries per non-target directory) and modular file size cap (`<= 1,100` lines per `.rs` file).
+  - Zero CJK characters in `.rs` source files and clean `deslop-please --json` (`count == 0`).
 
-## 1. Automated Test Suite Matrix
+## Six-Way Differential Parity & Fuzzing (`tests/phase_d/phase_d_signoff_test.rs`)
 
-Running `cargo test` executes unit tests, architectural guards, and multi-tier end-to-end integration suites across the following targets:
+`test_phase_d_final_signoff` executes **200 deterministic programs** across six independent execution lanes and asserts bit-exact `stdout`, non-leaking heap behavior, and identical exit codes:
 
-### 1.1 Unit Tests (`src/lib.rs`)
+1. MIR VM (`O0`)
+2. MIR VM (`O2`)
+3. ARM64 Verifier VM (`O2`)
+4. In-process Host JIT (`O2`)
+5. Native `x86_64` PE executable (`O2`)
+6. Host `rustc -O` golden reference
 
-- Covers `core`, `syntax`, `sema`, `mir` (including `tests_r12`), `isa`, `link`, `emit`, `service`, and `verify::tests` (`generator_is_deterministic_and_passes_frontend_verification`, `four_way_differential_suite_converges_across_all_profiles`).
+## Observed Binary Sizes & Microbenchmarks
 
-### 1.2 Architectural Guard Suite (`tests/axiom_guard_test.rs`, 4 tests)
+Measured directly with the Release `target/release/rux.exe` binary (`--opt --no-cache`, `x86_64-windows`):
 
-- `test_axiom_1_independence_lower_triangular_and_diagonal_matrix`: Enforces the 9-domain lower-triangular matrix and orthogonal `isa` / `emit` diagonal submatrices.
-- `test_axiom_2_minimal_information_pod_density_and_ssot`: Asserts `PodExpr == 16 B`, `PodStmt == 16 B`, `Span == 8 B`, `FunctionSignature <= 64 B`, single `pub fn sha256`, and absence of legacy glue types.
-- `test_axiom_3_deep_modules_and_deslop_please_zero_warnings`: Forbids root `*deslop*` suppression files and runs `deslop-please` when present.
-- `test_axiom_4_english_only_code_comments`: Verifies strictly English comments and diagnostics in `src/`, `tests/`, and `samples/`.
+| Sample | Rux Release Size | Phase D Budget | `rux bloat` Comparison (`showcase.rs`) |
+| --- | --- | --- | --- |
+| `samples/showcase.rs` | `2048 B` | `<= 2048 B` | `2048 B` vs `rustc -O` `125440 B` (`61.2x` smaller) |
+| `samples/telemetry_engine/src/main.rs` | `4096 B` | `<= 4608 B` | — |
+| `samples/rpn_calc/src/main.rs` | `8192 B` | `<= 8704 B` | — |
 
-### 1.3 Core & Pipeline Integration Tests (`tests/e2e_v1_test.rs`, 4 tests)
+Cross-target sizes reported by `rux inspect samples/showcase.rs`:
+- `x86_64-windows`: `2048` Bytes (linked code+data `532` Bytes)
+- `x86_64-linux`: `825` Bytes (linked code+data `511` Bytes)
+- `aarch64-linux`: `897` Bytes (linked code+data `549` Bytes)
+- `aarch64-macos`: `16640` Bytes (linked code+data `549` Bytes)
 
-- `test_pod_ast_zero_serde_os_mmap_and_lock_free_slab`
-- `test_polonius_nll_split_field_borrows_and_violation_detection`
-- `test_icf_folding_and_nist_sha256_vector`
-- `test_full_pipeline_4_targets_native_exe_stdout_jit_arm64_and_lsp`
+Observed `rux bench` run:
+- `8-Thread Lock-Free ConcurrentPodArena`: allocated `204800` 16B `PodExpr` nodes across 8 threads in `460.1µs` (`2.25 ns/node`).
+- `Incremental Watermark Governance`: compiled `120` modules under a `49152B` budget in `11.2795ms` (`resident=48903B`, `active_asts=0`), with zero-serde OS `mmap` O(1) expression lookup.
 
-### 1.4 Systems & Golden Parity Integration Tests (`tests/e2e_v2_systems_test.rs`, 13 tests)
+## Phase D & Regression Test Matrix
 
-- `test_1_four_way_differential_fuzzing_engine`
-- `test_2_algebraic_enums_exhaustive_match_and_self_hosting_lexer`
-- `test_3_multi_module_dag_parallel_parse_cross_module_cutoff_and_lsp`
-- `test_4_zero_libc_native_os_syscalls_and_dynamic_cli_args`
-- `test_5_causal_diagnostics_lsp_quickfix_and_super_optimizer`
-- `test_6_rustc_drop_in_compatibility_and_view_borrow_superiority`: Compiles standard `.rs` samples and synthesized programs with both `rustc -O` and `rux --opt`, asserts byte-for-byte identical stdout, verifies major binary size reduction, and confirms `samples/view_borrow_killer.rs` fails under `rustc` (`E0502`/`E0499`) while succeeding under `rux`.
-- `test_7_vec_heap_option_result_try_traits_and_cargo_rpn_showcase`: Verifies 5-way equivalence and `rustc -O` parity on a 2,500-element `Vec<i32>` crossing 3 OS anonymous-page doublings (256 -> 512 -> 1024 -> 2048 -> 4096), validates Polonius `E0502` on `Vec::push` invalidation and `E0046` on incomplete `trait` impls, and cross-checks the multi-module Cargo crate `samples/rpn_calc` (`Vec<i32>` + sub-slices + `Option`/`Result` + `?` + `trait`) bit-for-bit against `rustc -O` (`12,800 B` vs `129,024 B`).
-- `test_8_high_vreg_u16_and_8_param_abi_parity`: Verifies `u16` virtual register scaling beyond 256 vregs and 8-parameter stack/register calling conventions across `MirVm`, `HostJit`, `Arm64VerifierVm`, and `rustc -O`.
-- `test_9_generic_vec_struct_and_zero_crt_string_parity`: Verifies multi-slot `Vec<Struct>` / `Vec<Enum>` storage (including `PushSlots`/`GetSlots`/`SetSlots` and generic `pop()`) and zero-CRT OS-paged `String` (`String::from`, `push_str`, `push`, `as_bytes`, `println!("{}", s)`) bit-for-bit against `rustc -O`.
-- `test_10_user_generics_monomorphization_and_closures_parity`: Verifies user generic `struct`/`enum`/`impl<T>` monomorphization (`Box<T>`, `Pair<A, B>`, `Outcome<T>`), turbofish `::<T>`, nested struct fields (`p.second.x`), and zero-overhead local-scalar-capturing closures against `rustc -O`.
-- `test_11_telemetry_engine_full_stack_golden_parity`: Exercises the full-stack multi-module Cargo crate [`samples/telemetry_engine`](../../samples/telemetry_engine/Cargo.toml) (`crate::codec::{...}`, generics, closures, `Vec<PacketRecord>`, zero-CRT `String`, `Option`/`Result` + `?`, static `trait`, 16-bit View-Mask disjoint borrows) across 6 execution targets including `rux build --opt` (`5,120 B`) and official `rustc -O` (`128,000 B`).
-- `test_12_raii_drop_loop_reclamation_and_zero_leak`: Runs a 1,000-iteration loop creating over 6,000 local anonymous-page `Vec<i32>`, `String`, and `HashMap` allocations across nested `{ ... }` blocks, `continue`, `break`, early `?` returns, ownership-transfer `return`, and variable overwrites; asserts `MirVecOp::Free` generation, `host_jit_live_alloc_count() < 32` (zero page leak), `Arm64VerifierVm` page-recycling stability, and byte-exact `rustc -O` output parity.
-- `test_13_zero_crt_hashmap_all_types_and_borrow_checks`: Verifies Polonius `E0502` on mutating `HashMap` while a `get(&k)` borrow is active, then cross-checks `with_capacity`, `insert` old-value returns, `get(&k).copied()`, `Some(&v)`, `contains_key`, tombstone `remove`, >600-entry cross-page rehash, `HashMap<i32, Struct>` (`items[&1].score` + `if let Some(it) = ...`), `HashMap<String, i32>`, and `clear()` bit-for-bit against `rustc -O`.
-- `test_14_r18_nested_ref_17_cases_and_zero_leak_e2e` & `test_15_r19_nested_ref_all_5_fixes_5way_parity`: Deep nested-reference, closure, and multi-return parity checks.
-
-### 1.5 Cross-Layer Reference, M2-B & M3 Toolchain Suites
-
-- **`tests/e2e_v2_ref_elem_test.rs`**: Mutable container element borrows (`&mut items[0].vals`), monomorphized `Option`/`Result` + multi-variant enum drops, `ExprView::Block` + 8-binding match arms, 16-argument ABI, generalized aggregate `sret`, and `E0308` enum family checks across 5-way parity.
-- **`tests/e2e_v2_m2b_test.rs`**: Unsigned types & `0x`/`0b`/`0o` literals (`UDiv`, `URem`, `ULt`..`UGe`, `UShr`, truncating/sign-extending `as` casts), zero-CRT `std::fs::read_to_string` / `std::fs::read` + CLI arguments, and `assert!` / `assert_eq!` / `assert_ne!` zero-leak failure capture across 5-way parity.
-- **`tests/e2e_v3_toolchain_test.rs`**: Strict 0-byte disk write audits for `rux check` / `run` / `test`, `target/.ruxcache` (`RUXCACH1`) cross-process cache hits, `--max-cache` eviction, orphan GC, `--no-cache` isolation, `rux test` single-file & single-package execution, `rux cache`, `rux clean`, and `rux bloat`.
-
----
-
-## 2. Five-Way Equivalence Model
-
-Rux cross-validates semantics across **four internal execution substrates** (`src/verify/mod.rs`) plus a **fifth external oracle** (`tests/e2e_v2_systems_test.rs`):
-
-$$\text{MirVm}(O0) \equiv \text{MirVm}(O2) \equiv \text{HostJit}(O2) \equiv \text{Arm64VerifierVm}(O2) \equiv \text{rustc -O}$$
-
-Every differential fuzzing case checks both **return value** and **captured stdout** across all four internal substrates, exercising four rotating synthesizer profiles (`case_idx % 4`) including register-spill torture functions, control-flow loops, structs/enums, byte slices, and disjoint borrows.
-
-Reproduce a 200-case deterministic fuzzing campaign with:
-
-```bash
-cargo run --release -- fuzz --cases 200 --seed 0x5255585F46555A5A
-```
-
----
-
-## 3. Reproducible Benchmark Results
-
-### 3.1 Measurement Environment
-
-- **Host OS / Arch**: Windows x86_64
-- **Toolchain**: `rustc 1.95.0 (59807616e 2026-04-14)` / `cargo 1.95.0 (f2d3ce0bd 2026-03-21)`
-- **Rux Build**: `rux 0.1.0` compiled with `cargo build --release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`)
-
-### 3.2 Standalone Executable Size Comparison
-
-| Project / Compiler & Mode | Win64 `.exe` Size | Linked Code+Data | Size Ratio vs. `rustc -O` |
-| :--- | :---: | :---: | :---: |
-| `rustc -O samples/showcase.rs` | `125,440 B` | — | baseline |
-| `rux build samples/showcase.rs --opt` | `2,048 B` | `640 B` | **61.3x** smaller |
-| `rustc -O samples/telemetry_engine/src/main.rs` (full-stack crate) | `128,000 B` | — | baseline |
-| `rux build samples/telemetry_engine --opt` (full-stack crate) | `5,120 B` | `3,565 B` | **25.0x** smaller |
-| `rustc -O samples/rpn_calc/src/main.rs` (multi-module Cargo crate) | `129,024 B` | — | baseline |
-| `rux build samples/rpn_calc --opt` (multi-module Cargo crate) | `11,264 B` | `9,989 B` | **11.5x** smaller |
-
-### 3.3 Cross-Target Binary Sizes (`rux inspect`)
-
-| Target Triple | `samples/showcase.rs` (Size / Code+Data) | `samples/telemetry_engine` (Size / Code+Data) | `samples/rpn_calc` (Size / Code+Data) | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| `x86_64-windows` | `2,048 B` / `640 B` | `5,120 B` / `3,565 B` | `11,264 B` / `9,989 B` | PE32+ `.text` + dynamically trimmed `.idata` (`-O2` reachable-fn GC) |
-| `x86_64-linux` | `933 B` / `619 B` | `3,871 B` / `3,557 B` | `10,343 B` / `10,029 B` | Static ELF64 |
-| `aarch64-linux` | `989 B` / `641 B` | `3,906 B` / `3,558 B` | `9,398 B` / `9,050 B` | Static ELF64 (verified on `Arm64VerifierVm`) |
-| `aarch64-macos` | `16,640 B` / `641 B` | `16,640 B` / `3,558 B` | `16,640 B` / `9,050 B` | 16 KiB Apple Silicon page alignment + SHA-256 ad-hoc signature |
-
-### 3.4 Fuzzing, Lock-Free Slab & Incremental Watermark Benchmarks
-
-| Workload | Command | Measured Result |
-| :--- | :--- | :--- |
-| 200-case 4-way differential fuzzing (`Vec<T>`, sub-slices, `Result` `?`, `trait`) | `rux fuzz --cases 200` | `PASS` in `361.38 ms` (`MIR O0=135,165 → O2=120,163`, `x86_64=904,023 B`, `AArch64=779,226 B`, `250` spill torture cases) |
-| 8-thread lock-free `ConcurrentPodArena` | `rux bench --max-memory 48K` | `204,800` 16 B `PodExpr` nodes in `326 µs` (`1.59 ns/node`, `SLAB_BATCH_SIZE=64`) |
-| 120-module incremental DB under `48 KiB` budget | `rux bench --max-memory 48K` | Compiled 120 modules in `3.15 ms`; resident `46,700 B / 49,152 B` (`signatures=7,680 B` (`120 × 64 B`), `active_asts=1`, `images=120`); `.ruxast` `mmap` `448 B` |
-
-### 3.5 Important Comparison Caveats
-
-When interpreting the `rustc -O` vs. `rux --opt` table:
-- `rustc -O` links the full Rust standard library (`std`), panic/unwinding infrastructure, `core::fmt`, and Windows CRT glue, and invokes LLVM + an external linker to support the complete Rust language.
-- `rux --opt` compiles only the Rux Rust subset directly to machine code with zero CRT, zero unwinding, and compile-time `println!` lowering. The comparison illustrates the architectural trade-off of a specialized zero-dependency compiler rather than claiming full `rustc` feature parity.
-
-### 3.6 Reproduction Commands
-
-```powershell
-cargo test
-cargo build --release
-
-.\target\release\rux.exe inspect samples/showcase.rs
-.\target\release\rux.exe inspect samples/view_borrow_killer.rs
-.\target\release\rux.exe run samples/showcase.rs --opt
-.\target\release\rux.exe build samples/showcase.rs --opt --target x86_64-windows --out target/showcase_rux.exe
-rustc -O samples/showcase.rs -o target/showcase_rustc.exe
-.\target\release\rux.exe fuzz --cases 200
-.\target\release\rux.exe bench --max-memory 48K
-```
+- **Self-Hosting (`tests/phase_d/self_hosting_bootstrap_test.rs`)**:
+  - `test_sh1_stage0_compiles_real_rux_core_and_lexer_bit_exact`: Stage-0 Release Rux compiles `rux_stage1_core` (`--opt --no-cache`) and matches host `rustc` bit-for-bit across all 17 JSON verification fields on both `samples/showcase.rs` and `samples/self_lexer.rs`.
+  - `test_sh2_full_rux_crate_cargo_bootstrap_probe`: Runs Cargo-mode bootstrap against the full `rux` crate with Stage-0 `rux.exe` and records exact frontier diagnostics.
+- **Real-World Pure-Rust Workspaces (`tests/phase_d/real_world_crates_test.rs`)**: `test_d4_e2e_1_mini_json_parity`, `test_d4_e2e_2_text_audit_cli_parity`, `test_d4_e2e_3_proc_workspace_pro_parity`, `test_d4_zero_bloat_release_pe_sizes`.
+- **Debuginfo & Test Protocol**: `tests/phase_d/debuginfo_test.rs`, `tests/phase_d/cargo_test_protocol_test.rs`.
+- **Core, Parity & UI**: `tests/parity/*` (`float_parity_test`, `dyn_trait_vtable_test`, `async_await_parity_test`, `macro_rules_parity_test`, `bench_parity_test`, `bench_suite_d_test`, `core_subset_parity_test`, `phase_b_parity_test`), `tests/phase_c/*`, `tests/legacy_suites/*`, `tests/ui/ui_parity_runner.rs`, and `tests/view_mask_soundness_test.rs`.

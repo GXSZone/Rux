@@ -14,6 +14,7 @@ pub(in crate::syntax) struct ImplTargetContext {
     pub(in crate::syntax) target_ty: TypeId,
     pub(in crate::syntax) target_name: String,
     pub(in crate::syntax) trait_name: Option<String>,
+    pub(in crate::syntax) trait_args: Vec<TypeId>,
     pub(in crate::syntax) assoc_type_srcs: HashMap<String, String>,
     pub(in crate::syntax) assoc_type_params: HashMap<String, Vec<String>>,
 }
@@ -47,7 +48,7 @@ pub(in crate::syntax) struct TraitImplDefaultCandidate {
 pub(in crate::syntax) struct GenericFnTemplate {
     pub(in crate::syntax) name: String,
     pub(in crate::syntax) mod_prefix: Option<String>,
-    pub(in crate::syntax) impl_struct: Option<(usize, String)>,
+    pub(in crate::syntax) impl_struct: Option<(Option<usize>, TypeId, String)>,
     pub(in crate::syntax) is_cfg_test: bool,
     pub(in crate::syntax) is_async: bool,
     pub(in crate::syntax) is_unsafe: bool,
@@ -92,6 +93,8 @@ pub(in crate::syntax) struct PendingForIterChain {
     pub(in crate::syntax) stages_raw: Vec<(u8, SymbolId, ExprId, TypeId)>,
     pub(in crate::syntax) is_slice: bool,
     pub(in crate::syntax) array_len: Option<u32>,
+    pub(in crate::syntax) chunks_size: Option<ExprId>,
+    pub(in crate::syntax) zip_rhs: Option<ExprId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,8 +193,10 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) const_values: HashMap<SymbolId, i32>,
     pub(in crate::syntax) const_int64_values: HashMap<SymbolId, (u64, TypeId)>,
     pub(in crate::syntax) const_str_values: HashMap<SymbolId, String>,
+    pub(in crate::syntax) const_exprs: HashMap<SymbolId, ExprId>,
     pub(in crate::syntax) std_fn_aliases: HashMap<String, &'static str>,
     pub(in crate::syntax) use_aliases: HashMap<String, String>,
+    pub(in crate::syntax) pub_reexports: HashMap<String, String>,
     pub(in crate::syntax) inline_mods: HashSet<String>,
     pub(in crate::syntax) mod_stack: Vec<String>,
     pub(in crate::syntax) in_cfg_test_mod: bool,
@@ -208,6 +213,7 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) array_vars: HashMap<SymbolId, u32>,
     pub(in crate::syntax) vec_vars: HashMap<SymbolId, TypeId>,
     pub(in crate::syntax) untyped_vec_vars: HashSet<SymbolId>,
+    pub(in crate::syntax) untyped_set_vars: HashSet<SymbolId>,
     pub(in crate::syntax) untyped_vec_links: HashMap<SymbolId, (ExprId, Vec<SymbolId>)>,
     pub(in crate::syntax) untyped_push_links: HashMap<SymbolId, Vec<(ExprId, Vec<SymbolId>)>>,
     pub(in crate::syntax) inferred_let_vars: HashSet<SymbolId>,
@@ -223,6 +229,8 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) generic_templates: HashMap<String, GenericTemplate>,
     pub(in crate::syntax) generic_fn_templates: HashMap<String, GenericFnTemplate>,
     pub(in crate::syntax) precollected_fn_sigs: HashMap<SymbolId, TypeId>,
+    pub(in crate::syntax) precollected_fn_params: HashMap<SymbolId, Vec<TypeId>>,
+    pub(in crate::syntax) precollected_struct_fields: HashMap<(usize, SymbolId), TypeId>,
     pub(in crate::syntax) type_aliases: HashMap<String, TypeId>,
     pub(in crate::syntax) monomorphized_types: HashSet<String>,
     pub(in crate::syntax) monomorphized_fns: HashSet<String>,
@@ -263,6 +271,9 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) allow_for_iter: bool,
     pub(in crate::syntax) pending_for_iter: Option<PendingForIterChain>,
     pub(in crate::syntax) synth_counter: u32,
+    pub(in crate::syntax) synth_span_offset: u32,
+    pub(in crate::syntax) used_arm_spans: HashSet<(u32, u32)>,
+    pub(in crate::syntax) in_paren_args: u16,
     pub(in crate::syntax) async_prim_mask: u8,
     pub(in crate::syntax) async_machine_by_name: HashMap<String, u32>,
     pub(in crate::syntax) async_machine_by_struct: HashMap<usize, u32>,
@@ -282,6 +293,11 @@ pub struct PodParser<'a> {
     pub(in crate::syntax) parse_extern_block_hook: Option<fn(&mut PodParser<'_>, ParsedAttrFlags)>,
     pub(in crate::syntax) parse_optional_extern_abi_hook: Option<fn(&mut PodParser<'_>) -> ExternAbi>,
     pub(in crate::syntax) record_fn_export_meta_hook: Option<fn(&mut PodParser<'_>, usize, ExternAbi, &ParsedAttrFlags)>,
+    pub(in crate::syntax) parse_stmt_vec_tail_hook: Option<fn(&mut PodParser<'_>) -> (Vec<(StmtView, Span)>, Span, bool)>,
+    pub(in crate::syntax) d5_method_hook: Option<fn(&mut PodParser<'_>, ExprId, &str, &[String], &[ExprId], Span) -> Option<ExprId>>,
+    pub(in crate::syntax) parse_type_with_borrow_hook: Option<fn(&mut PodParser<'_>) -> (TypeId, Option<BorrowKind>)>,
+    pub(in crate::syntax) ensure_mono_hook: Option<fn(&mut PodParser<'_>, &str, &[String]) -> Option<String>>,
+    pub(in crate::syntax) eval_const64_hook: Option<fn(&PodParser<'_>, ExprId) -> u64>,
 }
 
 fn default_coerce_expected_hook(
@@ -320,8 +336,10 @@ impl<'a> PodParser<'a> {
             const_values: HashMap::new(),
             const_int64_values: HashMap::new(),
             const_str_values: HashMap::new(),
+            const_exprs: HashMap::new(),
             std_fn_aliases: HashMap::new(),
             use_aliases: HashMap::new(),
+            pub_reexports: HashMap::new(),
             inline_mods: HashSet::new(),
             mod_stack: Vec::new(),
             in_cfg_test_mod: false,
@@ -338,6 +356,7 @@ impl<'a> PodParser<'a> {
             array_vars: HashMap::new(),
             vec_vars: HashMap::new(),
             untyped_vec_vars: HashSet::new(),
+            untyped_set_vars: HashSet::new(),
             untyped_vec_links: HashMap::new(),
             untyped_push_links: HashMap::new(),
             inferred_let_vars: HashSet::new(),
@@ -353,6 +372,8 @@ impl<'a> PodParser<'a> {
             generic_templates: HashMap::new(),
             generic_fn_templates: HashMap::new(),
             precollected_fn_sigs: HashMap::new(),
+            precollected_fn_params: HashMap::new(),
+            precollected_struct_fields: HashMap::new(),
             type_aliases: HashMap::new(),
             monomorphized_types: HashSet::new(),
             monomorphized_fns: HashSet::new(),
@@ -393,6 +414,9 @@ impl<'a> PodParser<'a> {
             allow_for_iter: false,
             pending_for_iter: None,
             synth_counter: 0,
+            synth_span_offset: 0,
+            used_arm_spans: HashSet::new(),
+            in_paren_args: 0,
             async_prim_mask: 0,
             async_machine_by_name: HashMap::new(),
             async_machine_by_struct: HashMap::new(),
@@ -412,6 +436,11 @@ impl<'a> PodParser<'a> {
             parse_extern_block_hook: None,
             parse_optional_extern_abi_hook: None,
             record_fn_export_meta_hook: None,
+            parse_stmt_vec_tail_hook: None,
+            d5_method_hook: None,
+            parse_type_with_borrow_hook: None,
+            ensure_mono_hook: None,
+            eval_const64_hook: None,
         }
     }
 
@@ -446,8 +475,10 @@ impl<'a> PodParser<'a> {
         sub.const_values = self.const_values.clone();
         sub.const_int64_values = self.const_int64_values.clone();
         sub.const_str_values = self.const_str_values.clone();
+        sub.const_exprs = self.const_exprs.clone();
         sub.std_fn_aliases = self.std_fn_aliases.clone();
         sub.use_aliases = self.use_aliases.clone();
+        sub.pub_reexports = self.pub_reexports.clone();
         sub.inline_mods = self.inline_mods.clone();
         sub.mod_stack = self.mod_stack.clone();
         sub.mod_local_fns = self.mod_local_fns.clone();
@@ -457,6 +488,8 @@ impl<'a> PodParser<'a> {
         sub.generic_templates = self.generic_templates.clone();
         sub.generic_fn_templates = self.generic_fn_templates.clone();
         sub.precollected_fn_sigs = self.precollected_fn_sigs.clone();
+        sub.precollected_fn_params = self.precollected_fn_params.clone();
+        sub.precollected_struct_fields = self.precollected_struct_fields.clone();
         sub.type_aliases = self.type_aliases.clone();
         sub.monomorphized_types = self.monomorphized_types.clone();
         sub.monomorphized_fns = self.monomorphized_fns.clone();
@@ -469,7 +502,10 @@ impl<'a> PodParser<'a> {
         sub.tuple_types_by_elems = self.tuple_types_by_elems.clone();
         sub.closure_env_by_struct = self.closure_env_by_struct.clone();
         sub.known_impl_assoc_srcs = self.known_impl_assoc_srcs.clone();
+        self.synth_counter = self.synth_counter.wrapping_add(1);
         sub.synth_counter = self.synth_counter;
+        sub.synth_span_offset = 0x8000_0000u32.wrapping_add(self.synth_counter.wrapping_mul(65536));
+        sub.used_arm_spans = self.used_arm_spans.clone();
         sub.async_prim_mask = self.async_prim_mask;
         sub.async_machine_by_name = self.async_machine_by_name.clone();
         sub.async_machine_by_struct = self.async_machine_by_struct.clone();
@@ -483,6 +519,11 @@ impl<'a> PodParser<'a> {
         sub.parse_extern_block_hook = self.parse_extern_block_hook;
         sub.parse_optional_extern_abi_hook = self.parse_optional_extern_abi_hook;
         sub.record_fn_export_meta_hook = self.record_fn_export_meta_hook;
+        sub.parse_stmt_vec_tail_hook = self.parse_stmt_vec_tail_hook;
+        sub.d5_method_hook = self.d5_method_hook;
+        sub.parse_type_with_borrow_hook = self.parse_type_with_borrow_hook;
+        sub.ensure_mono_hook = self.ensure_mono_hook;
+        sub.eval_const64_hook = self.eval_const64_hook;
         sub
     }
 
@@ -491,6 +532,8 @@ impl<'a> PodParser<'a> {
         self.generic_templates = sub.generic_templates;
         self.generic_fn_templates = sub.generic_fn_templates;
         self.precollected_fn_sigs = sub.precollected_fn_sigs;
+        self.precollected_fn_params = sub.precollected_fn_params;
+        self.precollected_struct_fields = sub.precollected_struct_fields;
         self.type_aliases = sub.type_aliases;
         self.monomorphized_types = sub.monomorphized_types;
         self.monomorphized_fns = sub.monomorphized_fns;
@@ -709,6 +752,21 @@ impl<'a> PodParser<'a> {
             out.extend_from_slice(&segs[up..]);
             return out;
         }
+        if !self.mod_stack.is_empty() {
+            let sub_mod = self.qualify_in_mod(&segs[0]);
+            if self.inline_mods.contains(&sub_mod)
+                || self.pub_reexports.contains_key(&sub_mod)
+                || (segs.len() == 1
+                    && (self.mod_local_structs.contains_key(&segs[0])
+                        || self.mod_local_enums.contains_key(&segs[0])
+                        || self.mod_local_unions.contains_key(&segs[0])
+                        || self.mod_local_fns.contains_key(&segs[0])))
+            {
+                let mut out = self.mod_stack.clone();
+                out.extend_from_slice(segs);
+                return out;
+            }
+        }
         segs.to_vec()
     }
 
@@ -751,29 +809,68 @@ impl<'a> PodParser<'a> {
             .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
     }
 
+    pub(in crate::syntax) fn resolve_reexport_path(&self, path: &str) -> String {
+        let mut cur = path.to_string();
+        for _ in 0..8 {
+            if let Some(target) = self.pub_reexports.get(&cur) {
+                if target != &cur {
+                    cur = target.clone();
+                    continue;
+                }
+            }
+            let mut replaced = false;
+            let mut search_end = cur.len();
+            while let Some(pos) = cur[..search_end].rfind("::") {
+                let prefix = &cur[..pos];
+                if let Some(target) = self.pub_reexports.get(prefix) {
+                    let next = format!("{}{}", target, &cur[pos..]);
+                    if next != cur {
+                        cur = next;
+                        replaced = true;
+                        break;
+                    }
+                }
+                search_end = pos;
+            }
+            if !replaced {
+                break;
+            }
+        }
+        cur
+    }
+
     pub(in crate::syntax) fn lookup_struct_by_name(&self, name: &str) -> Option<(usize, &StructDef)> {
         if let Some(&idx) = self.mod_local_structs.get(name) {
             return self.table.structs.get(idx).map(|d| (idx, d));
         }
         if let Some(aliased) = self.use_aliases.get(name) {
+            let target = self.resolve_reexport_path(aliased);
             if let Some(found) = self
                 .table
                 .structs
                 .iter()
                 .enumerate()
-                .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
+                .find(|(_, d)| {
+                    let dn = self.table.symbols.resolve(d.name);
+                    dn == aliased || dn == target
+                })
             {
                 return Some(found);
             }
         }
+        let reexp = self.resolve_reexport_path(name);
         if !self.mod_stack.is_empty() {
             let qual = self.qualify_in_mod(name);
+            let qual_reexp = self.resolve_reexport_path(&qual);
             if let Some(found) = self
                 .table
                 .structs
                 .iter()
                 .enumerate()
-                .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
+                .find(|(_, d)| {
+                    let dn = self.table.symbols.resolve(d.name);
+                    dn == qual || dn == qual_reexp
+                })
             {
                 return Some(found);
             }
@@ -782,7 +879,10 @@ impl<'a> PodParser<'a> {
             .structs
             .iter()
             .enumerate()
-            .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
+            .find(|(_, d)| {
+                let dn = self.table.symbols.resolve(d.name);
+                dn == name || dn == reexp
+            })
     }
 
     pub(in crate::syntax) fn lookup_enum_by_name(&self, name: &str) -> Option<(usize, &EnumDef)> {
@@ -790,24 +890,33 @@ impl<'a> PodParser<'a> {
             return self.table.enums.get(idx).map(|d| (idx, d));
         }
         if let Some(aliased) = self.use_aliases.get(name) {
+            let target = self.resolve_reexport_path(aliased);
             if let Some(found) = self
                 .table
                 .enums
                 .iter()
                 .enumerate()
-                .find(|(_, d)| self.table.symbols.resolve(d.name) == aliased)
+                .find(|(_, d)| {
+                    let dn = self.table.symbols.resolve(d.name);
+                    dn == aliased || dn == target
+                })
             {
                 return Some(found);
             }
         }
+        let reexp = self.resolve_reexport_path(name);
         if !self.mod_stack.is_empty() {
             let qual = self.qualify_in_mod(name);
+            let qual_reexp = self.resolve_reexport_path(&qual);
             if let Some(found) = self
                 .table
                 .enums
                 .iter()
                 .enumerate()
-                .find(|(_, d)| self.table.symbols.resolve(d.name) == qual)
+                .find(|(_, d)| {
+                    let dn = self.table.symbols.resolve(d.name);
+                    dn == qual || dn == qual_reexp
+                })
             {
                 return Some(found);
             }
@@ -816,7 +925,10 @@ impl<'a> PodParser<'a> {
             .enums
             .iter()
             .enumerate()
-            .find(|(_, d)| self.table.symbols.resolve(d.name) == name)
+            .find(|(_, d)| {
+                let dn = self.table.symbols.resolve(d.name);
+                dn == name || dn == reexp
+            })
     }
 
 
@@ -852,5 +964,69 @@ impl<'a> PodParser<'a> {
             return Some(self.table.symbols.intern(&merged));
         }
         None
+    }
+
+    pub(in crate::syntax) fn skip_angle_args(&mut self) {
+        if self.peek().kind == TokenKind::Lt {
+            self.advance();
+            let mut depth = 1usize;
+            while !self.is_eof() && depth > 0 {
+                match self.advance().kind {
+                    TokenKind::Lt => depth += 1,
+                    TokenKind::Gt => depth -= 1,
+                    TokenKind::Shr => depth = depth.saturating_sub(2),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(in crate::syntax) fn parse_type_with_borrow_by_hook(&mut self) -> (TypeId, Option<BorrowKind>) {
+        if let Some(h) = self.parse_type_with_borrow_hook {
+            h(self)
+        } else {
+            ((self.parse_type_hook)(self), None)
+        }
+    }
+
+    pub(in crate::syntax) fn parse_elem_ty_by_hook(&mut self) -> TypeId {
+        let (ty, bor) = self.parse_type_with_borrow_by_hook();
+        if ty.is_explicit_ref() {
+            return ty;
+        }
+        match bor {
+            Some(bk) => TypeId::ref_of_elem(ty, bk),
+            None => ty,
+        }
+    }
+
+    pub(in crate::syntax) fn parse_type_from_str_by_hook(&mut self, type_src: &str) -> TypeId {
+        let mut sub = self.spawn_sub_parser(type_src);
+        sub.current_impl = self.current_impl.clone();
+        sub.current_trait_ctx = self.current_trait_ctx.clone();
+        sub.in_return_type_pos = self.in_return_type_pos;
+        sub.active_generic_params = self.active_generic_params.clone();
+        let ty = sub.parse_elem_ty_by_hook();
+        self.absorb_sub_parser(sub);
+        ty
+    }
+
+    pub(in crate::syntax) fn coerce_args_by_hook(&mut self, args: &mut [ExprId], expected_tys: &[TypeId]) {
+        let hook = self.coerce_expected_hook;
+        for (idx, &exp_ty) in expected_tys.iter().enumerate() {
+            if idx >= args.len() {
+                break;
+            }
+            if exp_ty == TypeId::UNKNOWN {
+                continue;
+            }
+            let arg_span = self
+                .table
+                .pod
+                .expr_node(args[idx])
+                .map(|(_, s)| s)
+                .unwrap_or(Span::new(0, 0));
+            args[idx] = hook(self, args[idx], exp_ty, arg_span);
+        }
     }
 }

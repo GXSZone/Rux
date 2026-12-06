@@ -6,6 +6,7 @@ use super::agg_help::{
     agg_type_slots, build_import_aliases, is_str_like_ty, resolve_ast_callee, resolve_mir_type,
     ty_is_agg,
 };
+use super::ir::CallArgEntry;
 use std::collections::{HashMap, HashSet};
 
 fn scan_expr_has_dyn_str_source(
@@ -109,6 +110,10 @@ fn scan_expr_has_dyn_str_source(
                     | "String::from"
                     | "String::clone"
                     | "to_string"
+                    | "str::to_string"
+                    | "String::to_string"
+                    | "str::to_owned"
+                    | "to_owned"
                     | "__rux_fs_read_to_string"
                     | "__rux_cli_arg"
                     | "String::as_str"
@@ -560,10 +565,15 @@ pub(in crate::mir) fn fn_effective_return_ty(table: &AstTable, func: &FunctionDe
                 .iter()
                 .position(|f| f.name == func.name && f.stmt_start == func.stmt_start)
         });
-    if fn_idx.and_then(|idx| table.ret_borrow(idx)) == Some(BorrowKind::Mutable) {
-        TypeId::ref_of_elem(ret_ty, BorrowKind::Mutable)
-    } else {
-        ret_ty
+    match fn_idx.and_then(|idx| table.ret_borrow(idx)) {
+        Some(BorrowKind::Mutable) => TypeId::ref_of_elem(ret_ty, BorrowKind::Mutable),
+        Some(BorrowKind::Shared)
+            if ret_ty.borrow_kind().is_none()
+                && crate::mir::agg_help::ty_needs_ref_identity(table, ret_ty, 0) =>
+        {
+            TypeId::ref_of_elem(ret_ty, BorrowKind::Shared)
+        }
+        _ => ret_ty,
     }
 }
 
@@ -579,7 +589,7 @@ pub(in crate::mir) fn ret_ty_uses_agg_sret(
     if eff_ret.is_dyn_fat_ptr() {
         return Some((eff_ret, 4));
     }
-    if eff_ret.borrow_kind() == Some(BorrowKind::Mutable) {
+    if crate::mir::agg_help::ty_is_ref_ptr_slot(table, eff_ret) {
         return Some((eff_ret, 2));
     }
     if matches!(eff_ret.strip_ref(), TypeId::STR | TypeId::BYTES) {
@@ -833,4 +843,22 @@ pub(super) fn collect_reassigned_vars(
     let mut out = HashSet::new();
     scan_stmts_for_reassigned(table, stmt_start, stmt_len, &mut out, 0);
     out
+}
+
+pub(in crate::mir) fn compute_scalar_ret_flags(rty: TypeId) -> u8 {
+    if rty.is_dyn_fat_ptr() {
+        return 0;
+    }
+    let rty = rty.strip_ref();
+    if rty == TypeId::F64 {
+        CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64
+    } else if rty == TypeId::F32 {
+        CallArgEntry::IS_FP
+    } else if rty.is_64bit_int() {
+        CallArgEntry::IS_WIDE64
+    } else if rty.is_raw_ptr() || rty.is_fn_ptr() {
+        CallArgEntry::IS_PTR
+    } else {
+        0
+    }
 }

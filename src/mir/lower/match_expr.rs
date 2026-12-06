@@ -263,12 +263,7 @@ impl<'a> FnLowerer<'a> {
             let scrut_is_borrowed = self.infer_expr_is_borrowed_agg(scrutinee);
             let fallback_pty = self.infer_scrutinee_payload_agg_ty(scrutinee);
             let is_placeholder_enum = enum_idx
-                .and_then(|eidx| self.table.enums.get(eidx))
-                .map(|edef| {
-                    let ename = self.table.symbols.resolve(edef.name);
-                    ename == "Option" || ename == "Result"
-                })
-                .unwrap_or(false);
+                .is_some_and(|eidx| self.is_placeholder_enum_ty(TypeId::enum_type(eidx as u32)));
             let is_tag_probe_arm = arms.iter().all(|a| {
                 matches!(
                     self.table.pod.expr_node(a.body).map(|(v, _)| v),

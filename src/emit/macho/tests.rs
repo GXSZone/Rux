@@ -24,7 +24,7 @@ fn base_macho_image(code: Vec<u8>) -> LinkedImage {
         rw_data: Vec::new(),
         bss_size: 0,
         exports: Vec::new(),
-        std_rt_mask: 0, debug_info: None,
+        std_rt_mask: 0, rw_relocs: Vec::new(), debug_info: None,
     }
 }
 

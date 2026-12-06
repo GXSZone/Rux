@@ -108,6 +108,7 @@ pub(super) fn emit_extended(
     emit_plt_thunks(&mut text_section, &layout)?;
     patch_win64_iat(&mut text_section, stub_len, image, &layout)?;
     patch_ext_dyn_imports(&mut text_section, stub_len, image, &layout)?;
+    patch_rw_data_relocs(&mut text_section, stub_len, image, &layout)?;
 
     let headers = build_extended_headers(&layout);
     let mut out = Vec::with_capacity(layout.total_bytes);
@@ -642,6 +643,34 @@ fn patch_ext_dyn_imports(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Re-patches PC-relative `.data`/`.bss` references after `.idata` and startup stub placement.
+fn patch_rw_data_relocs(
+    text_section: &mut [u8],
+    stub_len: usize,
+    image: &LinkedImage,
+    layout: &ExtendedPeLayout,
+) -> Result<(), String> {
+    if image.rw_relocs.is_empty() {
+        return Ok(());
+    }
+    let data_spec = layout
+        .data_spec
+        .as_ref()
+        .ok_or_else(|| "PE rw_relocs present without .data/.bss section".to_string())?;
+    for rel in &image.rw_relocs {
+        let pos = stub_len + rel.patch_offset_in_code;
+        if pos + 7 > text_section.len() {
+            return Err("PE RwDataReloc offset out of bounds in .text".to_string());
+        }
+        let target_rva = (data_spec.rva as i64) + (rel.rw_offset as i64);
+        let next_rip_rva = (TEXT_RVA as i64) + (pos as i64) + 7;
+        let disp32 = i32::try_from(target_rva - next_rip_rva)
+            .map_err(|_| "PE RwDataReloc X64RipDisp32 displacement overflow".to_string())?;
+        text_section[pos + 3..pos + 7].copy_from_slice(&disp32.to_le_bytes());
     }
     Ok(())
 }

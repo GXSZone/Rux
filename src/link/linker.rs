@@ -752,6 +752,7 @@ impl StaticLinker {
             ext_dyn_imports: std_dyn_imports,
             rw_data: Vec::new(),
             bss_size: 0,
+            rw_relocs: Vec::new(),
             exports: Vec::new(),
             std_rt_mask: std_needs.std_rt_mask(), debug_info: None,
         })

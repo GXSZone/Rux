@@ -129,10 +129,97 @@ fn topo_order_modules(names: &[String], bodies: &[String]) -> Vec<usize> {
 }
 
 struct FlattenedChild {
-    decl_idx: usize,
     name: String,
     vis_prefix: String,
     body: String,
+}
+
+fn find_matching_rbrace(tokens: &[rux::syntax::Token], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        match tok.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            TokenKind::Eof => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn flatten_inline_mod_blocks(
+    base_dir: &Path,
+    src: &str,
+    cfg_env: &CfgEnv,
+    dep_paths: &mut Vec<PathBuf>,
+    active_stack: &mut HashSet<PathBuf>,
+) -> String {
+    let tokens = SwarLexer::tokenize(src);
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut brack_depth = 0usize;
+
+    while i < tokens.len() && tokens[i].kind != TokenKind::Eof {
+        if brace_depth == 0
+            && brack_depth == 0
+            && tokens[i].kind == TokenKind::KwMod
+            && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Ident)
+            && tokens.get(i + 2).is_some_and(|t| t.kind == TokenKind::LBrace)
+        {
+            if let Some(close_idx) = find_matching_rbrace(&tokens, i + 2) {
+                let open_end = tokens[i + 2].span.end as usize;
+                let close_start = tokens[close_idx].span.start as usize;
+                let mod_name = tokens[i + 1].lexeme(src);
+                let sub_dir = base_dir.join(mod_name);
+                let hint_path = if sub_dir.is_dir() {
+                    sub_dir.join("mod.rs")
+                } else {
+                    base_dir.join(format!("{mod_name}.rs"))
+                };
+                let inner_src = &src[open_end..close_start];
+                let inner_flat = flatten_source_recursive(
+                    &hint_path,
+                    inner_src,
+                    cfg_env,
+                    dep_paths,
+                    active_stack,
+                    true,
+                );
+                if inner_flat != inner_src {
+                    if out.is_empty() {
+                        out.reserve(src.len() + inner_flat.len());
+                    }
+                    out.push_str(&src[cursor..open_end]);
+                    out.push_str(&inner_flat);
+                    cursor = close_start;
+                }
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        match tokens[i].kind {
+            TokenKind::LBrace => brace_depth += 1,
+            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::LBracket => brack_depth += 1,
+            TokenKind::RBracket => brack_depth = brack_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if cursor == 0 {
+        src.to_string()
+    } else {
+        out.push_str(&src[cursor..]);
+        out
+    }
 }
 
 fn flatten_source_recursive(
@@ -143,16 +230,17 @@ fn flatten_source_recursive(
     active_stack: &mut HashSet<PathBuf>,
     is_entry: bool,
 ) -> String {
-    let decls = collect_external_mod_decls(src, cfg_env);
+    let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let pre_src = flatten_inline_mod_blocks(base_dir, src, cfg_env, dep_paths, active_stack);
+    let decls = collect_external_mod_decls(&pre_src, cfg_env);
     if decls.is_empty() {
         return if is_entry {
-            src.to_string()
+            pre_src
         } else {
-            strip_leading_inner_attrs(src)
+            strip_leading_inner_attrs(&pre_src)
         };
     }
 
-    let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let entry_stem = file_path.file_stem().and_then(|s| s.to_str());
     let mut children: Vec<FlattenedChild> = Vec::new();
     let mut active_decl_indices = HashSet::new();
@@ -186,7 +274,6 @@ fn flatten_source_recursive(
         active_stack.remove(&canon);
         active_decl_indices.insert(idx);
         children.push(FlattenedChild {
-            decl_idx: idx,
             name: decl.name.clone(),
             vis_prefix: decl.vis_prefix.clone(),
             body,
@@ -195,59 +282,87 @@ fn flatten_source_recursive(
 
     if children.is_empty() && disabled_decl_indices.is_empty() {
         return if is_entry {
-            src.to_string()
+            pre_src
         } else {
-            strip_leading_inner_attrs(src)
+            strip_leading_inner_attrs(&pre_src)
         };
     }
 
     let names: Vec<String> = children.iter().map(|c| c.name.clone()).collect();
     let bodies: Vec<String> = children.iter().map(|c| c.body.clone()).collect();
     let order = topo_order_modules(&names, &bodies);
-    let first_active_decl = children.first().map(|c| c.decl_idx);
+    let mut order_pos = 0usize;
 
-    let mut out = String::with_capacity(src.len() + bodies.iter().map(|b| b.len() + 32).sum::<usize>());
+    let mut out = String::with_capacity(pre_src.len() + bodies.iter().map(|b| b.len() + 32).sum::<usize>());
     let mut cursor = 0usize;
     for (idx, decl) in decls.iter().enumerate() {
-        if decl.span_start < cursor || decl.span_end > src.len() {
+        if decl.span_start < cursor || decl.span_end > pre_src.len() {
             continue;
         }
         if disabled_decl_indices.contains(&idx) {
-            out.push_str(&src[cursor..decl.span_start]);
+            out.push_str(&pre_src[cursor..decl.span_start]);
             cursor = decl.span_end;
             continue;
         }
         if !active_decl_indices.contains(&idx) {
             continue;
         }
-        out.push_str(&src[cursor..decl.span_start]);
-        if Some(idx) == first_active_decl {
-            for &ord_i in &order {
-                let ch = &children[ord_i];
-                if !ch.vis_prefix.is_empty() {
-                    out.push_str(&ch.vis_prefix);
-                    out.push(' ');
-                }
-                out.push_str("mod ");
-                out.push_str(&ch.name);
-                out.push_str(" {\n");
-                out.push_str(&ch.body);
-                if !ch.body.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str("}\n");
+        out.push_str(&pre_src[cursor..decl.span_start]);
+        if let Some(&ord_i) = order.get(order_pos) {
+            order_pos += 1;
+            let ch = &children[ord_i];
+            if !ch.vis_prefix.is_empty() {
+                out.push_str(&ch.vis_prefix);
+                out.push(' ');
             }
+            out.push_str("mod ");
+            out.push_str(&ch.name);
+            out.push_str(" {\n");
+            out.push_str(&ch.body);
+            if !ch.body.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("}\n");
         }
         cursor = decl.span_end;
     }
-    if cursor < src.len() {
-        out.push_str(&src[cursor..]);
+    if cursor < pre_src.len() {
+        out.push_str(&pre_src[cursor..]);
     }
     if is_entry {
         out
     } else {
         strip_leading_inner_attrs(&out)
     }
+}
+
+/// Returns `true` when `src` uses `#[path = ...]` or inline `mod { ... }` blocks containing submodules.
+pub(super) fn needs_crate_flattening(src: &str) -> bool {
+    let tokens = SwarLexer::tokenize(src);
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() && tokens[i].kind != TokenKind::Eof {
+        if tokens[i].kind == TokenKind::Hash
+            && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::LBracket)
+            && tokens.get(i + 2).is_some_and(|t| t.lexeme(src) == "path")
+        {
+            return true;
+        }
+        if brace_depth > 0
+            && tokens[i].kind == TokenKind::KwMod
+            && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Ident)
+            && tokens.get(i + 2).is_some_and(|t| t.kind == TokenKind::Semi)
+        {
+            return true;
+        }
+        match tokens[i].kind {
+            TokenKind::LBrace => brace_depth += 1,
+            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Enqueues unvisited external `mod <name>;` declarations from `table` with optional `#[path]` overrides.

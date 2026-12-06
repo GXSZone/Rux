@@ -2,10 +2,9 @@
 //! and trait default-method specialization for `rux::syntax`.
 
 use crate::core::cold_meta::InlineHint;
-use crate::core::{BorrowKind, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{SwarLexer, Token, TokenKind};
 use crate::syntax::state::{
-    ClosureBinding, GenericFnTemplate, GenericTemplate, ParsedAttrFlags, PodParser,
+    GenericFnTemplate, GenericTemplate, ParsedAttrFlags, PodParser,
     TraitDefaultMethodTemplate, TraitImplDefaultCandidate,
 };
 use std::collections::{HashMap, HashSet};
@@ -448,6 +447,34 @@ pub(in crate::syntax) fn unify_generic_type_args(
         }
     }
     for (pat_raw, arg_src) in tmpl.param_type_tokens.iter().zip(arg_type_srcs.iter()) {
+        if let Some(ret_src) = arg_src.strip_prefix("__impl_ret:") {
+            let mut paren = 0usize;
+            let mut angle = 0usize;
+            let mut brack = 0usize;
+            let mut arrow_idx = None;
+            for (k, (_, lx)) in pat_raw.iter().enumerate() {
+                match lx.as_str() {
+                    "(" => paren += 1,
+                    ")" => paren = paren.saturating_sub(1),
+                    "<" => angle += 1,
+                    ">" => angle = angle.saturating_sub(1),
+                    ">>" => angle = angle.saturating_sub(2),
+                    "[" => brack += 1,
+                    "]" => brack = brack.saturating_sub(1),
+                    "->" if paren == 0 && angle == 0 && brack == 0 => {
+                        arrow_idx = Some(k);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ai) = arrow_idx {
+                let pat = split_shr_pats(&pat_raw[ai + 1..]);
+                let arg_toks = tokenize_type_str_split(ret_src);
+                unify_pattern(&pat, &arg_toks, &tp_set, &mut bindings);
+            }
+            continue;
+        }
         let pat = split_shr_pats(pat_raw);
         let arg_toks = tokenize_type_str_split(arg_src);
         unify_pattern(&pat, &arg_toks, &tp_set, &mut bindings);
@@ -587,9 +614,11 @@ pub(in crate::syntax) fn infer_struct_type_args_from_method(
     None
 }
 
+/// Builds monomorphized function source while optionally replacing `impl Fn*` parameters.
 pub(in crate::syntax) fn build_monomorphized_fn_source(
     tmpl: &GenericFnTemplate,
     type_args: &[String],
+    impl_fn_param_reps: &[(usize, String)],
     mangled_short: &str,
 ) -> String {
     let mut subs: HashMap<String, String> = HashMap::new();
@@ -632,8 +661,79 @@ pub(in crate::syntax) fn build_monomorphized_fn_source(
     if i < tokens.len() && tokens[i].1 == "<" {
         i = skip_balanced_angles_lexeme(tokens, i);
     }
+    let mut sig_done = false;
+    let mut sig_paren = 0usize;
+    let mut sig_angle = 0usize;
+    let mut sig_brack = 0usize;
+    let mut param_has_colon = false;
+    let mut colon_param_idx = 0usize;
     while i < tokens.len() {
         let (is_ident, ref lx) = tokens[i];
+        if !sig_done {
+            if sig_paren == 0 && lx == "(" {
+                sig_paren = 1;
+                out.push_str("( ");
+                i += 1;
+                continue;
+            }
+            if sig_paren > 0 {
+                if sig_paren == 1 && sig_angle == 0 && sig_brack == 0 {
+                    if lx == ":" {
+                        param_has_colon = true;
+                        if let Some((_, rep)) = impl_fn_param_reps.iter().find(|&&(pi, _)| pi == colon_param_idx) {
+                            out.push_str(": ");
+                            out.push_str(rep);
+                            out.push(' ');
+                            i += 1;
+                            while i < tokens.len() {
+                                let nlx = tokens[i].1.as_str();
+                                if sig_paren == 1 && sig_angle == 0 && sig_brack == 0 && matches!(nlx, "," | ")") {
+                                    break;
+                                }
+                                match nlx {
+                                    "(" => sig_paren += 1,
+                                    ")" => sig_paren = sig_paren.saturating_sub(1),
+                                    "<" => sig_angle += 1,
+                                    ">" => sig_angle = sig_angle.saturating_sub(1),
+                                    ">>" => sig_angle = sig_angle.saturating_sub(2),
+                                    "[" => sig_brack += 1,
+                                    "]" => sig_brack = sig_brack.saturating_sub(1),
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                            continue;
+                        }
+                    } else if lx == "," {
+                        if param_has_colon {
+                            colon_param_idx += 1;
+                        }
+                        param_has_colon = false;
+                    } else if lx == ")" {
+                        sig_paren = 0;
+                        sig_done = true;
+                        out.push_str(") ");
+                        i += 1;
+                        continue;
+                    }
+                }
+                match lx.as_str() {
+                    "(" => sig_paren += 1,
+                    ")" => {
+                        sig_paren = sig_paren.saturating_sub(1);
+                        if sig_paren == 0 {
+                            sig_done = true;
+                        }
+                    }
+                    "<" => sig_angle += 1,
+                    ">" => sig_angle = sig_angle.saturating_sub(1),
+                    ">>" => sig_angle = sig_angle.saturating_sub(2),
+                    "[" => sig_brack += 1,
+                    "]" => sig_brack = sig_brack.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
         let prev_lx = if i > 0 { tokens[i - 1].1.as_str() } else { "" };
         if is_ident && prev_lx != "." && prev_lx != "let" {
             if let Some(rep) = subs.get(lx) {
@@ -914,13 +1014,14 @@ impl<'a> PodParser<'a> {
         let impl_struct = self
             .current_impl
             .as_ref()
-            .and_then(|c| c.struct_idx.map(|sidx| (sidx, c.target_name.clone())));
-        let mod_prefix = if impl_struct.is_none() && !self.mod_stack.is_empty() {
+            .filter(|c| !c.target_name.is_empty())
+            .map(|c| (c.struct_idx, c.target_ty, c.target_name.clone()));
+        let mod_prefix = if !self.mod_stack.is_empty() {
             Some(self.mod_stack.join("::"))
         } else {
             None
         };
-        let tmpl_key = if let Some((_, ref sname)) = impl_struct {
+        let tmpl_key = if let Some((_, _, ref sname)) = impl_struct {
             format!("{}::{}", sname, raw_name)
         } else if let Some(ref mp) = mod_prefix {
             let qual = format!("{}::{}", mp, raw_name);
@@ -946,112 +1047,6 @@ impl<'a> PodParser<'a> {
                 fn_tokens,
             },
         );
-    }
-
-    pub(in crate::syntax) fn register_param_var_in_scope(&mut self, p_sym: SymbolId, p_ty: TypeId) {
-        let base_p_ty = p_ty.strip_ref();
-        if base_p_ty == TypeId::STR {
-            self.str_vars.insert(p_sym);
-            self.slice_vars.insert(p_sym);
-        } else if base_p_ty == TypeId::BYTES {
-            self.slice_vars.insert(p_sym);
-        } else if let TypeKind::ArrayI32(arr_len) = p_ty.classify() {
-            self.array_vars.insert(p_sym, arr_len as u32);
-        } else if let TypeKind::Vec(elem_ty) = p_ty.classify() {
-            self.vec_vars.insert(p_sym, elem_ty);
-        } else if let TypeKind::Map(k_ty, v_ty) = p_ty.classify() {
-            self.map_vars.insert(p_sym, (k_ty, v_ty));
-        } else if base_p_ty == TypeId::STRING {
-            self.string_vars.insert(p_sym);
-        } else if let TypeKind::Enum(eidx) = p_ty.classify() {
-            self.local_enums.insert(p_sym, eidx);
-            if self
-                .table
-                .enums
-                .get(eidx)
-                .map(|e| {
-                    let en = self.table.symbols.resolve(e.name);
-                    en == "Result" || en.starts_with("__Result_")
-                })
-                .unwrap_or(false)
-            {
-                self.result_vars.insert(p_sym);
-            }
-        } else if let TypeKind::Struct(sidx) = p_ty.classify() {
-            self.local_structs.insert(p_sym, sidx);
-            if let Some(&(cidx, _, ref fn_name)) = self.closure_env_by_struct.get(&sidx) {
-                self.closure_vars.insert(
-                    p_sym,
-                    ClosureBinding {
-                        fn_name: fn_name.clone(),
-                        env_struct_idx: Some(sidx),
-                        closure_idx: cidx,
-                        fn_ptr_adapter: None,
-                    },
-                );
-            }
-        } else if let TypeKind::Union(uidx) = p_ty.classify() {
-            self.local_unions.insert(p_sym, uidx);
-        } else {
-            if p_ty.is_fn_ptr() {
-                self.fn_ptr_vars.insert(p_sym, p_ty);
-            } else {
-                self.scoped_scalars.insert(p_sym);
-            }
-            if p_ty != TypeId::UNKNOWN {
-                self.scalar_var_types.insert(p_sym, p_ty);
-            }
-        }
-    }
-
-    pub(in crate::syntax) fn try_parse_impl_self_param(
-        &mut self,
-        params: &mut Vec<(SymbolId, TypeId)>,
-        param_borrows: &mut Vec<Option<BorrowKind>>,
-        param_muts: &mut Vec<bool>,
-    ) -> bool {
-        let Some((_, impl_ty)) = self
-            .current_impl
-            .as_ref()
-            .map(|c| (c.struct_idx, c.target_ty))
-        else {
-            return false;
-        };
-        let saved = self.cursor;
-        let (bkind, is_mut_recv) = if self.peek().kind == TokenKind::Amp {
-            self.advance();
-            let _ = self.try_parse_lifetime_sym();
-            if self.peek().kind == TokenKind::KwMut && self.peek_n_lex(1) == "self" {
-                self.advance();
-                (Some(BorrowKind::Mutable), true)
-            } else if self.peek_lex() == "self" {
-                (Some(BorrowKind::Shared), false)
-            } else {
-                self.cursor = saved;
-                return false;
-            }
-        } else if self.peek_lex() == "self" && self.peek_n(1).kind != TokenKind::Colon {
-            (None, false)
-        } else if self.peek().kind == TokenKind::KwMut
-            && self.peek_n_lex(1) == "self"
-            && self.peek_n(2).kind != TokenKind::Colon
-        {
-            self.advance();
-            (None, true)
-        } else {
-            return false;
-        };
-        let (_, self_idx) = self.advance_idx();
-        let self_sym = self.intern_at(self_idx);
-        if let Some(bk) = bkind {
-            self.ref_params.insert(self_sym);
-            self.ref_param_kinds.insert(self_sym, bk);
-        }
-        self.register_param_var_in_scope(self_sym, impl_ty);
-        params.push((self_sym, impl_ty));
-        param_borrows.push(bkind);
-        param_muts.push(is_mut_recv);
-        true
     }
 }
 

@@ -2,6 +2,7 @@
 //! for [crate::mir::fn_ctx::FnLowerer].
 
 pub(in crate::mir::lower) mod d5_builtins;
+mod d5_str_vec;
 mod fmt_ext;
 mod map;
 mod sys_bridge;
@@ -83,13 +84,45 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
         let lhs_is_str = self
-            .infer_expr_agg_info(lhs)
+            .infer_d5_or_base_agg_info(lhs)
             .is_some_and(|(t, _)| is_str_like_ty(t.strip_ref()))
             || self.is_slice_handle_expr(lhs);
         let rhs_is_str = self
-            .infer_expr_agg_info(rhs)
+            .infer_d5_or_base_agg_info(rhs)
             .is_some_and(|(t, _)| is_str_like_ty(t.strip_ref()))
             || self.is_slice_handle_expr(rhs);
+        if is_eq {
+            if let (Some((lt_raw, ls)), Some((rt_raw, rs))) = (
+                self.infer_d5_or_base_agg_info(lhs),
+                self.infer_d5_or_base_agg_info(rhs),
+            ) {
+                let lt = lt_raw.strip_ref();
+                let rt = rt_raw.strip_ref();
+                let l_arr = match lt.classify() {
+                    TypeKind::Array(et, n) => Some((et, n)),
+                    TypeKind::ArrayI32(n) => Some((TypeId::I32, n)),
+                    _ => None,
+                };
+                let r_arr = match rt.classify() {
+                    TypeKind::Array(et, n) => Some((et, n)),
+                    TypeKind::ArrayI32(n) => Some((TypeId::I32, n)),
+                    _ => None,
+                };
+                if let (Some((et, ln)), Some((_, rn))) = (l_arr, r_arr) {
+                    if ln == rn {
+                        return Some(self.lower_fixed_array_eq(
+                            op == BinaryOp::Ne,
+                            lhs,
+                            rhs,
+                            lt,
+                            et,
+                            ln,
+                            ls.max(rs),
+                        ));
+                    }
+                }
+            }
+        }
         if !(lhs_is_str && rhs_is_str) {
             return None;
         }
@@ -237,7 +270,7 @@ impl<'a> FnLowerer<'a> {
                         (self.resolve_vec_slot(args[0]), None)
                     };
                 let is_str_val = self
-                    .infer_expr_agg_info(args[1])
+                    .infer_d5_or_base_agg_info(args[1])
                     .is_some_and(|(ty, _)| is_str_like_ty(ty.strip_ref()))
                     || self.is_slice_handle_expr(args[1]);
                 if is_str_val {
@@ -435,7 +468,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
         if self
-            .infer_expr_agg_info(value)
+            .infer_d5_or_base_agg_info(value)
             .is_some_and(|(ty, _)| is_str_like_ty(ty.strip_ref()))
         {
             if let Some((tmp, ty)) = self.eval_temp_agg_borrowed_slot(value) {

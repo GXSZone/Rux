@@ -235,17 +235,7 @@ impl<'a> PodParser<'a> {
         } else {
             let inputs: Vec<FieldLayoutInput> = parsed_fields
                 .iter()
-                .map(|f| {
-                    let slots = if f.borrow == Some(BorrowKind::Mutable)
-                        && !f.ty.is_dyn_fat_ptr()
-                        && !f.ty.is_dyn_trait()
-                    {
-                        2
-                    } else {
-                        self.type_slots(f.ty)
-                    };
-                    FieldLayoutInput::new(f.ty, slots * 4, 4)
-                })
+                .map(|f| self.struct_field_layout_input(f.ty, f.borrow.or_else(|| f.ty.borrow_kind())))
                 .collect();
             let layout = LayoutEngine::compute_struct_layout(
                 ReprSpec::of(ReprKind::Rust),
@@ -820,13 +810,17 @@ impl<'a> PodParser<'a> {
         }
         let name_str = format!("__Option_{}", self.format_type_mangle(inner_ty));
         let sym = self.table.symbols.intern(&name_str);
+        let p_slots = self.type_slots(inner_ty).max(1);
         if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            if let Some(ed) = self.table.enums.get_mut(idx) {
+                ed.max_payload_slots = ed.max_payload_slots.max(p_slots);
+                ed.total_slots = ed.total_slots.max(1 + ed.max_payload_slots);
+            }
             return idx;
         }
         let zsp = Span::new(0, 0);
         let none_s = self.table.symbols.intern("None");
         let some_s = self.table.symbols.intern("Some");
-        let p_slots = self.type_slots(inner_ty).max(1);
         let idx = self.table.enums.len();
         self.table.enums.push(EnumDef {
             name: sym,
@@ -874,15 +868,19 @@ impl<'a> PodParser<'a> {
             self.format_type_mangle(eff_err)
         );
         let sym = self.table.symbols.intern(&name_str);
+        let err_slots = self.type_slots(eff_err);
+        let ok_slots = self.type_slots(eff_ok);
+        let max_payload_slots = err_slots.max(ok_slots).max(1);
         if let Some(idx) = self.table.enums.iter().position(|e| e.name == sym) {
+            if let Some(ed) = self.table.enums.get_mut(idx) {
+                ed.max_payload_slots = ed.max_payload_slots.max(max_payload_slots);
+                ed.total_slots = ed.total_slots.max(1 + ed.max_payload_slots);
+            }
             return idx;
         }
         let zsp = Span::new(0, 0);
         let err_s = self.table.symbols.intern("Err");
         let ok_s = self.table.symbols.intern("Ok");
-        let err_slots = self.type_slots(eff_err);
-        let ok_slots = self.type_slots(eff_ok);
-        let max_payload_slots = err_slots.max(ok_slots).max(1);
         let idx = self.table.enums.len();
         self.table.enums.push(EnumDef {
             name: sym,
@@ -908,6 +906,114 @@ impl<'a> PodParser<'a> {
             span: zsp,
         });
         idx
+    }
+
+    fn struct_field_layout_input(
+        &self,
+        ty: TypeId,
+        borrow: Option<BorrowKind>,
+    ) -> FieldLayoutInput {
+        let slots = if borrow == Some(BorrowKind::Mutable)
+            && !ty.is_dyn_fat_ptr()
+            && !ty.is_dyn_trait()
+        {
+            2
+        } else {
+            self.type_slots(ty)
+        };
+        FieldLayoutInput::new(ty, slots * 4, 4)
+    }
+
+    /// Recomputes struct and enum slot/byte layouts after all declarations resolve,
+    /// fixing forward-referenced generic structs (e.g. `RwLock<Arena>`) and `Option`/`Result`.
+    pub(in crate::syntax) fn refresh_composite_slot_layouts(&mut self) {
+        let scount = self.table.structs.len();
+        for _pass in 0..2 {
+            let mut changed = false;
+            for sidx in 0..scount {
+                if self.table.structs[sidx].fields.is_empty() {
+                    continue;
+                }
+                let repr = self.table.cold.repr(ColdReprTarget::Struct(sidx));
+                if repr != ReprSpec::of(ReprKind::Rust) {
+                    continue;
+                }
+                let fields_snap = self.table.structs[sidx].fields.clone();
+                let has_subword = fields_snap.iter().enumerate().any(|(fi, f)| {
+                    self.table.struct_field_borrow(sidx, fi).is_none()
+                        && f.ty.borrow_kind().is_none()
+                        && self.contains_sub_word_type(f.ty, 0)
+                });
+                if has_subword {
+                    continue;
+                }
+                let inputs: Vec<FieldLayoutInput> = fields_snap
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        let bor = self
+                            .table
+                            .struct_field_borrow(sidx, fi)
+                            .or_else(|| f.ty.borrow_kind());
+                        self.struct_field_layout_input(f.ty, bor)
+                    })
+                    .collect();
+                let Ok(layout) = LayoutEngine::compute_struct_layout(
+                    ReprSpec::of(ReprKind::Rust),
+                    &inputs,
+                    LayoutOptions {
+                        preserve_decl_order: true,
+                    },
+                ) else {
+                    continue;
+                };
+                let new_sz = layout.size_bytes.max(4);
+                let new_slots = layout.total_slots.max(1);
+                let sd = &mut self.table.structs[sidx];
+                if new_slots > sd.total_slots || new_sz > sd.size_bytes {
+                    sd.size_bytes = new_sz;
+                    sd.total_slots = new_slots;
+                    for (i, f) in sd.fields.iter_mut().enumerate() {
+                        if let Some(&off) = layout.field_offsets.get(i) {
+                            f.offset_bytes = off;
+                            f.slot_index = layout.field_slots.get(i).copied().unwrap_or(off / 4);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let count = self.table.enums.len();
+        for _pass in 0..2 {
+            let mut changed = false;
+            for eidx in 0..count {
+                let variants = self.table.enums[eidx].variants.clone();
+                let mut max_p = 0u32;
+                for v in &variants {
+                    let p: u32 = v.payload_types.iter().map(|&t| self.type_slots(t)).sum();
+                    if p > max_p {
+                        max_p = p;
+                    }
+                }
+                let repr = self.table.cold.repr(ColdReprTarget::Enum(eidx));
+                let mut new_total = 1 + max_p;
+                if repr != ReprSpec::of(ReprKind::Rust) {
+                    new_total = self.compute_enum_total_slots(repr, &variants, new_total);
+                }
+                let ed = &mut self.table.enums[eidx];
+                if max_p > ed.max_payload_slots || new_total > ed.total_slots {
+                    ed.max_payload_slots = ed.max_payload_slots.max(max_p);
+                    ed.total_slots = ed.total_slots.max(new_total);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     pub(in crate::syntax) fn resolve_future_output_ty(&self, future_ty: TypeId) -> Option<TypeId> {

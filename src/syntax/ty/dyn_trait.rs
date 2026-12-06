@@ -637,6 +637,48 @@ impl<'a> PodParser<'a> {
         if expr == ExprId::NONE || expected_ty == TypeId::UNKNOWN {
             return expr;
         }
+        if let Some(resolved_default) = self.try_resolve_default_call_for_ty(expr, expected_ty, sp) {
+            return resolved_default;
+        }
+        let expected_vec_elem = match expected_ty.strip_ref().classify() {
+            TypeKind::Vec(e) if e != TypeId::UNKNOWN && e != TypeId::I32 => Some(e),
+            _ if expected_ty.strip_ref() == TypeId::BYTES => Some(TypeId::U8),
+            _ => expected_ty
+                .strip_ref()
+                .slice_elem_ty()
+                .filter(|&e| e != TypeId::UNKNOWN && e != TypeId::I32),
+        };
+        if let Some(elem_ty) = expected_vec_elem {
+            let mut targets = Vec::new();
+            self.collect_expr_untyped_vec_roots(expr, &mut targets, 0);
+            if !targets.is_empty() {
+                self.backpatch_untyped_vec_vars(
+                    &targets,
+                    elem_ty,
+                    PodParser::resolve_expr_type,
+                    PodParser::resolve_elem_expr_type_preserving_borrow,
+                );
+            }
+        }
+        if expected_ty == TypeId::USIZE {
+            let is_len_call = match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+                Some(ExprView::SliceLen(_)) => true,
+                Some(ExprView::Call { callee, .. }) => matches!(
+                    self.table.symbols.resolve(callee),
+                    "Vec::len" | "String::len" | "HashMap::len"
+                ),
+                _ => false,
+            };
+            if is_len_call {
+                return self.table.pod.push_expr(
+                    ExprView::Cast {
+                        expr,
+                        ty: TypeId::USIZE,
+                    },
+                    sp,
+                );
+            }
+        }
         if expected_ty.is_dyn_fat_ptr() || self.unwrap_box_dyn_trait_syntax(expected_ty).is_some() {
             return self.coerce_expr_to_dyn(expr, expected_ty, sp);
         }
@@ -812,6 +854,41 @@ impl<'a> PodParser<'a> {
                 let r_masks = self.table.pod.match_arm_ref_masks(arm_start, arm_count).to_vec();
                 let (ns, nc) = self.table.pod.push_match_arms_with_muts_and_refs(&arms, &m_masks, &r_masks);
                 return self.table.pod.push_expr(ExprView::Match { scrutinee, arm_start: ns, arm_count: nc }, node_sp);
+            }
+        }
+        if let TypeKind::Struct(sidx) = expected_ty.strip_ref().classify() {
+            let sname = self.table.symbols.resolve(self.table.structs[sidx].name);
+            if sname.rsplit("::").next().unwrap_or(sname).starts_with("HashSet__") {
+                if let Some((ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }, _)) =
+                    self.table.pod.expr_node(expr)
+                {
+                    if self.untyped_set_vars.remove(&sym) {
+                        self.local_structs.insert(sym, sidx);
+                    }
+                }
+            }
+        }
+        if let TypeKind::Enum(eidx) = expected_ty.strip_ref().classify() {
+            let ename = self.table.symbols.resolve(self.table.enums[eidx].name);
+            if ename.starts_with("__Option_")
+                || ename.starts_with("__Result_")
+                || ename.starts_with("__Poll_")
+            {
+                if let Some((ExprView::Var(sym) | ExprView::Borrow { target: sym, .. }, _)) =
+                    self.table.pod.expr_node(expr)
+                {
+                    if self.inferred_let_vars.contains(&sym)
+                        && self.local_enums.get(&sym).is_some_and(|&ce| {
+                            matches!(
+                                self.table.symbols.resolve(self.table.enums[ce].name),
+                                "Option" | "Result" | "Poll"
+                            )
+                        })
+                    {
+                        self.local_enums.insert(sym, eidx);
+                        self.scalar_var_types.insert(sym, TypeId::enum_type(eidx as u32));
+                    }
+                }
             }
         }
         expr

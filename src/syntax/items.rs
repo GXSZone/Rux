@@ -113,6 +113,13 @@ impl<'a> PodParser<'a> {
             }
         };
         install_extern(&mut p);
+        p.parse_stmt_vec_tail_hook = Some(|sub| sub.parse_stmt_vec_tail());
+        p.d5_method_hook = Some(|sub, e, m, targs, args, sp| sub.try_lower_d5_method_call(e, m, targs, args, sp));
+        p.parse_type_with_borrow_hook = Some(|sub| sub.parse_type_with_borrow());
+        p.ensure_mono_hook = Some(|sub, name, targs| sub.ensure_monomorphized(name, targs));
+        p.eval_const64_hook = Some(|sub, expr| {
+            crate::syntax::macro_exp::legacy_builtin::eval_const_expr64(&sub.table, &sub.const_values, &sub.const_int64_values, expr)
+        });
         if let Some(env) = cfg_env {
             p = p.with_cfg_env(env.clone());
         }
@@ -128,6 +135,7 @@ impl<'a> PodParser<'a> {
         }
         after_pre(&mut p.table);
         p.parse_item_sequence(false);
+        p.refresh_composite_slot_layouts();
         if p.errors.is_empty() {
             let mut exported: Vec<_> = p
                 .generic_templates
@@ -228,6 +236,7 @@ impl<'a> PodParser<'a> {
                 pending_attrs.merge_from(flags, &mut self.errors, attr_span);
                 continue;
             }
+            let is_pub_item = self.peek().kind == TokenKind::KwPub;
             self.skip_visibility();
             if self.is_eof() || (stop_on_rbrace && self.peek().kind == TokenKind::RBrace) {
                 break;
@@ -242,7 +251,7 @@ impl<'a> PodParser<'a> {
             }
             match self.peek().kind {
                 TokenKind::KwMod => self.parse_mod_decl(attrs),
-                TokenKind::KwUse => self.parse_use_decl(),
+                TokenKind::KwUse => self.parse_use_decl(is_pub_item),
                 TokenKind::KwConst => {
                     if self.is_const_fn_start() {
                         let fn_before = self.table.functions.len();
@@ -370,6 +379,7 @@ impl<'a> PodParser<'a> {
             let prev_consts = self.const_values.clone();
             let prev_consts64 = self.const_int64_values.clone();
             let prev_consts_str = self.const_str_values.clone();
+            let prev_const_exprs = self.const_exprs.clone();
 
             self.mod_stack.push(raw_name);
             let full_mod = self.mod_stack.join("::");
@@ -409,6 +419,13 @@ impl<'a> PodParser<'a> {
                 }
             }
             self.const_str_values = merged_consts_str;
+            let mut merged_const_exprs = prev_const_exprs;
+            for (k, v) in &self.const_exprs {
+                if self.table.symbols.resolve(*k).contains("::") {
+                    merged_const_exprs.insert(*k, *v);
+                }
+            }
+            self.const_exprs = merged_const_exprs;
             return;
         }
         let module_name = self.table.symbols.intern(&raw_name);
@@ -442,23 +459,39 @@ impl<'a> PodParser<'a> {
         &mut self,
         resolved: &[String],
         is_glob: bool,
+        is_pub: bool,
         alias: Option<String>,
         span: Span,
     ) {
         if resolved.is_empty() {
             return;
         }
-        if matches!(resolved[0].as_str(), "std" | "core" | "proc_macro") {
+        let is_std_core_sub = resolved[0] == "core"
+            && (!self.inline_mods.contains("core")
+                || resolved.get(1).is_some_and(|s| {
+                    matches!(
+                        s.as_str(),
+                        "fmt" | "ptr" | "mem" | "slice" | "str" | "cmp" | "ops" | "option" | "result" | "marker" | "cell" | "sync"
+                    )
+                }));
+        if resolved[0] == "std" || resolved[0] == "proc_macro" || is_std_core_sub {
             let joined = resolved.join("::");
             self.register_std_use(&joined, alias.as_deref(), is_glob);
             return;
         }
 
-        let full_path = resolved.join("::");
+        let raw_full = resolved.join("::");
+        let full_path = self.resolve_reexport_path(&raw_full);
         let local_name = alias
             .clone()
             .unwrap_or_else(|| resolved.last().cloned().unwrap_or_default());
         if !is_glob && !local_name.is_empty() {
+            if is_pub {
+                let exported = self.qualify_in_mod(&local_name);
+                if exported != full_path {
+                    self.pub_reexports.insert(exported, full_path.clone());
+                }
+            }
             self.use_aliases
                 .insert(local_name.clone(), full_path.clone());
             if let Some((sidx, _)) = self.lookup_struct_by_name(&full_path) {
@@ -505,7 +538,7 @@ impl<'a> PodParser<'a> {
         }
     }
 
-    fn parse_use_decl(&mut self) {
+    fn parse_use_decl(&mut self, is_pub: bool) {
         let kw = self.expect(TokenKind::KwUse, "`use`");
         let mut segments: Vec<String> = Vec::new();
         let mut is_glob = false;
@@ -554,7 +587,7 @@ impl<'a> PodParser<'a> {
                         } else {
                             None
                         };
-                        self.record_resolved_use(&item_segs, false, alias, it_span);
+                        self.record_resolved_use(&item_segs, false, is_pub, alias, it_span);
                     } else {
                         self.advance();
                     }
@@ -587,6 +620,7 @@ impl<'a> PodParser<'a> {
         self.record_resolved_use(
             &resolved,
             is_glob,
+            is_pub,
             alias,
             Span::new(kw.span.start, semi.span.end),
         );

@@ -20,7 +20,7 @@ use self::walk::CallWalkCtx;
 use crate::core::cold_meta::{FnColdAttr, InlineHint};
 use crate::core::pod_ast::{AstTable, FnAttrFlags, FunctionDef};
 use crate::core::rmeta::{mangle_crate_pub_symbol, CrateExportEntry, ExportItemKind};
-use crate::core::{OptLevel, Span, SymbolId, TargetTriple, TypeId};
+use crate::core::{BorrowKind, OptLevel, Span, SymbolId, TargetTriple, TypeId};
 use crate::mir::agg_help::resolve_type_layout_mir;
 use crate::mir::ir::{MirFunction, MirModule, MirVTable};
 use crate::mir::opt::optimize_mir_module;
@@ -91,7 +91,14 @@ pub fn prepare_extern_mono_ast(
 
     let mut instantiated: HashSet<(String, String, Vec<TypeId>)> = HashSet::new();
     let mut rewrites: HashMap<(String, Vec<TypeId>), SymbolId> = HashMap::new();
-    let mut mono_fns: Vec<(FunctionDef, FnAttrFlags, bool, InlineHint)> = Vec::new();
+    let mut mono_fns: Vec<(
+        FunctionDef,
+        FnAttrFlags,
+        bool,
+        InlineHint,
+        Vec<Option<BorrowKind>>,
+        Option<BorrowKind>,
+    )> = Vec::new();
 
     while let Some((cn, item, arg_tys)) = worklist.pop() {
         let Some(unit) = registry.get(&cn) else {
@@ -163,11 +170,20 @@ pub fn prepare_extern_mono_ast(
         worklist.extend(extra);
         rewrites.insert((qname, arg_tys), mono_sym);
 
+        let param_borrows = unit
+            .blob
+            .fn_param_borrows
+            .get(up_idx)
+            .cloned()
+            .unwrap_or_default();
+        let ret_borrow = unit.blob.fn_ret_borrows.get(up_idx).copied().flatten();
         mono_fns.push((
             def,
             unit.blob.fn_attrs.get(up_idx).copied().unwrap_or_default(),
             cold_attrs.is_unsafe,
             inline_hint,
+            param_borrows,
+            ret_borrow,
         ));
     }
 
@@ -189,10 +205,16 @@ pub fn prepare_extern_mono_ast(
         work.functions[i].stmt_len = nl;
     }
 
-    for (def, attrs, is_unsafe, inline_hint) in mono_fns {
+    for (def, attrs, is_unsafe, inline_hint, param_borrows, ret_borrow) in mono_fns {
         let fn_idx = work.functions.len();
         work.functions.push(def);
         work.set_fn_attrs(fn_idx, attrs);
+        if !param_borrows.is_empty() {
+            work.set_fn_param_borrows(fn_idx, param_borrows);
+        }
+        if ret_borrow.is_some() {
+            work.set_fn_ret_borrow(fn_idx, ret_borrow);
+        }
         if is_unsafe {
             work.cold.set_fn_attr(fn_idx, FnColdAttr::Unsafe(true));
         }

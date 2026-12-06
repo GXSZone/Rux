@@ -5,10 +5,10 @@ use crate::core::cold_meta::{LetElseMeta, MatchArmExtMeta, MatchPatKind};
 use crate::core::pod_ast::{ExprView, MatchArm};
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
-    is_option_enum_name, is_result_enum_name, is_str_like_ty, resolve_nested_agg_slot,
-    resolve_tuple_layout, strip_mut_ref_target, subword_array_elem_bytes,
+    is_option_enum_name, is_result_enum_name, is_str_like_ty, resolve_composite_field_layout_d5,
+    resolve_nested_agg_slot, resolve_tuple_layout, strip_mut_ref_target,
+    subword_array_elem_bytes,
 };
-use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5;
 use crate::mir::drop_lower::{emit_set_drop_flag, DropScopeTracker};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin, SavedSymBinding};
 use crate::mir::ir::{MirFloatOp, MirInst, MirIntrinsicOp, MirPtrOp, MirVecOp};
@@ -292,45 +292,50 @@ impl<'a> FnLowerer<'a> {
                 self.emit_pat_cmp_imm(lhs, ty, BinaryOp::Eq, i64::from(*b), fail_lbl);
             }
             MatchPatKind::StrLit(lit_sym) => {
-                let (mut base_slot, mut base_off, mut ty, _) =
-                    self.materialize_agg_pat_val(val, TypeId::STR);
-                if !is_str_like_ty(ty)
-                    && ty.borrow_kind() == Some(BorrowKind::Mutable)
-                    && is_str_like_ty(ty.strip_one_ref())
-                {
-                    let bare = self.resolve_mir_ty(ty.strip_one_ref());
-                    let ptr_r = self.alloc_reg();
-                    self.insts.push(MirInst::StackLoad64 {
-                        dst: ptr_r,
-                        base_slot: base_slot + (base_off / 4) as u16,
-                        index_reg: 0,
-                        has_index: false,
-                    });
-                    let ptr_slot = self.alloc_agg(2);
-                    self.insts.push(MirInst::StackStore64 {
-                        base_slot: ptr_slot,
-                        index_reg: 0,
-                        has_index: false,
-                        src: ptr_r,
-                    });
-                    let tmp = self.alloc_agg(4);
-                    self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
-                        dst_slot: tmp,
-                        ptr_slot,
-                        slot_count: 4,
-                    }));
-                    base_slot = tmp;
-                    base_off = 0;
-                    ty = bare;
-                }
-                let _ = ty;
-                let str_slot = if base_off == 0 {
-                    base_slot
+                let lhs_src = if let PatVal::ScalarReg { reg, .. } = val {
+                    StrSource::SliceHandle(reg)
                 } else {
-                    let tmp = self.alloc_agg(4);
-                    let w_off = (base_off / 4) as u16;
-                    self.copy_agg_slots(base_slot + w_off, tmp, 4);
-                    tmp
+                    let (mut base_slot, mut base_off, mut ty, _) =
+                        self.materialize_agg_pat_val(val, TypeId::STR);
+                    if !is_str_like_ty(ty)
+                        && ty.borrow_kind() == Some(BorrowKind::Mutable)
+                        && is_str_like_ty(ty.strip_one_ref())
+                    {
+                        let bare = self.resolve_mir_ty(ty.strip_one_ref());
+                        let ptr_r = self.alloc_reg();
+                        self.insts.push(MirInst::StackLoad64 {
+                            dst: ptr_r,
+                            base_slot: base_slot + (base_off / 4) as u16,
+                            index_reg: 0,
+                            has_index: false,
+                        });
+                        let ptr_slot = self.alloc_agg(2);
+                        self.insts.push(MirInst::StackStore64 {
+                            base_slot: ptr_slot,
+                            index_reg: 0,
+                            has_index: false,
+                            src: ptr_r,
+                        });
+                        let tmp = self.alloc_agg(4);
+                        self.insts.push(MirInst::PtrOp(MirPtrOp::CopyFromPtr {
+                            dst_slot: tmp,
+                            ptr_slot,
+                            slot_count: 4,
+                        }));
+                        base_slot = tmp;
+                        base_off = 0;
+                        ty = bare;
+                    }
+                    let _ = ty;
+                    let str_slot = if base_off == 0 {
+                        base_slot
+                    } else {
+                        let tmp = self.alloc_agg(4);
+                        let w_off = (base_off / 4) as u16;
+                        self.copy_agg_slots(base_slot + w_off, tmp, 4);
+                        tmp
+                    };
+                    StrSource::DynStringSlot(str_slot)
                 };
                 let sidx = self.intern_str(self.table.symbols.resolve(*lit_sym));
                 let lit_slot = self.alloc_agg(4);
@@ -339,7 +344,7 @@ impl<'a> FnLowerer<'a> {
                     str_idx: sidx,
                 }));
                 let eq_r = self.emit_rt(RtEmitOp::StrEq {
-                    lhs: StrSource::DynStringSlot(str_slot),
+                    lhs: lhs_src,
                     rhs: StrSource::DynStringSlot(lit_slot),
                     is_ne: false,
                 });

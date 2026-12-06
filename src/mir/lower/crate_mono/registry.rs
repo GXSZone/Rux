@@ -223,6 +223,27 @@ pub fn compute_mono_sig_hash(
     fnv1a_64(&buf)
 }
 
+fn apply_borrow_for_mono_arg(inner: TypeId, kind: BorrowKind) -> TypeId {
+    if inner == TypeId::UNKNOWN {
+        return TypeId::UNKNOWN;
+    }
+    if kind == BorrowKind::Mutable
+        || (!matches!(
+            inner.classify(),
+            TypeKind::Vec(_)
+                | TypeKind::Map(_, _)
+                | TypeKind::Struct(_)
+                | TypeKind::Enum(_)
+                | TypeKind::ArrayI32(_)
+                | TypeKind::Array(_, _)
+        ) && inner != TypeId::STRING)
+    {
+        TypeId::ref_of_elem(inner, kind)
+    } else {
+        inner
+    }
+}
+
 pub(super) fn infer_expr_ty_in(
     table: &AstTable,
     vars: &HashMap<SymbolId, TypeId>,
@@ -255,6 +276,65 @@ pub(super) fn infer_expr_ty_in(
             }
         }
         ExprView::Var(s) => vars.get(&s).copied().unwrap_or(TypeId::UNKNOWN),
+        ExprView::Borrow { kind, target } => {
+            let inner = vars.get(&target).copied().unwrap_or(TypeId::UNKNOWN);
+            apply_borrow_for_mono_arg(inner, kind)
+        }
+        ExprView::BorrowField { kind, base, field } => {
+            let bty = vars
+                .get(&base)
+                .copied()
+                .unwrap_or(TypeId::UNKNOWN)
+                .strip_ref();
+            let fty = match bty.classify() {
+                TypeKind::Struct(sidx) => table
+                    .structs
+                    .get(sidx)
+                    .and_then(|s| s.fields.iter().find(|f| f.name == field))
+                    .map(|f| f.ty)
+                    .unwrap_or(TypeId::UNKNOWN),
+                _ => TypeId::UNKNOWN,
+            };
+            apply_borrow_for_mono_arg(fty, kind)
+        }
+        ExprView::FieldAccess { base, field } => {
+            let bty = infer_expr_ty_in(table, vars, base, depth + 1).strip_ref();
+            match bty.classify() {
+                TypeKind::Struct(sidx) => table
+                    .structs
+                    .get(sidx)
+                    .and_then(|s| s.fields.iter().find(|f| f.name == field))
+                    .map(|f| f.ty)
+                    .unwrap_or(TypeId::UNKNOWN),
+                _ => TypeId::UNKNOWN,
+            }
+        }
+        ExprView::Deref(inner) => {
+            let it = infer_expr_ty_in(table, vars, inner, depth + 1);
+            if let Some((pt, _)) = it.strip_one_raw_ptr() {
+                pt
+            } else {
+                it.strip_one_ref()
+            }
+        }
+        ExprView::UnsafeBlock(inner) => infer_expr_ty_in(table, vars, inner, depth + 1),
+        ExprView::Call { callee, .. } => table
+            .functions
+            .iter()
+            .find(|f| f.name == callee)
+            .map(|f| f.return_ty)
+            .or_else(|| {
+                table
+                    .cold
+                    .pools()
+                    .ext
+                    .view()
+                    .extern_fns
+                    .iter()
+                    .find(|ef| ef.local_name == callee)
+                    .map(|ef| ef.return_ty)
+            })
+            .unwrap_or(TypeId::UNKNOWN),
         ExprView::Cast { ty, .. } | ExprView::Transmute { target_ty: ty, .. } => ty,
         ExprView::StructInit { struct_name, .. } => table
             .structs

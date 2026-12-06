@@ -264,6 +264,13 @@ pub fn is_implicit_std_item_name(name: &str) -> bool {
         "BufWriter__",
         "JoinHandle__",
         "LocalKey__",
+        "HashSet__",
+        "Reverse__",
+        "Cow__",
+        "Weak__",
+        "Iter__",
+        "Enumerate__",
+        "Zip__",
     ];
     if name.starts_with("std::")
         || name.starts_with("core::")
@@ -351,6 +358,34 @@ pub fn is_implicit_std_item_name(name: &str) -> bool {
                 | "Args"
                 | "Vars"
                 | "VarError"
+                | "HashSet"
+                | "HashMap"
+                | "Vec"
+                | "SliceParts"
+                | "Formatter"
+                | "Display"
+                | "Debug"
+                | "LowerHex"
+                | "UpperHex"
+                | "Arguments"
+                | "PartialEq"
+                | "PartialOrd"
+                | "Reverse"
+                | "Cow"
+                | "ErrorKind"
+                | "SeekFrom"
+                | "ToSocketAddrs"
+                | "SystemTime"
+                | "Path"
+                | "PathBuf"
+                | "Iter"
+                | "Enumerate"
+                | "Zip"
+                | "Weak"
+                | "BarrierWaitResult"
+                | "Barrier"
+                | "ChannelState"
+                | "Thread"
         ) || STD_MONO_PREFIXES.iter().any(|pfx| seg.starts_with(pfx))
             || seg.starts_with("__Option_")
             || seg.starts_with("__Result_")

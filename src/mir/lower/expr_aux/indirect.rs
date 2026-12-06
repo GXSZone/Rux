@@ -7,7 +7,8 @@ use crate::mir::agg_help::{resolve_mir_type, resolve_nested_agg_slot};
 use crate::mir::b2_meta::{find_dyn_call_meta, is_dyn_fat_ptr_or_ref};
 use crate::mir::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use crate::mir::ir::{CallArgEntry, MirInst, MirPtrOp};
-use crate::mir::lower::sret::{compute_scalar_ret_flags, CallArgSpec};
+use crate::mir::lower::sret::CallArgSpec;
+use crate::mir::sret_scan::compute_scalar_ret_flags;
 
 impl<'a> FnLowerer<'a> {
     /// Emits `data_ptr` (`slots +0..+2`) and `MirInst::VTableAddr` (`slots +2..+4`)

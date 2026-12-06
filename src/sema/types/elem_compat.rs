@@ -200,6 +200,7 @@ pub(in crate::sema) fn is_mutating_collection_callee(
         "Vec::push"
             | "Vec::pop"
             | "Vec::clear"
+            | "Vec::set_len"
             | "Vec::extend_from_slice"
             | "Vec::extend"
             | "Vec::sort"

@@ -2,7 +2,7 @@
 //! and indirect calls (`ExprView::{TupleLit, Closure, FnPtrCall}`).
 
 use crate::core::pod_ast::ExprView;
-use crate::core::{BorrowKind, ExprId, SymbolId, TypeId};
+use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{resolve_mir_type, resolve_tuple_layout};
 use crate::mir::b2_meta::{
     closure_has_captures, fn_ptr_sig_for_ty, resolve_closure_env_struct,
@@ -10,7 +10,8 @@ use crate::mir::b2_meta::{
 };
 use crate::mir::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use crate::mir::ir::{CallArgEntry, MirInst, MirPtrOp};
-use crate::mir::lower::sret::{compute_scalar_ret_flags, CallArgSpec};
+use crate::mir::lower::sret::CallArgSpec;
+use crate::mir::sret_scan::compute_scalar_ret_flags;
 
 impl<'a> FnLowerer<'a> {
     fn emit_zero_slots(&mut self, base_slot: u16, count: u16) {
@@ -120,7 +121,7 @@ impl<'a> FnLowerer<'a> {
         let tuple_ty = if bare_dest.is_tuple() {
             bare_dest
         } else {
-            self.infer_expr_agg_info(expr_id)
+            self.infer_d5_or_base_agg_info(expr_id)
                 .map(|(t, _)| t.strip_ref())
                 .unwrap_or(TypeId::UNKNOWN)
         };
@@ -134,7 +135,7 @@ impl<'a> FnLowerer<'a> {
                         break;
                     };
                     if elem.size_bytes == 0 || elem.ty == TypeId::UNIT || elem.ty == TypeId::NEVER {
-                        if let Some((ety, eslots)) = self.infer_expr_agg_info(eid) {
+                        if let Some((ety, eslots)) = self.infer_d5_or_base_agg_info(eid) {
                             let tmp = self.alloc_agg(eslots.max(1));
                             let _ = self.lower_owned_agg_into_slots(eid, tmp, ety);
                         } else {
@@ -156,7 +157,7 @@ impl<'a> FnLowerer<'a> {
         let mut cursor = 0u16;
         let mut last_r = 0u16;
         for eid in items {
-            if let Some((ety, eslots)) = self.infer_expr_agg_info(eid) {
+            if let Some((ety, eslots)) = self.infer_d5_or_base_agg_info(eid) {
                 last_r = self.lower_owned_agg_into_slots(eid, dest_base + cursor, ety);
                 cursor = cursor.saturating_add(eslots.max(1));
             } else {
@@ -446,5 +447,120 @@ impl<'a> FnLowerer<'a> {
             scalar_mut_writebacks,
             &call_writebacks,
         )
+    }
+
+    /// Lowers `==` / `!=` on multi-slot enums (`Option<T>`, `Result<T, E>`, user ADTs) by
+    /// comparing the discriminant tag at slot 0 and only the active variant's payload slots.
+    pub(in crate::mir::lower) fn try_lower_enum_eq_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Option<u16> {
+        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            return None;
+        }
+        let li = self.infer_d5_or_base_agg_info(lhs).or_else(|| {
+            self.resolve_indirect_target(lhs)
+                .map(|(_, bare_ty)| (bare_ty, self.agg_type_slots(bare_ty)))
+        });
+        let ri = self.infer_d5_or_base_agg_info(rhs).or_else(|| {
+            self.resolve_indirect_target(rhs)
+                .map(|(_, bare_ty)| (bare_ty, self.agg_type_slots(bare_ty)))
+        });
+        let (eff_ty, eidx, slots) = match (li, ri) {
+            (Some((lt, ls)), Some((rt, rs))) => {
+                let lb = lt.strip_ref();
+                let rb = rt.strip_ref();
+                let pick = match (lb.classify(), rb.classify()) {
+                    (TypeKind::Enum(le), TypeKind::Enum(re)) => {
+                        let ln = self.table.symbols.resolve(self.table.enums[le].name);
+                        let rn = self.table.symbols.resolve(self.table.enums[re].name);
+                        if matches!(ln, "Option" | "Result" | "Poll") {
+                            (rb, re, ls.max(rs))
+                        } else {
+                            let _ = rn;
+                            (lb, le, ls.max(rs))
+                        }
+                    }
+                    _ => return None,
+                };
+                pick
+            }
+            _ => return None,
+        };
+        if slots <= 1 {
+            return None;
+        }
+        let variant_specs: Vec<(i32, u16)> = self.table.enums[eidx]
+            .variants
+            .iter()
+            .filter(|v| !v.payload_types.is_empty())
+            .map(|v| {
+                let mut p_slots = 0u16;
+                for &raw_pt in &v.payload_types {
+                    let pt = self.resolve_mir_ty(raw_pt);
+                    if pt.borrow_kind() == Some(BorrowKind::Mutable) && !pt.is_dyn_fat_ptr() {
+                        p_slots = p_slots.saturating_add(2);
+                    } else if self.is_agg_ty(pt) {
+                        p_slots = p_slots.saturating_add(self.agg_type_slots(pt));
+                    } else {
+                        p_slots = p_slots.saturating_add(self.scalar_slot_count(pt));
+                    }
+                }
+                (v.discriminant, p_slots.min(slots.saturating_sub(1)))
+            })
+            .collect();
+
+        let l_slot = self.alloc_agg(slots);
+        let r_slot = self.alloc_agg(slots);
+        self.emit_zero_slots(l_slot, slots);
+        self.emit_zero_slots(r_slot, slots);
+        let _ = self.lower_temp_agg_with_ownership(lhs, l_slot, eff_ty, false);
+        let _ = self.lower_temp_agg_with_ownership(rhs, r_slot, eff_ty, false);
+
+        let tag_l = self.alloc_reg();
+        let tag_r = self.alloc_reg();
+        self.insts.push(MirInst::StackLoad { dst: tag_l, base_slot: l_slot, index_reg: 0, has_index: false });
+        self.insts.push(MirInst::StackLoad { dst: tag_r, base_slot: r_slot, index_reg: 0, has_index: false });
+        let tag_eq = self.alloc_reg();
+        self.insts.push(MirInst::BinOp { op: BinaryOp::Eq, dst: tag_eq, lhs: tag_l, rhs: tag_r });
+
+        let l_diff = self.alloc_label();
+        let l_same = self.alloc_label();
+        let l_done = self.alloc_label();
+        self.insts.push(MirInst::JumpIfZero { cond_reg: tag_eq, target_label: l_diff });
+
+        for (disc, p_slots) in variant_specs {
+            if p_slots == 0 {
+                continue;
+            }
+            let disc_r = self.alloc_reg();
+            self.insts.push(MirInst::LoadImm { dst: disc_r, imm: disc });
+            let is_v = self.alloc_reg();
+            self.insts.push(MirInst::BinOp { op: BinaryOp::Eq, dst: is_v, lhs: tag_l, rhs: disc_r });
+            let l_next = self.alloc_label();
+            self.insts.push(MirInst::JumpIfZero { cond_reg: is_v, target_label: l_next });
+            for off in 1..=p_slots {
+                let vl = self.alloc_reg();
+                let vr = self.alloc_reg();
+                self.insts.push(MirInst::StackLoad { dst: vl, base_slot: l_slot + off, index_reg: 0, has_index: false });
+                self.insts.push(MirInst::StackLoad { dst: vr, base_slot: r_slot + off, index_reg: 0, has_index: false });
+                let slot_eq = self.alloc_reg();
+                self.insts.push(MirInst::BinOp { op: BinaryOp::Eq, dst: slot_eq, lhs: vl, rhs: vr });
+                self.insts.push(MirInst::JumpIfZero { cond_reg: slot_eq, target_label: l_diff });
+            }
+            self.insts.push(MirInst::Jump(l_same));
+            self.insts.push(MirInst::Label(l_next));
+        }
+
+        self.insts.push(MirInst::Label(l_same));
+        let res = self.alloc_reg();
+        self.insts.push(MirInst::LoadImm { dst: res, imm: i32::from(op == BinaryOp::Eq) });
+        self.insts.push(MirInst::Jump(l_done));
+        self.insts.push(MirInst::Label(l_diff));
+        self.insts.push(MirInst::LoadImm { dst: res, imm: i32::from(op == BinaryOp::Ne) });
+        self.insts.push(MirInst::Label(l_done));
+        Some(res)
     }
 }

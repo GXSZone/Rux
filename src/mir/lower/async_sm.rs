@@ -13,8 +13,7 @@ use crate::mir::b2_meta::{
 use crate::mir::drop_lower::emit_set_drop_flag;
 use crate::mir::fn_ctx::{AsyncLowerState, FnLowerer};
 use crate::mir::ir::{CallArgEntry, MirInst, MirPtrOp};
-use crate::mir::lower::sret::compute_scalar_ret_flags;
-use crate::mir::sret_scan::{fn_effective_return_ty, fn_uses_agg_sret};
+use crate::mir::sret_scan::{compute_scalar_ret_flags, fn_effective_return_ty, fn_uses_agg_sret};
 
 impl<'a> FnLowerer<'a> {
     fn emit_zero_agg_slots(&mut self, base_slot: u16, count: u16) {

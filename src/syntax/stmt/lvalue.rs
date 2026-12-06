@@ -435,6 +435,25 @@ impl<'a> PodParser<'a> {
             out.extend(self.pending_stmts.drain(..));
             let value =
                 self.fold_compound_rhs(op_tok.kind, ExprView::Var(target), t_tok.span, rhs);
+            if op_tok.kind == TokenKind::Eq && self.inferred_let_vars.contains(&target) {
+                if let Some(crate::core::TypeKind::Enum(new_eidx)) = self.resolve_expr_type(value).map(|t| t.classify()) {
+                    let new_name = self.table.symbols.resolve(self.table.enums[new_eidx].name);
+                    let is_mono_builtin = new_name.starts_with("__Option_")
+                        || new_name.starts_with("__Result_")
+                        || new_name.starts_with("__Poll_");
+                    let cur_is_bare = self.local_enums.get(&target).is_some_and(|&ce| {
+                        matches!(
+                            self.table.symbols.resolve(self.table.enums[ce].name),
+                            "Option" | "Result" | "Poll"
+                        )
+                    });
+                    if is_mono_builtin && cur_is_bare {
+                        self.local_enums.insert(target, new_eidx);
+                        self.scalar_var_types
+                            .insert(target, TypeId::enum_type(new_eidx as u32));
+                    }
+                }
+            }
             let semi = self.expect(TokenKind::Semi, "`;`");
             out.push((
                 StmtView::Assign { target, value },

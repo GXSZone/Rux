@@ -7,7 +7,7 @@ use crate::mir::agg_help::{
     resolve_agg_path_with_ancestors, resolve_nested_agg_slot, strip_mut_ref_target,
     subword_array_elem_bytes,
 };
-use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
+use crate::mir::agg_help::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use crate::mir::drop_lower::{emit_set_drop_flag, DropResource};
 use crate::mir::fn_ctx::{FnLowerer, PtrOrigin};
 use crate::mir::ir::{MirInst, MirPtrOp, MirVecOp};
@@ -15,8 +15,8 @@ use std::collections::HashSet;
 
 impl<'a> FnLowerer<'a> {
     pub(in crate::mir::lower) fn lower_assign_stmt(&mut self, target: SymbolId, value: ExprId) -> u16 {
-        if let Some(res) = self.try_lower_local_static_assign(target, value) {
-            return res;
+        if let Some((ptr_slot, info_ty)) = self.resolve_local_static_ptr_slot_and_ty(target) {
+            return self.assign_indirect_slot_at_offset(ptr_slot, 0, info_ty, value);
         }
         if let Some(&(ptr_slot, _bare_ty)) = self.mut_ptr_vars.get(&target) {
             self.emit_store_mut_ptr(value, ptr_slot);

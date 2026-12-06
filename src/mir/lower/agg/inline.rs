@@ -4,7 +4,7 @@ use crate::core::pod_ast::{AstTable, ExprView, FunctionDef, StmtView};
 use crate::core::{BorrowKind, ExprId, StmtId, SymbolId, TypeId, TypeKind};
 use crate::mir::agg_help::{
     build_import_aliases, expr_has_borrow_root, is_str_like_ty, map_callee_agg_type,
-    resolve_mir_type, resolve_nested_agg_slot, strip_mut_ref_target,
+    resolve_mir_type, resolve_nested_agg_slot, resolve_struct_field_layout, strip_mut_ref_target,
 };
 use crate::mir::sret_scan::fn_effective_return_ty;
 use crate::mir::drop_lower::{
@@ -39,7 +39,16 @@ impl<'a> FnLowerer<'a> {
         ctable: &AstTable,
         func: &FunctionDef,
     ) -> bool {
-        if self.inline_ret_stack.len() >= 8 || self.is_async_poll_fn_def(ctable, func) {
+        if self.inline_ret_stack.len() >= 8
+            || self.is_async_poll_fn_def(ctable, func)
+            || self.next_reg >= 24_000
+            || self.next_agg >= 24_000
+            || self.insts.len() >= 8_192
+        {
+            return false;
+        }
+        let max_stmts = if self.inline_ret_stack.is_empty() { 24 } else { 8 };
+        if func.stmt_len > max_stmts {
             return false;
         }
         let fptr = func as *const FunctionDef as usize;
@@ -677,4 +686,99 @@ impl<'a> FnLowerer<'a> {
 
         final_ret
     }
+
+    pub(super) fn lower_write_fmt_call(
+        &mut self,
+        args: &[ExprId],
+        dest_base: Option<u16>,
+    ) -> Option<u16> {
+        if args.len() < 2 {
+            return None;
+        }
+        // 1. Mutable String target (including &mut String).
+        if let Some((dest_slot, ty, wb)) = self.resolve_mut_agg_target(args[0]) {
+            let bare = ty.strip_ref();
+            if is_str_like_ty(bare) {
+                if !self.append_str_arg_with_arr(dest_slot, args[1]) {
+                    self.lower_string_push_str(dest_slot, args[1]);
+                }
+                if let Some(w) = wb {
+                    self.emit_indirect_or_elem_writeback(&w);
+                }
+                return Some(self.emit_write_result_ok_zero(dest_base));
+            }
+            // 2. Struct target (e.g. fmt::Formatter or custom fmt::Write impl).
+            if let TypeKind::Struct(sidx) = bare.classify() {
+                let sname = self.table.symbols.resolve(self.table.structs[sidx].name).to_string();
+                let short_sname = sname.rsplit("::").next().unwrap_or(&sname);
+                let write_fn = self
+                    .table
+                    .functions
+                    .iter()
+                    .find(|f| {
+                        let fnm = self.table.symbols.resolve(f.name);
+                        fnm == format!("{sname}::write_str")
+                            || fnm == format!("{short_sname}::write_str")
+                            || (fnm.ends_with("::write_str")
+                                && f.receiver_struct == Some(sidx))
+                    })
+                    .map(|f| f.name);
+                if let Some(fn_sym) = write_fn {
+                    let fn_cname = self.table.symbols.resolve(fn_sym).to_string();
+                    let dest_agg = dest_base.map(|db| {
+                        let (eidx, _, _) = self.find_result_enum_meta();
+                        (db, TypeId::enum_type(eidx))
+                    });
+                    if let Some((ctable, cprefix, fdef)) = self.resolve_ast_callee(fn_sym) {
+                        if self.can_inline_callee(ctable, fdef) {
+                            let r = self.lower_inline_fn_call(
+                                ctable,
+                                cprefix,
+                                fdef,
+                                args,
+                                dest_agg,
+                            );
+                            if let Some(w) = wb {
+                                self.emit_indirect_or_elem_writeback(&w);
+                            }
+                            return Some(r);
+                        }
+                    }
+                    let r = self.lower_noninline_call(&fn_cname, fn_sym, args, dest_base);
+                    if let Some(w) = wb {
+                        self.emit_indirect_or_elem_writeback(&w);
+                    }
+                    return Some(r);
+                }
+                // Fallback for Formatter-like struct with `buf: String` when method was pruned.
+                let buf_sym_opt = self.table.structs.get(sidx).and_then(|sd| {
+                    sd.fields
+                        .iter()
+                        .find(|f| self.table.symbols.resolve(f.name) == "buf")
+                        .map(|f| f.name)
+                });
+                if let Some(buf_sym) = buf_sym_opt {
+                    let (fslot, fty) =
+                        resolve_struct_field_layout(self.table, self.all_modules, bare, buf_sym);
+                    if is_str_like_ty(fty.strip_ref()) {
+                        let bslot = dest_slot + fslot;
+                        if !self.append_str_arg_with_arr(bslot, args[1]) {
+                            self.lower_string_push_str(bslot, args[1]);
+                        }
+                        if let Some(w) = wb {
+                            self.emit_indirect_or_elem_writeback(&w);
+                        }
+                        return Some(self.emit_write_result_ok_zero(dest_base));
+                    }
+                }
+            }
+        }
+        // Direct String fallback if resolve_mut_agg_target didn't match.
+        let dest_slot = self.resolve_vec_slot(args[0]);
+        if !self.append_str_arg_with_arr(dest_slot, args[1]) {
+            self.lower_string_push_str(dest_slot, args[1]);
+        }
+        Some(self.emit_write_result_ok_zero(dest_base))
+    }
+
 }

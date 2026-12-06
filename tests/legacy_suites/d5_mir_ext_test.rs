@@ -1,14 +1,14 @@
-use crate::core::cold_meta::{Const64Kind, LetElseMeta, MatchArmExtMeta, MatchPatKind};
-use crate::core::ext_meta::ExternStaticDecl;
-use crate::core::pod_ast::{
+use rux::core::cold_meta::{Const64Kind, LetElseMeta, MatchArmExtMeta, MatchPatKind};
+use rux::core::ext_meta::ExternStaticDecl;
+use rux::core::pod_ast::{
     AstTable, EnumDef, EnumVariantDef, ExprView, FunctionDef, MatchArm, StmtView, StructDef,
     StructFieldDef,
 };
-use crate::core::{BinaryOp, OptLevel, Span, SymbolId, TargetTriple, TypeId};
-use crate::emit::JitExecutor;
-use crate::link::StaticLinker;
-use crate::mir::MirLowerer;
-use crate::syntax::PodParser;
+use rux::core::{BinaryOp, OptLevel, Span, SymbolId, TargetTriple, TypeId};
+use rux::emit::JitExecutor;
+use rux::link::StaticLinker;
+use rux::mir::MirLowerer;
+use rux::syntax::PodParser;
 
 fn sp() -> Span {
     Span::new(0, 1)

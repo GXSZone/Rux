@@ -8,7 +8,7 @@ use super::super::agg_help::{
     is_str_like_ty, resolve_mir_type, resolve_nested_agg_slot, resolve_struct_field_layout,
     strip_mut_ref_target,
 };
-use super::super::sret_scan::fn_uses_agg_sret;
+use super::super::sret_scan::{compute_scalar_ret_flags, fn_uses_agg_sret};
 use super::super::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use super::super::ir::{CallArgEntry, MirFloatOp, MirInst, MirPtrOp, MirVecOp};
 
@@ -87,7 +87,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     return None;
                 }
-                let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
+                let (ty, slots) = self.infer_d5_or_base_agg_info(expr_id)?;
                 let tmp = self.alloc_agg(slots);
                 let owned = self.expr_owns_temp_agg(expr_id) && !self.expr_is_deref_borrow(expr_id);
                 let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
@@ -165,7 +165,7 @@ impl<'a> FnLowerer<'a> {
                 Some((bslot + fslot, fty))
             }
             _ => {
-                let (ty, slots) = self.infer_expr_agg_info(expr_id)?;
+                let (ty, slots) = self.infer_d5_or_base_agg_info(expr_id)?;
                 let tmp = self.alloc_agg(slots);
                 let owned = self.expr_owns_temp_agg(expr_id) && !self.expr_is_deref_borrow(expr_id);
                 let _ = self.lower_temp_agg_with_ownership(expr_id, tmp, ty, owned);
@@ -735,7 +735,9 @@ impl<'a> FnLowerer<'a> {
         let ret_ty = callee_info.map(|(ctable, _, f)| resolve_mir_type(ctable, f.return_ty));
         let ret_flags = ret_ty.map(compute_scalar_ret_flags).unwrap_or(0);
 
-        let callee_idx = self.intern_callee(callee_name);
+        let eff_name = callee_info
+            .map(|(ct, cp, f)| crate::mir::agg_help::format_resolved_callee_symbol(ct, cp, f, callee_name));
+        let callee_idx = self.intern_callee(eff_name.as_deref().unwrap_or(callee_name));
         let d = self.alloc_reg();
         self.emit_call_with_entries(d, callee_idx, &entries, ret_flags);
         self.finish_call_writebacks_and_ret(
@@ -1072,22 +1074,4 @@ pub(in crate::mir::lower) struct CallArgSpec {
     pub param_is_mut_borrow: bool,
     pub param_is_borrowed: bool,
     pub param_is_agg: bool,
-}
-
-pub(in crate::mir::lower) fn compute_scalar_ret_flags(rty: TypeId) -> u8 {
-    if rty.is_dyn_fat_ptr() {
-        return 0;
-    }
-    let rty = rty.strip_ref();
-    if rty == TypeId::F64 {
-        CallArgEntry::IS_FP | CallArgEntry::IS_WIDE64
-    } else if rty == TypeId::F32 {
-        CallArgEntry::IS_FP
-    } else if rty.is_64bit_int() {
-        CallArgEntry::IS_WIDE64
-    } else if rty.is_raw_ptr() || rty.is_fn_ptr() {
-        CallArgEntry::IS_PTR
-    } else {
-        0
-    }
 }

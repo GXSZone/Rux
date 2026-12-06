@@ -131,22 +131,25 @@ impl TypeUnifier {
         }
         if ty == TypeId::UNKNOWN && name != SymbolId::NONE {
             let s = table.symbols.resolve(name);
-            let is_nominal = s.contains("::")
-                || super::std_traits::classify_std_type_name(s).is_some()
+            let base = s.split('<').next().unwrap_or(s).trim();
+            let is_nominal = s.contains('<')
+                || base.contains("::")
+                || crate::core::rmeta::is_implicit_std_item_name(base)
+                || super::std_traits::classify_std_type_name(base).is_some()
                 || table.structs.iter().any(|st| {
                     let sn = table.symbols.resolve(st.name);
-                    sn == s || sn.rsplit("::").next() == Some(s)
+                    sn == base || sn.rsplit("::").next() == Some(base)
                 })
                 || table.enums.iter().any(|en| {
                     let en_s = table.symbols.resolve(en.name);
-                    en_s == s || en_s.rsplit("::").next() == Some(s)
+                    en_s == base || en_s.rsplit("::").next() == Some(base)
                 })
                 || table.cold.pools().generic_templates.iter().any(|gt| {
-                    gt.name == s || gt.name.rsplit("::").next() == Some(s)
+                    gt.name == base || gt.name.rsplit("::").next() == Some(base)
                 })
                 || table.cold.pools().unions.iter().any(|u| {
                     let us = table.symbols.resolve(u.name);
-                    us == s || us.rsplit("::").next() == Some(s)
+                    us == base || us.rsplit("::").next() == Some(base)
                 });
             if has_generics && !is_nominal {
                 return self.walk(Term::Var(side, 0));
@@ -417,7 +420,11 @@ pub fn is_local_trait(table: &AstTable, trait_name: SymbolId) -> bool {
     if is_imported {
         return false;
     }
-    table.traits.iter().any(|t| t.name == trait_name)
+    let target = table.symbols.resolve(trait_name);
+    table
+        .traits
+        .iter()
+        .any(|t| t.name == trait_name || nominal_names_match(table.symbols.resolve(t.name), target))
         || table.cold.find_trait_ext(TraitExtKey::Name(trait_name)).is_some()
 }
 

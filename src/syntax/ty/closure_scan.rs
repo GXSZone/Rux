@@ -293,6 +293,7 @@ impl<'a> PodParser<'a> {
                 "Vec::push"
                     | "Vec::pop"
                     | "Vec::clear"
+                    | "Vec::set_len"
                     | "String::push_str"
                     | "String::push_byte"
                     | "String::clear"

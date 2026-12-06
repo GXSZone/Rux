@@ -177,6 +177,3 @@ impl<'a> FnLowerer<'a> {
         0
     }
 }
-
-#[cfg(test)]
-mod d5_tests;

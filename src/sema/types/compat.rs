@@ -818,6 +818,9 @@ pub(super) fn infer_builtin_call_ty(
         | "__rux_cli_argc"
         | "__rux_hashmap_cap"
         | "__rux_hashmap_slot_occupied" => Some(TypeId::I32),
+        "__rux_ptr_eq" | "__rux_f64_is_finite" | "__rux_str_is_char_boundary" => Some(TypeId::BOOL),
+        "__rux_f64_fract" => Some(TypeId::F64),
+        "__rux_str_repeat_char" | "__rux_f64_to_string" | "__rux_int_to_string" => Some(TypeId::STRING),
         "__elem_borrow" => args.last().and_then(|&e| infer_arg(e)),
         "Vec::pop" => {
             let elem = args

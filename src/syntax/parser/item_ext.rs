@@ -6,9 +6,8 @@ use crate::core::cold_meta::Const64Kind;
 use crate::core::ext_meta::ExternStaticDecl;
 use crate::core::layout::{ReprKind, ReprSpec};
 use crate::core::pod_ast::{EnumDef, EnumVariantDef, ExprView, FnAttrFlags, FunctionDef, StmtView, StructDef};
-use crate::core::{BinaryOp, ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{Token, TokenKind};
-use crate::syntax::macro_exp::legacy_builtin::eval_const_expr64;
 use crate::syntax::parser::layout::ParsedStructField;
 use crate::syntax::state::{ParsedAttrFlags, PodParser};
 
@@ -45,20 +44,43 @@ impl<'a> PodParser<'a> {
         let qual_name = self.qualify_in_mod(&raw_name);
         let local_name = self.table.symbols.intern(&qual_name);
         self.expect(TokenKind::Colon, "`:`");
-        let ty = self.parse_elem_type_preserving_borrow();
+        let ty = self.parse_elem_ty_by_hook();
         self.expect(TokenKind::Eq, "`=`");
         let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let prev_expected = self.expected_struct_name.take();
+        match ty.classify() {
+            TypeKind::Struct(sidx) => {
+                if let Some(sd) = self.table.structs.get(sidx) {
+                    self.expected_struct_name =
+                        Some(self.table.symbols.resolve(sd.name).to_string());
+                }
+            }
+            TypeKind::Enum(eidx) => {
+                if let Some(ed) = self.table.enums.get(eidx) {
+                    self.expected_struct_name =
+                        Some(self.table.symbols.resolve(ed.name).to_string());
+                }
+            }
+            _ => {}
+        }
         let prev_exp_float = self.expected_float_ty;
         let prev_exp_int = self.expected_int_ty;
+        let prev_exp_transmute = self.expected_transmute_ty;
         self.expected_float_ty = (ty == TypeId::F32).then_some(TypeId::F32);
         self.expected_int_ty = Self::is_64bit_int_ty(ty).then_some(ty);
-        let init = self.parse_sub_expr(0);
+        self.expected_transmute_ty = (ty != TypeId::UNKNOWN).then_some(ty);
+        let mut init = self.parse_sub_expr(0);
         let mut init_stmts = std::mem::take(&mut self.pending_stmts);
         self.expected_float_ty = prev_exp_float;
         self.expected_int_ty = prev_exp_int;
+        self.expected_transmute_ty = prev_exp_transmute;
+        self.expected_struct_name = prev_expected;
         self.pending_stmts = saved_pending;
         let semi = self.expect(TokenKind::Semi, "`;`");
         let full_sp = Span::new(st_tok.span.start, semi.span.end);
+        if ty != TypeId::UNKNOWN {
+            init = (self.coerce_expected_hook)(self, init, ty, full_sp);
+        }
         let decl = ExternStaticDecl {
             local_name,
             link_name: format!("__rux_local_static::{}", qual_name),
@@ -146,7 +168,7 @@ impl<'a> PodParser<'a> {
                 self.skip_visibility();
                 let f_tok = self.peek();
                 let f_sym = self.table.symbols.intern(&format!("_{}", idx));
-                let (raw_ty, mut f_borrow) = self.parse_type_with_borrow();
+                let (raw_ty, mut f_borrow) = self.parse_type_with_borrow_by_hook();
                 let mut f_ty = raw_ty;
                 if f_borrow.is_none() {
                     f_borrow = f_ty.borrow_kind();
@@ -214,7 +236,7 @@ impl<'a> PodParser<'a> {
             let (f_tok, f_idx) = self.expect_idx(TokenKind::Ident, "field name");
             let f_sym = self.intern_at(f_idx);
             self.expect(TokenKind::Colon, "`:`");
-            let (raw_ty, mut f_borrow) = self.parse_type_with_borrow();
+            let (raw_ty, mut f_borrow) = self.parse_type_with_borrow_by_hook();
             let mut f_ty = raw_ty;
             if f_borrow.is_none() {
                 f_borrow = f_ty.borrow_kind();
@@ -251,7 +273,7 @@ impl<'a> PodParser<'a> {
         if self.peek().kind == TokenKind::LParen {
             self.advance();
             while !self.is_eof() && self.peek().kind != TokenKind::RParen {
-                payload_types.push(self.parse_elem_type_preserving_borrow());
+                payload_types.push(self.parse_elem_ty_by_hook());
                 if self.peek().kind == TokenKind::Comma {
                     self.advance();
                 }
@@ -271,7 +293,7 @@ impl<'a> PodParser<'a> {
                 let (_, f_idx) = self.expect_idx(TokenKind::Ident, "variant field name");
                 let f_sym = self.intern_at(f_idx);
                 self.expect(TokenKind::Colon, "`:`");
-                let f_ty = self.parse_elem_type_preserving_borrow();
+                let f_ty = self.parse_elem_ty_by_hook();
                 field_names.push(f_sym);
                 payload_types.push(f_ty);
                 if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
@@ -351,10 +373,10 @@ impl<'a> PodParser<'a> {
                     BinaryOp::BitAnd => l & r,
                     BinaryOp::BitOr => l | r,
                     BinaryOp::BitXor => l ^ r,
-                    _ => eval_const_expr64(&self.table, &self.const_values, &self.const_int64_values, expr),
+                    _ => self.eval_const64_hook.map(|h| h(self, expr)).unwrap_or(0),
                 }
             }
-            _ => eval_const_expr64(&self.table, &self.const_values, &self.const_int64_values, expr),
+            _ => self.eval_const64_hook.map(|h| h(self, expr)).unwrap_or(0),
         }
     }
 
@@ -603,7 +625,7 @@ impl<'a> PodParser<'a> {
     ) -> Option<ExprId> {
         let mut resolved_name = name.to_string();
         if !explicit_targs.is_empty() && self.generic_templates.contains_key(name) {
-            if let Some(mangled) = self.ensure_monomorphized(name, explicit_targs) {
+            if let Some(mangled) = self.ensure_mono_hook.and_then(|h| h(self, name, explicit_targs)) {
                 resolved_name = mangled;
             }
         }
@@ -617,7 +639,8 @@ impl<'a> PodParser<'a> {
             return None;
         }
         let expected_tys: Vec<TypeId> = sdef.fields.iter().map(|f| f.ty).collect();
-        let (args, end_p) = self.parse_paren_args_with_expected(&expected_tys);
+        let (mut args, end_p) = self.parse_paren_args_with_expected(&expected_tys);
+        self.coerce_args_by_hook(&mut args, &expected_tys);
         let (list_start, list_len) = self.table.pod.push_expr_list(&args);
         Some(self.table.pod.push_expr(ExprView::StructInit { struct_name: sdef.name, list_start, list_len }, Span::new(tok_span.start, end_p)))
     }
@@ -676,6 +699,11 @@ impl<'a> PodParser<'a> {
             if let Some(sval) = self.const_str_values.get(&csym).cloned() {
                 let ssym = self.table.symbols.intern(&sval);
                 return Some(self.table.pod.push_expr(ExprView::StrLit(ssym), span));
+            }
+            if cand.contains("::") || segs.len() == 1 {
+                if let Some(&ceid) = self.const_exprs.get(&csym) {
+                    return Some(ceid);
+                }
             }
         }
         if let Some((_, def)) = self.lookup_struct_by_name(full_name).or_else(|| {
@@ -835,33 +863,49 @@ impl<'a> PodParser<'a> {
                     .and_then(|tidx| self.table.cold.tuple_meta(tidx))
                     .map(|m| m.elem_types.clone())
                     .unwrap_or_default();
+                let root_is_borrowed = root_ty.is_explicit_ref() || self.ref_params.contains(&root_sym);
+                let borrow_kind = root_ty.borrow_kind().unwrap_or(BorrowKind::Shared);
                 for (i, sub) in elems.iter().enumerate() {
                     if matches!(sub, ForPat::Wild) {
                         continue;
                     }
                     let sub_ty = sub_tys.get(i).copied().unwrap_or(TypeId::I32);
-                    let base_e = self.table.pod.push_expr(ExprView::Var(root_sym), span);
                     let fld = self.table.symbols.intern(&format!("_{}", i));
-                    let init = self.table.pod.push_expr(
-                        ExprView::FieldAccess { base: base_e, field: fld },
-                        span,
-                    );
+                    let borrow_field =
+                        root_is_borrowed && !self.is_copy_type_syntax(sub_ty) && !sub_ty.is_explicit_ref();
+                    let (bind_ty, borrowed, init) = if borrow_field {
+                        let ref_ty = TypeId::ref_of_elem(sub_ty, borrow_kind);
+                        let bf = self.table.pod.push_expr(
+                            ExprView::BorrowField { kind: borrow_kind, base: root_sym, field: fld },
+                            span,
+                        );
+                        (ref_ty, true, bf)
+                    } else {
+                        let base_e = self.table.pod.push_expr(ExprView::Var(root_sym), span);
+                        let fa = self.table.pod.push_expr(
+                            ExprView::FieldAccess { base: base_e, field: fld },
+                            span,
+                        );
+                        (sub_ty, !self.is_copy_type_syntax(sub_ty), fa)
+                    };
                     match sub {
                         ForPat::Ident(sym) => {
-                            let borrowed = !self.is_copy_type_syntax(sub_ty);
-                            binds.push((*sym, sub_ty, borrowed));
+                            binds.push((*sym, bind_ty, borrowed));
                             out.push((
-                                StmtView::Let { name: *sym, mutable: false, ty: sub_ty, init },
+                                StmtView::Let { name: *sym, mutable: false, ty: bind_ty, init },
                                 span,
                             ));
                         }
                         ForPat::Tuple(_) => {
                             let tmp = self.fresh_synth_sym("for_sub");
+                            if borrowed {
+                                binds.push((tmp, bind_ty, true));
+                            }
                             out.push((
-                                StmtView::Let { name: tmp, mutable: false, ty: sub_ty, init },
+                                StmtView::Let { name: tmp, mutable: false, ty: bind_ty, init },
                                 span,
                             ));
-                            self.emit_for_pat_destructure(sub, tmp, sub_ty, span, binds, out);
+                            self.emit_for_pat_destructure(sub, tmp, bind_ty, span, binds, out);
                         }
                         ForPat::Wild => {}
                     }
@@ -933,7 +977,7 @@ impl<'a> PodParser<'a> {
                     TypeKind::Vec(et) | TypeKind::Array(et, _) => Some(et),
                     TypeKind::ArrayI32(_) => Some(TypeId::I32),
                     TypeKind::Map(k, v) => Some(self.intern_tuple_type(vec![k, v], span)),
-                    _ => None,
+                    _ => rty.strip_ref().slice_elem_ty(),
                 }
             }
             "enumerate" => {
@@ -989,16 +1033,34 @@ impl<'a> PodParser<'a> {
                     })
                 } else if matches!(
                     mname,
-                    "any" | "all" | "find" | "position" | "rposition" | "filter" | "map" | "for_each" | "filter_map" | "flat_map"
+                    "any" | "all" | "find" | "position" | "rposition" | "filter" | "map"
+                        | "for_each" | "filter_map" | "flat_map" | "take_while"
                 ) {
                     self.infer_iter_stream_elem_ty(expr, span)
+                        .or_else(|| recv_ty.and_then(|t| t.strip_ref().slice_elem_ty()))
                 } else {
                     None
                 }
             });
         if let Some(pt) = payload_ty_opt {
+            let eff_pt = if matches!(
+                mname,
+                "find" | "position" | "any" | "all" | "take_while" | "sort_by_key" | "sort_by" | "retain"
+            ) {
+                let is_mut = match self.table.pod.expr_node(expr).map(|(v, _)| v) {
+                    Some(ExprView::Call { callee, .. }) => self.table.symbols.resolve(callee).ends_with("iter_mut"),
+                    _ => false,
+                };
+                if pt.is_explicit_ref() {
+                    pt
+                } else {
+                    TypeId::ref_of_elem(pt, if is_mut { BorrowKind::Mutable } else { BorrowKind::Shared })
+                }
+            } else {
+                pt
+            };
             let fptr_ty = self.table.cold.intern_fn_ptr(crate::core::cold_meta::FnPtrSig {
-                param_types: vec![pt],
+                param_types: if mname == "sort_by" { vec![eff_pt, eff_pt] } else { vec![eff_pt] },
                 return_ty: TypeId::UNKNOWN,
                 is_unsafe: false,
                 hrtb_lifetimes: Vec::new(),
@@ -1012,73 +1074,6 @@ impl<'a> PodParser<'a> {
         } else {
             Vec::new()
         }
-    }
-
-    /// Pre-collects function and method return types in the current module or `impl` block.
-    pub(in crate::syntax) fn precollect_fn_sigs_in_scope(&mut self, stop_on_rbrace: bool) {
-        let saved_cursor = self.cursor;
-        let saved_err_len = self.errors.len();
-        while !self.is_eof() {
-            if stop_on_rbrace && self.peek().kind == TokenKind::RBrace {
-                break;
-            }
-            if self.peek().kind == TokenKind::Hash {
-                let _ = self.parse_attribute_flags();
-                continue;
-            }
-            self.skip_visibility();
-            if self.is_eof() || (stop_on_rbrace && self.peek().kind == TokenKind::RBrace) {
-                break;
-            }
-            while matches!(self.peek().kind, TokenKind::KwConst | TokenKind::KwUnsafe)
-                || (self.peek().kind == TokenKind::Ident && matches!(self.peek_lex(), "async" | "extern"))
-            {
-                if self.peek().kind == TokenKind::KwConst && !self.is_const_fn_start() {
-                    break;
-                }
-                if self.peek().kind == TokenKind::Ident && self.peek_lex() == "extern" {
-                    self.advance();
-                    if self.peek().kind == TokenKind::StrLit {
-                        self.advance();
-                    }
-                    continue;
-                }
-                self.advance();
-            }
-            if self.peek().kind == TokenKind::KwFn && Self::is_ident_like(self.peek_n(1).kind) {
-                self.advance();
-                let (_, nidx) = self.advance_idx();
-                let raw = self.lex_at(nidx).to_string();
-                self.skip_angle_args();
-                if self.peek().kind == TokenKind::LParen {
-                    let mut p = 1usize;
-                    self.advance();
-                    while !self.is_eof() && p > 0 {
-                        match self.advance().kind {
-                            TokenKind::LParen => p += 1,
-                            TokenKind::RParen => p -= 1,
-                            _ => {}
-                        }
-                    }
-                    if self.peek().kind == TokenKind::Arrow {
-                        self.advance();
-                        let ret_ty = self.parse_type();
-                        if ret_ty != TypeId::UNKNOWN && ret_ty != TypeId::UNIT {
-                            let qual = if let Some(ref ctx) = self.current_impl {
-                                format!("{}::{}", ctx.target_name, raw)
-                            } else {
-                                self.qualify_in_mod(&raw)
-                            };
-                            let sym = self.table.symbols.intern(&qual);
-                            self.precollected_fn_sigs.insert(sym, ret_ty);
-                        }
-                    }
-                }
-            }
-            self.skip_prescan_item();
-        }
-        self.errors.truncate(saved_err_len);
-        self.cursor = saved_cursor;
     }
 }
 

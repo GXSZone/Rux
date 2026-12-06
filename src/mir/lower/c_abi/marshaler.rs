@@ -8,7 +8,8 @@ use crate::mir::agg_help::resolve_mir_type;
 use crate::mir::b2_meta::find_extern_fn_decl;
 use crate::mir::fn_ctx::{ElemBorrowOrigin, FnLowerer, PtrOrigin};
 use crate::mir::ir::{CallArgEntry, FloatCvtKind, MirFloatOp, MirInst, MirPtrOp};
-use crate::mir::lower::sret::{compute_scalar_ret_flags, CallArgSpec};
+use crate::mir::lower::sret::CallArgSpec;
+use crate::mir::sret_scan::compute_scalar_ret_flags;
 use crate::mir::sret_scan::ret_ty_uses_agg_sret;
 
 use super::{

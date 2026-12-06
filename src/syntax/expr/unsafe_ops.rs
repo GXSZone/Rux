@@ -135,7 +135,21 @@ impl<'a> PodParser<'a> {
                 self.expected_ptr_ty = field_ty.filter(|t| t.is_raw_ptr());
                 self.expected_atomic_ty = field_ty.filter(|t| t.atomic_info().is_some());
                 self.expected_transmute_ty = field_ty.filter(|&t| t != TypeId::UNKNOWN);
-                let v = expr_hook(self, 0);
+                let pending_base = self.pending_stmts.len();
+                let mut v = expr_hook(self, 0);
+                if self.pending_stmts.len() > pending_base {
+                    let stmts: Vec<_> = self.pending_stmts.drain(pending_base..).collect();
+                    let v_sp = self.span_of(v);
+                    let (stmt_start, stmt_len) = self.table.pod.push_stmts(&stmts);
+                    v = self.table.pod.push_expr(
+                        ExprView::Block {
+                            stmt_start,
+                            stmt_len: stmt_len as u16,
+                            tail: v,
+                        },
+                        v_sp,
+                    );
+                }
                 self.expected_float_ty = prev_exp_float;
                 self.expected_int_ty = prev_exp_int;
                 self.expected_ptr_ty = prev_exp_ptr;
@@ -261,6 +275,9 @@ impl<'a> PodParser<'a> {
         args: &[ExprId],
         span: Span,
     ) -> Option<ExprId> {
+        if let Some(d5) = self.try_lower_d5_intrinsic_call(full_name, explicit_targs, args, span) {
+            return Some(d5);
+        }
         if Self::is_transmute_path(full_name) && args.len() == 1 {
             let explicit_dst = explicit_targs
                 .last()

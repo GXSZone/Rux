@@ -364,15 +364,21 @@ impl<'a> PodParser<'a> {
         "i32".to_string()
     }
 
+    /// Monomorphizes a generic function template, substituting concrete closure/fn types for `impl Fn*` params.
     pub(in crate::syntax) fn ensure_fn_monomorphized(
         &mut self,
         tmpl_key: &str,
         type_args: &[String],
+        impl_fn_param_reps: &[(usize, String)],
     ) -> Option<String> {
         let tmpl = self.generic_fn_templates.get(tmpl_key)?.clone();
         let canon_args: Vec<String> = type_args.iter().map(|s| canonicalize_type_str(s)).collect();
-        let mangled_short = mangle_generic_name(&format!("{}__mono", tmpl.name), &canon_args);
-        let mangled_full = if let Some((_, ref sname)) = tmpl.impl_struct {
+        let mut mangle_args = canon_args.clone();
+        for (_, rep) in impl_fn_param_reps {
+            mangle_args.push(canonicalize_type_str(rep));
+        }
+        let mangled_short = mangle_generic_name(&format!("{}__mono", tmpl.name), &mangle_args);
+        let mangled_full = if let Some((_, _, ref sname)) = tmpl.impl_struct {
             format!("{}::{}", sname, mangled_short)
         } else if let Some(ref mp) = tmpl.mod_prefix {
             format!("{}::{}", mp, mangled_short)
@@ -384,7 +390,12 @@ impl<'a> PodParser<'a> {
         }
         self.monomorphized_fns.insert(mangled_full.clone());
 
-        let mono_src = build_monomorphized_fn_source(&tmpl, &canon_args, &mangled_short);
+        let mono_src = build_monomorphized_fn_source(
+            &tmpl,
+            &canon_args,
+            impl_fn_param_reps,
+            &mangled_short,
+        );
         let hook = self.parse_mono_items;
         let mut sub = self.spawn_sub_parser(&mono_src);
         sub.mod_stack = tmpl
@@ -420,12 +431,27 @@ impl<'a> PodParser<'a> {
                 }
             }
         }
-        sub.current_impl = tmpl.impl_struct.as_ref().map(|(sidx, sname)| {
+        sub.current_impl = tmpl.impl_struct.as_ref().map(|(sidx, target_ty, sname)| {
+            let resolved_ty = if *target_ty != TypeId::UNKNOWN {
+                *target_ty
+            } else if let Some(idx) = sidx {
+                TypeId::struct_type(*idx as u32)
+            } else if let Some(eidx) = sub
+                .table
+                .enums
+                .iter()
+                .position(|e| sub.table.symbols.resolve(e.name) == sname)
+            {
+                TypeId::enum_type(eidx as u32)
+            } else {
+                TypeId::UNKNOWN
+            };
             ImplTargetContext {
-                struct_idx: Some(*sidx),
-                target_ty: TypeId::struct_type(*sidx as u32),
+                struct_idx: *sidx,
+                target_ty: resolved_ty,
                 target_name: sname.clone(),
                 trait_name: None,
+                trait_args: Vec::new(),
                 assoc_type_srcs: HashMap::new(),
                 assoc_type_params: HashMap::new(),
             }
@@ -465,12 +491,43 @@ impl<'a> PodParser<'a> {
         };
         let tmpl = self.generic_fn_templates.get(&resolved_key)?.clone();
         let arg_srcs: Vec<String> = args.iter().map(|&a| self.infer_expr_type_src(a)).collect();
+        let mut unify_arg_srcs = arg_srcs.clone();
+        let mut impl_fn_param_reps: Vec<(usize, String)> = Vec::new();
+        for (p_idx, (pat_toks, &arg_e)) in tmpl.param_type_tokens.iter().zip(args.iter()).enumerate() {
+            let has_impl = pat_toks.iter().any(|(_, t)| t == "impl");
+            let has_impl_fn = has_impl
+                && pat_toks.iter().any(|(_, t)| matches!(t.as_str(), "Fn" | "FnMut" | "FnOnce"));
+            let has_impl_iter = has_impl
+                && pat_toks
+                    .iter()
+                    .any(|(_, t)| matches!(t.as_str(), "IntoIterator" | "Into"));
+            if has_impl_fn || has_impl_iter {
+                impl_fn_param_reps.push((p_idx, arg_srcs[p_idx].clone()));
+                if has_impl_fn {
+                    let ret_ty = match self.table.pod.expr_node(arg_e).map(|(v, _)| v) {
+                        Some(ExprView::Closure { closure_idx, .. }) => self
+                            .table
+                            .cold
+                            .closure_meta(closure_idx)
+                            .map(|m| m.return_ty),
+                        _ => self
+                            .resolve_expr_type(arg_e)
+                            .and_then(|t| t.fn_ptr_idx())
+                            .and_then(|fi| self.table.cold.fn_ptr_sig(fi))
+                            .map(|s| s.return_ty),
+                    };
+                    if let Some(rt) = ret_ty.filter(|&t| t != TypeId::UNKNOWN && t != TypeId::UNIT) {
+                        unify_arg_srcs[p_idx] = format!("__impl_ret:{}", self.type_id_to_rust_src(rt));
+                    }
+                }
+            }
+        }
         let canon_explicit: Vec<String> = explicit_targs
             .iter()
             .map(|t| canonicalize_type_str(t))
             .collect();
-        let type_args = unify_generic_type_args(&tmpl, &canon_explicit, &arg_srcs);
-        self.ensure_fn_monomorphized(&resolved_key, &type_args)
+        let type_args = unify_generic_type_args(&tmpl, &canon_explicit, &unify_arg_srcs);
+        self.ensure_fn_monomorphized(&resolved_key, &type_args, &impl_fn_param_reps)
     }
 
     pub(in crate::syntax) fn unify_array_lit_enum_elems(&mut self, items: &mut [ExprId]) {

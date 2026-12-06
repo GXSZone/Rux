@@ -326,6 +326,7 @@ mod tests {
                 ext_dyn_imports: Vec::new(),
                 rw_data: Vec::new(),
                 bss_size: 0,
+                rw_relocs: Vec::new(),
                 exports: Vec::new(),
                 std_rt_mask: 0,
                 debug_info: None,

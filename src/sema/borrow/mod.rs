@@ -199,6 +199,7 @@ pub(in crate::sema) enum BorrowCheckOp<'a> {
         scrut_ty: Option<TypeId>,
         payload_info: Option<(TypeId, bool)>,
         is_borrowed_scrut: bool,
+        scrut_is_mut: bool,
     },
     BindExtendedBindings {
         bindings: &'a [(SymbolId, TypeId)],
@@ -592,6 +593,7 @@ impl BorrowChecker {
                 scrut_ty,
                 payload_info,
                 is_borrowed_scrut,
+                scrut_is_mut,
             } => BorrowCheckResult::MatchBindings(self.bind_pattern_arm(
                 table,
                 arm,
@@ -600,6 +602,7 @@ impl BorrowChecker {
                 scrut_ty,
                 payload_info,
                 is_borrowed_scrut,
+                scrut_is_mut,
             )),
             BorrowCheckOp::BindExtendedBindings {
                 bindings,

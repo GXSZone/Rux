@@ -788,6 +788,20 @@ pub mod std {
                 }
             }
 
+            pub fn extend(&mut self, mut other: HashSet<T>) {
+                if other.len == 0usize {
+                    return;
+                }
+                self.reserve(other.len);
+                let mut i: usize = 0usize;
+                while i < other.len {
+                    let elem: T = unsafe { core::ptr::read(other.elems.add(i) as *const T) };
+                    let _ = self.insert(elem);
+                    i += 1usize;
+                }
+                other.len = 0usize;
+            }
+
             #[inline]
             pub fn __elem_at(&self, i: usize) -> &T {
                 unsafe { &*self.elems.add(i) }

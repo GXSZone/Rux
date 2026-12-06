@@ -961,7 +961,15 @@ impl<'a> FnLowerer<'a> {
         if let TypeKind::Enum(eidx) = ty.classify() {
             if let Some(edef) = self.table.enums.get(eidx) {
                 let ename = self.table.symbols.resolve(edef.name);
-                return ename == "Option" || ename == "Result";
+                return matches!(
+                    ename,
+                    "Option"
+                        | "std::option::Option"
+                        | "core::option::Option"
+                        | "Result"
+                        | "std::result::Result"
+                        | "core::result::Result"
+                );
             }
         }
         false

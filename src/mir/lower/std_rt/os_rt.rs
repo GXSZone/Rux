@@ -9,7 +9,7 @@ use crate::mir::fn_ctx::FnLowerer;
 use crate::mir::ir::{
     CallArgEntry, MirFunction, MirInst, MirOptStats, MirPtrOp, MirVecOp, StdRtOp,
 };
-use crate::mir::lower::sret::compute_scalar_ret_flags;
+use crate::mir::sret_scan::compute_scalar_ret_flags;
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn try_lower_std_os_call(

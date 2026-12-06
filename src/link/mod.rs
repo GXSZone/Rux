@@ -173,6 +173,14 @@ pub struct DynImportGroup {
     pub patches: Vec<DynImportPatch>,
 }
 
+/// Code-buffer PC-relative relocation pointing into `.data` / `.bss` (`rw_data` + `bss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RwDataReloc {
+    pub patch_offset_in_code: usize,
+    pub rw_offset: usize,
+    pub kind: DynImportPatchKind,
+}
+
 /// Exported symbol descriptor for `cdylib`/`dylib` containers and `.edata`/`.dynsym`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSymbol {
@@ -199,6 +207,7 @@ pub struct LinkedImage {
     pub ext_dyn_imports: Vec<DynImportGroup>,
     pub rw_data: Vec<u8>,
     pub bss_size: usize,
+    pub rw_relocs: Vec<RwDataReloc>,
     pub exports: Vec<ExportSymbol>,
     pub std_rt_mask: u8,
     pub debug_info: Option<crate::core::debug_info::DebugImageInfo>,

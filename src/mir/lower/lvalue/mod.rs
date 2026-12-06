@@ -4,6 +4,7 @@
 mod a3_atomic;
 mod assign;
 mod raw_ptr;
+mod static_var;
 
 use crate::core::pod_ast::ExprView;
 use crate::core::{BinaryOp, BorrowKind, ExprId, SymbolId, TypeId, TypeKind};
@@ -1051,6 +1052,26 @@ impl<'a> FnLowerer<'a> {
             }
         }
         self.emit_elem_borrow_writeback(orig);
+    }
+
+    pub(in crate::mir::lower) fn emit_subword_array_load_from_ptr(
+        &mut self,
+        base_p: u16,
+        index_reg: u16,
+        width_bytes: u8,
+        signed: bool,
+    ) -> u16 {
+        let elem_p = self.alloc_agg(2);
+        self.emit_offset_bytes(elem_p, base_p, 0, index_reg, width_bytes as u32, true);
+        let d = self.alloc_reg();
+        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
+            dst: d,
+            ptr_slot: elem_p,
+            byte_offset: 0,
+            width_bytes,
+            signed,
+        }));
+        d
     }
 
 }

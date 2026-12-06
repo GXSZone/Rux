@@ -10,7 +10,7 @@ use crate::core::cold_meta::{ColdReprTarget};
 use crate::core::pod_ast::ExprView;
 use crate::core::{BorrowKind, ExprId, TypeId, TypeKind};
 use crate::mir::agg_help::{is_str_like_ty, resolve_nested_agg_slot, ty_byte_width_and_signed};
-use crate::mir::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
+use crate::mir::agg_help::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use crate::mir::sret_scan::fn_uses_agg_sret;
 use crate::mir::drop_lower::DropScopeTracker;
 use crate::mir::fn_ctx::{strip_ptr_callee_prefix, FnLowerer};
@@ -47,11 +47,12 @@ impl<'a> FnLowerer<'a> {
                 | ExprView::FnPtrCall { .. }
                 | ExprView::DynCall { .. }
         );
-        if dest_ty.borrow_kind() == Some(BorrowKind::Mutable) && !dest_ty.is_dyn_fat_ptr() && !is_mut_branch {
+        let dest_is_ref_ptr = crate::mir::agg_help::ty_is_ref_ptr_slot(self.table, dest_ty);
+        if dest_is_ref_ptr && !is_mut_branch {
             self.emit_store_mut_ptr(expr_id, dest_base);
             return 0;
         }
-        if (dest_ty.borrow_kind() != Some(BorrowKind::Mutable) || dest_ty.is_dyn_fat_ptr())
+        if !dest_is_ref_ptr
             && !matches!(
                 view,
                 ExprView::StructInit { .. }
@@ -528,22 +529,17 @@ impl<'a> FnLowerer<'a> {
                     self.try_lower_d5_agg_var(sym, dest_base, dest_ty).unwrap_or(0)
                 }
             }
-            ExprView::StrLit(sym) | ExprView::ByteStrLit(sym)
-                if matches!(dest_ty, TypeId::STR | TypeId::BYTES) =>
-            {
+            ExprView::StrLit(sym) if matches!(dest_ty, TypeId::STR | TypeId::BYTES) => {
                 let sidx = self.intern_str(self.table.symbols.resolve(sym));
-                self.insts.push(MirInst::VecOp(MirVecOp::InitStaticStr {
-                    base_slot: dest_base,
-                    str_idx: sidx,
-                }));
+                self.insts.push(MirInst::VecOp(MirVecOp::InitStaticStr { base_slot: dest_base, str_idx: sidx }));
                 0
             }
-            ExprView::StrLit(_) | ExprView::ByteStrLit(_) if dest_ty == TypeId::STRING => {
-                self.insts
-                    .push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
+            ExprView::StrLit(_) if dest_ty == TypeId::STRING => {
+                self.insts.push(MirInst::VecOp(MirVecOp::Init { base_slot: dest_base }));
                 self.lower_string_push_str(dest_base, expr_id);
                 0
             }
+            ExprView::ByteStrLit(sym) => self.lower_byte_str_lit_into_slots(sym, expr_id, dest_base, dest_ty),
             ExprView::SubSlice { base, start, end } => {
                 self.lower_subslice_into_slots(base, start, end, dest_base)
             }
@@ -669,7 +665,11 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprView::Deref(inner) => {
-                if let Some((pty, _)) = self.infer_expr_agg_info(inner) {
+                let pty_opt = self
+                    .infer_expr_agg_info(inner)
+                    .map(|(t, _)| t)
+                    .or_else(|| self.infer_expr_scalar_ty(inner, 0));
+                if let Some(pty) = pty_opt {
                     if pty.is_raw_ptr() && !pty.is_dyn_fat_ptr() {
                         let ptr_slot = self.alloc_agg(2);
                         let _ = self.lower_raw_ptr_into_slot(inner, ptr_slot);

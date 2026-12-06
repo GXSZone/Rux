@@ -118,24 +118,30 @@ where
         inputs.push(FieldLayoutInput::new(elem_ty, sz, al.max(1)));
     }
 
-    let (size_bytes, align_bytes, offsets) =
-        if meta.elem_offsets.len() == meta.elem_types.len() && meta.align_bytes > 0 {
-            (meta.size_bytes, meta.align_bytes, meta.elem_offsets.clone())
-        } else {
-            let computed = LayoutEngine::compute_struct_layout(
-                ReprSpec::of(ReprKind::Rust),
-                &inputs,
-                LayoutOptions {
-                    preserve_decl_order: false,
-                },
-            )
-            .ok()?;
-            (
-                computed.size_bytes,
-                computed.align_bytes,
-                computed.field_offsets,
-            )
-        };
+    let cached_stale = meta.elem_offsets.len() != meta.elem_types.len()
+        || meta.align_bytes == 0
+        || inputs.iter().zip(meta.elem_offsets.iter()).enumerate().any(|(i, (inp, &off))| {
+            let end = off.saturating_add(inp.size);
+            end > meta.size_bytes
+                || (i + 1 < meta.elem_offsets.len() && end > meta.elem_offsets[i + 1])
+        });
+    let (size_bytes, align_bytes, offsets) = if !cached_stale {
+        (meta.size_bytes, meta.align_bytes, meta.elem_offsets.clone())
+    } else {
+        let computed = LayoutEngine::compute_struct_layout(
+            ReprSpec::of(ReprKind::Rust),
+            &inputs,
+            LayoutOptions {
+                preserve_decl_order: true,
+            },
+        )
+        .ok()?;
+        (
+            computed.size_bytes,
+            computed.align_bytes,
+            computed.field_offsets,
+        )
+    };
 
     let elems = elem_sizes
         .into_iter()

@@ -12,6 +12,33 @@ use std::collections::HashMap;
 /// Lazily registers built-in `Option` (`None = 0`, `Some(i32) = 1`) or `Result`
 /// (`Err(i32) = 0`, `Ok(i32) = 1`) in `table.enums` on first use.
 ///
+pub(in crate::syntax) fn parse_from_str_radix_ok_ty(cname: &str) -> Option<TypeId> {
+    let bare = cname
+        .strip_prefix("core::num::")
+        .or_else(|| cname.strip_prefix("std::num::"))
+        .unwrap_or(cname);
+    match bare {
+        "u8::from_str_radix" => Some(TypeId::U8),
+        "i8::from_str_radix" => Some(TypeId::I8),
+        "u16::from_str_radix" => Some(TypeId::U16),
+        "i16::from_str_radix" => Some(TypeId::I16),
+        "u32::from_str_radix" => Some(TypeId::U32),
+        "i32::from_str_radix" => Some(TypeId::I32),
+        "u64::from_str_radix" => Some(TypeId::U64),
+        "i64::from_str_radix" => Some(TypeId::I64),
+        "usize::from_str_radix" => Some(TypeId::USIZE),
+        "isize::from_str_radix" => Some(TypeId::ISIZE),
+        _ => None,
+    }
+}
+
+pub(in crate::syntax) fn is_char_from_u32_call_name(cname: &str) -> bool {
+    matches!(
+        cname,
+        "char::from_u32" | "core::char::from_u32" | "std::char::from_u32"
+    )
+}
+
 /// Discriminant invariant: failure/empty (`None` / `Err`) is always `0`, and success
 /// (`Some` / `Ok`) is always `1`, enabling uniform single-branch `?` (`ExprView::Try`) lowering.
 pub(in crate::syntax) fn ensure_builtin_enum(table: &mut AstTable, name: &str) -> usize {
@@ -97,7 +124,7 @@ pub(in crate::syntax) fn lower_adt_method_sugar(
     let (ok_var, fail_var, fail_binds) = match method {
         "is_some" | "is_none" => ("Some", "None", 0u8),
         "is_ok" | "is_err" => ("Ok", "Err", 1u8),
-        "unwrap" | "unwrap_or" => {
+        "unwrap" | "unwrap_or" | "expect" => {
             if enum_str == "Result" || enum_str.starts_with("__Result_") {
                 ("Ok", "Err", 1u8)
             } else {
@@ -127,6 +154,14 @@ pub(in crate::syntax) fn lower_adt_method_sugar(
             table.pod.push_expr(ExprView::Var(bind_sym), span),
             table.pod.push_expr(ExprView::IntLit(0), span),
         ),
+        "expect" => {
+            let abort_sym = table.symbols.intern("intrinsic::abort");
+            let abort_call = table.pod.push_expr(ExprView::Call { callee: abort_sym, list_start: 0, arg_count: 0 }, span);
+            (
+                table.pod.push_expr(ExprView::Var(bind_sym), span),
+                table.pod.push_expr(ExprView::UnsafeBlock(abort_call), span),
+            )
+        }
         "unwrap_or" => {
             let def_e = arg0.unwrap_or_else(|| table.pod.push_expr(ExprView::IntLit(0), span));
             (table.pod.push_expr(ExprView::Var(bind_sym), span), def_e)

@@ -16,7 +16,7 @@ pub(in crate::sema) use closure::{
 };
 pub(in crate::sema) use mut_origins::{check_mut_origins, extract_store_root_sym, MutOriginOp};
 pub(in crate::sema) use scan::{
-    detect_iter_borrowed_collection, is_builtin_callee, scan_last_uses, stmts_diverge,
+    detect_iter_borrowed_collection, expr_diverges, is_builtin_callee, scan_last_uses, stmts_diverge,
 };
 use scan::{check_param_owned_non_copy, is_borrowed_or_copy_special};
 

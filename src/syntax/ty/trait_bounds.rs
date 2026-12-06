@@ -7,9 +7,9 @@
 use crate::core::cold_meta::{
     AssocBindingSpec, GenericParamKind, GenericParamSpec, TraitBoundSpec, WherePredicateSpec,
 };
-use crate::core::{Span, SymbolId, TypeId};
+use crate::core::{BorrowKind, Span, SymbolId, TypeId, TypeKind};
 use crate::syntax::lexer::{SwarLexer, TokenKind};
-use crate::syntax::state::PodParser;
+use crate::syntax::state::{ClosureBinding, PodParser};
 
 impl<'a> PodParser<'a> {
     fn consume_generic_close_gt(&mut self) {
@@ -488,5 +488,113 @@ impl<'a> PodParser<'a> {
         } else {
             out
         }
+    }
+
+    /// Registers a parsed parameter symbol in parser type/borrow tracking tables.
+    pub(in crate::syntax) fn register_param_var_in_scope(&mut self, p_sym: SymbolId, p_ty: TypeId) {
+        let base_p_ty = p_ty.strip_ref();
+        if base_p_ty == TypeId::STR {
+            self.str_vars.insert(p_sym);
+            self.slice_vars.insert(p_sym);
+        } else if base_p_ty == TypeId::BYTES {
+            self.slice_vars.insert(p_sym);
+        } else if let TypeKind::ArrayI32(arr_len) = p_ty.classify() {
+            self.array_vars.insert(p_sym, arr_len as u32);
+        } else if let TypeKind::Vec(elem_ty) = p_ty.classify() {
+            self.vec_vars.insert(p_sym, elem_ty);
+        } else if let TypeKind::Map(k_ty, v_ty) = p_ty.classify() {
+            self.map_vars.insert(p_sym, (k_ty, v_ty));
+        } else if base_p_ty == TypeId::STRING {
+            self.string_vars.insert(p_sym);
+        } else if let TypeKind::Enum(eidx) = p_ty.classify() {
+            self.local_enums.insert(p_sym, eidx);
+            if self
+                .table
+                .enums
+                .get(eidx)
+                .map(|e| {
+                    let en = self.table.symbols.resolve(e.name);
+                    en == "Result" || en.starts_with("__Result_")
+                })
+                .unwrap_or(false)
+            {
+                self.result_vars.insert(p_sym);
+            }
+        } else if let TypeKind::Struct(sidx) = p_ty.classify() {
+            self.local_structs.insert(p_sym, sidx);
+            if let Some(&(cidx, _, ref fn_name)) = self.closure_env_by_struct.get(&sidx) {
+                self.closure_vars.insert(
+                    p_sym,
+                    ClosureBinding {
+                        fn_name: fn_name.clone(),
+                        env_struct_idx: Some(sidx),
+                        closure_idx: cidx,
+                        fn_ptr_adapter: None,
+                    },
+                );
+            }
+        } else if let TypeKind::Union(uidx) = p_ty.classify() {
+            self.local_unions.insert(p_sym, uidx);
+        } else {
+            if p_ty.is_fn_ptr() {
+                self.fn_ptr_vars.insert(p_sym, p_ty);
+            } else {
+                self.scoped_scalars.insert(p_sym);
+            }
+            if p_ty != TypeId::UNKNOWN {
+                self.scalar_var_types.insert(p_sym, p_ty);
+            }
+        }
+    }
+
+    /// Parses an optional `self` / `&self` / `&mut self` receiver inside an `impl` method signature.
+    pub(in crate::syntax) fn try_parse_impl_self_param(
+        &mut self,
+        params: &mut Vec<(SymbolId, TypeId)>,
+        param_borrows: &mut Vec<Option<BorrowKind>>,
+        param_muts: &mut Vec<bool>,
+    ) -> bool {
+        let Some((_, impl_ty)) = self
+            .current_impl
+            .as_ref()
+            .map(|c| (c.struct_idx, c.target_ty))
+        else {
+            return false;
+        };
+        let saved = self.cursor;
+        let (bkind, is_mut_recv) = if self.peek().kind == TokenKind::Amp {
+            self.advance();
+            let _ = self.try_parse_lifetime_sym();
+            if self.peek().kind == TokenKind::KwMut && self.peek_n_lex(1) == "self" {
+                self.advance();
+                (Some(BorrowKind::Mutable), true)
+            } else if self.peek_lex() == "self" {
+                (Some(BorrowKind::Shared), false)
+            } else {
+                self.cursor = saved;
+                return false;
+            }
+        } else if self.peek_lex() == "self" && self.peek_n(1).kind != TokenKind::Colon {
+            (None, false)
+        } else if self.peek().kind == TokenKind::KwMut
+            && self.peek_n_lex(1) == "self"
+            && self.peek_n(2).kind != TokenKind::Colon
+        {
+            self.advance();
+            (None, true)
+        } else {
+            return false;
+        };
+        let (_, self_idx) = self.advance_idx();
+        let self_sym = self.intern_at(self_idx);
+        if let Some(bk) = bkind {
+            self.ref_params.insert(self_sym);
+            self.ref_param_kinds.insert(self_sym, bk);
+        }
+        self.register_param_var_in_scope(self_sym, impl_ty);
+        params.push((self_sym, impl_ty));
+        param_borrows.push(bkind);
+        param_muts.push(is_mut_recv);
+        true
     }
 }

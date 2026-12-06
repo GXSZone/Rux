@@ -1,92 +1,10 @@
-//! Extended iterator helpers (`BTreeSet::iter().cloned().collect()` and
-//! `FilterMap` `Some`/`_` match wrapping) for `rux::syntax::expr`.
-//!
-//! Boundary invariant: depends strictly one-way on `crate::core`, `lexer`,
-//! `state`, and `sugar` (zero cyclic imports upward).
+//! Extended `BTreeSet` iterator chain and `std::net` string helpers for `rux::syntax::expr`.
 
-use crate::core::cold_meta::{MatchArmExtMeta, MatchPatKind};
-use crate::core::pod_ast::{AstTable, ExprView, MatchArm, StmtView};
-use crate::core::{BinaryOp, BorrowKind, ExprId, Span, SymbolId, TypeId, TypeKind};
+use crate::core::pod_ast::{ExprView, StmtView};
+use crate::core::{BinaryOp, BorrowKind, ExprId, Span, TypeId, TypeKind};
 use crate::syntax::lexer::TokenKind;
 use crate::syntax::state::PodParser;
 use crate::syntax::sugar::emit_vec_push_stmt;
-
-pub(super) fn wrap_filter_map_some_match(
-    table: &mut AstTable,
-    opt_sym: SymbolId,
-    opt_enum_sym: SymbolId,
-    some_sym: SymbolId,
-    val_sym: SymbolId,
-    cur_stmts: &[(StmtView, Span)],
-    outer: &mut Vec<(StmtView, Span)>,
-    sp: Span,
-) {
-    let scrutinee = table.pod.push_expr(ExprView::Var(opt_sym), sp);
-    let (then_start, then_len_u32) = table.pod.push_stmts(cur_stmts);
-    let arm0_body = table.pod.push_expr(
-        ExprView::Block {
-            stmt_start: then_start,
-            stmt_len: then_len_u32 as u16,
-            tail: ExprId::NONE,
-        },
-        sp,
-    );
-    let arm1_body = table.pod.push_expr(
-        ExprView::Block {
-            stmt_start: 0,
-            stmt_len: 0,
-            tail: ExprId::NONE,
-        },
-        sp,
-    );
-    let (arm0_sp, arm1_sp) = table.cold.alloc_synthetic_arm_spans(sp);
-    table.cold.push_match_arm_ext(MatchArmExtMeta {
-        arm_span: arm0_sp,
-        guard: None,
-        pat: MatchPatKind::Variant {
-            enum_name: opt_enum_sym,
-            variant_name: some_sym,
-            subpats: vec![MatchPatKind::Binding(val_sym)],
-        },
-    });
-    table.cold.push_match_arm_ext(MatchArmExtMeta {
-        arm_span: arm1_sp,
-        guard: None,
-        pat: MatchPatKind::Wildcard,
-    });
-    let mut bindings0 = [SymbolId::NONE; 8];
-    bindings0[0] = val_sym;
-    let arms = [
-        MatchArm {
-            enum_name: opt_enum_sym,
-            variant_name: some_sym,
-            is_wildcard: false,
-            bindings: bindings0,
-            binding_count: 1,
-            body: arm0_body,
-            span: arm0_sp,
-        },
-        MatchArm {
-            enum_name: SymbolId::NONE,
-            variant_name: SymbolId::NONE,
-            is_wildcard: true,
-            bindings: [SymbolId::NONE; 8],
-            binding_count: 0,
-            body: arm1_body,
-            span: arm1_sp,
-        },
-    ];
-    let (arm_start, arm_count) = table.pod.push_match_arms(&arms);
-    let match_e = table.pod.push_expr(
-        ExprView::Match {
-            scrutinee,
-            arm_start,
-            arm_count,
-        },
-        sp,
-    );
-    outer.push((StmtView::Expr(match_e), sp));
-}
 
 impl<'a> PodParser<'a> {
     pub(super) fn try_lower_btreeset_iter_chain(&mut self, coll_expr: ExprId) -> Option<ExprId> {
@@ -350,3 +268,4 @@ impl<'a> PodParser<'a> {
         }
     }
 }
+

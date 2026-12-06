@@ -224,18 +224,18 @@ fn infer_scan_expr_ty(
         }
         ExprView::ArrayIndex { base, .. } => {
             let bty = let_types.get(&base).copied()?;
-            match bty.classify() {
+            match bty.strip_ref().classify() {
                 TypeKind::Vec(elem) | TypeKind::Array(elem, _) => Some(elem),
                 TypeKind::ArrayI32(_) => Some(TypeId::I32),
-                _ => None,
+                _ => bty.strip_ref().slice_elem_ty(),
             }
         }
         ExprView::SliceIndex { base, .. } => {
             let bty = infer_scan_expr_ty(table, all_modules, base, let_types, depth + 1)?;
-            match bty.classify() {
+            match bty.strip_ref().classify() {
                 TypeKind::Vec(elem) | TypeKind::Array(elem, _) => Some(elem),
                 TypeKind::ArrayI32(_) => Some(TypeId::I32),
-                _ => None,
+                _ => bty.strip_ref().slice_elem_ty(),
             }
         }
         ExprView::BorrowField { base, field, .. } => {
@@ -254,7 +254,17 @@ fn infer_scan_expr_ty(
                     .last()
                     .and_then(|&e| infer_scan_expr_ty(table, all_modules, e, let_types, depth + 1));
             }
-            if matches!(cname, "String::new" | "String::from" | "String::clone" | "to_string") {
+            if matches!(
+                cname,
+                "String::new"
+                    | "String::from"
+                    | "String::clone"
+                    | "to_string"
+                    | "str::to_string"
+                    | "String::to_string"
+                    | "str::to_owned"
+                    | "to_owned"
+            ) {
                 return Some(TypeId::STRING);
             }
             if cname == "String::as_str" {
@@ -387,6 +397,10 @@ fn expr_may_be_dyn_str(
                     | "String::from"
                     | "String::clone"
                     | "to_string"
+                    | "str::to_string"
+                    | "String::to_string"
+                    | "str::to_owned"
+                    | "to_owned"
                     | "__rux_fs_read_to_string"
                     | "__rux_cli_arg"
             ) {

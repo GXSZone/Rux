@@ -9,7 +9,9 @@ mod attrs;
 mod expr_infer;
 mod expr_kinds;
 pub(in crate::syntax) mod item_ext;
+pub(in crate::syntax) mod iter_fuse;
 pub(in crate::syntax) mod layout;
+mod prescan;
 pub(in crate::syntax) mod state;
 pub(in crate::syntax) mod sugar;
 
@@ -37,6 +39,7 @@ impl<'a> PodParser<'a> {
         let prev_exp_transmute = self.expected_transmute_ty;
         let prev_exp_fn = self.expected_fn_sig.take();
         let expr_hook = self.parse_expr_hook;
+        self.in_paren_args = self.in_paren_args.saturating_add(1);
         let mut args = Vec::new();
         let mut idx = 0usize;
         while !self.is_eof() && self.peek().kind != TokenKind::RParen {
@@ -72,6 +75,20 @@ impl<'a> PodParser<'a> {
                 });
             let mut arg_expr = expr_hook(self, 0);
             if let Some(exp_ty) = exp {
+                let resolved_arg = match self.table.pod.expr_node(arg_expr).map(|(v, _)| v) {
+                    Some(ExprView::Var(s) | ExprView::Borrow { target: s, .. }) => Some(s),
+                    _ => None,
+                };
+                if let Some(s) = resolved_arg.filter(|sym| self.untyped_set_vars.contains(sym)) {
+                    if let TypeKind::Struct(sidx) = exp_ty.strip_ref().classify() {
+                        let sn = self.table.symbols.resolve(self.table.structs[sidx].name);
+                        let short = sn.rsplit("::").next().unwrap_or(sn);
+                        if short.starts_with("HashSet__") {
+                            self.untyped_set_vars.remove(&s);
+                            self.local_structs.insert(s, sidx);
+                        }
+                    }
+                }
                 let arg_sp = self.span_of(arg_expr);
                 let coerce_hook = self.coerce_expected_hook;
                 arg_expr = coerce_hook(self, arg_expr, exp_ty, arg_sp);
@@ -82,6 +99,7 @@ impl<'a> PodParser<'a> {
                 self.advance();
             }
         }
+        self.in_paren_args = self.in_paren_args.saturating_sub(1);
         self.expected_float_ty = prev_exp_float;
         self.expected_int_ty = prev_exp_int;
         self.expected_ptr_ty = prev_exp_ptr;
@@ -525,14 +543,26 @@ impl<'a> PodParser<'a> {
         args: &[ExprId],
         sp: Span,
     ) -> Option<ExprId> {
+        if let Some(h) = self.d5_method_hook {
+            if let Some(d5) = h(self, expr, mname, method_targs, args, sp) {
+                return Some(d5);
+            }
+        }
         if (self.is_string_expr(expr) || self.is_slice_expr(expr))
             && (mname == "trim"
                 || mname == "starts_with"
                 || mname == "ends_with"
+                || mname == "strip_prefix"
+                || mname == "strip_suffix"
+                || mname == "chars"
                 || mname == "parse")
         {
             if mname == "trim" && args.is_empty() {
                 return Some(self.push_recv_call("__rux_str_trim", expr, &[], sp));
+            }
+            if mname == "chars" && args.is_empty() {
+                let cal = if self.is_string_expr(expr) { "String::chars" } else { "str::chars" };
+                return Some(self.push_recv_call(cal, expr, &[], sp));
             }
             if mname == "starts_with" && args.len() == 1 {
                 let arg0 = self.coerce_char_lit_to_str(args[0], sp);
@@ -542,15 +572,32 @@ impl<'a> PodParser<'a> {
                 let arg0 = self.coerce_char_lit_to_str(args[0], sp);
                 return Some(self.push_recv_call("__rux_str_ends_with", expr, &[arg0], sp));
             }
+            if matches!(mname, "strip_prefix" | "strip_suffix") && args.len() == 1 {
+                let _ = self.ensure_option_enum(TypeId::STR);
+                let arg0 = self.coerce_char_lit_to_str(args[0], sp);
+                let pfx = if self.is_string_expr(expr) { "String" } else { "str" };
+                return Some(self.push_recv_call(&format!("{}::{}", pfx, mname), expr, &[arg0], sp));
+            }
             if mname == "parse" && args.is_empty() {
                 if method_targs.first().is_some_and(|t| t == "TokenStream" || t == "proc_macro::TokenStream") {
                     return Some(self.push_recv_call("proc_macro::parse_token_stream", expr, &[], sp));
                 }
-                if method_targs
-                    .first()
-                    .map(|t| matches!(t.as_str(), "i32" | "isize" | "i64" | "_"))
-                    .unwrap_or(true)
-                {
+                let targ = method_targs.first().map(|s| s.as_str()).unwrap_or("i32");
+                if targ == "f64" {
+                    let _ = self.ensure_result_enum(TypeId::F64, TypeId::I32);
+                    return Some(self.push_recv_call("__rux_str_parse_f64", expr, &[], sp));
+                }
+                if targ == "f32" {
+                    let _ = self.ensure_result_enum(TypeId::F32, TypeId::I32);
+                    return Some(self.push_recv_call("__rux_str_parse_f32", expr, &[], sp));
+                }
+                if matches!(targ, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i64" | "isize") {
+                    let out_ty = self.parse_type_from_str_by_hook(targ);
+                    let _ = self.ensure_result_enum(out_ty, TypeId::I32);
+                    let r10 = self.table.pod.push_expr(ExprView::IntLit(10), sp);
+                    return Some(self.push_recv_call(&format!("{}::from_str_radix", targ), expr, &[r10], sp));
+                }
+                if matches!(targ, "i32" | "_") {
                     let _ = ensure_builtin_enum(&mut self.table, "Result");
                     return Some(self.push_recv_call("__rux_str_parse_i32", expr, &[], sp));
                 }
@@ -612,19 +659,25 @@ impl<'a> PodParser<'a> {
         if self.is_vec_expr(expr) && matches!(mname, "push" | "pop" | "len" | "is_empty" | "clear") {
             if mname == "push" && args.len() == 1 {
                 self.record_untyped_push_link(expr, args[0]);
-                let mut targets = Vec::new();
-                self.collect_expr_untyped_vec_roots(expr, &mut targets, 0);
-                if !targets.is_empty() {
-                    if let Some(elem_ty) = self
-                        .resolve_elem_expr_type_preserving_borrow(args[0])
-                        .filter(|&t| t != TypeId::UNKNOWN)
-                    {
-                        self.backpatch_untyped_vec_vars(
-                            &targets,
-                            elem_ty,
-                            PodParser::resolve_expr_type,
-                            PodParser::resolve_elem_expr_type_preserving_borrow,
-                        );
+                let is_unsuffixed_int = matches!(
+                    self.table.pod.expr_node(args[0]).map(|(v, _)| v),
+                    Some(ExprView::IntLit(_))
+                );
+                if !is_unsuffixed_int {
+                    let mut targets = Vec::new();
+                    self.collect_expr_untyped_vec_roots(expr, &mut targets, 0);
+                    if !targets.is_empty() {
+                        if let Some(elem_ty) = self
+                            .resolve_elem_expr_type_preserving_borrow(args[0])
+                            .filter(|&t| t != TypeId::UNKNOWN)
+                        {
+                            self.backpatch_untyped_vec_vars(
+                                &targets,
+                                elem_ty,
+                                PodParser::resolve_expr_type,
+                                PodParser::resolve_elem_expr_type_preserving_borrow,
+                            );
+                        }
                     }
                 }
             }
@@ -738,12 +791,12 @@ impl<'a> PodParser<'a> {
         if let Some(ext_lowered) = self.try_lower_adt_method_call_ext(expr, mname, args, sp) {
             return Some(ext_lowered);
         }
-        if matches!(mname, "copied" | "cloned") && args.is_empty() {
+        if matches!(mname, "copied" | "cloned" | "as_ref" | "as_mut" | "as_deref") && args.is_empty() {
             return Some(expr);
         }
         if matches!(
             mname,
-            "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or"
+            "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or" | "expect"
         ) {
             let resolved_enum = self
                 .resolve_expr_type(expr)
@@ -903,6 +956,18 @@ impl<'a> PodParser<'a> {
             }
         } else {
             self.untyped_vec_vars.remove(&name);
+        }
+        let is_untyped_set_call = !had_explicit_ty
+            && matches!(
+                self.table.pod.expr_node(init).map(|(v, _)| v),
+                Some(ExprView::Call { callee, .. })
+                    if self.table.symbols.resolve(callee) == "std::collections::HashSet::new"
+            );
+        if is_untyped_set_call {
+            self.untyped_set_vars.insert(name);
+            self.scoped_scalars.remove(&name);
+        } else {
+            self.untyped_set_vars.remove(&name);
         }
         if matches!(ty.classify(), TypeKind::ArrayI32(_) | TypeKind::Array(_, _))
             || self.is_array_expr(init).is_some()

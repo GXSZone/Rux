@@ -113,6 +113,14 @@ path = "tests/phase_d/self_hosting_bootstrap_test.rs"
 name = "phase_d_signoff_test"
 path = "tests/phase_d/phase_d_signoff_test.rs"
 
+[[test]]
+name = "d5_mir_ext_test"
+path = "tests/legacy_suites/d5_mir_ext_test.rs"
+
+[[test]]
+name = "d5_self_hosting_frontend_test"
+path = "tests/legacy_suites/d5_self_hosting_frontend_test.rs"
+
 [profile.dev]
 opt-level = 0
 debug = 1

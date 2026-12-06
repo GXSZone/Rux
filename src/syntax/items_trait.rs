@@ -17,6 +17,53 @@ use crate::syntax::state::{
 use std::collections::{HashMap, HashSet};
 
 impl<'a> PodParser<'a> {
+    /// Returns `true` when the `fn` signature at `fn_off` requires a generic template
+    /// (explicit type parameters or `impl IntoIterator` parameters).
+    fn fn_sig_needs_generic_template(&mut self, fn_off: usize) -> bool {
+        if self.peek_n(fn_off).kind != TokenKind::KwFn
+            || self.peek_n(fn_off + 1).kind != TokenKind::Ident
+        {
+            return false;
+        }
+        let saved = self.cursor;
+        for _ in 0..=(fn_off + 1) {
+            self.advance();
+        }
+        let mut needs = !self.parse_generic_param_names().is_empty();
+        if !needs && self.peek().kind == TokenKind::LParen {
+            self.advance();
+            let (mut paren, mut angle, mut brack) = (1usize, 0usize, 0usize);
+            while !self.is_eof() && paren > 0 {
+                if paren == 1 && angle == 0 && brack == 0 && self.peek().kind == TokenKind::KwImpl {
+                    let mut off = 1usize;
+                    while self.peek_n(off).kind == TokenKind::Ident
+                        && self.peek_n(off + 1).kind == TokenKind::ColonColon
+                    {
+                        off += 2;
+                    }
+                    if self.peek_n(off).kind == TokenKind::Ident
+                        && matches!(self.peek_n_lex(off), "IntoIterator" | "Into")
+                    {
+                        needs = true;
+                        break;
+                    }
+                }
+                match self.advance().kind {
+                    TokenKind::LParen => paren += 1,
+                    TokenKind::RParen => paren = paren.saturating_sub(1),
+                    TokenKind::Lt => angle += 1,
+                    TokenKind::Gt => angle = angle.saturating_sub(1),
+                    TokenKind::Shr => angle = angle.saturating_sub(2),
+                    TokenKind::LBracket => brack += 1,
+                    TokenKind::RBracket => brack = brack.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        self.cursor = saved;
+        needs
+    }
+
     pub(super) fn precollect_generic_fn_templates(&mut self, stop_on_rbrace: bool) {
         let saved = self.cursor;
         let mut pending_attrs = ParsedAttrFlags::default();
@@ -55,21 +102,9 @@ impl<'a> PodParser<'a> {
                     fn_off += 1;
                 }
             }
-            if self.peek_n(fn_off).kind == TokenKind::KwFn
-                && self.peek_n(fn_off + 1).kind == TokenKind::Ident
-                && self.peek_n(fn_off + 2).kind == TokenKind::Lt
-            {
-                let check_saved = self.cursor;
-                for _ in 0..=fn_off {
-                    self.advance();
-                }
-                self.advance();
-                let has_type_params = !self.parse_generic_param_names().is_empty();
-                self.cursor = check_saved;
-                if has_type_params {
-                    self.capture_generic_fn_template(attrs);
-                    continue;
-                }
+            if self.fn_sig_needs_generic_template(fn_off) {
+                self.capture_generic_fn_template(attrs);
+                continue;
             }
             self.skip_prescan_item();
         }
@@ -156,21 +191,33 @@ impl<'a> PodParser<'a> {
                         target_name = String::new();
                     }
                 }
-                if !impl_type_params.is_empty() && self.generic_templates.contains_key(&target_name) {
-                    while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
-                        self.advance();
+                let resolved_target = if self.generic_templates.contains_key(&target_name) {
+                    Some(target_name)
+                } else {
+                    let qual = self.qualify_in_mod(&target_name);
+                    if self.generic_templates.contains_key(&qual) {
+                        Some(qual)
+                    } else {
+                        None
                     }
-                    let body_tokens = self.capture_body_tokens();
-                    let is_trait_impl = trait_prefix.is_some();
-                    if let Some(tmpl) = self.generic_templates.get_mut(&target_name) {
-                        tmpl.impl_blocks.push(GenericImplTemplate {
-                            trait_prefix,
-                            impl_type_params,
-                            body_tokens,
-                        });
-                    }
-                    if !is_trait_impl {
-                        return;
+                };
+                if !impl_type_params.is_empty() {
+                    if let Some(tmpl_key) = resolved_target {
+                        while !self.is_eof() && self.peek().kind != TokenKind::LBrace {
+                            self.advance();
+                        }
+                        let body_tokens = self.capture_body_tokens();
+                        let is_trait_impl = trait_prefix.is_some();
+                        if let Some(tmpl) = self.generic_templates.get_mut(&tmpl_key) {
+                            tmpl.impl_blocks.push(GenericImplTemplate {
+                                trait_prefix,
+                                impl_type_params,
+                                body_tokens,
+                            });
+                        }
+                        if !is_trait_impl {
+                            return;
+                        }
                     }
                 }
             }
@@ -378,6 +425,7 @@ impl<'a> PodParser<'a> {
             target_ty: target.target_ty,
             target_name: target.target_prefix.clone(),
             trait_name: trait_name_str.clone(),
+            trait_args: trait_args.clone(),
             assoc_type_srcs: HashMap::new(),
             assoc_type_params: HashMap::new(),
         });
@@ -619,10 +667,7 @@ impl<'a> PodParser<'a> {
                 .parse_optional_extern_abi_hook
                 .map_or(crate::core::ext_meta::ExternAbi::Rust, |f| f(self));
         }
-        if self.peek().kind == TokenKind::KwFn
-            && self.peek_n(1).kind == TokenKind::Ident
-            && self.peek_n(2).kind == TokenKind::Lt
-        {
+        if self.fn_sig_needs_generic_template(0) {
             let raw_fn = self.peek_n_lex(1).to_string();
             let tmpl_key = if let Some(ref ctx) = self.current_impl {
                 format!("{}::{}", ctx.target_name, raw_fn)
@@ -631,12 +676,7 @@ impl<'a> PodParser<'a> {
             } else {
                 raw_fn
             };
-            let check_saved = self.cursor;
-            self.advance();
-            self.advance();
-            let has_type_params = !self.parse_generic_param_names().is_empty();
-            self.cursor = check_saved;
-            if has_type_params && !self.generic_fn_templates.contains_key(&tmpl_key) {
+            if !self.generic_fn_templates.contains_key(&tmpl_key) {
                 let saved = self.cursor;
                 self.capture_generic_fn_template(attrs.clone());
                 if let Some(tmpl) = self.generic_fn_templates.get_mut(&tmpl_key) {

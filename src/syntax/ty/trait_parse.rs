@@ -331,51 +331,60 @@ impl<'a> PodParser<'a> {
         let ty_start = self.cursor;
         if Self::is_ident_like(self.peek().kind) {
             let raw_head = self.peek_lex().to_string();
-            if self.generic_templates.contains_key(&raw_head) && self.peek_n(1).kind == TokenKind::Lt
-            {
-                let saved = self.cursor;
-                self.advance();
-                let targs = self.parse_angle_type_args();
-                let has_gen_arg = targs
-                    .iter()
-                    .any(|a| self.active_generic_params.contains(a.trim()));
-                if !has_gen_arg {
-                    if let Some(mangled) = self.ensure_monomorphized(&raw_head, &targs) {
-                        let sym = self.table.symbols.intern(&mangled);
-                        if let Some((sidx, _)) = self.lookup_struct(sym) {
-                            return ParsedImplTarget {
-                                struct_idx: Some(sidx),
-                                target_ty: TypeId::struct_type(sidx as u32),
-                                target_sym: sym,
-                                target_src: mangled.clone(),
-                                target_prefix: mangled,
-                                is_concrete: true,
-                            };
+            let qual_head = self.qualify_in_mod(&raw_head);
+            let tmpl_key = if self.generic_templates.contains_key(&qual_head) {
+                Some(qual_head)
+            } else if self.generic_templates.contains_key(&raw_head) {
+                Some(raw_head.clone())
+            } else {
+                None
+            };
+            if let Some(resolved_head) = tmpl_key {
+                if self.peek_n(1).kind == TokenKind::Lt {
+                    let saved = self.cursor;
+                    self.advance();
+                    let targs = self.parse_angle_type_args();
+                    let has_gen_arg = targs
+                        .iter()
+                        .any(|a| self.active_generic_params.contains(a.trim()));
+                    if !has_gen_arg {
+                        if let Some(mangled) = self.ensure_monomorphized(&resolved_head, &targs) {
+                            let sym = self.table.symbols.intern(&mangled);
+                            if let Some((sidx, _)) = self.lookup_struct(sym) {
+                                return ParsedImplTarget {
+                                    struct_idx: Some(sidx),
+                                    target_ty: TypeId::struct_type(sidx as u32),
+                                    target_sym: sym,
+                                    target_src: mangled.clone(),
+                                    target_prefix: mangled,
+                                    is_concrete: true,
+                                };
+                            }
+                            if let Some((eidx, _)) = self.lookup_enum(sym) {
+                                return ParsedImplTarget {
+                                    struct_idx: None,
+                                    target_ty: TypeId::enum_type(eidx as u32),
+                                    target_sym: sym,
+                                    target_src: mangled.clone(),
+                                    target_prefix: mangled,
+                                    is_concrete: true,
+                                };
+                            }
                         }
-                        if let Some((eidx, _)) = self.lookup_enum(sym) {
-                            return ParsedImplTarget {
-                                struct_idx: None,
-                                target_ty: TypeId::enum_type(eidx as u32),
-                                target_sym: sym,
-                                target_src: mangled.clone(),
-                                target_prefix: mangled,
-                                is_concrete: true,
-                            };
-                        }
+                    } else {
+                        let target_sym = self.table.symbols.intern(&resolved_head);
+                        let target_src = self.capture_type_tokens_as_string(saved, self.cursor);
+                        return ParsedImplTarget {
+                            struct_idx: None,
+                            target_ty: TypeId::UNKNOWN,
+                            target_sym,
+                            target_src,
+                            target_prefix: resolved_head,
+                            is_concrete: false,
+                        };
                     }
-                } else {
-                    let target_sym = self.table.symbols.intern(&raw_head);
-                    let target_src = self.capture_type_tokens_as_string(saved, self.cursor);
-                    return ParsedImplTarget {
-                        struct_idx: None,
-                        target_ty: TypeId::UNKNOWN,
-                        target_sym,
-                        target_src,
-                        target_prefix: raw_head,
-                        is_concrete: false,
-                    };
+                    self.cursor = saved;
                 }
-                self.cursor = saved;
             }
         }
 
@@ -592,4 +601,192 @@ impl<'a> PodParser<'a> {
             _ => {}
         }
     }
+}
+
+fn parse_fn_trait_in_tokens(toks: &[(bool, String)]) -> Option<(Vec<String>, Option<String>)> {
+    let mut i = 0usize;
+    while i < toks.len() {
+        if matches!(toks[i].1.as_str(), "Fn" | "FnMut" | "FnOnce")
+            && toks.get(i + 1).is_some_and(|(_, s)| s == "(")
+        {
+            let lp = i + 1;
+            let mut paren = 1usize;
+            let mut j = lp + 1;
+            while j < toks.len() && paren > 0 {
+                match toks[j].1.as_str() {
+                    "(" => paren += 1,
+                    ")" => paren -= 1,
+                    _ => {}
+                }
+                if paren == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if paren != 0 {
+                return None;
+            }
+            let inner = &toks[lp + 1..j];
+            let mut arg_srcs = Vec::new();
+            let mut start = 0usize;
+            let (mut p, mut a, mut b) = (0usize, 0usize, 0usize);
+            for (k, (_, s)) in inner.iter().enumerate() {
+                match s.as_str() {
+                    "(" => p += 1,
+                    ")" => p = p.saturating_sub(1),
+                    "<" => a += 1,
+                    ">" => a = a.saturating_sub(1),
+                    ">>" => a = a.saturating_sub(2),
+                    "[" => b += 1,
+                    "]" => b = b.saturating_sub(1),
+                    "," if p == 0 && a == 0 && b == 0 => {
+                        if k > start {
+                            arg_srcs.push(
+                                inner[start..k].iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" "),
+                            );
+                        }
+                        start = k + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if start < inner.len() {
+                arg_srcs.push(
+                    inner[start..].iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" "),
+                );
+            }
+            let mut ret_src = None;
+            if toks.get(j + 1).is_some_and(|(_, s)| s == "->") {
+                let mut r_toks = Vec::new();
+                let (mut rp, mut ra, mut rb) = (0usize, 0usize, 0usize);
+                for (_, s) in &toks[j + 2..] {
+                    if rp == 0 && ra == 0 && rb == 0 && matches!(s.as_str(), "+" | "," | ">" | ";" | "{") {
+                        break;
+                    }
+                    match s.as_str() {
+                        "(" => rp += 1,
+                        ")" => rp = rp.saturating_sub(1),
+                        "<" => ra += 1,
+                        ">" => ra = ra.saturating_sub(1),
+                        ">>" => {
+                            if rp == 0 && rb == 0 && ra <= 1 {
+                                break;
+                            }
+                            ra = ra.saturating_sub(2);
+                        }
+                        "[" => rb += 1,
+                        "]" => rb = rb.saturating_sub(1),
+                        _ => {}
+                    }
+                    r_toks.push(s.as_str());
+                }
+                if !r_toks.is_empty() {
+                    ret_src = Some(r_toks.join(" "));
+                }
+            }
+            if !arg_srcs.is_empty() {
+                return Some((arg_srcs, ret_src));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts `(param_type_srcs, return_type_src)` from an `Fn`/`FnMut`/`FnOnce` bound
+/// either directly on `param_toks` or on a bounded generic parameter of `tmpl`.
+pub(in crate::syntax) fn extract_fn_trait_bound_srcs(
+    tmpl: &crate::syntax::state::GenericFnTemplate,
+    param_toks: &[(bool, String)],
+) -> Option<(Vec<String>, Option<String>)> {
+    if let Some(direct) = parse_fn_trait_in_tokens(param_toks) {
+        return Some(direct);
+    }
+    let mut k = 0usize;
+    while k < param_toks.len() {
+        let s = param_toks[k].1.as_str();
+        if matches!(s, "&" | "mut") || (s.starts_with('\'') && !s.ends_with('\'')) {
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    let tp_name = param_toks
+        .get(k)
+        .filter(|(is_id, _)| *is_id && k + 1 == param_toks.len())
+        .map(|(_, s)| s.as_str())
+        .filter(|tp| tmpl.type_params.iter().any(|p| p == tp))?;
+
+    let sig = &tmpl.fn_tokens;
+    let mut in_param_parens = false;
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut brack = 0usize;
+    let mut seen_fn_params = false;
+    let mut i = 0usize;
+    while i < sig.len() {
+        let (_, ref lx) = sig[i];
+        if paren == 0 && angle == 0 && brack == 0 {
+            if lx == "{" {
+                break;
+            }
+            if lx == "(" && !seen_fn_params {
+                in_param_parens = true;
+            }
+        }
+        let in_generic_header = !seen_fn_params && !in_param_parens && angle > 0;
+        let in_where_section = seen_fn_params && paren == 0 && angle == 0 && brack == 0;
+        if (in_generic_header || in_where_section)
+            && sig[i].0
+            && lx == tp_name
+            && sig.get(i + 1).is_some_and(|(_, s)| s == ":")
+        {
+            let (mut bp, mut ba, mut bb) = (0usize, 0usize, 0usize);
+            let mut end = i + 2;
+            while end < sig.len() {
+                let bs = sig[end].1.as_str();
+                if bp == 0 && ba == 0 && bb == 0 && matches!(bs, "," | ">" | ";" | "{") {
+                    break;
+                }
+                match bs {
+                    "(" => bp += 1,
+                    ")" => bp = bp.saturating_sub(1),
+                    "<" => ba += 1,
+                    ">" => ba = ba.saturating_sub(1),
+                    ">>" => {
+                        if bp == 0 && bb == 0 && ba <= 1 {
+                            break;
+                        }
+                        ba = ba.saturating_sub(2);
+                    }
+                    "[" => bb += 1,
+                    "]" => bb = bb.saturating_sub(1),
+                    _ => {}
+                }
+                end += 1;
+            }
+            if let Some(found) = parse_fn_trait_in_tokens(&sig[i + 2..end]) {
+                return Some(found);
+            }
+        }
+        match lx.as_str() {
+            "(" => paren += 1,
+            ")" => {
+                paren = paren.saturating_sub(1);
+                if in_param_parens && paren == 0 {
+                    in_param_parens = false;
+                    seen_fn_params = true;
+                }
+            }
+            "<" => angle += 1,
+            ">" => angle = angle.saturating_sub(1),
+            ">>" => angle = angle.saturating_sub(2),
+            "[" => brack += 1,
+            "]" => brack = brack.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }

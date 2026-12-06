@@ -16,6 +16,20 @@ pub(in crate::mir) fn fn_self_prefix(table: &AstTable, func: &FunctionDef) -> Op
 }
 
 impl<'a> FnLowerer<'a> {
+    pub(super) fn find_builtin_enum_idx(&self, primary: &str, mono_prefix: &str) -> u32 {
+        self.table
+            .enums
+            .iter()
+            .position(|e| self.table.symbols.resolve(e.name) == primary)
+            .or_else(|| {
+                self.table
+                    .enums
+                    .iter()
+                    .position(|e| self.table.symbols.resolve(e.name).starts_with(mono_prefix))
+            })
+            .unwrap_or(0) as u32
+    }
+
     /// Returns the fixed `(TypeId, slot_count)` for known zero-dependency stdlib constructors/accessors.
     pub(super) fn infer_fixed_builtin_agg_ty(&self, cname: &str) -> Option<(TypeId, u16)> {
         if matches!(cname, "Vec::new" | "Vec::with_capacity") {
@@ -26,7 +40,15 @@ impl<'a> FnLowerer<'a> {
         }
         if matches!(
             cname,
-            "String::new" | "String::from" | "String::clone" | "to_string" | "__rux_cli_arg"
+            "String::new"
+                | "String::from"
+                | "String::clone"
+                | "to_string"
+                | "str::to_string"
+                | "String::to_string"
+                | "str::to_owned"
+                | "to_owned"
+                | "__rux_cli_arg"
         ) {
             return Some((TypeId::STRING, 4));
         }

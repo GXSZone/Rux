@@ -3,9 +3,9 @@
 //! `panic!`, `vec!`, and `thread_local!`) for `rux::syntax`.
 
 #[cfg(test)]
-pub(in crate::syntax) use super::format_specs::FormatKind;
+pub(in crate::syntax) use super::format_specs::{parse_format_template, FormatKind};
 pub(in crate::syntax) use super::format_specs::{
-    parse_format_template, FormatPieceSpec, FormatSelector, FormatSpec,
+    parse_format_template_with_dyn, FormatPieceSpec, FormatSelector, FormatSpec,
 };
 use super::legacy_builtin::{
     emit_format_string_builder, emit_formatted_prints, unescape_rust_str, PrintHoistAction,
@@ -20,6 +20,7 @@ struct ResolvedPlaceholder {
     expr: ExprId,
     is_str: bool,
     spec: FormatSpec,
+    width_expr: Option<ExprId>,
 }
 
 enum ResolvedSegment {
@@ -166,46 +167,67 @@ impl<'a> PodParser<'a> {
         }
     }
 
+    fn resolve_selector_expr(
+        &mut self,
+        selector: &FormatSelector,
+        fmt_span: Span,
+        positional: &[ExprId],
+        named: &[(String, ExprId)],
+        next_pos: &mut usize,
+    ) -> ExprId {
+        match selector {
+            FormatSelector::Next => {
+                let e = positional.get(*next_pos).copied().unwrap_or_else(|| {
+                    self.table.pod.push_expr(ExprView::IntLit(0), fmt_span)
+                });
+                *next_pos += 1;
+                e
+            }
+            FormatSelector::Positional(idx) => {
+                positional.get(*idx).copied().unwrap_or_else(|| {
+                    self.table.pod.push_expr(ExprView::IntLit(0), fmt_span)
+                })
+            }
+            FormatSelector::Named(name) => {
+                if let Some((_, e)) = named.iter().find(|(k, _)| k == name) {
+                    *e
+                } else {
+                    let sym = self.table.symbols.intern(name);
+                    self.table.pod.push_expr(ExprView::Var(sym), fmt_span)
+                }
+            }
+        }
+    }
+
     fn resolve_format_segments(
         &mut self,
-        pieces: &[FormatPieceSpec],
+        pieces: &[(FormatPieceSpec, Option<FormatSelector>)],
         fmt_span: Span,
         positional: &[ExprId],
         named: &[(String, ExprId)],
     ) -> Vec<ResolvedSegment> {
         let mut out = Vec::with_capacity(pieces.len());
         let mut next_pos = 0usize;
-        for piece in pieces {
+        for (piece, width_sel) in pieces {
             match piece {
                 FormatPieceSpec::Literal(s) => out.push(ResolvedSegment::Lit(s.clone())),
                 FormatPieceSpec::Placeholder { selector, spec } => {
-                    let raw_expr = match selector {
-                        FormatSelector::Next => {
-                            let e = positional.get(next_pos).copied().unwrap_or_else(|| {
-                                self.table.pod.push_expr(ExprView::IntLit(0), fmt_span)
-                            });
-                            next_pos += 1;
-                            e
-                        }
-                        FormatSelector::Positional(idx) => {
-                            positional.get(*idx).copied().unwrap_or_else(|| {
-                                self.table.pod.push_expr(ExprView::IntLit(0), fmt_span)
-                            })
-                        }
-                        FormatSelector::Named(name) => {
-                            if let Some((_, e)) = named.iter().find(|(k, _)| k == name) {
-                                *e
-                            } else {
-                                let sym = self.table.symbols.intern(name);
-                                self.table.pod.push_expr(ExprView::Var(sym), fmt_span)
-                            }
-                        }
-                    };
+                    let raw_expr = self.resolve_selector_expr(
+                        selector,
+                        fmt_span,
+                        positional,
+                        named,
+                        &mut next_pos,
+                    );
+                    let width_expr = width_sel.as_ref().map(|ws| {
+                        self.resolve_selector_expr(ws, fmt_span, positional, named, &mut next_pos)
+                    });
                     let (expr, is_str) = self.classify_str_like_arg(raw_expr, fmt_span);
                     out.push(ResolvedSegment::Arg(ResolvedPlaceholder {
                         expr,
                         is_str,
                         spec: *spec,
+                        width_expr,
                     }));
                 }
             }
@@ -214,17 +236,20 @@ impl<'a> PodParser<'a> {
     }
 
     fn is_legacy_plain_format(
-        pieces: &[FormatPieceSpec],
+        pieces: &[(FormatPieceSpec, Option<FormatSelector>)],
         named: &[(String, ExprId)],
     ) -> bool {
         if !named.is_empty() {
             return false;
         }
-        pieces.iter().all(|p| match p {
-            FormatPieceSpec::Literal(_) => true,
-            FormatPieceSpec::Placeholder { selector, spec } => {
-                matches!(selector, FormatSelector::Next) && spec.is_plain_display()
-            }
+        pieces.iter().all(|(p, ws)| {
+            ws.is_none()
+                && match p {
+                    FormatPieceSpec::Literal(_) => true,
+                    FormatPieceSpec::Placeholder { selector, spec } => {
+                        matches!(selector, FormatSelector::Next) && spec.is_plain_display()
+                    }
+                }
         })
     }
 
@@ -273,6 +298,7 @@ impl<'a> PodParser<'a> {
                         ph.expr,
                         ph.is_str,
                         ph.spec,
+                        ph.width_expr,
                         fmt_span,
                         full_sp,
                         out,
@@ -294,7 +320,7 @@ impl<'a> PodParser<'a> {
         let close_tok = self.expect(close_kind, "closing macro delimiter");
         let full_sp = Span::new(kw_tok.span.start, close_tok.span.end);
 
-        let pieces = parse_format_template(&fmt_str);
+        let pieces = parse_format_template_with_dyn(&fmt_str);
         if Self::is_legacy_plain_format(&pieces, &named) {
             let mut typed_args = Vec::with_capacity(positional.len());
             for arg in positional {
@@ -352,10 +378,13 @@ impl<'a> PodParser<'a> {
         let full_sp = Span::new(kw.span.start, semi_end);
         out.extend(self.pending_stmts.drain(..));
 
-        let pieces = parse_format_template(&fmt_str);
-        let all_plain = pieces.iter().all(|p| match p {
-            FormatPieceSpec::Literal(_) => true,
-            FormatPieceSpec::Placeholder { spec, .. } => spec.is_plain_display(),
+        let pieces = parse_format_template_with_dyn(&fmt_str);
+        let all_plain = pieces.iter().all(|(p, ws)| {
+            ws.is_none()
+                && match p {
+                    FormatPieceSpec::Literal(_) => true,
+                    FormatPieceSpec::Placeholder { spec, .. } => spec.is_plain_display(),
+                }
         });
 
         if !stderr && all_plain {
@@ -460,9 +489,9 @@ impl<'a> PodParser<'a> {
         let close_tok = self.expect(close_kind, "closing macro delimiter");
         let full_sp = Span::new(kw_tok.span.start, close_tok.span.end);
 
-        let mut pieces = parse_format_template(&fmt_str);
+        let mut pieces = parse_format_template_with_dyn(&fmt_str);
         if newline {
-            pieces.push(FormatPieceSpec::Literal("\n".to_string()));
+            pieces.push((FormatPieceSpec::Literal("\n".to_string()), None));
         }
         let segments = self.resolve_format_segments(&pieces, fmt_span, &positional, &named);
         let mut stmts = Vec::new();
@@ -534,11 +563,11 @@ impl<'a> PodParser<'a> {
             let sym = self.table.symbols.intern("explicit panic");
             self.table.pod.push_expr(ExprView::StrLit(sym), fmt_span)
         } else {
-            let pieces = parse_format_template(&fmt_str);
-            if pieces.iter().all(|p| matches!(p, FormatPieceSpec::Literal(_))) {
+            let pieces = parse_format_template_with_dyn(&fmt_str);
+            if pieces.iter().all(|(p, _)| matches!(p, FormatPieceSpec::Literal(_))) {
                 let lit: String = pieces
                     .into_iter()
-                    .filter_map(|p| match p {
+                    .filter_map(|(p, _)| match p {
                         FormatPieceSpec::Literal(s) => Some(s),
                         FormatPieceSpec::Placeholder { .. } => None,
                     })

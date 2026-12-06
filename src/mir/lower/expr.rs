@@ -7,36 +7,16 @@ use super::super::agg_help::{
     call_exprs_pass_agg, is_str_like_ty, resolve_mir_type, resolve_nested_agg_slot,
     subword_array_elem_bytes,
 };
-use super::super::lower::expr_aux::d5_lower::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
+use super::super::agg_help::resolve_composite_field_layout_d5 as resolve_composite_field_layout;
 use super::super::sret_scan::{fn_effective_return_ty, fn_uses_str_sret};
 use super::super::drop_lower::DropScopeTracker;
 use super::super::fn_ctx::{strip_ptr_callee_prefix, FnLowerer, PtrOrigin};
 use super::super::ir::{
-    FloatBinOp, FloatCmpOp, MirFloatOp, MirInst, MirPtrOp, MirVecOp,
+    FloatBinOp, FloatCmpOp, MirFloatOp, MirInst, MirVecOp,
 };
 use std::collections::HashMap;
 
 impl<'a> FnLowerer<'a> {
-    fn emit_subword_array_load_from_ptr(
-        &mut self,
-        base_p: u16,
-        index_reg: u16,
-        width_bytes: u8,
-        signed: bool,
-    ) -> u16 {
-        let elem_p = self.alloc_agg(2);
-        self.emit_offset_bytes(elem_p, base_p, 0, index_reg, width_bytes as u32, true);
-        let d = self.alloc_reg();
-        self.insts.push(MirInst::PtrOp(MirPtrOp::LoadFromPtrBytes {
-            dst: d,
-            ptr_slot: elem_p,
-            byte_offset: 0,
-            width_bytes,
-            signed,
-        }));
-        d
-    }
-
     pub(super) fn lower_expr(&mut self, expr_id: ExprId) -> u16 {
         let Some((expr, _)) = self.table.pod.expr_node(expr_id) else {
             return 0;
@@ -292,10 +272,11 @@ impl<'a> FnLowerer<'a> {
                 d
             }
             ExprView::Deref(t) => {
-                if self
+                let pty_opt = self
                     .infer_expr_agg_info(t)
-                    .is_some_and(|(pty, _)| pty.is_raw_ptr() && !pty.is_dyn_fat_ptr())
-                {
+                    .map(|(pty, _)| pty)
+                    .or_else(|| self.infer_expr_scalar_ty(t, 0));
+                if pty_opt.is_some_and(|pty| pty.is_raw_ptr() && !pty.is_dyn_fat_ptr()) {
                     let ptr_slot = self.alloc_agg(2);
                     let pty = self.lower_raw_ptr_into_slot(t, ptr_slot);
                     let elem_ty = pty
@@ -486,6 +467,9 @@ impl<'a> FnLowerer<'a> {
             }
             ExprView::Binary { op, lhs, rhs } => {
                 if let Some(res) = self.try_lower_str_eq_binary(op, lhs, rhs) {
+                    return res;
+                }
+                if let Some(res) = self.try_lower_enum_eq_binary(op, lhs, rhs) {
                     return res;
                 }
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
